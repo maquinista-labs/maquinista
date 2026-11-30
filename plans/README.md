@@ -5,6 +5,7 @@
 ## Layout
 
 - **`active/`** — work not yet done or only partially shipped. Pick from here when starting a new implementation track.
+- **`draft/`** — plans being rewritten; not yet ready to pick up. Read for direction, don't implement against them.
 - **`reference/`** — authoritative design docs (living). Read these to understand *why* the system is shaped the way it is.
 - **`archive/`** — plans whose implementation work is complete, or which have been superseded. Kept for historical context; do not start new work against them.
 
@@ -31,7 +32,7 @@
 | [`active/retire-legacy-tmux-paths.md`](active/retire-legacy-tmux-paths.md) | partial | Rehomed from archived Task 1.9 — some legacy survives (`internal/queue/`, several `SendKeysWithDelay` call sites, the single-process `mailbox_consumer`). |
 | [`active/resume-memory-refresh.md`](active/resume-memory-refresh.md) | not started | First-turn catch-up inject so `claude --resume <sid>` picks up memory / soul deltas written while the daemon was down. |
 | [`active/pi-integration.md`](active/pi-integration.md) | shipped (PI-00..10) | pi as a runner — `PiRunner` (one-shot `-p`), `PiProfile` (empty, observed TUI), `PiSource` (JSONL session store + slug CWD discovery), `runner.Names()` sweep of hardcoded lists. |
-| [`active/sandbox-deployment.md`](active/sandbox-deployment.md) | not started | Introduce `sandbox.Provider` abstraction (tmux wraps, E2B managed, Kata/k8s self-hosted) + deploy maquinista to Hetzner k3s (brisakube). Each agent runs in a Firecracker microVM via `kata-fc` RuntimeClass. Covers: sandbox interface, all three backend impls, multi-stage Dockerfiles, GHCR CI, k8s manifests, kata-deploy DaemonSet, Terraform agent node pool, ArgoCD wiring. |
+| [`draft/sandbox-deployment.md`](draft/sandbox-deployment.md) | draft rev 2 | `sandbox.Provider` abstraction (tmux wraps, Firecracker self-hosted, E2B overflow) with **barceloneta as primary Firecracker host**. Covers: host probes, substrate (FC + vsock + guest init with PTY/file RPC), egress proxy with DB allowlist, `sandbox_vms` + reconcile, admission control, hibernate economics, 8 phases with gates. k8s/Kata and E2B moved to appendices. |
 | [`active/productization-saas.md`](active/productization-saas.md) | not started | Multi-tenant SaaS turn — workspaces, RLS, billing, onboarding, pricing. Depends on dashboard auth. |
 | [`active/workspace-scopes.md`](active/workspace-scopes.md) | partial (Phases 1–4 shipped) | Unify the three spawn paths (`Spawn`, `SpawnWithWorktree`, `/t_pickw`) behind `WorkspaceScope` + `Layout`. Phase 2 fixes the `git.RepoRoot(".")` bug. Phase 3 adds migration 027 + scope-aware reconcile. Phase 4 rewires `maquinista spawn/run` (`--worktrees` deprecated for `--scope`). Phase 5 (lifecycle parity on Kill), Phase 6 (workspaces as first-class child rows of agents, migration 028 + `ws` subcommands), Phase 7 (dashboard + Telegram `/ws` surfaces) outstanding. |
 
@@ -42,6 +43,7 @@
 | [`reference/maquinista-v2.md`](reference/maquinista-v2.md) | Core v2 architecture. §0 principle, §6 schema, §7 sidecar, §8 flows, appendices C (scheduled jobs + webhooks) and D (task-agents). Authoritative. |
 | [`reference/maquinista_plan.md`](reference/maquinista_plan.md) | Foundational unified-binary plan that merged tramuntana + minuano. |
 | [`reference/architecture-comparison.md`](reference/architecture-comparison.md) | Comparison to openclaw, tinyclaw, gas town/beads. Design rationale, not an implementation track. |
+| [`reference/agents-micro-vm-review.md`](reference/agents-micro-vm-review.md) | Review of Anton Nau's `agents-micro-vm` (Firecracker + vsock + idle checkpointing): component map, measured facts, the three gaps vs maquinista (PTY, file RPC, per-agent disk), reuse verdicts, and the no-license constraint. Evidence base for the sandbox plan. |
 
 ### Archive (done or obsolete)
 

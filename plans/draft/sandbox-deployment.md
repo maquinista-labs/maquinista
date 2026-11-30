@@ -1,868 +1,339 @@
-# Plan: Sandbox Execution + Kubernetes Deployment
+# Plan: Sandbox Execution — Firecracker on barceloneta
 
-> This plan adheres to §0 of `reference/maquinista-v2.md`: **Postgres is the system of record.**  
-> All agent state, task queues, and lifecycle events remain DB-backed regardless of execution backend.
-
-## Context
-
-Maquinista currently runs as a bare binary on the host machine, using tmux to manage agent
-processes. This works for a single developer machine but has hard limits:
-
-- No isolation — a runaway agent can kill the host process or neighbours
-- No resource enforcement — agents share host CPU/RAM with no per-agent quotas
-- No horizontal scale — single host, single `TMUX_SESSION_NAME`
-- No HA — binary crash kills all agents
-- Deployment is manual (`git pull && make build && ./maquinista start`)
-
-This plan does two things in one track:
-
-1. **Introduce a `sandbox.Provider` abstraction** so the execution backend is swappable without
-   touching orchestrator or bot logic. tmux stays the default; E2B (managed Firecracker) and
-   Kubernetes + Kata (self-hosted Firecracker) slot in as backends behind the same interface.
-
-2. **Deploy the maquinista stack to the Hetzner k3s cluster** (`brisakube`, managed via
-   `terraform-hcloud-kube-hetzner`), with each agent running in a hardware-isolated Firecracker
-   microVM via Kata Containers.
+> **Status: draft rev 2 (15/11/2026).** Supersedes rev 1, which was k8s-first
+> (`brisakube` + Kata `kata-fc` + E2B stepping stone). Rev 2 keeps the
+> `sandbox.Provider` seam from rev 1 unchanged in spirit and moves the **primary host to
+> barceloneta**, the box the fleet already runs on. k8s/Kata is demoted to Appendix A,
+> E2B to Appendix B.
+>
+> Evidence for rev 2: `reference/agents-micro-vm-review.md` (Anton Nau's measured
+> Firecracker substrate) + barceloneta's own operational history.
+>
+> **§0 principle applies: Postgres is the system of record.** Nothing in this plan moves
+> durable state out of Postgres. A VM is a *process*; its truth is a row.
 
 ---
 
-## Cluster Baseline (brisakube)
+## 1. Why
 
-```
-Control Plane:  1x cx23 (2 vCPU / 4 GB)
-Workers:        2x cx33 (4 vCPU / 8 GB each)
-Region:         nbg1 (Nuremberg)
-K8s distro:     k3s v1.33 on openSUSE MicroOS
-CNI:            Flannel (VXLAN)
-Ingress:        nginx
-TLS:            cert-manager + Let's Encrypt
-Storage:        Hetzner CSI (cloud volumes)
-GitOps:         ArgoCD v3 (apps namespace: brisaapps)
-Runtime:        containerd + runc (default — no sandbox runtime today)
-```
+Today every agent is a tmux window running an interactive CLI on the shared host.
 
----
+| Problem | Symptom already observed |
+|---|---|
+| No isolation | An agent's `rm -rf`, `go test ./...`, or a rogue build shares the host with 18 siblings and the Postgres they all depend on. |
+| No resource enforcement | One heavy test run took barceloneta off the tailnet for 30+ minutes (03/10). |
+| No per-agent disk boundary | Workspaces are host directories; scratch in `/tmp` (2.7 GB, and it's the default `RunDir` in Anton's code — we must not inherit that). |
+| No cheap stop | A stopped agent is still a process, or a `--resume` that reloads minutes of context. |
+| No horizontal story | 19 panes on a 16 GB mini PC is the ceiling, and it's a soft ceiling. |
 
-## Sandbox Runtime Evaluation
+The bet: **an agent that is asleep costs disk, not RAM.** Hibernate a microVM and it
+becomes one 512 MiB file; wake it in ~150 ms. That is what makes an always-on fleet of
+tens of agents fit on hardware we already own, instead of renting a cluster.
 
-### Option A — Kata Containers with Firecracker (`kata-fc`)
+## 2. Decision
 
-Each agent pod runs in a dedicated Firecracker microVM. Kata injects a thin kernel and maps
-container image layers as OverlayFS drives inside the VM — the same technique E2B uses
-internally (https://e2b.dev/blog/scaling-firecracker-using-overlayfs-to-save-disk-space). The
-base image (squashfs, read-only) is shared across all VMs; each VM gets a sparse ext4 upper
-layer for COW writes, paying disk only for actual mutations. containerd's snapshotting handles
-this automatically — no custom `overlay-init` scripting needed.
+| Option | Verdict |
+|---|---|
+| **Firecracker microVMs, self-hosted on barceloneta** | **Primary.** Only host we own; `vsock`-only guest means Firecracker runs unprivileged (no TAPs → no `NET_ADMIN`); snapshot/hibernate is the economics. |
+| tmux on the host | **Stays the default provider** through P7. Never deleted; it is the fallback when the substrate misbehaves. |
+| E2B managed | Overflow/burst only (Appendix B). Costs per second, and sends our agents' traffic to a third party. |
+| Kata on `brisakube` (k3s/Hetzner) | Parked (Appendix A). Revives only if barceloneta's kernel can't host Firecracker, or when we need >1 host. |
+| gVisor | Rejected. Syscall-heavy CLIs (`git`, `node`, `claude`) pay 2–5× in ptrace mode for a weaker boundary than KVM. |
+| Nested LXC for the VMs | Fallback only if the host kernel is a problem. Firecracker needs `/dev/kvm`; passing it into a PVE LXC is possible (`lxc.mount.entry`) but adds a layer whose own kernel is still the host kernel — it buys isolation of the VMM process, not of the guest. |
 
-**Isolation**: hardware VM boundary per pod.  
-**Boot**: ~125 ms cold, ~50 ms from snapshot.  
-**Overhead**: ~30 MB RAM per VM.  
-**Hetzner caveat**: requires `/dev/kvm` on the worker node. Hetzner cx-series VMs may or may
-not expose KVM depending on the host; verify before committing to this path (see Phase 0).  
-**Verdict**: primary target.
+## 3. Host: barceloneta reality check
 
-### Option B — Kata with QEMU (`kata-qemu`)
+Known today (from `barceloneta-ops`): ASUS NUC, Core 3 100U (Raptor Lake-U, 6c/12t, 15 W),
+**16 GB RAM**, 1 TB NVMe (`/home` ~834 G free, `/tmp` only 2.7 G), PVE 9 on Debian 13,
+LXC 101/102, single-node k3s (substrate pilot), and `maquinista.service` already running
+the orchestrator + ~19 tmux panes + PG17 on `:5434`.
 
-Same Kata layer, heavier VMM. Boot ~500 ms, overhead ~70 MB/VM. Also requires `/dev/kvm`.  
-**Verdict**: fallback if Firecracker is incompatible with Hetzner virtualisation.
+Measured headroom: baseline ~3.9 GB used; a deliberate 7 GB hog left 4.7 GB available
+without OOM (drill B, 02/10). So the envelope is real but thin.
 
-### Option C — gVisor (`runsc`)
+### Phase 0 probes — run before writing any substrate code
 
-Userspace kernel; no `/dev/kvm` required. Near-zero boot, ~10 MB overhead. The claude CLI and
-git make many syscalls; gVisor ptrace mode adds a 2–5× overhead. Acceptable fallback.  
-**Verdict**: use on nodes without KVM.
-
-### Option D — E2B managed service
-
-E2B runs Firecracker microVMs as a managed API. No cluster changes needed. Useful as a
-stepping-stone before self-hosting, or as a permanent backend for dev/staging.  
-**Verdict**: implement via the same `sandbox.Provider` interface; see Phase 4.
-
-### Option E — runc (plain pods)
-
-Namespace/cgroup isolation only. Acceptable for the maquinista control-plane pods (orchestrator,
-dashboard) but not for agent code execution.  
-**Verdict**: control-plane pods only.
-
-### Decision Matrix
-
-| Option | Isolation | Boot | RAM/agent | KVM required | Use for |
-|--------|-----------|------|-----------|--------------|---------|
-| kata-fc | VM (HW) | 125 ms | 30 MB | Yes | **Agent pods (primary)** |
-| kata-qemu | VM (HW) | 500 ms | 70 MB | Yes | Agent fallback |
-| gVisor | syscall | ~0 | 10 MB | No | No-KVM fallback |
-| E2B | VM (HW, managed) | ~300 ms | — | No (managed) | Dev / managed path |
-| runc | ns/cgroup | ~0 | ~0 | No | Control plane |
-
----
-
-## Architecture Target
-
-```
-┌─────────────────────── brisakube (k3s) ──────────────────────────┐
-│  Namespace: maquinista                                             │
-│                                                                    │
-│  Deployment: maquinista-orchestrator (runc)                        │
-│    polls task queue → spawns agent Jobs via k8s API               │
-│               │                                                    │
-│               │ creates                                            │
-│               ▼                                                    │
-│  Job: agent-<id>  (runtimeClassName: kata-fc)                     │
-│    image: maquinista-agent:latest                                  │
-│    OverlayFS: shared squashfs base + sparse ext4 per-VM overlay   │
-│    env: AGENT_ID, DATABASE_URL, BRANCH, WORKTREE_DIR              │
-│                                                                    │
-│  Deployment: maquinista-dashboard (runc)                           │
-│    Next.js + Go API — nginx Ingress + TLS                          │
-│                                                                    │
-│  StatefulSet: postgres — Hetzner CSI PVC 10 Gi                    │
-│                                                                    │
-│  kube-system:                                                      │
-│    DaemonSet: kata-deploy (installs kata binaries on agent nodes) │
-│    RuntimeClass: kata-fc, gvisor                                   │
-└────────────────────────────────────────────────────────────────────┘
-```
-
-Postgres is the system of record. Agent job pods connect via `DATABASE_URL`. The orchestrator
-creates and watches k8s Jobs instead of tmux windows.
-
----
-
-## Phase 0 — Pre-flight: KVM check
-
-Gate before any kata work. SSH to each worker node:
+Every line below must be executed and its output pasted into
+`docs/run-logs/2026-11-15-sandbox-p0.md`. Gates are pass/fail; a failed gate stops the
+phase, it does not get "worked around".
 
 ```bash
-ls /dev/kvm          # must exist
-grep -E '(vmx|svm)' /proc/cpuinfo
+# 1. KVM present and usable by a non-root user
+ls -l /dev/kvm && id && getent group kvm
+
+# 2. cgroup v2 (Firecracker's snapshot docs call out bad restore latency on v1)
+stat -fc %T /sys/fs/cgroup          # expect: cgroup2fs
+mount | grep -m1 cgroup
+
+# 3. Host kernel — Firecracker tests 5.10 / 6.1 / 6.18
+uname -r
+
+# 4. Physical address bits — virtio-pmem needs > 39
+grep -m1 'address sizes' /proc/cpuinfo
+#    39 bits => pmem will be rejected by KVM (EINVAL): plan for block mode
+
+# 5. Filesystem of /home — decides whether per-agent disks can be reflinks
+stat -f -c '%T' /home
+#    btrfs => `cp --reflink=always` gives instant, space-shared per-agent rootfs
+#    ext4  => sparse overlay files, budget real bytes
+
+# 6. RAM envelope with the current fleet up
+free -m; systemd-cgtop -1 --iterations=1 | head -15
+
+# 7. Swap (Firecracker's setup script warns; swap + hibernate snapshots interact badly)
+swapon --show
+
+# 8. Disk for snapshots (512 MiB per hibernated agent)
+df -h /home /tmp
+
+# 9. Nested virt flag (only matters if we ever put the VMM inside a guest)
+ls /sys/module/kvm_intel/parameters/ | grep -i nested
 ```
 
-Or run cluster-wide via a one-off Job:
+**Gates**
 
-```yaml
-# brisakube/maquinista/kvm-check.yaml
-apiVersion: batch/v1
-kind: Job
-metadata:
-  name: kvm-check
-  namespace: maquinista
-spec:
-  template:
-    spec:
-      tolerations:
-        - operator: Exists
-      containers:
-        - name: check
-          image: busybox
-          command: ["sh", "-c", "ls -la /dev/kvm && echo KVM_OK || echo KVM_MISSING"]
-          securityContext:
-            privileged: true
-      restartPolicy: Never
+| # | Gate | If it fails |
+|---|---|---|
+| 1 | `/dev/kvm` rw for the service user | Stop. No Firecracker. Revisit Appendix A. |
+| 2 | `cgroup2fs` | Try `systemd.unified_cgroup_hierarchy=1`; if PVE can't, accept but expect slow restore and re-measure. |
+| 3 | Kernel 5.10/6.1/6.18 | **Not a hard stop**: cold boot is the well-trodden path. If snapshot/restore misbehaves on the PVE kernel, P2 still ships with `hibernate` disabled behind a flag, and we re-plan. Record the exact failure. |
+| 4 | Address bits | `>39` → pmem/COW mode. `39` → block mode + reflink overlay. Both are supported designs, pick at P4. |
+| 5 | `/home` fs | btrfs → cheap per-agent disks. ext4 → smaller rootfs (1.2 GB target) and a `sandbox_gc` sweeper from day one. |
+| 6 | ≥ 5 GB available with fleet up | Reduce baseline first (the `go test` load and any idle pane is fair game). |
+| 8 | ≥ 100 GB free on `/home`, and **nothing** on `/tmp` | Run dir + snapshots live under `/home/maquinista/sandbox/`. Never `/tmp`. |
+
+## 4. Substrate design
+
+```
+host                                                          guest (no NIC)
+┌────────────────────────────────────────────────────┐        ┌──────────────────────────┐
+│ maquinista orchestrator                            │        │ guest init (our agent)   │
+│  sandbox.Provider = firecracker                    │ vsock  │  PID 1                   │
+│   · admission gate (free RAM / MAX_VMS)            │        │  ├ PTY  ─ runner TUI     │
+│   · one FC process per agent, systemd scope        │◄──────►│  ├ transcript tailer     │
+│   · sandbox_vms rows + pg_notify                   │  mux   │  ├ file ops (read/tail)  │
+│   · reconcile on boot                              │        │  └ 127.0.0.1:3128 fwd    │
+│  egress proxy (allowlist + creds, from DB)         │        │                          │
+│  snapshot store /home/maquinista/sandbox/snap      │        │  /work  (writable overlay)│
+└────────────────────────────────────────────────────┘        └──────────────────────────┘
 ```
 
-- KVM present → proceed with `kata-fc`
-- KVM absent → use `gvisor` as `runtimeClassName`; skip kata-deploy DaemonSet
+Three things we build that Anton's repo does not have, in order of importance:
 
----
+1. **PTY instead of `exec`.** The runner (`claude`/`opencode`/`pi`) is a TUI. The guest
+   init owns the PTY master, keeps a 256 KiB scrollback ring, and streams raw bytes to
+   the host. Detach/attach is free; a snapshot kills the vsock connection and the host
+   reattaches to the same PTY with replay — which is also the correct answer to
+   "vsock does not survive a snapshot".
+2. **File RPC + transcript stream.** `read/stat/readdir/tail` over the control stream, so
+   `internal/monitor` can keep tailing the runner's JSONL (`~/.claude/projects/*.jsonl`
+   etc.) with the existing parsers. Without this, no `agent_outbox`, no relay, no product.
+3. **Per-agent writable disk.** Base rootfs read-only + per-agent writable image:
+   btrfs reflink if available, else sparse overlay; guest init mounts base + overlay. The
+   agent's scratch lives at `/work`; the *workspace* (git worktree) still lives on the
+   host and is not VM-visible in v1 — VM agents get a clean checkout via the egress proxy
+   instead of a mount.
 
-## Phase 1 — Sandbox Abstraction (no behaviour change)
+### Wire protocol
 
-New package: `internal/sandbox/`
+One vsock connection **per session**, multiplexed by stream id — a deliberate departure
+from Anton's one-connection-per-call, because a PTY needs a stream:
 
-### `internal/sandbox/sandbox.go`
-
-```go
-type Sandbox interface {
-    Ref() string                               // stored in DB: tmux window ID, E2B sandbox ID, or k8s Job name
-    Driver() sidecar.PtyDriver                 // stdin into the agent
-    Tailer() sidecar.TranscriptTailer          // transcript event stream out
-    IsAlive(ctx context.Context) bool
-    Stop(ctx context.Context) error
-}
-
-type CreateOpts struct {
-    AgentID      string
-    WorkingDir   string
-    Env          map[string]string
-    BootstrapCmd string             // from runner.InteractiveCommand(prompt, cfg)
-}
-
-type AttachOpts struct {
-    Runner runner.AgentRunner
-}
-
-type Provider interface {
-    Create(ctx context.Context, opts CreateOpts) (Sandbox, error)
-    Attach(ctx context.Context, ref string, opts AttachOpts) (Sandbox, error)
-    IsAlive(ctx context.Context, ref string) bool
-}
+```
+frame: [u8 stream][u32 len][payload]
+  0 = pty bytes        (both directions, host sends keystrokes + resize as 0x01 escape)
+  1 = control          (JSON: pty.open/resize/signal, file.stat/read/tail, stats)
+  2 = transcript       (guest → host, JSONL lines already parsed to TranscriptEvent)
+  3 = egress           (guest → host, HTTP proxy bytes)
 ```
 
-### `internal/sandbox/tmux/provider.go`
+## 5. What we build
 
-Wraps existing tmux logic with no behaviour change. `Create()` calls
-`tmux.NewWindowWithDir` + `sendBootstrap`. `Attach()` reconstructs from stored window ID.
-`IsAlive()` calls `tmux.WindowExists`.
+| Package | ~LOC | Contents |
+|---|---|---|
+| `internal/sandbox` | 150 | `Provider`, `Instance`, `Driver`, `Tailer`, `Stats`, errors. Seam only, no backend logic. |
+| `internal/sandbox/tmux` | 200 | Existing tmux behaviour behind the interface. **Must be behaviour-identical** to today. |
+| `internal/sandbox/firecracker` | 350 | FC process lifecycle, snapshot/restore, vsock dial, mux, systemd scope per VM, memory accounting. |
+| `internal/sandbox/guest` (Go, static, linux/amd64) | 450 | PID 1: mounts, loopback, PTY, scrollback ring, file ops, transcript tailer, clock reset, egress forwarding. |
+| `internal/egress` | 250 | Allowlist from DB per agent, plain-HTTP credential injection, refuse `CONNECT` to credentialed hosts, token TTL cache, audit rows. |
+| `internal/sandbox/idle` | 200 | Idle detection, pause vs hibernate, background-work guard, generation counter. |
+| `cmd/maquinista/sandbox_*.go` | 250 | `sandbox image build`, `sandbox vm ls/logs/stop`, `sandbox bench`. |
 
-### DB migration: `internal/db/migrations/028_sandbox_ref.sql`
+Total ≈ 1.5k Go, plus `scripts/build-rootfs.sh` (ext4, guest init = our binary, no
+systemd) and a CI job that builds the rootfs artifact.
+
+## 6. State, lifecycle, reconcile
+
+Migration `0NN_sandbox_vms.sql`:
 
 ```sql
-ALTER TABLE agents ADD COLUMN sandbox_backend TEXT NOT NULL DEFAULT 'tmux';
-ALTER TABLE agents ADD COLUMN sandbox_ref      TEXT;
+create table sandbox_vms (
+  agent_id     text primary key references agents(id) on delete cascade,
+  backend      text not null default 'firecracker',
+  vm_id        text,              -- FC instance id
+  gen          int  not null default 0,
+  state        text not null,     -- starting|running|paused|hibernating|hibernated|stopped|lost
+  guest_cid    text,              -- vsock cid
+  snapshot_path text,
+  mem_bytes    bigint,
+  cpu_ms       bigint,
+  created_at   timestamptz not null default now(),
+  updated_at   timestamptz not null default now()
+);
 ```
 
-`sandbox_ref` is the backend-agnostic identifier. `tmux_window` stays populated for the tmux
-backend for backward compat with existing queries.
+Also: catalog entry in `arch/database.md` (repo rule: `arch/` stays in sync), and
+`agents.sandbox_backend text default 'tmux'` as the per-agent opt-in that makes the
+cutover reversible.
 
-### Refactors
+States map onto `agents.status`; every transition fires `pg_notify('agent_status')` so the
+dashboard keeps working unchanged.
 
-- **`internal/agent/agent.go`** — `SpawnWithLayout` accepts `sandbox.Provider`; calls
-  `provider.Create()`, stores `sandbox.Ref()` as `sandbox_ref`.
-- **`internal/orchestrator/orchestrator.go`** — replace `tmux.WindowExists(...)` with
-  `provider.IsAlive(ctx, a.SandboxRef)`.
-- **`internal/config/config.go`** — add `SandboxBackend string` (`"tmux"` default).
-- **`cmd/maquinista/reconcile_agents.go`**, `spawn_topic_agent.go` — thread provider down.
+**Reconcile** (the payoff of Postgres-as-truth): on orchestrator boot, for each row in a
+non-terminal state, check the FC process — alive → adopt; gone → `lost`, then either
+re-hibernate-from-last-gen or respawn cold, per a `sandbox_respawn` policy. A host reboot
+must leave zero zombies and zero lying rows.
 
-**Result**: zero behaviour change. All tests pass. tmux is the only live backend.
+**Hibernate economics** (the reason this plan exists):
 
----
+| Agent state | RAM | Disk | Wake |
+|---|---|---|---|
+| running | 512 MiB + ~64 MiB VMM | overlay only | — |
+| paused | 512 MiB resident | overlay | instant |
+| hibernated | **0** | ~512 MiB snapshot + overlay | ~150 ms class |
 
-## Phase 2 — Containerise Maquinista + CI
+19 agents laid out as 3 running + 16 hibernated ≈ 1.7 GB RAM + ~10 GB disk, on a box with
+~11 GB free. Today those 19 panes cost RAM 100% of the time.
 
-### `Dockerfile` (repo root) — control-plane image
+## 7. Egress and credentials
 
-```dockerfile
-# Stage 1: Build Next.js dashboard
-FROM node:22-alpine AS web-builder
-WORKDIR /app/internal/dashboard/web
-COPY internal/dashboard/web/package*.json ./
-RUN npm ci
-COPY internal/dashboard/web/ ./
-RUN npm run build
+Guest has no NIC, no DNS, no TLS trust store of its own. `HTTP_PROXY=127.0.0.1:3128`,
+guest init forwards to the host over vsock, host proxy:
 
-# Stage 2: Pack standalone tarball
-FROM web-builder AS tarball
-RUN tar -czf /standalone.tgz -C .next/standalone .
+- looks the allowlist up **per agent** in Postgres (`sandbox_egress_rules`: agent_id,
+  host, scheme, credential_ref);
+- for allowlisted plain-`http://` requests it performs the upstream call itself (TLS from
+  the host, following redirects *within* the allowlist), injecting `Authorization`;
+  the guest never holds the token;
+- refuses `CONNECT` to credentialed hosts — a TLS tunnel would need a MITM CA inside the
+  guest, which is exactly the thing we are trying to stop paying for. A 403 with a
+  diagnostic body tells the agent what to do instead;
+- redirect to a non-allowlisted host = 403, not a silent pass;
+- writes an audit row per allowed host and per block.
 
-# Stage 3: Build Go binary
-FROM golang:1.25-alpine AS go-builder
-WORKDIR /app
-COPY go.mod go.sum ./
-RUN go mod download
-COPY . .
-COPY --from=tarball /standalone.tgz internal/dashboard/standalone.tgz
-ARG VERSION=dev
-RUN go build -ldflags="-s -w -X main.version=${VERSION}" -o /maquinista ./cmd/maquinista
+Git works through this: the guest clones `http://github.com/org/repo` with no credentials;
+the proxy injects Basic auth upstream. This is why we don't need a host workspace mount in
+v1.
 
-# Stage 4: Runtime
-FROM ubuntu:24.04
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    git tmux ca-certificates curl nodejs npm && rm -rf /var/lib/apt/lists/*
-RUN npm install -g @anthropic-ai/claude-code
-COPY --from=go-builder /maquinista /usr/local/bin/maquinista
-COPY scripts/ /usr/local/lib/maquinista/scripts/
-ENV PATH="/usr/local/lib/maquinista/scripts:${PATH}"
-ENTRYPOINT ["/usr/local/bin/maquinista"]
+## 8. Capacity and admission
+
+Not optional. The crowded-host warning from Anton's bench (forks taking 2 s → 2 min when 8
+started at once) and barceloneta's own incident history say the same thing: without a gate,
+the host degrades into an unusable box that also happens to be the Telegram bot.
+
+```go
+// admission: refuse before FC starts, never after
+if freeMB()-reserveMB < vmMB+slack { return ErrNoCapacity }  // task stays queued in Postgres
 ```
 
-### `Dockerfile.agent` — agent sandbox image (no tmux)
+Config: `SANDBOX_MAX_VMS=8`, `SANDBOX_VM_MEM_MB=512`, `SANDBOX_RESERVE_MB=1500`,
+`SANDBOX_IDLE_HIBERNATE=10m`. `ErrNoCapacity` is not an error the user sees: the existing
+task queue already holds work; the agent simply stays `queued` until a slot frees or an
+idle agent hibernates (which the idle watcher does proactively when free RAM < reserve).
 
-```dockerfile
-FROM ubuntu:24.04
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    git nodejs npm ca-certificates curl && rm -rf /var/lib/apt/lists/*
-RUN npm install -g @anthropic-ai/claude-code
-COPY --from=go-builder /maquinista /usr/local/bin/maquinista
-COPY scripts/ /usr/local/lib/maquinista/scripts/
-ENV PATH="/usr/local/lib/maquinista/scripts:${PATH}"
-ENTRYPOINT ["/usr/local/bin/maquinista", "agent", "run"]
-```
+## 9. Phases
 
-This image becomes the squashfs base shared read-only across all kata VMs. Per-agent writes go
-into the sparse ext4 overlay layer that Kata creates automatically.
+| Phase | Deliverable | Gate |
+|---|---|---|
+| **P0** | Probe log in `docs/run-logs/` | Every gate in §3 answered with real output. **Stop if KVM/cgroup fail.** |
+| **P1** | `sandbox.Provider` seam + `tmux` implementation | `make test` green; `git diff` shows zero behaviour change in `internal/sidecar`, `internal/monitor`, `cmd/maquinista` pane paths. |
+| **P2** | Firecracker backend: boot a guest, run one command, kill it | `maquinista sandbox vm run -- echo ok` exits 0 on barceloneta; no orphan FC process afterwards. |
+| **P3** | PTY + transcript stream + rootfs with a runner installed | A real `claude` session inside a VM, driven from the orchestrator, whose assistant turns land in `agent_outbox` and reach a Telegram topic. **This is the whole bet; nothing after it matters if it fails.** |
+| **P4** | Egress proxy + DB allowlist + git clone through it | Agent clones a private repo inside the guest without ever holding a token; a non-allowlisted host gets 403 + audit row. |
+| **P5** | Pause / hibernate / wake + `sandbox_vms` + reconcile | Kill -9 the orchestrator: on restart no zombies, no lying rows. Hibernate→wake resumes the same conversation via `--resume` and PTY reattach. |
+| **P6** | Admission + idle hibernation + stats in the dashboard | 8 VMs up, host responsive (tailnet ping < 100 ms, no OOM); 9th request queues instead of launching. Free-RAM-triggered hibernation observed in the log. |
+| **P7** | Cutover by cohort, `agents.sandbox_backend` | One canary agent on Firecracker for 24 h of real traffic, zero dropped messages, then widen. tmux remains the default until the canary is boring. |
+| **P8** | Parked: k8s/Kata, E2B overflow, jailer + seccomp, multi-host | — |
 
-### `.github/workflows/docker.yml`
+Rough effort: P0 a morning, P1 a day, P2–P3 two to three days, P4–P6 two days, P7 a soft
+week of watching. This is not a weekend.
 
-```yaml
-on:
-  push:
-    branches: [main]
-jobs:
-  build:
-    runs-on: ubuntu-latest
-    permissions: { contents: read, packages: write }
-    steps:
-      - uses: actions/checkout@v4
-      - uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/build-push-action@v6
-        with:
-          push: true
-          tags: |
-            ghcr.io/brisautomacao/maquinista:${{ github.sha }}
-            ghcr.io/brisautomacao/maquinista:latest
-      - uses: docker/build-push-action@v6
-        with:
-          file: Dockerfile.agent
-          push: true
-          tags: |
-            ghcr.io/brisautomacao/maquinista-agent:${{ github.sha }}
-            ghcr.io/brisautomacao/maquinista-agent:latest
-```
+## 10. Risks
 
----
+| Risk | Honesty | Mitigation |
+|---|---|---|
+| **PVE kernel is outside Firecracker's tested list** | The single biggest unknown. | P0 measures it; bench before building. Cold boot is the well-trodden path, so worst case we ship without hibernate and keep the economics promise for later. |
+| **No pmem (`39` address bits)** | Loses the shared-COW trick; per-agent disks become real bytes. | Block mode + btrfs reflink if `/home` is btrfs; small rootfs (1.2 GB); GC sweeper from day one. |
+| **RAM math is thin** (16 GB, 19 panes, PG, PVE, media) | Already caused a 30 min tailnet outage. | Admission gate in P6 is a *precondition*, not a nice-to-have; baseline diet during P0. |
+| **Single host** | barceloneta dies → every agent dies, including the bot that would tell you. | tmux provider stays; snapshots on `/home`; move the bot/DB to a second host before we depend on VM agents for money. Appendix A is the multi-host path. |
+| **Snapshot carries secrets** | "Same snapshot, same secrets" — forks inherit userspace PRNG state and cached tokens. | Credentials live in the host proxy, never the guest; one snapshot per tenant, never across tenants. |
+| **Shared memory is a side channel** | Anton's README says it plainly. | Per-tenant snapshot families; no cross-tenant pmem/reflink sharing. |
+| **Host reboot loses VMs** | Postgres remembers, the VMs don't. | Reconcile loop (P5) makes this a 30 s event, not a manual cleanup. |
+| **Reimplementation, not reuse** (no license in his repo) | ~1.5k LOC that could have been ~800. | Written from the design with the recipe in hand; ask Anton for MIT/Apache — if granted, we swap in his `vm.go`/`egress` internals later. |
 
-## Phase 3 — K8s Cluster Infrastructure
+## 11. Out of scope (v1)
 
-All files land in `brisakube/maquinista/` and are synced via ArgoCD.
+jailer + per-VM seccomp profile, live migration, GPU, Windows/macOS hosts, multi-host
+scheduling, host-workspace mounts into guests, per-agent network namespaces (there is no
+NIC — that's the point), firecracker diff snapshots (developer preview).
 
-### 3.1 KVM-gated: kata-deploy DaemonSet
+## 12. Relation to other plans
 
-If Phase 0 confirmed KVM, apply the upstream kata-deploy DaemonSet. It copies kata binaries to
-`/opt/kata/` on each node and patches k3s's containerd config
-(`/var/lib/rancher/k3s/agent/etc/containerd/config.toml`) to register the runtime handlers:
+- `active/retire-legacy-tmux-paths.md` — **do not retire tmux**; it becomes a provider.
+  The `SendKeysWithDelay` call sites move behind `sandbox.Driver`, they don't disappear.
+- `active/per-agent-sidecar.md` — the sidecar becomes the PTY-attach owner. Land the
+  sidecar first or build its loop into `Driver`; don't end up with two.
+- `active/detached-processes.md` — the FC supervisor wants the same `daemonize` helper
+  as `orchestrator start` / `dashboard start`.
+- `active/productization-saas.md` — per-tenant quotas (`SANDBOX_MAX_VMS` becomes
+  per-tenant), and per-tenant snapshot families.
+- `active/dashboard-cost-sse.md` — `sandbox_vms.mem_bytes/cpu_ms` is the feed for
+  per-agent cost.
+- ADR to write when P3 lands: **"Sandbox substrate: Firecracker microVMs, vsock-only,
+  host-side egress"** — records the barceloneta-first decision, the no-license
+  reimplementation, and Anton's measurements as the baseline we benchmark against.
 
-```toml
-[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.kata-fc]
-  runtime_type = "io.containerd.kata-fc.v2"
-[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.kata-fc.options]
-  ConfigPath = "/opt/kata/share/defaults/kata-containers/configuration-fc.toml"
-```
-
-The kata-deploy DaemonSet does this automatically — no Terraform changes needed for the
-containerd config, no node reprovisioning:
-
-```yaml
-# brisakube/maquinista/kata-deploy.yaml
-# Pin to a release — do not use :latest in prod
-# Full manifest: https://github.com/kata-containers/kata-containers/tree/main/tools/packaging/kata-deploy
-apiVersion: apps/v1
-kind: DaemonSet
-metadata:
-  name: kata-deploy
-  namespace: kube-system
-# ... pin upstream manifest here
-```
-
-If KVM is absent, skip this file and use gVisor instead (install via the analogous
-`gvisor-deploy` or node `postinstall_exec`).
-
-### 3.2 RuntimeClass
-
-```yaml
-# brisakube/maquinista/runtimeclass.yaml
-apiVersion: node.k8s.io/v1
-kind: RuntimeClass
-metadata:
-  name: kata-fc
-handler: kata-fc
-overhead:
-  podFixed: { memory: "60Mi", cpu: "250m" }
-scheduling:
-  nodeClassification:
-    tolerations:
-      - { key: kata, operator: Exists, effect: NoSchedule }
----
-apiVersion: node.k8s.io/v1
-kind: RuntimeClass
-metadata:
-  name: gvisor
-handler: runsc
-```
-
-### 3.3 Agent node pool (Terraform — `kube.tf`)
-
-Add to `agent_nodepools` in the brisakube `kube.tf`:
-
-```hcl
-{
-  name        = "agents"
-  server_type = "cx43"      # 8 vCPU / 16 GB — fits ~6–8 concurrent kata VMs
-  location    = "nbg1"
-  labels      = ["node-role=ai-agents", "kata=true"]
-  taints      = ["kata=true:NoSchedule"]
-  count       = 1
-}
-```
-
-And enable autoscaler for scale-to-zero:
-
-```hcl
-autoscaler_nodepools = [
-  {
-    name        = "agents"
-    server_type = "cx43"
-    location    = "nbg1"
-    min_nodes   = 0
-    max_nodes   = 3
-  }
-]
-```
-
-Label existing workers so kata pods land only on the `agents` pool:
+## 13. Verification (copy-paste)
 
 ```bash
-kubectl taint node <agents-node> kata=true:NoSchedule
+# substrate smoke, one agent
+./maquinista sandbox image build                 # rootfs + guest init
+./maquinista sandbox vm run -- echo ok
+./maquinista sandbox vm ls                       # state from sandbox_vms, not memory
+
+# the real gate: a runner inside a VM
+./maquinista sandbox vm run --agent <id> -- claude
+#   → drive it from Telegram; assistant turns must appear in agent_outbox
+
+# economics
+./maquinista sandbox bench --modes cold,restore,hibernate --iters 20
+#   → docs/run-logs/, same CSV shape as Anton's bench so the numbers compare
+
+# capacity
+for i in $(seq 1 10); do ./maquinista sandbox vm run -- echo $i & done
+#   → first 8 start, 9th and 10th return ErrNoCapacity and the task stays queued
+
+# crash safety
+sudo systemctl restart maquinista && ./maquinista sandbox vm ls
+#   → no zombie FC processes (pgrep -c firecracker), states coherent
 ```
 
 ---
 
-## Phase 4 — E2B Backend (`internal/sandbox/e2b/`)
+## Appendix A — k8s / Kata (parked, not deleted)
 
-Implements `sandbox.Provider` using the E2B managed API. Useful before the self-hosted k8s
-path is operational, or as a permanent backend for dev/staging.
+Rev 1's stack: `brisakube` (1× cx23 + 2× cx33, k3s v1.33 / MicroOS, Kata `kata-fc`
+RuntimeClass, ArgoCD, GHCR). Kept because it is the **multi-host** answer and because the
+substrate pilot already ran Kata + Cloud Hypervisor on the single-node cluster.
 
-### `internal/sandbox/e2b/provider.go`
+Revives when: (a) barceloneta's kernel can't host Firecracker, or (b) we need a second
+host for HA, or (c) per-tenant isolation demands a real cluster boundary. At that point
+the work is: same `sandbox.Provider` interface, a `kata` backend, pod-log tailing instead
+of vsock. The seam is why rev 1 wasn't wasted.
 
-Uses `github.com/e2b-dev/e2b-go`.
+## Appendix B — E2B (overflow only)
 
-**`Create()`**:
-1. `e2b.NewSandbox(ctx, templateID, ...)` — boots Firecracker VM from template
-2. `sandbox.Process.Start(bootstrapCmd, envs, workingDir)` — starts agent inside
-3. Returns `E2BSandbox` wrapping sandbox + process handles
-
-**`Attach()`**: `e2b.GetSandbox(ctx, sandboxID)` — reconnects to existing VM. No process restart.
-
-**`IsAlive()`**: polls `e2b.GetSandbox` status.
-
-### `E2BSandbox.Driver()` — stdin
-
-```go
-type e2bDriver struct{ proc *e2b.Process }
-func (d *e2bDriver) Drive(ctx context.Context, text string) error {
-    return d.proc.Stdin.Write([]byte(text + "\n"))
-}
-```
-
-### `E2BSandbox.Tailer()` — transcript
-
-Claude CLI writes JSONL to `~/.claude/projects/<hash>/*.jsonl` inside the sandbox. The tailer:
-1. Watches via `sandbox.Filesystem.Watch(path)`
-2. Reads new lines via `sandbox.Filesystem.Read(path)`
-3. Parses with the existing `TranscriptEvent` JSONL parser (unchanged)
-
-### New config fields
-
-```go
-E2BAPIKey     string  // E2B_API_KEY
-E2BTemplateID string  // E2B_TEMPLATE_ID (default: "base")
-```
-
-### `internal/sandbox/e2b/template.go` + `maquinista template` CLI
-
-```
-maquinista template build   -- builds E2B template from Dockerfile.agent, outputs template ID
-maquinista template list    -- lists available templates
-```
-
-### `go.mod` additions
-
-```
-github.com/e2b-dev/e2b-go v1.x
-```
-
----
-
-## Phase 5 — Kata Backend (`internal/sandbox/kata/`)
-
-Implements `sandbox.Provider` by submitting k8s Jobs with `runtimeClassName: kata-fc`.
-
-### `internal/sandbox/kata/provider.go`
-
-```go
-type Provider struct {
-    client       *kubernetes.Clientset
-    namespace    string
-    image        string   // ghcr.io/brisautomacao/maquinista-agent:latest
-    runtimeClass string   // "kata-fc" | "gvisor" | ""
-}
-
-func (p *Provider) Create(ctx context.Context, opts sandbox.CreateOpts) (sandbox.Sandbox, error) {
-    job := &batchv1.Job{
-        ObjectMeta: metav1.ObjectMeta{
-            Name:      "agent-" + opts.AgentID,
-            Namespace: p.namespace,
-            Labels:    map[string]string{"app": "maquinista-agent", "agent-id": opts.AgentID},
-        },
-        Spec: batchv1.JobSpec{
-            TTLSecondsAfterFinished: int32Ptr(300),
-            Template: corev1.PodTemplateSpec{
-                Spec: corev1.PodSpec{
-                    RuntimeClassName: &p.runtimeClass,
-                    RestartPolicy:    corev1.RestartPolicyNever,
-                    Containers: []corev1.Container{{
-                        Name:    "agent",
-                        Image:   p.image,
-                        Command: []string{"sh", "-c", opts.BootstrapCmd},
-                        Env:     envMapToK8s(opts.Env),
-                        Resources: corev1.ResourceRequirements{
-                            Requests: corev1.ResourceList{
-                                corev1.ResourceCPU:    resource.MustParse("500m"),
-                                corev1.ResourceMemory: resource.MustParse("1Gi"),
-                            },
-                            Limits: corev1.ResourceList{
-                                corev1.ResourceCPU:    resource.MustParse("2"),
-                                corev1.ResourceMemory: resource.MustParse("4Gi"),
-                            },
-                        },
-                    }},
-                },
-            },
-        },
-    }
-    _, err := p.client.BatchV1().Jobs(p.namespace).Create(ctx, job, metav1.CreateOptions{})
-    if err != nil {
-        return nil, err
-    }
-    return &KataSandbox{client: p.client, ns: p.namespace, agentID: opts.AgentID}, nil
-}
-
-func (p *Provider) IsAlive(ctx context.Context, ref string) bool {
-    job, err := p.client.BatchV1().Jobs(p.namespace).Get(ctx, "agent-"+ref, metav1.GetOptions{})
-    if err != nil {
-        return false
-    }
-    return job.Status.Active > 0
-}
-```
-
-### `internal/sandbox/kata/driver.go` — stdin via k8s exec API
-
-Replaces `tmux.SendKeysWithDelay`. Uses `client-go` streaming exec into the running pod.
-
-### `internal/sandbox/kata/tailer.go` — transcript via pod log stream
-
-Agent pod entrypoint tails `~/.claude/projects/<hash>/*.jsonl` and writes events to stdout.
-Tailer streams pod logs via `client-go` `GetLogs(Follow: true)` and parses with the existing
-`TranscriptEvent` JSONL parser. No per-agent PVC needed.
-
-### Orchestrator: Job watch loop
-
-```go
-// internal/orchestrator/orchestrator.go — added alongside the poll loop
-watcher, _ := client.BatchV1().Jobs(ns).Watch(ctx, metav1.ListOptions{
-    LabelSelector: "app=maquinista-agent",
-})
-for event := range watcher.ResultChan() {
-    job := event.Object.(*batchv1.Job)
-    if job.Status.Succeeded > 0 || job.Status.Failed > 0 {
-        db.Exec("UPDATE agents SET status='dead' WHERE id=$1", agentIDFromJob(job))
-        db.Exec("SELECT pg_notify('agent_events', $1)", agentIDFromJob(job))
-    }
-}
-```
-
-### New config fields
-
-```go
-SandboxBackend   string  // "tmux" | "e2b" | "kata"
-K8sNamespace     string  // MAQUINISTA_NAMESPACE, default "maquinista"
-K8sInCluster     bool    // auto-detected from KUBERNETES_SERVICE_HOST
-K8sRuntimeClass  string  // "kata-fc" | "gvisor" | ""
-AgentImage       string  // MAQUINISTA_AGENT_IMAGE
-```
-
----
-
-## Phase 6 — K8s Manifests (brisakube repo)
-
-### Namespace + RBAC (`brisakube/maquinista/namespace.yaml`)
-
-```yaml
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: maquinista
----
-apiVersion: v1
-kind: ServiceAccount
-metadata:
-  name: maquinista-orchestrator
-  namespace: maquinista
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  name: agent-job-manager
-  namespace: maquinista
-rules:
-  - apiGroups: ["batch"]
-    resources: ["jobs"]
-    verbs: ["create", "get", "list", "watch", "delete"]
-  - apiGroups: [""]
-    resources: ["pods", "pods/log"]
-    verbs: ["get", "list", "watch"]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: agent-job-manager
-  namespace: maquinista
-subjects:
-  - { kind: ServiceAccount, name: maquinista-orchestrator }
-roleRef:
-  { kind: Role, name: agent-job-manager, apiGroup: rbac.authorization.k8s.io }
-```
-
-### PostgreSQL (`brisakube/maquinista/postgres.yaml`)
-
-```yaml
-apiVersion: apps/v1
-kind: StatefulSet
-metadata:
-  name: postgres
-  namespace: maquinista
-spec:
-  selector:
-    matchLabels: { app: postgres }
-  serviceName: postgres
-  replicas: 1
-  template:
-    metadata:
-      labels: { app: postgres }
-    spec:
-      containers:
-        - name: postgres
-          image: postgres:16-alpine
-          env:
-            - { name: POSTGRES_DB, value: maquinistadb }
-            - { name: POSTGRES_USER, value: maquinista }
-            - name: POSTGRES_PASSWORD
-              valueFrom:
-                secretKeyRef: { name: maquinista-env, key: POSTGRES_PASSWORD }
-          ports:
-            - containerPort: 5432
-          volumeMounts:
-            - { name: pgdata, mountPath: /var/lib/postgresql/data }
-          livenessProbe:
-            exec:
-              command: ["pg_isready", "-U", "maquinista"]
-            initialDelaySeconds: 15
-            periodSeconds: 10
-  volumeClaimTemplates:
-    - metadata:
-        name: pgdata
-      spec:
-        accessModes: ["ReadWriteOnce"]
-        storageClassName: hcloud-volumes
-        resources:
-          requests:
-            storage: 10Gi
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: postgres
-  namespace: maquinista
-spec:
-  selector: { app: postgres }
-  ports:
-    - { port: 5432, targetPort: 5432 }
-  clusterIP: None
-```
-
-### Orchestrator (`brisakube/maquinista/orchestrator.yaml`)
-
-```yaml
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: maquinista-orchestrator
-  namespace: maquinista
-spec:
-  replicas: 1
-  selector:
-    matchLabels: { app: maquinista-orchestrator }
-  template:
-    metadata:
-      labels: { app: maquinista-orchestrator }
-    spec:
-      serviceAccountName: maquinista-orchestrator
-      containers:
-        - name: orchestrator
-          image: ghcr.io/brisautomacao/maquinista:latest
-          command: ["maquinista", "orchestrator", "start", "--foreground"]
-          envFrom:
-            - secretRef: { name: maquinista-env }
-          env:
-            - { name: SANDBOX_BACKEND, value: kata }
-            - { name: MAQUINISTA_NAMESPACE, value: maquinista }
-          resources:
-            requests: { cpu: "100m", memory: "128Mi" }
-            limits:   { cpu: "500m", memory: "512Mi" }
-```
-
-### Dashboard (`brisakube/maquinista/dashboard.yaml`)
-
-```yaml
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: maquinista-dashboard
-  namespace: maquinista
-spec:
-  replicas: 1
-  selector:
-    matchLabels: { app: maquinista-dashboard }
-  template:
-    metadata:
-      labels: { app: maquinista-dashboard }
-    spec:
-      containers:
-        - name: dashboard
-          image: ghcr.io/brisautomacao/maquinista:latest
-          command: ["maquinista", "dashboard", "start", "--foreground"]
-          envFrom:
-            - secretRef: { name: maquinista-env }
-          ports:
-            - containerPort: 3000
-          resources:
-            requests: { cpu: "200m", memory: "256Mi" }
-            limits:   { cpu: "1", memory: "1Gi" }
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: maquinista-dashboard
-  namespace: maquinista
-spec:
-  selector: { app: maquinista-dashboard }
-  ports:
-    - { port: 3000, targetPort: 3000 }
----
-apiVersion: networking.k8s.io/v1
-kind: Ingress
-metadata:
-  name: maquinista-dashboard
-  namespace: maquinista
-  annotations:
-    cert-manager.io/cluster-issuer: letsencrypt-prod
-    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
-    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
-spec:
-  ingressClassName: nginx
-  tls:
-    - { hosts: [maquinista.brisa.ai], secretName: maquinista-tls }
-  rules:
-    - host: maquinista.brisa.ai
-      http:
-        paths:
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: maquinista-dashboard
-                port: { number: 3000 }
-```
-
-### ArgoCD Application (`brisakube/argocd/apps/maquinista.yaml`)
-
-```yaml
-apiVersion: argoproj.io/v1alpha1
-kind: Application
-metadata:
-  name: maquinista
-  namespace: argocd
-spec:
-  project: default
-  source:
-    repoURL: https://github.com/brisautomacao/brisakube
-    targetRevision: main
-    path: maquinista
-  destination:
-    server: https://kubernetes.default.svc
-    namespace: maquinista
-  syncPolicy:
-    automated: { prune: true, selfHeal: true }
-    syncOptions: [CreateNamespace=true]
-```
-
----
-
-## Files Changed / Created
-
-### maquinista repo
-
-| File | Change |
-|---|---|
-| `internal/sandbox/sandbox.go` | **NEW** — `Sandbox`, `Provider`, `CreateOpts`, `AttachOpts` interfaces |
-| `internal/sandbox/tmux/provider.go` | **NEW** — wraps existing tmux logic |
-| `internal/sandbox/e2b/provider.go` | **NEW** — E2B SDK integration |
-| `internal/sandbox/e2b/template.go` | **NEW** — template build/list helpers |
-| `internal/sandbox/kata/provider.go` | **NEW** — k8s Job backend |
-| `internal/sandbox/kata/driver.go` | **NEW** — stdin via k8s exec API |
-| `internal/sandbox/kata/tailer.go` | **NEW** — stdout via pod log streaming |
-| `internal/db/migrations/028_sandbox_ref.sql` | **NEW** — `sandbox_backend`, `sandbox_ref` columns |
-| `internal/agent/agent.go` | **MODIFY** — `SpawnWithLayout` accepts `sandbox.Provider` |
-| `internal/orchestrator/orchestrator.go` | **MODIFY** — dead-check via `provider.IsAlive` + k8s Job watch |
-| `internal/config/config.go` | **MODIFY** — add backend + k8s fields |
-| `cmd/maquinista/reconcile_agents.go` | **MODIFY** — thread provider down |
-| `cmd/maquinista/spawn_topic_agent.go` | **MODIFY** — thread provider down |
-| `cmd/maquinista/cmd_template.go` | **NEW** — `maquinista template` subcommand |
-| `Dockerfile` | **NEW** — multi-stage control-plane image |
-| `Dockerfile.agent` | **NEW** — agent-only image (no tmux) |
-| `.github/workflows/docker.yml` | **NEW** — build + push to GHCR |
-| `go.mod` / `go.sum` | **MODIFY** — add `e2b-go`, `k8s.io/client-go` |
-
-### brisakube repo
-
-| File | Change |
-|---|---|
-| `maquinista/namespace.yaml` | **NEW** — Namespace, ServiceAccount, Role, RoleBinding |
-| `maquinista/kvm-check.yaml` | **NEW** — pre-flight Job |
-| `maquinista/kata-deploy.yaml` | **NEW** — kata-containers DaemonSet (if KVM present) |
-| `maquinista/runtimeclass.yaml` | **NEW** — `kata-fc` + `gvisor` RuntimeClass |
-| `maquinista/postgres.yaml` | **NEW** — StatefulSet + headless Service |
-| `maquinista/orchestrator.yaml` | **NEW** — Deployment |
-| `maquinista/dashboard.yaml` | **NEW** — Deployment + Service + Ingress |
-| `argocd/apps/maquinista.yaml` | **NEW** — ArgoCD Application |
-
-### kube.tf (brisakube Terraform config)
-
-| Config | Change |
-|---|---|
-| `agent_nodepools` | **MODIFY** — add `agents` pool (cx43, `kata=true:NoSchedule` taint) |
-| `autoscaler_nodepools` | **MODIFY** — add `agents` pool (0–3 nodes) |
-
----
-
-## Rollout Order
-
-| Phase | Repo | Depends on |
-|-------|------|-----------|
-| 0 — KVM check | brisakube | — |
-| 1 — Sandbox abstraction (tmux wraps) | maquinista | — |
-| 2 — Dockerfile + CI | maquinista | — |
-| 3 — K8s infra (kata-deploy, RuntimeClass, node pool) | brisakube + kube.tf | Phase 0 |
-| 4 — E2B backend | maquinista | Phase 1 |
-| 5 — kata backend | maquinista | Phase 1 + Phase 3 confirmed working |
-| 6 — K8s manifests + ArgoCD | brisakube | Phase 2 image pushed |
-
-Phases 1, 2, and 0 can all start in parallel. Phase 4 (E2B) can be used as an integration
-test for the sandbox abstraction before the self-hosted kata path is ready.
-
----
-
-## Verification
-
-1. **Phase 1 regression**: `go test ./...` passes; `SANDBOX_BACKEND=tmux maquinista start` behaves identically.
-2. **Phase 2**: `docker build -f Dockerfile .` and `docker build -f Dockerfile.agent .` both succeed.
-3. **Phase 3**: `kubectl get runtimeclass` shows `kata-fc`; test pod with `runtimeClassName: kata-fc` boots.
-4. **Phase 4 (E2B)**: `E2B_API_KEY=... SANDBOX_BACKEND=e2b maquinista start` → spawn agent → Telegram message arrives → confirm response.
-5. **Phase 5 (kata)**: `SANDBOX_BACKEND=kata maquinista orchestrator start --foreground` → task created → `kubectl get jobs -n maquinista` shows `agent-<id>` Active → job completes → transcript in DB.
-6. **Phase 6**: `kubectl get pods -n maquinista` shows `postgres`, `orchestrator`, `dashboard` Running; dashboard reachable at `maquinista.brisa.ai`.
-7. **End-to-end**: Telegram message → task in Postgres → orchestrator spawns kata-fc Job → agent runs in Firecracker VM → response delivered → Job TTL-deleted.
-
----
-
-## Interaction with Other Plans
-
-- **`active/retire-legacy-tmux-paths.md`** — Phase 5 (kata driver) supersedes
-  `tmux.SendKeysWithDelay` for all agent-bound messages. The two plans converge there.
-- **`active/per-agent-sidecar.md`** — the sidecar's `TranscriptTailer` interface is reused by
-  all three backends; only the file-reading transport changes.
-- **`active/productization-saas.md`** — depends on this plan: multi-tenant SaaS requires
-  per-agent VM isolation which the kata backend provides.
+A managed backend behind the same interface, for burst above `SANDBOX_MAX_VMS`. Costs per
+second, moves agent traffic off our hosts, and its sandbox image is not our rootfs.
+Use for: a one-off 20-agent fanout, not for the fleet. `E2B_API_KEY` lives in the service
+env, never in the repo or the guest.
