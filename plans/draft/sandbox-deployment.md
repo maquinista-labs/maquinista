@@ -1,6 +1,6 @@
 # Plan: Sandbox Execution — Firecracker on barceloneta
 
-> **Status: draft rev 2 (15/11/2026).** Supersedes rev 1, which was k8s-first
+> **Status: draft rev 2 (30/11/2026).** Supersedes rev 1, which was k8s-first
 > (`brisakube` + Kata `kata-fc` + E2B stepping stone). Rev 2 keeps the
 > `sandbox.Provider` seam from rev 1 unchanged in spirit and moves the **primary host to
 > barceloneta**, the box the fleet already runs on. k8s/Kata is demoted to Appendix A,
@@ -51,11 +51,11 @@ the orchestrator + ~19 tmux panes + PG17 on `:5434`.
 Measured headroom: baseline ~3.9 GB used; a deliberate 7 GB hog left 4.7 GB available
 without OOM (drill B, 02/10). So the envelope is real but thin.
 
-### Phase 0 probes — run before writing any substrate code
+### Phase 0 — measured on barceloneta (30/11/2026)
 
-Every line below must be executed and its output pasted into
-`docs/run-logs/2026-11-15-sandbox-p0.md`. Gates are pass/fail; a failed gate stops the
-phase, it does not get "worked around".
+**Already run; recorded in `docs/run-logs/2026-11-30-sandbox-p0.md`.** The block below is
+the re-runnable recipe, the table under it is what the host actually answered. Gates are
+pass/fail; a failed gate stops the phase, it does not get "worked around".
 
 ```bash
 # 1. KVM present and usable by a non-root user
@@ -89,6 +89,24 @@ df -h /home /tmp
 # 9. Nested virt flag (only matters if we ever put the VMM inside a guest)
 ls /sys/module/kvm_intel/parameters/ | grep -i nested
 ```
+
+**What the host answered (30/11/2026)**
+
+| # | Probe | Actual | Verdict |
+|---|---|---|---|
+| 1 | `/dev/kvm` rw | `root:kvm 660`, ACL only for `Debian-gdm`; `open()` → `EACCES` | **failed → fixed** (`setfacl -m u:barceloneta:rw` live + `usermod -aG kvm`; re-verified `KVM_GET_API_VERSION=12`) |
+| 2 | cgroup v2 | `cgroup2fs` | pass |
+| 3 | Host kernel | `7.0.14-19-pve` | **untested by Firecracker** (5.10/6.1/6.18) → bench before P5 |
+| 4 | Address bits | `39 bits physical, 48 virtual` | **block mode** — no pmem/COW |
+| 5 | `/home` fs | `ext4` | **no reflink** — overlays cost real bytes |
+| 6 | RAM | 15 543 total / 3 950 used / **11 592 available** | pass (comfortable) |
+| 7 | Swap | 15 931 MB, swappiness 60 | tune to 10 before P5 |
+| 8 | Disk | `/home` 758 G free, `/tmp` 2.7 G | pass — everything on `/home` |
+| 9 | Nested virt | `Y` | noted, unused |
+
+Two design consequences are therefore settled: **block mode** (per-agent sparse overlay,
+1.2 GB rootfs target, GC from P2) and **ext4** (no cheap clones). The open unknown is the
+kernel — a bench question in P2, not a build blocker.
 
 **Gates**
 

@@ -1,6 +1,6 @@
 # Reference: `agents-micro-vm` (Anton Nau / gophernaut)
 
-> Reviewed 15/11/2026 against maquinista `b467c3f`. Companion code to the post
+> Reviewed 30/11/2026 against maquinista `b467c3f`. Companion code to the post
 > ["One MicroVM per Agent"](https://antonau.tech). Read this before touching
 > `plans/draft/sandbox-deployment.md`.
 
