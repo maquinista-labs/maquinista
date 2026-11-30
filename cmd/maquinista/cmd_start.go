@@ -31,6 +31,7 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/runner"
 	"github.com/maquinista-labs/maquinista/internal/scheduler"
 	"github.com/maquinista-labs/maquinista/internal/sidecar"
+	sandboxtmux "github.com/maquinista-labs/maquinista/internal/sandbox/tmux"
 	"github.com/maquinista-labs/maquinista/internal/state"
 	"github.com/maquinista-labs/maquinista/internal/taskscheduler"
 	"github.com/maquinista-labs/maquinista/internal/tmux"
@@ -309,7 +310,14 @@ func runOrchestratorSupervised(ctx context.Context) error {
 	var sidecarMgr *sidecar.Manager
 	if pool != nil {
 		b.SetPool(pool)
-		sidecarMgr = sidecar.NewManager(pool, cfg.TmuxSessionName, activeInboxMap.Set)
+		// P1 seam: resolve the sandbox provider once for the daemon.
+		// Unknown backend falls back to tmux (default) with a log line.
+		prov, provErr := sandboxtmux.For(cfg.SandboxBackend)
+		if provErr != nil {
+			log.Printf("sandbox: %v (falling back to tmux)", provErr)
+			prov = sandboxtmux.Provider{}
+		}
+		sidecarMgr = sidecar.NewManager(pool, cfg.TmuxSessionName, activeInboxMap.Set, prov)
 		if n, err := sidecarMgr.Boot(ctx); err != nil {
 			log.Printf("sidecar manager: boot error: %v", err)
 		} else {

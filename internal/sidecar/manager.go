@@ -8,7 +8,8 @@ import (
 	"sync"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/maquinista-labs/maquinista/internal/tmux"
+	"github.com/maquinista-labs/maquinista/internal/sandbox"
+	sandboxtmux "github.com/maquinista-labs/maquinista/internal/sandbox/tmux"
 )
 
 // noopTailer blocks until ctx is cancelled. Phase 1 uses this because the
@@ -48,20 +49,27 @@ type Manager struct {
 	pool    *pgxpool.Pool
 	session string                        // tmux session name (e.g. "maquinista")
 	onClaim func(agentID, inboxID string) // forwarded to each sidecar's Config.OnClaim
+	prov    sandbox.Provider              // P1 seam: where agent panes live (tmux today)
 
 	mu        sync.Mutex
 	running   map[string]*managedSidecar
 	parentCtx context.Context
 }
 
-// NewManager creates a Manager. onClaim is called by each sidecar just
-// before it drives an inbox row into the PTY; the monitor's OutboxSink
-// reads this mapping to stamp in_reply_to on outbox rows. May be nil.
-func NewManager(pool *pgxpool.Pool, tmuxSession string, onClaim func(agentID, inboxID string)) *Manager {
+// NewManager creates a Manager. prov is the sandbox provider used to reach
+// agent panes — nil means the tmux provider. onClaim is called by each
+// sidecar just before it drives an inbox row into the PTY; the monitor's
+// OutboxSink reads this mapping to stamp in_reply_to on outbox rows.
+// May be nil.
+func NewManager(pool *pgxpool.Pool, tmuxSession string, onClaim func(agentID, inboxID string), prov sandbox.Provider) *Manager {
+	if prov == nil {
+		prov = sandboxtmux.Provider{}
+	}
 	return &Manager{
 		pool:    pool,
 		session: tmuxSession,
 		onClaim: onClaim,
+		prov:    prov,
 		running: make(map[string]*managedSidecar),
 	}
 }
@@ -190,7 +198,11 @@ func (m *Manager) makeTmuxDriver(agentID string) PtyDriver {
 		if tmuxWindow == "" {
 			return fmt.Errorf("sidecar %s: no tmux_window set", agentID)
 		}
-		driveErr := tmux.SendKeysWithDelay(session, tmuxWindow, text, 500)
+		inst, attErr := m.prov.Attach(session, tmuxWindow)
+		if attErr != nil {
+			return fmt.Errorf("sidecar %s: attach %s: %w", agentID, tmuxWindow, attErr)
+		}
+		driveErr := inst.SendKeysWithDelay(text, 500)
 		if driveErr != nil && isTmuxWindowMissing(driveErr) {
 			// Guarded on status <> 'dead': a watchdog-retired row (MAQ-31
 			// freeze arms kill the pane while the sidecar may still be

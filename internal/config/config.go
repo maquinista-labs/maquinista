@@ -29,6 +29,7 @@ type Config struct {
 	// Directories and sessions
 	MaquinistaDir        string
 	TmuxSessionName string
+	SandboxBackend  string
 
 	// Agent settings
 	ClaudeCommand string
@@ -237,6 +238,15 @@ func Load(envFile ...string) (*Config, error) {
 		defaultAgentCWD = expandHome(defaultAgentCWD)
 	}
 
+	// Sandbox execution substrate (P1 seam, plan rev 2). Only "tmux"
+	// exists today; empty keeps it the silent default. Unknown values
+	// surface as sandbox.ErrBackendUnknown at the resolution site, which
+	// falls back to tmux.
+	sandboxBackend := strings.TrimSpace(os.Getenv("MAQUINISTA_SANDBOX_BACKEND"))
+	if sandboxBackend == "" {
+		sandboxBackend = "tmux"
+	}
+
 	maxAgentsPerUser := 2
 	if v := strings.TrimSpace(os.Getenv("MAQUINISTA_MAX_AGENTS_PER_USER")); v != "" {
 		n, err := strconv.Atoi(v)
@@ -253,6 +263,7 @@ func Load(envFile ...string) (*Config, error) {
 		UserRepos:           userRepos,
 		MaquinistaDir:            dir,
 		TmuxSessionName:     sessionName,
+		SandboxBackend:      sandboxBackend,
 		ClaudeCommand:       claudeCmd,
 		MaquinistaBin:            maquinistaBin,
 		MonitorPollInterval: pollInterval,
