@@ -20,7 +20,7 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/mailbox"
 	"github.com/maquinista-labs/maquinista/internal/memory"
 	"github.com/maquinista-labs/maquinista/internal/state"
-	"github.com/maquinista-labs/maquinista/internal/tmux"
+	sandboxtmux "github.com/maquinista-labs/maquinista/internal/sandbox/tmux"
 )
 
 // reconcileAgentPanes walks every persistent agent (role='user',
@@ -196,7 +196,16 @@ func respawnAgent(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, b
 
 	// Ensure the tmux session exists, then open the window with the
 	// resume-aware command line.
-	if err := tmux.EnsureSession(cfg.TmuxSessionName); err != nil {
+	//
+	// P1 seam (plans/draft/sandbox-deployment.md rev 2): the session and
+	// window now go through sandbox.Provider. An unknown backend name
+	// falls back to tmux so a bad env var can never strand agents offline.
+	prov, provErr := sandboxtmux.For(cfg.SandboxBackend)
+	if provErr != nil {
+		log.Printf("reconcile: sandbox: %v (falling back to tmux)", provErr)
+		prov = sandboxtmux.Provider{}
+	}
+	if err := prov.EnsureSession(cfg.TmuxSessionName); err != nil {
 		return fmt.Errorf("ensure tmux session: %w", err)
 	}
 
@@ -213,10 +222,11 @@ func respawnAgent(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, b
 	}
 
 	runnerCmd, env := agentspawn.ResolveRunnerCmd(cfg, agentID, cwd, hasSoul, sessionID)
-	windowID, err := tmux.NewWindow(cfg.TmuxSessionName, agentID, cwd, runnerCmd, env)
+	inst, err := prov.Spawn(cfg.TmuxSessionName, agentID, cwd, runnerCmd, env)
 	if err != nil {
 		return fmt.Errorf("new tmux window: %w", err)
 	}
+	windowID := inst.ID()
 	label := "fresh"
 	if sessionID != "" {
 		label = "resume=" + sessionID
@@ -234,7 +244,7 @@ func respawnAgent(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, b
 		// blocking the whole reconcile loop.
 		if sessionID != "" && !tmuxWindowExists(cfg.TmuxSessionName, windowID) {
 			log.Printf("reconcile: %s resume failed (stale session %s), retrying fresh", agentID, sessionID)
-			tmux.KillWindow(cfg.TmuxSessionName, windowID)
+			inst.Kill()
 			clearCtx, clearCancel := context.WithTimeout(ctx, 3*time.Second)
 			_, _ = pool.Exec(clearCtx, `UPDATE agents SET session_id = '' WHERE id = $1`, agentID)
 			clearCancel()

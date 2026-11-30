@@ -1,0 +1,102 @@
+# ADR-0010: sandbox.Provider — Execution-Substrate Seam with tmux as First Backend
+
+- **Status:** Proposto (auto-promotes to **Aceito** when P3 proves the Firecracker substrate with measured gates; until then every phase ships behind the tmux default)
+- **Date:** 2026-11-30
+- **Deciders:** Otavio
+- **Scope:** introduces `internal/sandbox` (+ `internal/sandbox/tmux` adapter); wiring in `cmd/maquinista/reconcile_agents.go`, `cmd/maquinista/cmd_start.go`, `internal/sidecar/manager.go`, `internal/config`
+- **Depends on / feeds:** plan `plans/draft/sandbox-deployment.md` rev 2 (P1–P8); ADR-0004 (barceloneta as execution box — P3 target); narrows ADR-0002 (executor port) rather than executing it as written
+
+## Context
+
+The sandbox deployment plan (rev 2) moves agent execution from tmux windows on
+the shared host into Firecracker microVMs on barceloneta, in eight phases
+(P1–P8), with **tmux as the default backend and permanent fallback through
+P7**. Phase 1's contract is a seam with *zero behaviour change*: `make test`
+green, and no observable change in `internal/sidecar`, `internal/monitor`,
+`cmd/maquinista`.
+
+Two prior anchors:
+
+- **ADR-0002 (Proposto, 2026-09-21)** proposed `internal/executor`: a
+  session-centric port over all 25 tmux functions (~90 call sites), with
+  `TenantID` threaded from day one. Well-reasoned, never executed — the
+  2–3-day migration never beat more urgent work.
+- **ADR-0004 (Aceito)** picked barceloneta (owned silicon) as the execution
+  box, which is where P3 will boot real microVMs.
+
+External reference for the Firecracker phases: Anton's Nau Firecracker agent
+sandbox (Go, ~2.2k lines): 3 MiB VM forks in ~150 ms, pause-vs-hibernate
+priced separately, NIC-less vsock proxy — design input for P3/P4, not for
+this ADR.
+
+## Options Considered
+
+1. **Execute ADR-0002 as written** — full executor port first, then a
+   Firecracker adapter. Rejected for now: ~90 call-site edits before any
+   second backend exists, and the port vocabulary (List, Alive, Rename,
+   HumanUI) is only justified once a non-tmux substrate is real.
+2. **Wait for Firecracker, migrate call sites directly** — no seam; every
+   spawn/attach site forks on `cfg.SandboxBackend`. Rejected: worst-case
+   churn, untestable in between.
+3. **Narrow substrate seam now (`sandbox.Provider`), full port later if
+   needed** — P1 lands lifecycle + per-instance I/O vocabulary only
+   (EnsureSession/Spawn/Attach; ID/SendKeys/SendKeysWithDelay/CapturePane/
+   Kill). Call sites that still need tmux-only verbs (`tmuxWindowExists`,
+   `WaitForReady`, `MonitorProfile` scraping, `AttachOrSwitch` human UX) stay
+   on `internal/tmux` until their phase touches them. **Chosen.**
+
+## Decision
+
+**Option 3.** `internal/sandbox` defines:
+
+- `Provider` — `Backend()`, `EnsureSession(session)`, `Spawn(session, id,
+  dir, cmd, env)`, `Attach(session, id)`; safe for concurrent use; Attach
+  never probes liveness (same contract as today's tmux paths — liveness is
+  observable only at I/O time).
+- `Instance` — `ID()`, `SendKeys`, `SendKeysWithDelay`, `CapturePane`,
+  `Kill`.
+- Sentinels `ErrNoCapacity` (P6 admission control) and `ErrBackendUnknown`
+  (resolver).
+
+`internal/sandbox/tmux` is the first adapter: a thin wrapper over the
+existing `internal/tmux` functions **unchanged** (same session handling,
+window naming, send-keys semantics, error shapes). `For(backend)` resolves
+`""`/`"tmux"` → tmux provider; unknown names return an error wrapping
+`ErrBackendUnknown`, and **both wiring sites fall back to tmux with a log
+line** — a bad env var can never strand agents offline.
+
+Wiring (P1, behaviour-identical):
+
+- `MAQUINISTA_SANDBOX_BACKEND` env (default `tmux`, trimmed) →
+  `Config.SandboxBackend`.
+- `reconcileAgentPanes`/`respawnAgent` route `EnsureSession`/`NewWindow`/
+  `KillWindow` through `Spawn`/`Instance`.
+- `sidecar.NewManager` gains a `prov sandbox.Provider` parameter (nil =
+  tmux provider); `makeTmuxDriver` attaches through it before send-keys.
+- `cmd_start` resolves the provider once per daemon and passes it down.
+
+## Consequences
+
+- **Positive:** Firecracker becomes an additive adapter (P3) instead of a
+  rewrite; `ErrNoCapacity` gives P6 admission control a stable contract
+  before the backend that enforces it; test fakes are trivial (the seam has
+  no tmux dependency).
+- **Negative / deferred:** ~a dozen call sites still hit `internal/tmux`
+  directly (monitor profiling, bot status, planner, spawn readiness) — they
+  migrate phase by phase; two vocabularies (`sandbox`, `tmux`) coexist
+  during P1–P7; ADR-0002's `TenantID`-from-day-one idea is *not* honoured —
+  multi-tenant context lands with the first backend that needs it (accepting
+  the churn ADR-0002 warned about, because the substrate phases only touch
+  spawn/attach/kill sites anyway).
+- **Contract pins:** `Attach` never probes; unknown backend = fallback +
+  log, never hard failure; error *classification* (`isTmuxWindowMissing`)
+  stays a sidecar helper, not a port method.
+
+## References
+
+- `plans/draft/sandbox-deployment.md` rev 2 — phase gates, P3 acceptance
+- `internal/sandbox/sandbox.go`, `internal/sandbox/tmux/tmux.go` — the seam
+- ADR-0002 — the wider executor port this ADR defers
+- ADR-0004 — barceloneta as execution box (P3 substrate)
+- Anton's Nau Firecracker agent sandbox (capture 2026-11-30) — 150 ms forks,
+  pause/hibernate economics, vsock proxy — input to P3/P4 design
