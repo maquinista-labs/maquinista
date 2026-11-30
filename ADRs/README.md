@@ -18,3 +18,4 @@ Status lifecycle: Proposto → Aceito → Depreciado/Substituído.
 | [0008](0008-turn-end-completion-contract.md) | Turn-end completion contract for pipeline agents — watchdog demoted to backstop | Aceito |
 | [0009](0009-grok-bot-coding-product-mvp-and-pricing.md) | Grok-bot-style coding product on maquinista — landscape, gaps, MVP, pricing | Aceito (Rev 3) |
 | [0010](0010-sandbox-provider-seam.md) | sandbox.Provider — execution-substrate seam with tmux as first backend | Proposto |
+| [0011](0011-openbot-x2-benchmark.md) | OpenBot ×2 benchmark — stay the course on chat-native execution; adopt ACP runner adapter, task lifecycle verbs, spec'd product API | Proposto |
