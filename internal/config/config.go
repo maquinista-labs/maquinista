@@ -28,6 +28,7 @@ type Config struct {
 
 	// Directories and sessions
 	MaquinistaDir        string
+	SandboxDir           string
 	TmuxSessionName string
 	SandboxBackend  string
 
@@ -179,6 +180,12 @@ func Load(envFile ...string) (*Config, error) {
 		return nil, fmt.Errorf("creating maquinista dir: %w", err)
 	}
 
+	sandboxDir := os.Getenv("MAQUINISTA_SANDBOX_DIR")
+	if sandboxDir == "" {
+		sandboxDir = filepath.Join(dir, "sandbox")
+	}
+	sandboxDir = expandHome(sandboxDir)
+
 	sessionName := os.Getenv("TMUX_SESSION_NAME")
 	if sessionName == "" {
 		sessionName = "maquinista"
@@ -262,6 +269,7 @@ func Load(envFile ...string) (*Config, error) {
 		AllowedGroups:       groups,
 		UserRepos:           userRepos,
 		MaquinistaDir:            dir,
+		SandboxDir:               sandboxDir,
 		TmuxSessionName:     sessionName,
 		SandboxBackend:      sandboxBackend,
 		ClaudeCommand:       claudeCmd,
