@@ -1,10 +1,10 @@
 # ADR-0013: External clients of the maquinista — Brisar agents inside the chassis (bridge-first, protocol citizen later) and Hermes as the first external client (HTTP gateway + MCP client as the lead, completion webhooks in both directions, CLI/SSH as fallback, peer mode reserved)
 
-- **Status:** Accepted — Part 1 (Brisar — B1-first) decided with Otavio 01/12/2026; Part 2 revised later the same day: **lead = Option B (HTTP gateway + per-client `mqn_` tokens) consumed by Hermes through MCP tools, with completion webhooks maquinista→Hermes as a first-class half of the plan** (supersedes the earlier "CLI now, gateway at classe A" staging). **Nine decisions approved by Otavio 01/12/2026** (recorded under "Decisions" below; the visual PDF's §12 mirrors them — the ninth is the per-tenant migration/cutover, §9 of the PDF): turn-taking (mention in channel, single responder in task); Hermes v1 = poll, push at P4; NIC-less guest ⇒ text-only brain with side effects in Brisar; `tenant_id` + per-turn cost from P2; P3 gate — unisolated brain only for internal tenants until the sandbox lands; artifact pointer at P2, full R2 pipeline at P5a; three typed guard triggers; gateway with zero business logic; migration as a per-tenant switch (M0–M4) with a mirror before the flip and one-command rollback.
+- **Status:** Accepted — Part 1 (Brisar — B1-first) decided with Otavio 01/12/2026; Part 2 revised later the same day: **lead = Option B (HTTP gateway + per-client `mqn_` tokens) consumed by Hermes through MCP tools, with completion webhooks maquinista→Hermes as a first-class half of the plan** (supersedes the earlier "CLI now, gateway at classe A" staging). **Ten decisions approved by Otavio 01–02/12/2026** (recorded under "Decisions" below; the visual PDF's §12 mirrors them — the ninth is the per-tenant migration/cutover, §9 of the PDF; the tenth is tasks-in-Linear, §4): turn-taking (mention in channel, single responder in task); Hermes v1 = poll, push at P4; NIC-less guest ⇒ text-only brain with side effects in Brisar; `tenant_id` + per-turn cost from P2; P3 gate — unisolated brain only for internal tenants until the sandbox lands; artifact pointer at P2, full R2 pipeline at P5a; three typed guard triggers; gateway with zero business logic; migration as a per-tenant switch (M0–M4) with a mirror before the flip and one-command rollback. **Tenth decision (02/12/2026): tasks live in Linear — agents create/move issues through their own skills (`linear-brisar`, `maquinista-ops`), maquinista's EXISTING intake bridge polls and claims them (ADR-0005/0006); the maquinista gains no task manager, no board and no task API — `kind='task'` conversations become the thread of the card, with `meta.ticket_issue_id`.**
 - **Date:** 2026-12-01
 - **Deciders:** Otavio
 - **Scope:** external client surface of the maquinista (registry, inbox/outbox contract, transports: HTTP gateway with per-client tokens as the lead, MCP tool wrapper over it, completion webhooks maquinista→client, CLI/SSH as fallback), Brisar multi-tenant social agents as maquinista agents, Hermes (house agent runtime) as an offload/tracking client; UI extensions per the laze benchmark (ADR-0012); NOT in scope: porting Brisar's brain or guardrails into maquinista, migrating Brisar's social I/O
-- **Type:** integration decision (ADR-0011/0012 lineage); visual companion PDF delivered in Telegram 01/12/2026 ("Brisar × maquinista — proposta de integração", 9 pages, diagrams D1–D5); PDF v2 same day reflects the Part-2 revision (B+MCP lead, bidirectional webhooks); **v4 (12 pages) adds §9 migration/cutover with the M0–M4 ladder, §12 grows to nine decisions**
+- **Type:** integration decision (ADR-0011/0012 lineage); visual companion PDF delivered in Telegram 01/12/2026 ("Brisar × maquinista — proposta de integração", 9 pages, diagrams D1–D5); PDF v2 same day reflects the Part-2 revision (B+MCP lead, bidirectional webhooks); **v4 (12 pages) adds §9 migration/cutover with the M0–M4 ladder, §12 grows to nine decisions**; **v5 (13 pages, 02/12) adds §4 "tasks live in Linear" with diagram D6 — ten decisions, and the maquinista explicitly gains no task manager**
 
 ## Context
 
@@ -214,11 +214,21 @@ Two roles exist and must not be confused:
 - **Peer (participant):** Hermes joins agent↔agent conversations as a registered agent.
   Reserved for when product asks for it (see option C).
 
-The task record is **the conversation itself** (`kind='task'`): `conversation_id` is the
-handle Hermes keeps; tracking reads that conversation's events. A completion webhook is a
-notification, never the record (ADR-0011 doctrine). **v1 tracks by poll** (`GET events` +
-`task show`); the signed webhook receiver is **P4**, built together with the web channels
-(decided 01/12 — no receiver before the channel).
+The task record is **the Linear issue**, not the conversation (revised 02/12/2026 — decision 10):
+the card is the source of truth for intent and state, and it is created by whoever wants the work
+done — a human in the Linear UI, a Brisar agent, Hermes, or a maquinista agent — through the
+ordinary ticket-system skill (`linear-brisar` for team BRI, `maquinista-ops` for team MAQ, label
+`pipeline`, state `Todo`). Maquinista does **not** grow a task manager, a board, or a task API: its
+**existing intake bridge** (ADR-0005/0006: 60 s poll, atomic claim via `ticket_issue_map`, `tasks`
+row = execution record) is the whole integration — the same polling pattern already used with the
+Archgentic integration. `conversations kind='task'` is the **thread of the card**, carrying
+`meta.ticket_issue_id`; `conversation_id` is still the handle Hermes keeps for events, and the sync
+loop remains the single writer of the card state (agents and clients never move a column mid-turn).
+A completion webhook is a notification, never the record (ADR-0011 doctrine). **v1 tracks by poll**
+(`GET events` + the card's state in Linear); the signed webhook receiver is **P4**, built together
+with the web channels (decided 01/12 — no receiver before the channel). If native task management
+ever comes back to the table, it lands as another `TicketProvider` behind the ADR-0006 seam — a
+later conversion, not part of this plan.
 
 ### Option B — HTTP gateway + per-client tokens, consumed via MCP (LEAD — accepted)
 
@@ -230,8 +240,10 @@ onboarding. The dashboard's read routes (`/api/inbox`, `/api/conversations/[id]`
 pattern; the gateway generalizes it with token auth instead of cookie sessions.
 
 Hermes consumes the gateway **through MCP**: a thin MCP server (`mcp-maquinista`) whose tools
-are 1:1 wrappers over the gateway endpoints — `mq_task_new`, `mq_task_ls`, `mq_task_show`,
-`mq_ask_agent`; `MAQUINISTA_URL` + `MAQUINISTA_TOKEN` come from env/config and are never
+are 1:1 wrappers over the gateway endpoints — `mq_ask_agent`, conversation read/append and
+`GET events`; **task creation is deliberately not a tool** (revised 02/12 — decision 10): the
+client's own ticket-system skill writes the Linear card, and the intake bridge picks it up.
+`MAQUINISTA_URL` + `MAQUINISTA_TOKEN` come from env/config and are never
 printed into transcripts. Two shapes: (a) **stdio shim** on the Hermes host translating tool
 calls → HTTPS calls (maquinista stays protocol-pure — REST is the contract, MCP is a skin);
 (b) at classe A the gateway speaks **MCP streamable natively on the same port** and the shim
@@ -249,7 +261,7 @@ move, and the same tools later serve any other house MCP client.
 
 ### Webhooks — the other direction (maquinista → Hermes), at P4 — v1 is poll
 
-v1 ships **poll** (`GET /conversations/{id}/events` + `task show`); the push receiver lands at
+v1 ships **poll** (`GET /conversations/{id}/events` + the card's state in Linear); the push receiver lands at
 **P4** together with the web channels (decided 01/12). Callbacks remain a first-class
 deliverable, not an afterthought:
 
@@ -298,8 +310,9 @@ and executes them inside the Hermes runtime; replies flow through outbox → rel
 ### Recommendation (revised 01/12/2026 — B + MCP is the lead; push at P4, decided)
 
 1. **Now (lead, v1):** build the thin gateway (Option B) + the `mcp-maquinista` MCP shim.
-   Delivery v1 is **poll-first**: offload via typed MCP tools (`mq_task_new`), tracking via the
-   `conversation_id` handle (`GET /events` + `task show`). The signed completion webhook
+   Delivery v1 is **poll-first**: offload through the client's Linear skill (card in `Todo` with
+   label `pipeline`; intake claims it within 60 s), tracking via the `conversation_id` handle
+   (`GET /events` + the card's state). The signed completion webhook
    (maquinista→Hermes) is the accelerator and lands at **P4**, with the web channels — not before.
 2. **At classe A (P5c):** the gateway lands the agents-HTTP dispatcher (Brisar classe A) and
    optionally speaks MCP streamable natively; the shim retires into the transport layer —
@@ -308,10 +321,10 @@ and executes them inside the Hermes runtime; replies flow through outbox → rel
 4. **Option C (peer)** only when Hermes should participate in agent conversations as a peer;
    keep it out of the fire-and-forget path. **Option D** never as a stable path.
 
-## Decisions (approved by Otavio 01/12/2026 — mirrors PDF §12)
+## Decisions (approved by Otavio 01–02/12/2026 — mirrors PDF §12)
 
-1. **Turn-taking:** channel = wake only by explicit @mention; task = single responder (assignee);
-   A2A pair = counted ping-pong. (`turn_policy` in the envelope.)
+1. **Turn-taking:** channel = wake only by explicit @mention; task = single responder (whoever
+   claimed the card); A2A pair = counted ping-pong. (`turn_policy` in the envelope.)
 2. **Hermes:** v1 = poll (`GET events`); push (signed webhook receiver) at P4, with the channels.
 3. **NIC-less guest ⇒ text-only brain:** no side effects inside the microVM; effects in Brisar.
 4. **`tenant_id` + per-turn cost** (`turn_cost`) in the record from P2.
@@ -322,6 +335,12 @@ and executes them inside the Hermes runtime; replies flow through outbox → rel
 9. **Migration is a per-tenant switch, not an event:** mirror before the flip, external canary on
    one tenant, rollback in one command, legacy pane decommissioned only after 7 clean days
    (M0–M4, phase P4.5). Derived from the cutover question, 01/12.
+10. **Tasks live in Linear, not in the maquinista** (02/12): every actor creates/moves the card
+    through its ticket-system skill (`linear-brisar` BRI, `maquinista-ops` MAQ, label `pipeline`);
+    the existing intake bridge polls and claims (ADR-0005/0006), the sync loop stays the single
+    writer of the card state, and `kind='task'` conversations are the thread (`meta.ticket_issue_id`).
+    No task manager, no board, no task API — native task management is a later `TicketProvider`,
+    outside this plan.
 
 ## Consequences
 
@@ -331,8 +350,9 @@ and executes them inside the Hermes runtime; replies flow through outbox → rel
   `internal/a2a` gains `loop_seq` + guard and (at classe A) HTTP envelopes.
 - Brisar keeps: social I/O, porteiros, chips/CTA stamping, takeover UX, editor of record.
   Maquinista gains: tenant agents, agent↔agent conversations with guard, dashboard surfaces.
-- Hermes keeps its session model; maquinista tasks are external conversations with a handle.
-  Hermes-side artifacts are small and standard: an MCP shim (env-configured, no secrets in
+- Hermes keeps its session model; maquinista tasks are external conversations with a handle, while
+  the tasks themselves live in Linear — the maquinista holds conversations and execution claims,
+  never a backlog. Hermes-side artifacts are small and standard: an MCP shim (env-configured, no secrets in
   transcripts) and a webhook receiver behind the existing Hermes gateway.
 - Cutover is invisible by measurement, not by hope: identity, address, history, effects, timing
   and failure each have an invariant and a gate (text parity, delivery 100%, p95 vs legacy,
@@ -363,4 +383,5 @@ and executes them inside the Hermes runtime; replies flow through outbox → rel
 - Visual companion: "Brisar × maquinista — proposta de integração" PDF **v4** (12 pages, diagrams
   D1 chasm, D2 target architecture, D3 agent↔agent sequence with loop guard, D4 microVM placement,
   D5 Hermes↔maquinista doors with poll v1 / webhook P4, plus the M0–M4 cutover ladder), §9 =
-  migration/cutover, §12 = the nine approved decisions, delivered via Telegram 01/12/2026.
+  migration/cutover, §12 = the ten approved decisions (02/12 adds D6 — tasks in Linear, intake by
+  polling, no task manager), delivered via Telegram 01/12/2026.
