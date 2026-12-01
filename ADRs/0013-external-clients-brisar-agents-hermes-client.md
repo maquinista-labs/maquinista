@@ -1,6 +1,6 @@
 # ADR-0013: External clients of the maquinista — Brisar agents inside the chassis (bridge-first, protocol citizen later) and Hermes as the first external client (HTTP gateway + MCP client as the lead, completion webhooks in both directions, CLI/SSH as fallback, peer mode reserved)
 
-- **Status:** Accepted — Part 1 (Brisar — B1-first) decided with Otavio 01/12/2026; Part 2 revised later the same day: **lead = Option B (HTTP gateway + per-client `mqn_` tokens) consumed by Hermes through MCP tools, with completion webhooks maquinista→Hermes as a first-class half of the plan** (supersedes the earlier "CLI now, gateway at classe A" staging)
+- **Status:** Accepted — Part 1 (Brisar — B1-first) decided with Otavio 01/12/2026; Part 2 revised later the same day: **lead = Option B (HTTP gateway + per-client `mqn_` tokens) consumed by Hermes through MCP tools, with completion webhooks maquinista→Hermes as a first-class half of the plan** (supersedes the earlier "CLI now, gateway at classe A" staging). **Eight decisions approved by Otavio 01/12/2026** (recorded under "Decisions" below; the visual PDF's §11 mirrors them): turn-taking (mention in channel, single responder in task); Hermes v1 = poll, push at P4; NIC-less guest ⇒ text-only brain with side effects in Brisar; `tenant_id` + per-turn cost from P2; P3 gate — unisolated brain only for internal tenants until the sandbox lands; artifact pointer at P2, full R2 pipeline at P5a; three typed guard triggers; gateway with zero business logic.
 - **Date:** 2026-12-01
 - **Deciders:** Otavio
 - **Scope:** external client surface of the maquinista (registry, inbox/outbox contract, transports: HTTP gateway with per-client tokens as the lead, MCP tool wrapper over it, completion webhooks maquinista→client, CLI/SSH as fallback), Brisar multi-tenant social agents as maquinista agents, Hermes (house agent runtime) as an offload/tracking client; UI extensions per the laze benchmark (ADR-0012); NOT in scope: porting Brisar's brain or guardrails into maquinista, migrating Brisar's social I/O
@@ -67,15 +67,28 @@ layer.
 ### Envelope v1 (A2A, Brisar mapping)
 
 - `type=text | event | handoff | artifact`; `loop_seq` per conversation; `meta.route` for
-  observability (never changes brain behavior).
+  observability (never changes brain behavior); `meta.tenant_id` on **every** event;
+  `meta.turn_policy=mention|single|pair` (see turn-taking below).
 - Brisar brain reply → `type=text` in outbox → relay answers the origin channel
   (`in_reply_to`); takeover (`/fim`, marcado) ↔ **`handoff` ↔ ADR-0005 `needs_human`** — same
   event, three surfaces (TG topic, dashboard, Brisar console).
 - Chips/CTA/links **stay OUT of the envelope** (house law: links never travel in brain text;
   Brisar's porteiros stamp them at the edge).
-- **Loop guard: seq ≥ 12 silences the pair, emits a system event, escalates handoff** — port of
-  the laze benchmark's guard into `internal/a2a` (explicitly requested by ADR-0012). Broadcast
-  from the owner's fleet = `conversations kind='broadcast'`, one envelope, fanout by members.
+- **Turn-taking (decided 01/12):** channel (`kind='channel'`) wakes an agent only by explicit
+  @mention — no mention, no wake, linear thread; task (`kind='task'`) has a **single responder**
+  (the assignee) — other members observe and replies don't fan out; a direct A2A pair is counted
+  ping-pong. The policy lives in the envelope (`turn_policy`) so every runner honors the same rule.
+- **Loop guard — three typed triggers (decided 01/12; a bare counter doesn't cover the loop
+  modes):** `counter` (pair seq ≥ `loop_max`, default 12, `MAQUINISTA_A2A_LOOP_MAX`),
+  `no-mention` (agent-to-agent reply without a fresh mention / pair alternating with no human),
+  `replay` (duplicate `external_msg_id` or repeated `in_reply_to` chain). Each trip emits a
+  system event **naming the reason**, silences the pair, escalates handoff — port of the laze
+  benchmark's guard into `internal/a2a` (explicitly requested by ADR-0012). Broadcast from the
+  owner's fleet = `conversations kind='broadcast'`, one envelope, fanout by members.
+- **Tenant & cost (from P2, decided 01/12):** every event carries `tenant_id`; projection
+  `turn_cost(conversation_id, msg_id, usd, tokens_in, tokens_out)` attributes spend per turn;
+  dashboard aggregates per tenant; the per-tenant cap lands at P5b. Without this there is no
+  billing and no fleet brake.
 - Idempotency at the door: `origin_channel='brisar'`, `external_msg_id=<tenant msg id>`.
   New version published → `type=event` recycles the agent's pane (persona change = new session;
   30 s brain cache in the bridge).
@@ -91,24 +104,44 @@ layer.
   NIC** — all egress via the **credential proxy on the host (vsock 5001)**, default-deny +
   allowlist (tenant LLM + Brisar API). **Tenant tokens are never baked into the image** — read
   from the proxy at boot. tmux fallback for P0.
+- **Text-only brain (hard consequence of the NIC-less guest — decided 01/12):** inside the guest
+  the brain performs **no side effect** — no DM send, no button press, no publish. Effects stay in
+  Brisar, executed by Brisar's own infra from the text + `meta.route`. That boundary is what makes
+  the isolation real: if the brain needed the network to act, default-deny would break it; since
+  it only produces text, the allowlist stays minimal (tenant LLM + snapshot read).
 - Secrets doctrine (ADR-0011): the gateway resolves, decides against policy, audits the
   *request* not the value; secrets never enter the transcript.
 
 ### UI extensions (laze shape, ADR-0012)
 
 `kind='channel'` + `channel_members` (agent members with durable context), SSE into the
-dashboard, Brisar console gets its tenant filtered view; artifacts via Cloudflare/R2 (SHA-256
-manifest); Vault policies per agent; onboarding token+CLI per tenant — the same lzl_-style
-onboarding ADR-0012 receipts showed.
+dashboard, Brisar console gets its tenant filtered view; artifacts: **P2 ships the pointer**
+(`type='artifact'` with `name`/`sha256`/`url`; dashboard link-preview) — the full pipeline
+(upload to R2 through Brisar's existing boto3 seam, preview card, managed SHA-256 manifest) is
+**P5a** (decided 01/12: pointer ≠ pipeline); Vault policies per agent; onboarding token+CLI per
+tenant — the same lzl_-style onboarding ADR-0012 receipts showed.
 
-### Phases
+### Phases (approved 01/12 — mirrors PDF §8; supersedes the earlier draft numbering)
 
-- **P0 (2–3 d):** runner + bridge + registry + transcript shim, tmux sandbox, tenant on CLI.
-- **P1 (2 d):** Firecracker guest SEM NIC + credential proxy allowlist ( Brisar API + tenant LLM).
-- **P2 (1 d):** handoff ↔ `needs_human` event + takeover in dashboard.
-- **P3 (1–2 d):** loop guard seq≤12 in `internal/a2a` + system event + handoff escalation.
-- **P4 (2 d):** web channel (dashboard) + Brisar console supervision view; broadcasts.
-- **P5+ (5–8 d):** classe A — agents-HTTP dispatcher; bridge becomes transport.
+- **P0 — spike rewritten (1 d):** premise end-to-end on one A2A: 2 agents, 1 conversation, 6
+  turns, guard firing and visible on the dashboard; measure per-turn latency. Falsifies the
+  single-pass-brain assumption before any build.
+- **P1 — bridge runner (2–3 d):** `brisar-bridge` + `BridgeRunner` + `TranscriptSource`; real
+  Brisar agents in Telegram/dashboard; tmux fallback.
+- **P2 — envelope + guard + budget (1–2 d, parallel to P1):** envelope v1 with typed renderer;
+  three-trigger guard + system event + handoff; `tenant_id` + `turn_cost`; artifact pointer;
+  turn-taking policy in the envelope.
+- **P3 — brain microVM (GATE, 2–3 d):** guest image + vsock credential proxy + allowlist;
+  text-only brain (effects in Brisar). **Gate (decided 01/12):** until the P3 sandbox worktree
+  lands, the unisolated brain (tmux) runs **internal tenants only** — external tenants wait for
+  the microVM.
+- **P4 — web channels + webhook (3–4 d):** web dispatcher + SSE + Slack-shaped chat +
+  memberships; Hermes webhook receiver (signed push) — **only now**, with the channel, not in v1.
+- **P5a — full artifacts (1–2 d):** R2 upload + preview + managed SHA-256; pointer mode ends.
+- **P5b — vault/scopes/cap (1–2 d):** per-agent scopes naming the rule on refusal; per-tenant
+  cap; proxy audit (request, never value).
+- **P5c — onboarding + classe A (3–5 d):** `mqn_` onboarding CLI for Brisar tenants;
+  bridge `--http` mode (agents-HTTP dispatcher).
 
 ## Part 2 — Hermes as an external client (offload + tracking)
 
@@ -120,7 +153,9 @@ Two roles exist and must not be confused:
 
 The task record is **the conversation itself** (`kind='task'`): `conversation_id` is the
 handle Hermes keeps; tracking reads that conversation's events. A completion webhook is a
-notification, never the record (ADR-0011 doctrine).
+notification, never the record (ADR-0011 doctrine). **v1 tracks by poll** (`GET events` +
+`task show`); the signed webhook receiver is **P4**, built together with the web channels
+(decided 01/12 — no receiver before the channel).
 
 ### Option B — HTTP gateway + per-client tokens, consumed via MCP (LEAD — accepted)
 
@@ -149,10 +184,11 @@ move, and the same tools later serve any other house MCP client.
   the MCP shim is one more small binary to keep; discipline required to keep it thin so it
   doesn't become a second platform.
 
-### Webhooks — the other direction (maquinista → Hermes), part of the plan
+### Webhooks — the other direction (maquinista → Hermes), at P4 — v1 is poll
 
-Offload without push is polling-only; the plan includes callbacks in the reverse direction as
-a first-class deliverable, not an afterthought:
+v1 ships **poll** (`GET /conversations/{id}/events` + `task show`); the push receiver lands at
+**P4** together with the web channels (decided 01/12). Callbacks remain a first-class
+deliverable, not an afterthought:
 
 - **What fires:** on turn-end (ADR-0008 contract) the gateway POSTs a signed event to the
   client's registered webhook — `conversation_id`, `status`, `loop_seq`, pointer to the
@@ -196,18 +232,30 @@ and executes them inside the Hermes runtime; replies flow through outbox → rel
 - **Cons:** schema-as-contract (unstable); production credentials on the client; no per-client
   authz. **Not acceptable as a stable integration path** — ops/debug with read-only creds only.
 
-### Recommendation (revised 01/12/2026 — B + MCP + webhooks is the lead)
+### Recommendation (revised 01/12/2026 — B + MCP is the lead; push at P4, decided)
 
-1. **Now (lead):** build the thin gateway (Option B) + the `mcp-maquinista` MCP shim +
-   completion webhooks maquinista→Hermes. One investment delivers: offload via typed MCP
-   tools, tracking via the `conversation_id` handle, proactive push via signed callbacks with
-   poll as the fallback.
-2. **At classe A (P5+):** the gateway lands the agents-HTTP dispatcher (Brisar classe A) and
+1. **Now (lead, v1):** build the thin gateway (Option B) + the `mcp-maquinista` MCP shim.
+   Delivery v1 is **poll-first**: offload via typed MCP tools (`mq_task_new`), tracking via the
+   `conversation_id` handle (`GET /events` + `task show`). The signed completion webhook
+   (maquinista→Hermes) is the accelerator and lands at **P4**, with the web channels — not before.
+2. **At classe A (P5c):** the gateway lands the agents-HTTP dispatcher (Brisar classe A) and
    optionally speaks MCP streamable natively; the shim retires into the transport layer —
    tool schemas unchanged, `conversation_id` handle unchanged.
 3. **Option A (CLI)** stays alive as fallback/debug.
 4. **Option C (peer)** only when Hermes should participate in agent conversations as a peer;
    keep it out of the fire-and-forget path. **Option D** never as a stable path.
+
+## Decisions (approved by Otavio 01/12/2026 — mirrors PDF §11)
+
+1. **Turn-taking:** channel = wake only by explicit @mention; task = single responder (assignee);
+   A2A pair = counted ping-pong. (`turn_policy` in the envelope.)
+2. **Hermes:** v1 = poll (`GET events`); push (signed webhook receiver) at P4, with the channels.
+3. **NIC-less guest ⇒ text-only brain:** no side effects inside the microVM; effects in Brisar.
+4. **`tenant_id` + per-turn cost** (`turn_cost`) in the record from P2.
+5. **P3 gate:** unisolated brain (tmux) runs internal tenants only until the sandbox P3 lands.
+6. **Artifact pointer at P2; full R2/SHA-256 pipeline at P5a.**
+7. **Guard with three typed triggers:** `counter` · `no-mention` · `replay`.
+8. **Gateway non-goal:** zero business logic — transport + authn/authz + audit only.
 
 ## Consequences
 
@@ -222,7 +270,9 @@ and executes them inside the Hermes runtime; replies flow through outbox → rel
   transcripts) and a webhook receiver behind the existing Hermes gateway.
 - Non-goals: no chip/CTA semantics in the maquinista envelope; no social channel drivers here;
   no schema contract for external clients (gateway HTTP/MCP only); Hermes never a hard dependency of
-  maquinista routes.
+  maquinista routes. **Gateway stays logic-free (decided 01/12):** transport + authn/authz + audit
+  only — no pipeline orchestration, no brain retries, no tenant rules; every decision lives in the
+  maquinista or in the client.
 
 ## References
 
@@ -241,6 +291,7 @@ and executes them inside the Hermes runtime; replies flow through outbox → rel
 - Dashboard read routes (`internal/dashboard/web/src/app/api/*` — inbox, conversations, jobs,
   stream; born in the volta era): existing proof that HTTP-over-records works inside the
   binary; the gateway generalizes the pattern with per-client token auth.
-- Visual companion: "Brisar × maquinista — proposta de integração" PDF (9 pages, diagrams
-  D1 chasm, D2 target architecture, D3 agent↔agent sequence with loop guard, D4 microVM
-  placement, D5 Hermes↔maquinista doors), delivered via Telegram 01/12/2026.
+- Visual companion: "Brisar × maquinista — proposta de integração" PDF **v3** (9 pages, diagrams
+  D1 chasm, D2 target architecture, D3 agent↔agent sequence with loop guard, D4 microVM placement,
+  D5 Hermes↔maquinista doors with poll v1 / webhook P4), §11 = the eight approved decisions,
+  delivered via Telegram 01/12/2026.
