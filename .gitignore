@@ -28,3 +28,6 @@ vendor/
 
 # Docker volumes
 docker/pgdata/
+
+# sandbox build artifacts (built from cmd/vsockexec, run on the box)
+/vsockexec
