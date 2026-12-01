@@ -11,6 +11,8 @@ import (
 	"log"
 	"net"
 	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/maquinista-labs/maquinista/internal/sandbox/firecracker/protocol"
@@ -18,11 +20,16 @@ import (
 
 const followPollInterval = 200 * time.Millisecond
 
-// handleFollow serves one transcript-follow connection: request line, then
-// raw appended bytes of the guest file until the host closes the conn.
-// v1 takes any path the host sends — the guest holds no credentials and the
-// provider is the only client; confinement (e.g. session-dir prefix) is a
-// hardening backlog item, not a P4 gate.
+// followChunk caps one data frame payload (well under protocol.MaxPayload:
+// big transcript appends are split, never refused).
+const followChunk = 64 << 10
+
+// handleFollow serves one transcript-follow connection: request line, then a
+// framed stream (FrameTranscriptFile header before the first byte of each
+// file, FrameTranscriptData payloads with raw appended bytes) until the host
+// closes the conn. v1 takes any path the host sends — the guest holds no
+// credentials and the provider is the only client; confinement (e.g.
+// session-dir prefix) is a hardening backlog item, not a P4 gate.
 func handleFollow(cfd int) {
 	f := os.NewFile(uintptr(cfd), "vsock-follow")
 	defer f.Close()
@@ -37,6 +44,22 @@ func handleFollow(cfd int) {
 
 // followServe is the transport-independent follow handler (net.Conn entry
 // for the unit tests over net.Pipe).
+//
+// The request path may be a literal file or a glob. Runners create
+// transcripts lazily and rotate them per session (claude: one JSONL under
+// ~/.claude/projects/<project>/ per session), so the handler:
+//
+//  1. waits for the first glob match ("not there yet" is normal),
+//  2. follows the NEWEST match by mtime, from req.Offset (clamped to the
+//     file size — stale host offset after a VM restart means follow-from-now),
+//  3. polls the glob and switches to a different, newer file when one shows
+//     up (rotation / new session): emits a FrameTranscriptFile header before
+//     the first byte of EVERY followed file so the host mirror re-opens the
+//     right local file and offsets never mix across files.
+//
+// Everything is single-goroutine per conn: the fd and the current file are
+// closed on the way out, and the poll loop is the only cancellation point
+// (host gone ⇒ connAlive false ⇒ return, nothing left running).
 func followServe(conn net.Conn) {
 	line, err := bufio.NewReaderSize(conn, maxCmdLen).ReadString('\n')
 	if err != nil && len(line) == 0 {
@@ -47,64 +70,174 @@ func followServe(conn net.Conn) {
 		log.Printf("follow: bad request %q", trimNewline(line))
 		return
 	}
-	log.Printf("follow open %s offset=%d", req.Path, req.Offset)
+	pattern := expandHome(req.Path)
+	log.Printf("follow open %s offset=%d", pattern, req.Offset)
 
-	file, err := waitFile(conn, req.Path)
-	if err != nil {
-		log.Printf("follow %s: %v", req.Path, err)
-		return
-	}
-	defer file.Close()
-
-	// Stale host offset after a VM restart: clamp to current size (follow
-	// from now); the mirror protocol is append-only so nothing is corrupted.
-	offset := req.Offset
-	if info, err := file.Stat(); err == nil && info.Size() < offset {
-		log.Printf("follow %s: offset %d > size %d, clamping", req.Path, offset, info.Size())
-		offset = info.Size()
-	}
+	var cur *followTarget
+	defer func() {
+		if cur != nil {
+			cur.file.Close()
+		}
+		log.Printf("follow done %s", pattern)
+	}()
 
 	var sent int64
 	for {
 		if !connAlive(conn) {
-			break
-		}
-		info, err := file.Stat()
-		if err != nil {
-			log.Printf("follow %s: stat: %v", req.Path, err)
 			return
 		}
-		if size := info.Size(); size > offset {
-			n, err := io.CopyN(conn, file, size-offset)
-			sent += n
-			offset += n
+
+		// Rotation check: a DIFFERENT match whose mtime beats the file we
+		// started following wins. cur.mtime is refreshed from the live stat
+		// below, so plain appends to the current file never look like
+		// rotations.
+		if want, wantM := newestGlobMatch(pattern); want != "" && (cur == nil || (want != cur.path && wantM.After(cur.mtime))) {
+			next, err := switchTo(conn, req, cur, want, wantM)
 			if err != nil {
-				break // host closed or stream broke: done
+				if errors.Is(err, os.ErrNotExist) {
+					continue // raced away; the next poll finds it (or not)
+				}
+				log.Printf("follow %s: %v", pattern, err)
+				return
 			}
+			cur = next
+		}
+
+		if cur == nil {
+			// No match yet: transcripts are created lazily; the host aborts
+			// by closing the conn (checked at the top of the loop).
+			time.Sleep(followPollInterval)
+			continue
+		}
+
+		info, err := cur.file.Stat()
+		if err != nil {
+			// Followed file vanished (deleted mid-session): drop it and let
+			// the next poll pick whatever the glob matches now.
+			log.Printf("follow %s: stat: %v", cur.path, err)
+			cur.file.Close()
+			cur = nil
+			continue
+		}
+		cur.mtime = info.ModTime() // live mtime: appends are not rotations
+		if size := info.Size(); size > cur.offset {
+			n, err := streamFrames(conn, cur.file, size-cur.offset)
+			sent += n
+			cur.offset += n
+			if err != nil {
+				return // host closed or stream broke: done
+			}
+		} else if size < cur.offset {
+			// Truncated/recreated in place: keep the mirror append-only, skip
+			// what is gone (same clamp semantics as the stale-offset case).
+			log.Printf("follow %s: size %d < offset %d, clamping", cur.path, size, cur.offset)
+			cur.offset = size
 		}
 		time.Sleep(followPollInterval)
 	}
-	log.Printf("follow done %s sent=%d", req.Path, sent)
 }
 
-// waitFile polls until the transcript exists. pi/claude create transcripts
-// lazily (pi observed ~26s after pane start), so "not there yet" is normal
-// and the host aborts by closing the conn — detected via a deadline read.
-func waitFile(conn net.Conn, path string) (*os.File, error) {
-	for i := 0; ; i++ {
-		if file, err := os.Open(path); err == nil {
-			return file, nil
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return nil, err
-		}
-		if i%25 == 0 { // ~every 5s, keep serial.log readable
-			log.Printf("follow: waiting for %s", path)
-		}
-		time.Sleep(followPollInterval)
-		if !connAlive(conn) {
-			return nil, fmt.Errorf("host went away while waiting for %s", path)
+// followTarget is the file currently being followed.
+type followTarget struct {
+	path   string
+	file   *os.File
+	offset int64
+	mtime  time.Time // mtime when we started following this file
+}
+
+// switchTo opens the next file and emits its header frame before the first
+// byte of it. The FIRST file honors req.Offset (clamped to its size); every
+// rotation starts from zero — the header frame tells the host mirror to
+// (re)open a fresh local file, so offsets must not carry over.
+func switchTo(conn net.Conn, req protocol.FollowRequest, prev *followTarget, path string, mtime time.Time) (*followTarget, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	offset := int64(0)
+	if prev == nil {
+		offset = req.Offset
+		if info, err := f.Stat(); err == nil && info.Size() < offset {
+			log.Printf("follow %s: offset %d > size %d, clamping", path, offset, info.Size())
+			offset = info.Size()
 		}
 	}
+	header, err := json.Marshal(protocol.TranscriptFilePayload{Path: path})
+	if err == nil {
+		err = protocol.WriteFrame(conn, protocol.FrameTranscriptFile, header)
+	}
+	if err != nil {
+		f.Close()
+		return nil, fmt.Errorf("header frame %s: %w", path, err)
+	}
+	if prev != nil {
+		prev.file.Close()
+	}
+	log.Printf("follow: now following %s (offset=%d)", path, offset)
+	return &followTarget{path: path, file: f, offset: offset, mtime: mtime}, nil
+}
+
+// newestGlobMatch polls the pattern and returns the newest regular file by
+// mtime (ties: last stat'd wins — good enough; the next poll re-resolves).
+// A literal path is just a one-element glob, so both request shapes share
+// this code path.
+func newestGlobMatch(pattern string) (string, time.Time) {
+	matches, err := filepath.Glob(pattern)
+	if err != nil || len(matches) == 0 {
+		return "", time.Time{}
+	}
+	best, bestT := "", time.Time{}
+	for _, m := range matches {
+		info, err := os.Stat(m)
+		if err != nil || info.IsDir() {
+			continue
+		}
+		if info.ModTime().After(bestT) {
+			best, bestT = m, info.ModTime()
+		}
+	}
+	return best, bestT
+}
+
+// streamFrames copies exactly n bytes from the file as FrameTranscriptData
+// frames of at most followChunk each.
+func streamFrames(conn net.Conn, f *os.File, n int64) (int64, error) {
+	buf := make([]byte, followChunk)
+	var written int64
+	for written < n {
+		chunk := int64(len(buf))
+		if rem := n - written; rem < chunk {
+			chunk = rem
+		}
+		m, rerr := f.Read(buf[:chunk])
+		if m > 0 {
+			if werr := protocol.WriteFrame(conn, protocol.FrameTranscriptData, buf[:m]); werr != nil {
+				return written, werr
+			}
+			written += int64(m)
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				return written, nil // size raced ahead of readable bytes; next poll continues
+			}
+			return written, rerr
+		}
+	}
+	return written, nil
+}
+
+// expandHome resolves a leading "~/" against the runner user's home (the
+// guest agent runs as the transcript owner). Paths without the prefix pass
+// through unchanged.
+func expandHome(p string) string {
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			return p
+		}
+		return filepath.Join(home, strings.TrimPrefix(p[1:], "/"))
+	}
+	return p
 }
 
 // connAlive reports whether the host side is still there. The host sends

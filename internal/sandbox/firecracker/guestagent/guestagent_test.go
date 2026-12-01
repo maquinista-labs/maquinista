@@ -242,13 +242,21 @@ func TestFollowStreamAppend(t *testing.T) {
 	go func() { followServe(guest); close(done) }()
 
 	fmt.Fprintf(host, `{"path":%q,"offset":0}`+"\n", path)
-	host.SetReadDeadline(time.Now().Add(testTimeout))
-	buf := make([]byte, 6)
-	if _, err := ioReadFull(host, buf); err != nil {
-		t.Fatalf("read initial: %v", err)
+	// Header frame first: names the file whose bytes follow.
+	typ, payload := mustReadFrame(t, host)
+	if typ != protocol.FrameTranscriptFile {
+		t.Fatalf("first frame %#x, want transcript header", typ)
 	}
-	if string(buf) != "line1\n" {
-		t.Fatalf("initial = %q", buf)
+	var h protocol.TranscriptFilePayload
+	if err := json.Unmarshal(payload, &h); err != nil {
+		t.Fatal(err)
+	}
+	if h.Path != path {
+		t.Fatalf("header path = %q, want %q", h.Path, path)
+	}
+	// Then the initial content as data frames.
+	if got := mustFollowData(t, host); got != "line1\n" {
+		t.Fatalf("initial = %q", got)
 	}
 
 	// Append lands on the open stream.
@@ -258,12 +266,8 @@ func TestFollowStreamAppend(t *testing.T) {
 	}
 	f.WriteString("line2\n")
 	f.Close()
-	buf2 := make([]byte, 6)
-	if _, err := ioReadFull(host, buf2); err != nil {
-		t.Fatalf("read append: %v", err)
-	}
-	if string(buf2) != "line2\n" {
-		t.Fatalf("append = %q", buf2)
+	if got := mustFollowData(t, host); got != "line2\n" {
+		t.Fatalf("append = %q", got)
 	}
 
 	host.Close() // host abort = follow ends
@@ -287,14 +291,106 @@ func TestFollowWaitsForLazyFile(t *testing.T) {
 	if err := os.WriteFile(path, []byte("arrived\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	host.SetReadDeadline(time.Now().Add(testTimeout))
-	buf := make([]byte, 8)
-	if _, err := ioReadFull(host, buf); err != nil {
-		t.Fatalf("read after create: %v", err)
+	mustFollowHeader(t, host, path)
+	if got := mustFollowData(t, host); got != "arrived\n" {
+		t.Fatalf("content = %q", got)
 	}
-	if string(buf) != "arrived\n" {
-		t.Fatalf("content = %q", buf)
+	host.Close()
+	<-done
+}
+
+// TestFollowGlobFollowsNewestFile: the request path is a GLOB; when several
+// files match, the newest by mtime is followed.
+func TestFollowGlobFollowsNewestFile(t *testing.T) {
+	dir := t.TempDir()
+	old := filepath.Join(dir, "aaa.jsonl")
+	newest := filepath.Join(dir, "zzz.jsonl")
+	if err := os.WriteFile(old, []byte("old\n"), 0o644); err != nil {
+		t.Fatal(err)
 	}
+	time.Sleep(20 * time.Millisecond) // mtime must strictly separate them
+	if err := os.WriteFile(newest, []byte("new\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	host, guest := net.Pipe()
+	done := make(chan struct{})
+	go func() { followServe(guest); close(done) }()
+
+	fmt.Fprintf(host, `{"path":%q,"offset":0}`+"\n", filepath.Join(dir, "*.jsonl"))
+	mustFollowHeader(t, host, newest) // newest wins, not the alphabetically first
+	if got := mustFollowData(t, host); got != "new\n" {
+		t.Fatalf("content = %q, want the newest file's bytes", got)
+	}
+	host.Close()
+	<-done
+}
+
+// TestFollowGlobLazyFirstMatch: the glob matches nothing at request time —
+// the handler waits instead of erroring (transcripts are created lazily).
+func TestFollowGlobLazyFirstMatch(t *testing.T) {
+	dir := t.TempDir()
+	pattern := filepath.Join(dir, "sess-*.jsonl") // matches nothing yet
+
+	host, guest := net.Pipe()
+	done := make(chan struct{})
+	go func() { followServe(guest); close(done) }()
+
+	fmt.Fprintf(host, `{"path":%q,"offset":0}`+"\n", pattern)
+	time.Sleep(300 * time.Millisecond)
+	first := filepath.Join(dir, "sess-abc.jsonl")
+	if err := os.WriteFile(first, []byte("late first\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mustFollowHeader(t, host, first)
+	if got := mustFollowData(t, host); got != "late first\n" {
+		t.Fatalf("content = %q", got)
+	}
+	host.Close()
+	<-done
+}
+
+// TestFollowRotation: a newer file appearing mid-follow switches the stream
+// to it — header frame first, then the new file's bytes from zero.
+func TestFollowRotation(t *testing.T) {
+	dir := t.TempDir()
+	sessA := filepath.Join(dir, "sess-a.jsonl")
+	if err := os.WriteFile(sessA, []byte("a1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	host, guest := net.Pipe()
+	done := make(chan struct{})
+	go func() { followServe(guest); close(done) }()
+
+	fmt.Fprintf(host, `{"path":%q,"offset":0}`+"\n", filepath.Join(dir, "sess-*.jsonl"))
+	mustFollowHeader(t, host, sessA)
+	if got := mustFollowData(t, host); got != "a1\n" {
+		t.Fatalf("first file content = %q", got)
+	}
+
+	// Rotate: a new session file appears with a strictly newer mtime.
+	time.Sleep(20 * time.Millisecond)
+	sessB := filepath.Join(dir, "sess-b.jsonl")
+	if err := os.WriteFile(sessB, []byte("b1\nb2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mustFollowHeader(t, host, sessB)
+	if got := mustFollowData(t, host); got != "b1\nb2\n" {
+		t.Fatalf("rotated content = %q, want full new file from zero", got)
+	}
+
+	// Appends keep flowing on the new file.
+	f, err := os.OpenFile(sessB, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.WriteString("b3\n")
+	f.Close()
+	if got := mustFollowData(t, host); got != "b3\n" {
+		t.Fatalf("post-rotation append = %q", got)
+	}
+
 	host.Close()
 	<-done
 }
@@ -316,18 +412,88 @@ func TestFollowHostGoneWhileWaiting(t *testing.T) {
 	}
 }
 
-// ioReadFull: tiny local alias so the test file does not import io just for
-// ReadFull (readability).
-func ioReadFull(c net.Conn, buf []byte) (int, error) {
-	n := 0
-	for n < len(buf) {
-		m, err := c.Read(buf[n:])
-		n += m
+// TestFollowCancelNoLeak: canceling a live follow must end the goroutine AND
+// release the followed file's fd (the handler owns exactly one fd at a time).
+func TestFollowCancelNoLeak(t *testing.T) {
+	countFDs := func() int {
+		entries, err := os.ReadDir("/proc/self/fd")
 		if err != nil {
-			return n, err
+			return -1 // /proc unavailable: skip the fd half of the assertion
+		}
+		return len(entries)
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "t.jsonl")
+	if err := os.WriteFile(path, []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	baseline := countFDs()
+	for i := 0; i < 20; i++ {
+		host, guest := net.Pipe()
+		done := make(chan struct{})
+		go func() { followServe(guest); close(done) }()
+		fmt.Fprintf(host, `{"path":%q,"offset":0}`+"\n", path)
+		mustFollowHeader(t, host, path)
+		host.Close()
+		select {
+		case <-done:
+		case <-time.After(testTimeout):
+			t.Fatal("followServe did not return on cancel")
 		}
 	}
-	return n, nil
+	if baseline >= 0 {
+		if after := countFDs(); after > baseline+2 {
+			t.Fatalf("fd leak: %d open after 20 canceled follows, baseline %d", after, baseline)
+		}
+	}
+}
+
+// mustFollowHeader reads one frame and asserts it is the transcript header
+// for wantPath.
+func mustFollowHeader(t *testing.T, c net.Conn, wantPath string) {
+	t.Helper()
+	typ, payload := mustReadFrame(t, c)
+	if typ != protocol.FrameTranscriptFile {
+		t.Fatalf("frame %#x, want transcript header", typ)
+	}
+	var h protocol.TranscriptFilePayload
+	if err := json.Unmarshal(payload, &h); err != nil {
+		t.Fatalf("header unmarshal: %v", err)
+	}
+	if h.Path != wantPath {
+		t.Fatalf("header path = %q, want %q", h.Path, wantPath)
+	}
+}
+
+// mustFollowData drains frames until it has data-frame bytes, asserting no
+// second header sneaks in.
+func mustFollowData(t *testing.T, c net.Conn) string {
+	t.Helper()
+	var acc []byte
+	deadline := time.Now().Add(testTimeout)
+	for {
+		c.SetReadDeadline(deadline)
+		typ, payload, err := protocol.ReadFrame(c)
+		if err != nil {
+			t.Fatalf("follow data read: %v (acc=%q)", err, acc)
+		}
+		switch typ {
+		case protocol.FrameTranscriptData:
+			acc = append(acc, payload...)
+			// Frame boundaries are unreliable under the poll loop; wait a
+			// beat for more, then return what settled.
+			c.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+			typ2, payload2, err2 := protocol.ReadFrame(c)
+			if err2 == nil && typ2 == protocol.FrameTranscriptData {
+				acc = append(acc, payload2...)
+			}
+			return string(acc)
+		case protocol.FrameTranscriptFile:
+			t.Fatalf("unexpected header mid-file: %q", payload)
+		}
+	}
 }
 
 // TestPTYBinaryIsStatic documents the build contract: the guest agent must

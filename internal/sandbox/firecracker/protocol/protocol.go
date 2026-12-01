@@ -18,9 +18,12 @@
 // the agent itself.
 //
 // Port 5003 (transcript follow): the host sends ONE JSON line
-// (FollowRequest); the reply is raw file bytes — no framing. The host mirror
-// is an append-only byte sink, so passthrough keeps it byte-identical to the
-// guest transcript.
+// (FollowRequest); the reply is a frame stream — one FrameTranscriptFile
+// header before the first byte of each transcript file (the request path may
+// be a glob, and runners rotate files per session), then FrameTranscriptData
+// frames carrying raw appended file bytes. The host mirror is append-only
+// per file: a header frame names the file to (re)open/truncate, so offsets
+// never mix across files.
 package protocol
 
 import (
@@ -48,6 +51,21 @@ const (
 	FrameStatus byte = 0x04 // guest→host: StatusPayload JSON, after request
 )
 
+// Frame types for the follow channel (port 5003). Header-then-data keeps the
+// stream self-describing when the followed file changes: the host mirror
+// switches files exactly when a header frame arrives, never mid-stream.
+const (
+	// FrameTranscriptFile is a guest→host header frame carrying a
+	// TranscriptFilePayload: the guest file whose bytes follow. Sent before
+	// the first byte of EVERY followed file — the first match and every
+	// rotation to a newer file.
+	FrameTranscriptFile byte = 0x05
+	// FrameTranscriptData carries raw appended bytes of the file named by the
+	// most recent header frame. Concatenated per file it is byte-identical
+	// to the guest transcript.
+	FrameTranscriptData byte = 0x06
+)
+
 // MaxPayload caps a single frame payload. Guards against garbage after a
 // desynchronized stream from wedging the agent.
 const MaxPayload = 1 << 20 // 1 MiB
@@ -72,9 +90,12 @@ type PTYRequest struct {
 }
 
 // FollowRequest is the one-line JSON request that opens the follow channel.
-// Offset clamps down to the current file size when the VM restarted under a
-// stale host offset (follow from now), and the guest waits for the file to
-// exist — pi/claude transcripts are created lazily.
+// Path may be a literal file or a glob: the guest waits for the first match
+// (pi/claude create transcripts lazily), then follows the newest match by
+// mtime, rotating to newer files as they appear — each rotation announced by
+// a FrameTranscriptFile header. Offset applies to the FIRST matched file and
+// clamps down to its current size when the VM restarted under a stale host
+// offset (follow from now); every rotated file is streamed from zero.
 type FollowRequest struct {
 	Path   string `json:"path"`
 	Offset int64  `json:"offset"`
@@ -93,6 +114,14 @@ type StatusPayload struct {
 	OK       bool   `json:"ok"`
 	Attached bool   `json:"attached"`
 	Error    string `json:"error,omitempty"`
+}
+
+// TranscriptFilePayload is the header frame of the follow channel: it names
+// the guest transcript file whose bytes follow. The host mirror derives its
+// local file name from the basename, so a rotation (new session file)
+// becomes a new local mirror file instead of corrupted appends.
+type TranscriptFilePayload struct {
+	Path string `json:"path"`
 }
 
 // WriteFrame writes one frame: type byte, 4-byte BE length, payload.

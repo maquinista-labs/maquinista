@@ -23,6 +23,7 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/sandbox"
 	"github.com/maquinista-labs/maquinista/internal/sandbox/firecracker/protocol"
 	"github.com/maquinista-labs/maquinista/internal/sandbox/firecracker/vsockdial"
+	"github.com/maquinista-labs/maquinista/internal/sandbox/runner"
 )
 
 // Config sets where VM assets and per-VM state live.
@@ -107,9 +108,30 @@ func (p *Provider) EnsureSession(session string) error {
 // Spawn boots (or reuses) the agent's VM and PTY-spawns the command inside.
 // cmd is one shell line run as /bin/sh -c <cmd>; env replaces the guest
 // child environment entirely (guests hold no credentials — protocol doc).
+//
+// cmd == "" selects the runner profile from env["RUNNER_TYPE"]
+// (internal/sandbox/runner): the profile's shell line becomes the command
+// and, when the profile carries a TranscriptGlob, Spawn also opens the
+// follow channel and mirrors the guest transcript under
+// <RunDir>/<id>/transcript/ — the durable record the monitor parses. A
+// mirror that cannot start fails the spawn: without it the session produces
+// no agent_outbox rows, which is exactly the failure the P4 gate exists to
+// catch.
 func (p *Provider) Spawn(session, id, dir, cmd string, env map[string]string) (sandbox.Instance, error) {
 	if !vmIDRe.MatchString(id) {
 		return nil, fmt.Errorf("firecracker: bad instance id %q", id)
+	}
+
+	// Profile resolution happens BEFORE the VM boots: a bad runner name must
+	// not cost a boot cycle.
+	var transcriptGlob string
+	if cmd == "" {
+		prof, err := runner.Lookup(env["RUNNER_TYPE"])
+		if err != nil {
+			return nil, fmt.Errorf("firecracker: spawn %s: %w", id, err)
+		}
+		cmd = prof.Command()
+		transcriptGlob = prof.TranscriptGlob
 	}
 
 	p.mu.Lock()
@@ -148,8 +170,26 @@ func (p *Provider) Spawn(session, id, dir, cmd string, env map[string]string) (s
 		return nil, fmt.Errorf("firecracker: pty spawn %s: %w", id, err)
 	}
 	inst.init(id, runDir, proc)
+	if transcriptGlob != "" {
+		if err := p.startTranscriptMirror(inst, transcriptGlob); err != nil {
+			proc.Stop()
+			return nil, fmt.Errorf("firecracker: transcript mirror %s: %w", id, err)
+		}
+	}
 	p.track(inst)
 	return inst, nil
+}
+
+// startTranscriptMirror opens the follow channel for the profile glob and
+// mirrors every guest transcript file under <runDir>/transcript/. The
+// follow conn is owned by the instance (closed on Kill); the mirror file is
+// closed by the follow goroutine when the stream ends.
+func (p *Provider) startTranscriptMirror(inst *Instance, glob string) error {
+	mirror, err := newTranscriptMirror(inst.runDir + "/transcript")
+	if err != nil {
+		return err
+	}
+	return inst.TailTranscript(glob, mirror)
 }
 
 // Attach re-opens a handle to a running instance.

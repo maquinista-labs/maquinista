@@ -48,7 +48,16 @@ type fakeGuest struct {
 	cmds  []string              // exec commands received
 	reqs  []protocol.PTYRequest // PTY requests received
 	down  bool                  // powered off: muxer + conns closed
-	fbuf  []byte                // bytes served on the follow channel
+	fbuf  []byte                // bytes served on the follow channel (single-file mode)
+	fseq  []followStep          // scripted follow frames (rotation mode) — wins over fbuf
+}
+
+// followStep is one scripted follow-channel frame: file != "" emits a
+// FrameTranscriptFile header for that path; otherwise data emits a
+// FrameTranscriptData frame.
+type followStep struct {
+	file string
+	data []byte
 }
 
 func newFakeGuest(t *testing.T, uds string) *fakeGuest {
@@ -238,6 +247,11 @@ func (g *fakeGuest) pumpStdin(c net.Conn, br *bufio.Reader, child *fakeChild) {
 	}
 }
 
+// serveFollow speaks the real framed follow contract: one
+// FrameTranscriptFile header before the first byte of each file, then
+// FrameTranscriptData frames. Single-file mode serves fbuf under the
+// requested path; a scripted fseq (rotation mode) plays header/data frames
+// verbatim.
 func (g *fakeGuest) serveFollow(c net.Conn, br *bufio.Reader) {
 	line, err := br.ReadString('\n')
 	if err != nil {
@@ -248,14 +262,37 @@ func (g *fakeGuest) serveFollow(c net.Conn, br *bufio.Reader) {
 		return
 	}
 	g.mu.Lock()
+	seq := append([]followStep(nil), g.fseq...)
 	data := append([]byte(nil), g.fbuf...)
 	g.mu.Unlock()
-	c.Write(data)
+
+	if len(seq) > 0 {
+		for _, st := range seq {
+			if st.file != "" {
+				h, _ := json.Marshal(protocol.TranscriptFilePayload{Path: st.file})
+				protocol.WriteFrame(c, protocol.FrameTranscriptFile, h)
+			} else {
+				protocol.WriteFrame(c, protocol.FrameTranscriptData, st.data)
+			}
+		}
+		return
+	}
+	h, _ := json.Marshal(protocol.TranscriptFilePayload{Path: req.Path})
+	protocol.WriteFrame(c, protocol.FrameTranscriptFile, h)
+	protocol.WriteFrame(c, protocol.FrameTranscriptData, data)
 }
 
 func (g *fakeGuest) setFollow(data string) {
 	g.mu.Lock()
 	g.fbuf = []byte(data)
+	g.mu.Unlock()
+}
+
+// setFollowFrames scripts the follow channel: headers name files (rotation),
+// data steps carry appended bytes.
+func (g *fakeGuest) setFollowFrames(steps []followStep) {
+	g.mu.Lock()
+	g.fseq = steps
 	g.mu.Unlock()
 }
 
@@ -276,8 +313,9 @@ func writeStatus(w io.Writer, st protocol.StatusPayload) error {
 // ------------------------------------------------------------- fake launcher
 
 type fakeLauncher struct {
-	t          *testing.T
-	startGuest bool
+	t            *testing.T
+	startGuest   bool
+	followScript []followStep // stamped on every guest Launch creates
 
 	mu       sync.Mutex
 	guests   []*fakeGuest
@@ -295,6 +333,7 @@ func (l *fakeLauncher) Launch(spec VMSpec) (VMProcess, error) {
 			return nil, err
 		}
 		g := newFakeGuest(l.t, uds)
+		g.setFollowFrames(l.followScript)
 		l.mu.Lock()
 		l.guests = append(l.guests, g)
 		l.mu.Unlock()
@@ -532,6 +571,29 @@ func TestBadInstanceIDRejected(t *testing.T) {
 	}
 }
 
+// recordingSink captures the sink contract for assertions.
+type recordingSink struct {
+	mu    sync.Mutex
+	files []string
+	data  []byte
+}
+
+func (r *recordingSink) StartFile(path string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.files = append(r.files, path)
+}
+func (r *recordingSink) Append(chunk []byte) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.data = append(r.data, chunk...)
+}
+func (r *recordingSink) snapshot() ([]string, string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.files...), string(r.data)
+}
+
 func TestTailTranscriptPassthrough(t *testing.T) {
 	tmp := t.TempDir()
 	g := newFakeGuest(t, filepath.Join(tmp, "vmux.sock"))
@@ -540,27 +602,88 @@ func TestTailTranscriptPassthrough(t *testing.T) {
 	inst := &Instance{id: "x", runDir: tmp, exited: make(chan struct{}), exitCode: -1}
 	inst.ring.cap = 16
 
-	var mu sync.Mutex
-	var got []byte
-	if err := inst.TailTranscript("/transcript.jsonl", func(chunk []byte) {
-		mu.Lock()
-		got = append(got, chunk...)
-		mu.Unlock()
-	}); err != nil {
+	var sink recordingSink
+	if err := inst.TailTranscript("/transcript.jsonl", &sink); err != nil {
 		t.Fatalf("TailTranscript: %v", err)
 	}
 	waitCond(t, func() bool {
-		mu.Lock()
-		defer mu.Unlock()
-		return len(got) > 0
+		_, data := sink.snapshot()
+		return len(data) > 0
 	}, "follow bytes")
-	mu.Lock()
-	s := string(got)
-	mu.Unlock()
-	if s != "{\"type\":\"assistant\"}\n" {
-		t.Fatalf("follow bytes = %q (must be byte-identical)", s)
+	files, data := sink.snapshot()
+	if len(files) != 1 || files[0] != "/transcript.jsonl" {
+		t.Fatalf("header frames = %v, want [/transcript.jsonl]", files)
+	}
+	if data != "{\"type\":\"assistant\"}\n" {
+		t.Fatalf("follow bytes = %q (must be byte-identical)", data)
 	}
 	inst.Kill()
+}
+
+// TestSpawnProfileCommandAndMirror: cmd="" selects the runner profile (shell
+// line from the profile) and a TranscriptGlob profile starts the host mirror
+// under <runDir>/<id>/transcript/, handling rotation by opening a new local
+// file per header frame.
+func TestSpawnProfileCommandAndMirror(t *testing.T) {
+	l := &fakeLauncher{t: t, startGuest: true}
+	p, runDir := testProvider(t, l)
+
+	l.followScript = []followStep{
+		{file: "/root/.claude/projects/proj/sess-1.jsonl"},
+		{data: []byte("{\"type\":\"user\"}\n")},
+		{file: "/root/.claude/projects/proj/sess-2.jsonl"}, // rotation
+		{data: []byte("{\"type\":\"assistant\"}\n")},
+	}
+
+	handle, err := p.Spawn("maq", "a1", "/work", "", map[string]string{"RUNNER_TYPE": "claude"})
+	if err != nil {
+		t.Fatalf("Spawn(profile): %v", err)
+	}
+	inst := handle.(*Instance)
+
+	// The profile's shell line replaced the empty cmd.
+	if len(l.guests) != 1 {
+		t.Fatalf("want 1 fake guest, got %d", len(l.guests))
+	}
+	_, reqs := l.guests[0].snapshot()
+	if len(reqs) != 1 {
+		t.Fatalf("want 1 pty request, got %d", len(reqs))
+	}
+	if strings.Join(reqs[0].Cmd, " ") != "/bin/sh -c claude --dangerously-skip-permissions" {
+		t.Fatalf("profile cmd = %v", reqs[0].Cmd)
+	}
+
+	// Mirror: two guest files, each byte-identical, rotation honored.
+	mirrorDir := filepath.Join(runDir, "a1", "transcript")
+	waitCond(t, func() bool {
+		b, err := os.ReadFile(filepath.Join(mirrorDir, "sess-2.jsonl"))
+		return err == nil && string(b) == "{\"type\":\"assistant\"}\n"
+	}, "rotated mirror file")
+	b1, err := os.ReadFile(filepath.Join(mirrorDir, "sess-1.jsonl"))
+	if err != nil {
+		t.Fatalf("mirror sess-1: %v", err)
+	}
+	if string(b1) != "{\"type\":\"user\"}\n" {
+		t.Fatalf("mirror sess-1 = %q", b1)
+	}
+
+	inst.Kill()
+}
+
+// TestSpawnEmptyCmdUnknownRunner: cmd="" with no/unknown RUNNER_TYPE fails
+// before booting anything.
+func TestSpawnEmptyCmdUnknownRunner(t *testing.T) {
+	l := &fakeLauncher{t: t, startGuest: true}
+	p, _ := testProvider(t, l)
+	if _, err := p.Spawn("maq", "a1", "/work", "", nil); err == nil {
+		t.Fatal("Spawn with empty cmd and no RUNNER_TYPE accepted")
+	}
+	if _, err := p.Spawn("maq", "a2", "/work", "", map[string]string{"RUNNER_TYPE": "nope"}); err == nil {
+		t.Fatal("Spawn with empty cmd and unknown RUNNER_TYPE accepted")
+	}
+	if len(l.launchSpecs()) != 0 {
+		t.Fatal("profile lookup failure must not boot a VM")
+	}
 }
 
 func TestRingTrimAndANSIScrub(t *testing.T) {
