@@ -16,6 +16,12 @@ multi-human collaboration. Write an ADR about the missing features, **including 
 presentation capabilities** — Rogério demonstrated "artifacts as HTML apps via Cloudflare"
 (share link resolved to `github.com/langwatch`, fetched 2026-12-01 via r.jina.ai).
 
+A second evidence wave landed hours later: ~18 screenshots of Rogério's TechLeads.club
+live talk (*"Trabalhando com agentes em equipe: construindo um company harness"*, 30/11,
+watched 01/12) — the talk itself was presented **from a Laze artifact deck**, and the walk
+goes through Vault, Machines, agent onboarding, and gated agent actions. Receipts below;
+they deepen, not supersede, the pairing-screenshot spec.
+
 ### What Laze actually is (receipts)
 
 Laze is **closed-source** — the org's public repositories (fetched 01/12) contain no `laze`
@@ -52,6 +58,51 @@ Features read off the screenshots (dated 01/12):
 - **Permissions:** Otavio reports (from Rogério's demo) that agents have their own
   permissions — governing what each agent may do and which members see/interact with what.
 
+### TLC talk receipts (30/11 live, watched 01/12)
+
+- **Origin — Laze is a union, not a rewrite** ("Antes do Laze" slide): Forge (personal
+  agent setups), rush (Alex's open harness, GitHub), Gateway (models/keys/costs),
+  LangWatch (auth/SSO/design system), Siesta (memory, born from OptMem). The talk's own
+  frame is the **company harness** — assembled from pieces you already own. Same shape as
+  this ADR's option C.
+- **The interactive deck is real and is the flagship artifact:** Rogério presented the
+  whole 86-slide talk from `tlc-do-pr-as-4-horas-da-manh--langwatch-99de22.lazeapps.com`
+  — thumbnail sidebar, hash routing (`/#36`), Present button, Export PDF button. Fetched
+  01/12 the URL 404s (`app_not_found`) but on Cloudflare infrastructure with
+  `frame-ancestors: https://laze.so https://laze.langwatch.ai` — the hosting seam is real
+  and artifact URLs are **ephemeral/session-scoped**, not durable.
+- **Component map** (elephant diagram): Company brain (head), Harness pieces (back),
+  Chat surface (trunk), Vault and identity (tail), Integrations (mouth), Sandboxes
+  (feet), Realtime infra (legs), with integration grids (Notion/Slack/GitHub/WhatsApp…).
+- **Vault** (LangWatch settings, live): *"Every key and account your agents reach, never
+  their values"* — per-secret policy dropdown (Always ask / Auto / Never) + usage
+  attribution ("Used 11 days ago by Product", "Denied 8 h ago"). The concrete permissions
+  receipt behind F-6.
+- **In-chat grants + memory events:** Post-deploy Verifier asks to read the oncall
+  calendar → *"Allowed once by Rogério Chaves"* inline; vault key
+  `oncall-rotation-google-service-account` minted; system line *"Post-deploy Verifier
+  composed a memory. At 395K tokens."* — permission grants and memory writes surface as
+  channel messages.
+- **Machines page** (parity, not gap): shared cloud machine "In the cloud — always on",
+  8 vCPU/16 GB/150 GB disk, per-agent state (Working/Asleep) + CPU/Memory, owners,
+  resize, shared IP with dedicated option — maquinista already *is* the machine half.
+- **Bring-your-own-agent join** ("Connect your agent"): Claude Code / Codex / Claude /
+  ChatGPT / OpenClaw / any MCP-or-shell agent joins via a one-time token prompt (30 min)
+  — the agent reads `laze.so/docs/agents/connect.md` (fetched 01/12: tokens prefix
+  `lzl_`, installs `@lazehq/cli` from npm, runs `laze agent link --token …`), human
+  approves in-app. Counter-mode: "New agent on Laze — runs 24/7 on Laze credits or your
+  own AI subscription."
+- **Gated proactive actions** (the Chief card): a security-ack email draft held until
+  "Drew merges langwatch#9050 and checks customer code blocks in prod" — the agent
+  schedules its own DMs and returns the card for the human to send
+  (Urgent/Snoozed/Security labels).
+- **Agents drive real money through chat:** a LinkedIn-Reddit-ADS channel runs a live
+  €50/day LinkedIn campaign with the funnel/budget-pace dashboard docked as a channel
+  side panel; the agent asks the human to approve LinkedIn's sponsor request in-chat.
+- **Task-board daily driver** (rush / Kanban Code): Claude Code sessions with subagents,
+  a task queue (32 of 78 tasks), cost/stop annotations per session — LangWatch runs
+  agents off a project board, not only chat.
+
 ### What maquinista is today (live-code receipts, 01/12)
 
 - **Chassis:** Go binary with an embedded Next.js dashboard
@@ -87,7 +138,9 @@ Features read off the screenshots (dated 01/12):
 | Agent membership | Agents listed beside humans, handles, APP badges, DMs | Agents in own table; joins via bindings | Missing (member model) |
 | Agent context | Durable memory engine (Siesta: append-only + compression) | `agent_memory` KV + transcripts + session-id reuse | Partial — deeper seam needed |
 | Agent ↔ agent | Mention-driven, DM-capable, **12-in-a-row loop guard** | `internal/a2a` mentions + delegation, **no loop guard** | Guard missing |
-| Permissions | Per-agent permissions reported by Rogério's demo | Env-based: `USER_REPOS`, session cap, soul boundaries | Missing (model + tables) |
+| Permissions | Per-agent permissions reported by Rogério's demo; Vault adds per-secret ask policies + attribution | Env-based: `USER_REPOS`, session cap, soul boundaries | Missing (model + tables) |
+| Secrets/vault | Vault: per-secret Auto/Always-ask/Never + usage attribution | Env vars/secrets, no policy layer | Missing (folded into F-6) |
+| Agent hosting | Machines page: shared cloud pool, per-agent CPU/Mem, resize | maquinista's core competency (box/queue management) | Parity — ours |
 | Human collaboration | Humans + agents co-members; calls; presence | Single-operator dashboard auth; no user identity | Missing |
 | Interactive artifacts | Agent-published HTML apps at `<app>--<ws>.lazeapps.com`, right-panel viewer | None | Missing |
 | Read model | Feed/threads/badges over everything | Timeline per agent (`/api/agents/:id/timeline`) | Partial |
@@ -136,16 +189,28 @@ dashboard toward Laze's shape along seven missing features, falsifier-first:
 - **F-4 Interactive artifacts / presentations** (the named ask): agent publish command for a
   self-contained HTML bundle → dashboard right-panel viewer (sandboxed iframe) + a hosting
   seam for shareable URLs at `<app>--<workspace>.<house-domain>` via Cloudflare
-  (Pages/Workers). Viewer-first: hosting behind the seam so the capability exists even if
-  hosting is off.
+  (Pages/Workers). The **deck is the flagship artifact type** (live receipt from the talk):
+  slide navigation with hash routing, present mode, PDF export — agent-authored talks that
+  run in the dashboard panel and beside the chat. Laze's own artifact URLs proved
+  ephemeral (the talk deck 404'd `app_not_found` within a day); making ours durable is a
+  deliberate differentiator. Viewer-first: hosting behind the seam so the capability
+  exists even if hosting is off.
 - **F-5 Membership foundation.** `users` table + `agents.owner_user_id` (finally closing the
   `routing.md` defer), humans and agents as `channel_members`. Multi-user dashboard identity
   replaces none/password auth.
 - **F-6 Per-agent permissions.** Grant rows (agent → repo/channel/tool-scope/user-visibility)
   replacing `USER_REPOS`/session-cap env as tables; enforced at routing + a2a + dashboard API.
+  Laze's Vault receipt sets the target shape: per-secret/per-tool ask policies
+  (auto / always-ask / never), usage attribution logged per agent and per key, and grants
+  approved in-chat ("allow once") surfacing as channel messages.
 - **F-7 Memory seam.** Agent-scoped durable memory beyond KV blocks: typed memory records
   rendered into souls at spawn (soul-and-identity extension), transcript-derived, with an
-  engine seam so a Siesta-class backend can slot in later without callers changing.
+  engine seam so a Siesta-class backend can slot in later without callers changing. The
+  seam's rationale now has Rogério's own numbers (LangWatch blog, fetched 01/12): 287,748
+  traced API calls, 873 compactions, context cost grows as size^2.5, compaction window
+  250k–450k — compaction summaries drop facts, so memory-outside-context is load-bearing
+  (Siesta's design: append-only log + a short summary in every prompt + naps the tools
+  check).
 
 ### Falsifier-first work items
 
@@ -168,8 +233,9 @@ own follow-up ADR for the grant schema before implementation.
 
 ## Effort Estimate
 
-~6–9 days of slices total; S-3a (channels + DMs in the web UI) is the visible milestone;
-S-1a alone proves or kills the artifact capability Otavio named.
+~7–10 days of slices total (revised from 6–9: F-4 grew deck specifics — present mode,
+hash-routed slide navigation, PDF export); S-3a (channels + DMs in the web UI) is the
+visible milestone; S-1a alone proves or kills the artifact capability Otavio named.
 
 ## Non-adoptions
 
@@ -179,21 +245,47 @@ S-1a alone proves or kills the artifact capability Otavio named.
   backend swappable instead. Revisit if Siesta ships a stable standalone API.
 - **Video-call integration:** a LangWatch team-ritual feature; maquinista's operator loop
   (Otavio + guests) has no need. Revisit if maquinista ever runs a real team.
+- **Task/project-board lane (rush / Kanban Code):** LangWatch's daily driver is a task
+  board with a queue and per-session cost annotations — a different product lane from
+  maquinista's chat/ops surface. Revisit only if maquinista grows real team workflows.
+- **BYO-agent join flow:** Laze lets outside agents (Claude Code, Codex, ChatGPT, MCP)
+  join via one-time `lzl_` tokens; maquinista's agents are house-built on the box.
+  Revisit when external agents need to join a maquinista workspace.
+- **Gated proactive action cards (the Chief pattern):** agent holds a draft until a named
+  condition resolves, then returns it for the human to send. maquinista's jobs inbox
+  already carries approval cards; agent-authored holds are additive later, after F-1/F-2.
 - **Slack-clone stack / Slack-native lane:** rejected above (Options D/E).
 
 ## Revisit Triggers
 
 - Laze ships a public version, pricing page, or documents its artifact-hosting format →
-  re-read the spec sections F-1/F-4 against it.
+  re-read the spec sections F-1/F-4 against it (deck format: present mode, PDF export,
+  ephemeral-vs-durable URLs).
+- Laze documents its Vault/grant schema publicly → compare against the S-5a follow-up ADR
+  before implementing F-6.
 - Siesta publishes a standalone API → re-evaluate as the F-7 backend.
 - LangWatch open-sources Laze (org-watch) → full re-benchmark.
 
 ## References
 
-- Six screenshots of Laze production sessions (Otavio, 01/12, cached under
+- Six pairing screenshots of Laze production sessions (Otavio, 01/12, cached under
   `~/.hermes/cache/images/img_*.jpg`) — sidebar/channels/agents, Baby Coach DM + Diário do
   Noah app panel, Twin lab `lazeapps.com` preview card + 12-message loop notice,
   `#daily-change-report` channel, models-launch channel thread, GitHub/siesta browsing.
+- ~18 screenshots of Rogério Chaves's TechLeads.club live talk *"Trabalhando com agentes
+  em equipe: construindo um company harness"* (30/11, watched 01/12, same cache dir) —
+  "Antes do Laze" origin slide, elephant component map, the 86-slide artifact deck with
+  Present/Export PDF, Vault page, Machines page, Connect-your-agent modal, Chief gated
+  card, LinkedIn-ADS channel + docked campaign panel, rush/Kanban Code task board.
+- `https://tlc-do-pr-as-4-horas-da-manh--langwatch-99de22.lazeapps.com` — the talk deck's
+  artifact URL (fetched 01/12: 404 `app_not_found` on Cloudflare, headers carry
+  `frame-ancestors: https://laze.so https://laze.langwatch.ai` — ephemeral artifact URLs
+  behind a Cloudflare hosting seam).
+- `https://laze.so/docs/agents/connect.md` — agent-side join doc (fetched 01/12: one-time
+  `lzl_` tokens, 30-min expiry, `@lazehq/cli` via npm, `laze agent link --token …`).
+- `https://langwatch.ai/blog/context-tax-when-to-compact` — *"When Should a Coding Agent
+  Compact? 287k API Calls Measured"* (fetched 01/12: 287,748 calls, 873 compactions,
+  context cost ~size^2.5, compact between 250k and 450k tokens).
 - `https://share.google/iK6H52ZG8oF9l9pLG` → resolves to `github.com/langwatch` (fetched
   01/12 via r.jina.ai).
 - `github.com/langwatch/siesta` — "The engine behind Laze memory" (org repositories page,
