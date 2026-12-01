@@ -1,0 +1,277 @@
+// firecracker is the sandbox.Provider backend that runs each agent session
+// inside a Firecracker microVM on the shared host (plan §4: one FC process
+// per agent). The host talks to the guest agent over virtio-vsock through
+// FC's UDS muxer — never AF_VSOCK directly (vsockdial package doc).
+//
+// Channels (protocol package): 5001 exec (P3, frozen — used here only as the
+// boot-readiness probe), 5002 PTY (the agent runner session), 5003
+// transcript follow (byte-identical mirror of the runner's JSONL).
+//
+// The provider owns: VM lifecycle (launch, readiness, stop, no-orphans), the
+// persistent PTY attach client (the host IS the pane holder: it keeps a
+// bounded scrollback ring so CapturePane works like tmux capture-pane), and
+// the transcript mirror plumbing. VM registry/reconcile-in-DB is P5+.
+package firecracker
+
+import (
+	"fmt"
+	"os"
+	"regexp"
+	"sync"
+	"time"
+
+	"github.com/maquinista-labs/maquinista/internal/sandbox"
+	"github.com/maquinista-labs/maquinista/internal/sandbox/firecracker/protocol"
+	"github.com/maquinista-labs/maquinista/internal/sandbox/firecracker/vsockdial"
+)
+
+// Config sets where VM assets and per-VM state live.
+type Config struct {
+	// AssetsDir holds the FC binary (firecracker-v*-x86_64), the kernel
+	// (vmlinux-*) and the rootfs image (rootfs.img) — the P2/P3 layout
+	// proven by scripts/sandbox-handboot.sh.
+	AssetsDir string
+	// RunDir is the parent of per-VM run dirs (config.json, sockets,
+	// serial.log). Plan gate 8: never /tmp.
+	RunDir string
+	VCPUs  int
+	MemMib int
+	// BootTimeout bounds the wait for guest-agent readiness after launch.
+	BootTimeout time.Duration
+}
+
+// DefaultConfig mirrors the hand-proof script values.
+func DefaultConfig(assetsDir, runDir string) Config {
+	return Config{
+		AssetsDir:   assetsDir,
+		RunDir:      runDir,
+		VCPUs:       2,
+		MemMib:      512,
+		BootTimeout: 60 * time.Second,
+	}
+}
+
+// vmIDRe guards per-VM dir names (no traversal, no shell metacharacters).
+var vmIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+
+// adoptionTimeout bounds the liveness probe when Attach adopts a VM launched
+// by another process (daemon restart walks every agent, one after another).
+const adoptionTimeout = 2 * time.Second
+
+// Provider implements sandbox.Provider for the firecracker backend.
+// Safe for concurrent use.
+type Provider struct {
+	cfg      Config
+	launcher Launcher
+
+	mu      sync.Mutex
+	vms     map[string]*Instance // live instances by agent id
+	nextCID uint32               // guest CIDs are allocated monotonically
+}
+
+// Compile-time proof this backend satisfies the seam the orchestrator codes
+// against: swapping tmux → firecracker must not need a call-site change.
+var (
+	_ sandbox.Provider = (*Provider)(nil)
+	_ sandbox.Instance = (*Instance)(nil)
+)
+
+// NewProvider builds a provider. launcher is injectable for tests; nil uses
+// the real Firecracker launcher (assets under cfg.AssetsDir).
+func NewProvider(cfg Config, launcher Launcher) *Provider {
+	if launcher == nil {
+		launcher = &firecrackerLauncher{assetsDir: cfg.AssetsDir}
+	}
+	return &Provider{
+		cfg:      cfg,
+		launcher: launcher,
+		vms:      make(map[string]*Instance),
+		nextCID:  3, // 0 invalid, 1 hypervisor, 2 host — guests start at 3
+	}
+}
+
+// Backend names the implementation.
+func (p *Provider) Backend() string { return "firecracker" }
+
+// EnsureSession is the host-side preflight: assets present, /dev/kvm usable,
+// run dir creatable. The session name itself is meaningless here (VMs are
+// per-agent, not per-session) but the seam keeps it for tmux symmetry.
+func (p *Provider) EnsureSession(session string) error {
+	real, ok := p.launcher.(*firecrackerLauncher)
+	if !ok {
+		return nil // test/injected launcher: skip machine preflight
+	}
+	return real.preflight(p.cfg)
+}
+
+// Spawn boots (or reuses) the agent's VM and PTY-spawns the command inside.
+// cmd is one shell line run as /bin/sh -c <cmd>; env replaces the guest
+// child environment entirely (guests hold no credentials — protocol doc).
+func (p *Provider) Spawn(session, id, dir, cmd string, env map[string]string) (sandbox.Instance, error) {
+	if !vmIDRe.MatchString(id) {
+		return nil, fmt.Errorf("firecracker: bad instance id %q", id)
+	}
+
+	p.mu.Lock()
+	if inst := p.vms[id]; inst != nil && inst.alive() {
+		p.mu.Unlock()
+		return nil, fmt.Errorf("firecracker: instance %s already running", id)
+	}
+	cid := p.nextCID
+	p.nextCID++
+	p.mu.Unlock()
+
+	runDir := fmt.Sprintf("%s/%s", p.cfg.RunDir, id)
+	proc, err := p.launcher.Launch(VMSpec{
+		ID: id, RunDir: runDir, GuestCID: cid,
+		VCPUs: p.cfg.VCPUs, MemMib: p.cfg.MemMib,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("firecracker: launch %s: %w", id, err)
+	}
+
+	// Readiness = the P3 exec channel answering `true` (guest agent up).
+	uds := proc.VsockUDS()
+	if err := execProbe(uds, p.cfg.BootTimeout); err != nil {
+		proc.Stop() // never leave a half-booted VM behind (no-orphan rule)
+		return nil, fmt.Errorf("firecracker: guest %s not ready: %w", id, err)
+	}
+
+	inst, err := ptyAttach(uds, protocol.PTYRequest{
+		Cmd:  []string{"/bin/sh", "-c", cmd},
+		Cwd:  dir,
+		Env:  env,
+		Rows: 24, Cols: 80,
+	})
+	if err != nil {
+		proc.Stop()
+		return nil, fmt.Errorf("firecracker: pty spawn %s: %w", id, err)
+	}
+	inst.init(id, runDir, proc)
+	p.track(inst)
+	return inst, nil
+}
+
+// Attach re-opens a handle to a running instance.
+//
+// Two cases: (a) the provider itself spawned it → same *Instance back;
+// (b) a previous orchestrator process launched the VM (adoption) → find the
+// muxer socket under RunDir/<id>, prove the guest is alive via the exec
+// probe, and attach the PTY. Adoption does NOT own the FC process — Kill
+// stops the session but logs that the VM itself is unmanaged (full DB-state
+// reconcile is P5+). A missing VM matches the seam contract: Attach does not
+// fail for backends where liveness shows only at I/O time, so this returns a
+// handle that reports dead on first use rather than an error.
+func (p *Provider) Attach(session, id string) (sandbox.Instance, error) {
+	if !vmIDRe.MatchString(id) {
+		return nil, fmt.Errorf("firecracker: bad instance id %q", id)
+	}
+	p.mu.Lock()
+	inst := p.vms[id]
+	p.mu.Unlock()
+	if inst != nil && inst.alive() {
+		return inst, nil
+	}
+
+	runDir := fmt.Sprintf("%s/%s", p.cfg.RunDir, id)
+	uds := runDir + "/vmux.sock"
+	// No socket = no VM: answer instantly instead of burning the probe
+	// timeout (daemon-restart reconcile calls Attach per agent).
+	if _, err := os.Stat(uds); err != nil {
+		return deadInstance(id), nil
+	}
+	if err := execProbe(uds, adoptionTimeout); err != nil {
+		// VM not reachable: return a dead handle (seam contract) so callers
+		// treat first I/O as "instance gone", same as tmux.
+		return deadInstance(id), nil
+	}
+	conn, err := ptyAttach(uds, protocol.PTYRequest{Attach: true, Rows: 24, Cols: 80})
+	if err != nil {
+		return deadInstance(id), nil
+	}
+	conn.closeVM = true // Kill on an adopted instance must stop the VM too
+	inst = conn
+	inst.init(id, runDir, nil)
+	p.track(inst)
+	return inst, nil
+}
+
+// track registers the instance and wires the crash watchdog.
+func (p *Provider) track(inst *Instance) {
+	if inst.proc != nil {
+		go func() {
+			select {
+			case <-inst.proc.Done():
+				inst.markDead(-1) // FC process died under us
+			case <-inst.Exited():
+			}
+		}()
+	}
+	p.mu.Lock()
+	p.vms[inst.id] = inst
+	p.mu.Unlock()
+}
+
+// execProbe proves the guest agent is serving the P3 exec channel: run
+// `true`, expect the frozen `__EXIT__:0` marker. Retries until timeout —
+// during boot the muxer socket exists but the guest listener may lag.
+func execProbe(uds string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	var lastErr error
+	for time.Now().Before(deadline) {
+		lastErr = execOnce(uds)
+		if lastErr == nil {
+			return nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return fmt.Errorf("exec probe: %w", lastErr)
+}
+
+// execOnce is one exec-channel roundtrip, byte-faithful to the P3 contract:
+// one command line, merged output, "__EXIT__:<code>\n" terminal marker.
+func execOnce(uds string) error {
+	conn, err := vsockdial.DialUDS(uds, protocol.PortExec)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := fmt.Fprintf(conn, "true\n"); err != nil {
+		return err
+	}
+	buf := make([]byte, 0, 256)
+	tmp := make([]byte, 256)
+	for {
+		n, err := conn.Read(tmp)
+		if n > 0 {
+			buf = append(buf, tmp[:n]...)
+			if i := lastExitMarker(buf); i >= 0 {
+				if string(buf[i:]) != "__EXIT__:0\n" {
+					return fmt.Errorf("marker %q", string(buf[i:]))
+				}
+				return nil
+			}
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+// lastExitMarker finds the start index of the __EXIT__: marker suffix, or -1.
+func lastExitMarker(buf []byte) int {
+	for i := len(buf) - 1; i >= 0; i-- {
+		if buf[i] == '_' && len(buf)-i >= len("__EXIT__:0\n") {
+			s := string(buf[i:])
+			if len(s) >= len("__EXIT__:") && s[:len("__EXIT__:")] == "__EXIT__:" {
+				// marker found; require the full final line to have arrived
+				if s[len(s)-1] == '\n' {
+					return i
+				}
+				return -1
+			}
+		}
+	}
+	return -1
+}

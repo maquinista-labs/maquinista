@@ -1,0 +1,323 @@
+// instance.go — the host-side PTY client: the provider IS the pane holder.
+// The guest drops PTY output while no host conn is bound (pane is ephemeral;
+// the durable record is the transcript mirror), so the provider keeps its
+// attach conn for the whole session lifetime and a bounded scrollback ring
+// in host memory — that ring is what CapturePane serves, tmux-style.
+package firecracker
+
+import (
+	"encoding/json"
+	"fmt"
+	"net"
+	"regexp"
+	"sync"
+	"time"
+
+	"github.com/maquinista-labs/maquinista/internal/sandbox/firecracker/protocol"
+	"github.com/maquinista-labs/maquinista/internal/sandbox/firecracker/vsockdial"
+)
+
+// paneCap is the scrollback ring size (plan §4.1: 256 KiB class).
+const paneCap = 256 << 10
+
+var csiRe = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)         // CSI sequences
+var oscRe = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`) // OSC sequences
+
+func stripANSI(s string) string {
+	return csiRe.ReplaceAllString(oscRe.ReplaceAllString(s, ""), "")
+}
+
+// ringBuf is a bounded, mutex-guarded byte ring keeping the TAIL.
+type ringBuf struct {
+	mu  sync.Mutex
+	buf []byte
+	cap int
+}
+
+func (r *ringBuf) write(p []byte) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.buf = append(r.buf, p...)
+	if over := len(r.buf) - r.cap; over > 0 {
+		n := copy(r.buf, r.buf[over:]) // compact to front: backing stays bounded
+		r.buf = r.buf[:n]
+	}
+}
+
+func (r *ringBuf) string() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return string(r.buf)
+}
+
+// Instance is the per-agent handle: one VM + its PTY session. Implements
+// sandbox.Instance. Safe for concurrent use.
+type Instance struct {
+	id      string
+	runDir  string
+	proc    VMProcess // nil for adopted instances
+	closeVM bool      // adopted instance: Kill should power off the guest too
+
+	writeMu  sync.Mutex // serializes stdin frame writes
+	mu       sync.Mutex
+	conn     net.Conn
+	follow   []net.Conn // transcript follow conns (closed on Kill)
+	ring     ringBuf
+	dead     bool
+	killOnce sync.Once
+	exited   chan struct{} // closed exactly once, when dead
+	exitCode int
+}
+
+// ptyAttach dials port 5002, sends the request, and waits for the status
+// frame. Returns the un-pumping Instance (call init to start the frame loop).
+func ptyAttach(uds string, req protocol.PTYRequest) (*Instance, error) {
+	conn, err := vsockdial.DialUDS(uds, protocol.PortPTY)
+	if err != nil {
+		return nil, err
+	}
+	b, err := json.Marshal(req)
+	if err == nil {
+		_, err = conn.Write(append(b, '\n'))
+	}
+	if err == nil {
+		conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+		typ, payload, rerr := protocol.ReadFrame(conn)
+		if rerr != nil {
+			err = fmt.Errorf("status frame: %w", rerr)
+		} else if typ != protocol.FrameStatus {
+			err = fmt.Errorf("first frame %#x, want status", typ)
+		} else {
+			var st protocol.StatusPayload
+			if jerr := json.Unmarshal(payload, &st); jerr != nil {
+				err = fmt.Errorf("status payload: %w", jerr)
+			} else if !st.OK {
+				err = fmt.Errorf("guest refused: %s", st.Error)
+			}
+		}
+		conn.SetReadDeadline(time.Time{})
+	}
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	inst := &Instance{conn: conn, exited: make(chan struct{}), exitCode: -1}
+	inst.ring.cap = paneCap
+	return inst, nil
+}
+
+// init fills identity and starts the frame pump.
+func (i *Instance) init(id, runDir string, proc VMProcess) {
+	i.id = id
+	i.runDir = runDir
+	i.proc = proc
+	go i.pump()
+}
+
+// deadInstance is the seam-contract answer when the VM is unreachable at
+// attach time: a handle that reports gone on first use (like tmux).
+func deadInstance(id string) *Instance {
+	inst := &Instance{id: id, exited: make(chan struct{}), exitCode: -1}
+	inst.mu.Lock()
+	inst.dead = true
+	inst.mu.Unlock()
+	close(inst.exited)
+	return inst
+}
+
+func (i *Instance) ID() string { return i.id }
+
+// Exited closes when the child exited, the conn died, or the VM crashed.
+func (i *Instance) Exited() <-chan struct{} { return i.exited }
+
+// ExitCode is the child's exit status; -1 until exit (or on abnormal death).
+func (i *Instance) ExitCode() int {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.exitCode
+}
+
+func (i *Instance) alive() bool {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return !i.dead
+}
+
+func (i *Instance) vmuxUDS() string { return i.runDir + "/vmux.sock" }
+
+func (i *Instance) markDead(code int) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.dead {
+		return
+	}
+	i.dead = true
+	i.exitCode = code
+	close(i.exited)
+	for _, c := range i.follow {
+		c.Close()
+	}
+}
+
+// pump is the frame loop: output → ring, exit → dead. Read errors before an
+// exit frame mean the conn (or VM) died.
+func (i *Instance) pump() {
+	for {
+		typ, payload, err := protocol.ReadFrame(i.conn)
+		if err != nil {
+			i.markDead(-1)
+			return
+		}
+		switch typ {
+		case protocol.FrameOutput:
+			i.ring.write(payload)
+		case protocol.FrameExit:
+			code := -1
+			var ex protocol.ExitPayload
+			if json.Unmarshal(payload, &ex) == nil {
+				code = ex.Code
+			}
+			i.conn.Close() // reply EOF to the guest; pump is done
+			i.markDead(code)
+			return
+		}
+	}
+}
+
+// SendKeys writes literal text into the pty (no implicit Enter).
+func (i *Instance) SendKeys(text string) error {
+	if !i.alive() {
+		return fmt.Errorf("firecracker: instance %s gone", i.id)
+	}
+	i.writeMu.Lock()
+	defer i.writeMu.Unlock()
+	payload := []byte(text)
+	for len(payload) > 0 {
+		n := len(payload)
+		if n > protocol.MaxPayload {
+			n = protocol.MaxPayload
+		}
+		if err := protocol.WriteFrame(i.conn, protocol.FrameStdin, payload[:n]); err != nil {
+			return err
+		}
+		payload = payload[n:]
+	}
+	return nil
+}
+
+// SendKeysWithDelay sends text, waits delayMs, then sends Enter.
+func (i *Instance) SendKeysWithDelay(text string, delayMs int) error {
+	if err := i.SendKeys(text); err != nil {
+		return err
+	}
+	time.Sleep(time.Duration(delayMs) * time.Millisecond)
+	return i.SendKeys("\r")
+}
+
+// CapturePane reads the visible pane: the ring tail, ANSI-stripped unless
+// withAnsi (tmux capture-pane -e semantics).
+func (i *Instance) CapturePane(withAnsi bool) (string, error) {
+	s := i.ring.string()
+	if !withAnsi {
+		s = stripANSI(s)
+	}
+	return s, nil
+}
+
+// Kill terminates the instance. Provider-owned VM: stop the FC process
+// (SIGTERM→wait→SIGKILL, no orphans). Adopted VM: close the PTY and
+// best-effort power off the guest — the VM itself is unmanaged until the
+// P5+ reconcile owns it.
+func (i *Instance) Kill() error {
+	i.killOnce.Do(func() {
+		i.markDead(-1)
+		i.mu.Lock()
+		conn := i.conn
+		proc := i.proc
+		closeVM := i.closeVM
+		i.mu.Unlock()
+		if conn != nil {
+			conn.Close() // unblocks pump (already dead-marked)
+		}
+		switch {
+		case proc != nil:
+			proc.Stop()
+		case closeVM:
+			go func() {
+				if !powerOffGuest(i.vmuxUDS()) {
+					// best-effort failed; VM stays until reconcile owns it
+				}
+			}()
+		}
+	})
+	return nil
+}
+
+// TailTranscript opens the transcript follow channel (port 5003) for the
+// guest path and streams raw bytes into sink until the instance dies or the
+// guest closes the conn. sink must be safe for the single goroutine calling
+// it. Byte-identical passthrough — the sink is an append-only mirror.
+func (i *Instance) TailTranscript(path string, sink func(chunk []byte)) error {
+	conn, err := vsockdial.DialUDS(i.vmuxUDS(), protocol.PortFollow)
+	if err != nil {
+		return fmt.Errorf("firecracker: follow dial %s: %w", path, err)
+	}
+	i.mu.Lock()
+	i.follow = append(i.follow, conn)
+	i.mu.Unlock()
+
+	b, err := json.Marshal(protocol.FollowRequest{Path: path, Offset: 0})
+	if err != nil {
+		conn.Close()
+		return err
+	}
+	conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	_, werr := conn.Write(append(b, '\n'))
+	conn.SetWriteDeadline(time.Time{})
+	if werr != nil {
+		conn.Close()
+		return werr
+	}
+
+	go func() {
+		defer conn.Close()
+		buf := make([]byte, 64<<10)
+		for {
+			n, rerr := conn.Read(buf)
+			if n > 0 {
+				sink(buf[:n])
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}()
+	return nil
+}
+
+// powerOffGuest asks the guest to power off through the frozen exec channel:
+// magic SysRq 'o' (no binaries needed), falling back to `poweroff -f`.
+// Success signal: the muxer conn dies (FC process gone) BEFORE the command
+// completes — if we see the __EXIT__ marker, the guest ignored the request.
+func powerOffGuest(uds string) bool {
+	conn, err := vsockdial.DialUDS(uds, protocol.PortExec)
+	if err != nil {
+		return false
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := fmt.Fprintf(conn, "echo o > /proc/sysrq-trigger 2>/dev/null || poweroff -f\n"); err != nil {
+		return false
+	}
+	buf := make([]byte, 512)
+	sawMarker := false
+	for {
+		n, rerr := conn.Read(buf)
+		if n > 0 && lastExitMarker(buf[:n]) >= 0 {
+			sawMarker = true
+		}
+		if rerr != nil {
+			return !sawMarker // EOF = muxer closed = VM went down
+		}
+	}
+}
