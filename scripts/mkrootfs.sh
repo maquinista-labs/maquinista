@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# mkrootfs.sh — build the sandbox guest rootfs image (P3).
+# mkrootfs.sh — build the sandbox guest rootfs image (P3/P4).
 #
 # Inputs (paths, all required):
 #   $1 = assets dir  : alpine.tar.gz (Alpine minirootfs), guestagent (agent binary)
@@ -22,6 +22,18 @@ echo "== unpack alpine minirootfs"
 tar -xzf "$ASSETS/alpine.tar.gz" -C "$STAGE" --no-same-owner
 
 echo "== install guest-agent + init files"
+# Alpine has no glibc: a CGO/dynamically linked agent installs fine and then
+# dies at boot with "can't run '/sbin/guest-agent': No such file or directory"
+# (missing interpreter), which reads as a broken image instead of a build flag.
+# Build with CGO_ENABLED=0; refuse to bake anything else.
+if ! head -c 4000 "$ASSETS/guestagent" | grep -aq 'statically linked\|Go BuildID'; then
+  echo "mkrootfs: $ASSETS/guestagent is not a Go binary — refusing" >&2
+  exit 1
+fi
+if command -v file >/dev/null && file "$ASSETS/guestagent" | grep -q 'dynamically linked'; then
+  echo "mkrootfs: $ASSETS/guestagent is dynamically linked; Alpine has no glibc — rebuild with CGO_ENABLED=0" >&2
+  exit 1
+fi
 install -m 755 "$ASSETS/guestagent" "$STAGE/sbin/guest-agent"
 
 cat > "$STAGE/etc/inittab" <<'EOF'
@@ -38,6 +50,10 @@ cat > "$STAGE/etc/rc.sandbox" <<'EOF'
 mount -t proc none /proc
 mount -t sysfs none /sys
 mount -t devtmpfs none /dev 2>/dev/null || true
+# P4: the PTY channel spawns children under a real pty (openpty → /dev/pts/N);
+# devtmpfs provides /dev/ptmx but the slave side needs devpts mounted.
+mkdir -p /dev/pts
+mount -t devpts devpts /dev/pts 2>/dev/null || true
 hostname sandbox
 EOF
 chmod 755 "$STAGE/etc/rc.sandbox"
@@ -45,8 +61,11 @@ chmod 755 "$STAGE/etc/rc.sandbox"
 cat > "$STAGE/etc/fstab" <<'EOF'
 proc  /proc  proc     defaults 0 0
 sysfs /sys   sysfs    defaults 0 0
+devpts /dev/pts devpts defaults 0 0
 EOF
 echo "sandbox" > "$STAGE/etc/hostname"
+# Runner workspace: P4 spawns agent sessions with cwd=/work.
+mkdir -p "$STAGE/work"
 # No networking stack of any kind: vsock only.
 rm -rf "$STAGE/etc/network"
 

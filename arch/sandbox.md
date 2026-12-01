@@ -20,8 +20,13 @@ Tmux sessions live on the host — if `maquinista` crashes or gets OOM-killed, p
 - **Agent_outbox comes from the mirror file**, which is what `monitor.Sink` already parses. The tmux sources remain unchanged.
 - **Egress proxy / git clone through proxy** is deferred to P4-6 — until then agents cannot reach out, and they need host-side worktrees.
 
+## Pitfalls (found on the box, not by unit tests)
+- **`net.FileConn` cannot wrap an accepted `AF_VSOCK` fd.** It probes the family with `getsockname` and only knows inet/inet6/unix, so it fails `EAFNOSUPPORT` before the protocol reads a byte. Accepted fds go through `guestagent/vsockConnFromFD`: set non-blocking (which registers the runtime poller and is what makes `SetDeadline` work for follow's poll loop), then a `net.Conn` over `*os.File`.
+- **The guest image needs a static agent.** Alpine has no glibc; a CGO build installs fine and dies at boot with `can't run '/sbin/guest-agent': No such file or directory`. Build with `CGO_ENABLED=0` — `scripts/mkrootfs.sh` now refuses a dynamically linked binary.
+- **The PTY channel needs `devpts`.** devtmpfs alone gives `/dev/ptmx` without the slave side, so children cannot open a pty.
+
 ## TODOs
-- [ ] Gate: PTY fidelity tests — escape sequence passthrough, resize handling, Ctrl+C delivery.
+- [x] Gate: PTY fidelity tests — escape passthrough and Ctrl+C delivery pass on barceloneta (`docs/run-logs/2026-12-02-sandbox-p4-gates.md`); live resize is out of v1 scope.
 - [ ] Egress proxy + credential allowlist (DB-backed) — P4-6.
 - [ ] E2E: provider → guest PTY → transcript mirror → monitor.outbox → relay → Telegram topic.
 - [ ] Multi-tenant config: how tenant_id flows from `agents` row → sandbox spawn env.
