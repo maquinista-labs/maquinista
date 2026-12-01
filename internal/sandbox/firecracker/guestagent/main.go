@@ -1,17 +1,29 @@
 //go:build linux
 
-// Command guestagent is the microVM guest-side exec channel.
+// Command guestagent is the microVM guest-side channel set.
 //
-// The guest has NO NIC — a unix vsock socket is the only way in. The agent
-// listens on vsock port 5001; for each connection the host sends one line
-// (the command), the agent runs it under /bin/sh, streams stdout+stderr
-// back live, and finishes with the terminal marker "__EXIT__:<code>\n".
-// One command per connection; the listener loops forever.
+// The guest has NO NIC — a unix vsock socket is the only way in. Three
+// listeners (P4; port numbers live in the shared protocol package):
 //
-// It is driven by busybox init (/etc/inittab: "::respawn:/sbin/guest-agent"),
-// so a crashed agent is respawned instead of dead-ending the VM. P4 grows
-// this into the PTY/transcript channel; the protocol keeps one-command-per-
-// connection on purpose (stateless, restartable).
+//	5001 exec    unchanged P3 semantics: one line = /bin/sh -c <cmd>,
+//	             stdout+stderr streamed live, terminal marker
+//	             "__EXIT__:<code>\n", one command per connection,
+//	             handled sequentially.
+//	5002 pty     the agent-process channel: one JSON PTYRequest line, then
+//	             binary frames (protocol.Frame*). Runs ONE long-lived child
+//	             (the claude/pi runner) under a real pty with a controlling
+//	             terminal. The child SURVIVES host disconnects; a later
+//	             {"attach":true} request rebinds to it. Exactly one active
+//	             session per VM: spawn-while-active is refused, and the
+//	             whole session state is restartable by restarting the VM.
+//	5003 follow  the transcript egress: one JSON FollowRequest line, then
+//	             raw appended bytes of the runner's transcript file streamed
+//	             to the host mirror. Waits for the file to exist (pi/claude
+//	             create transcripts lazily); the host aborts by closing.
+//
+// Driven by busybox init (/etc/inittab: "::respawn:/sbin/guest-agent"), so
+// a crashed agent is respawned; the respawn closes our pty master, the
+// orphaned child gets SIGHUP and dies — no orphan processes by construction.
 package main
 
 import (
@@ -22,13 +34,16 @@ import (
 	"os"
 	"os/exec"
 
+	"github.com/maquinista-labs/maquinista/internal/sandbox/firecracker/protocol"
 	"golang.org/x/sys/unix"
 )
 
 const (
-	listenPort = 5001
+	execPort   = protocol.PortExec   // 5001
+	ptyPort    = protocol.PortPTY    // 5002
+	followPort = protocol.PortFollow // 5003
 	cidAny     = unix.VMADDR_CID_ANY
-	maxCmdLen  = 1 << 20 // 1 MiB command-line cap
+	maxCmdLen  = 1 << 20 // 1 MiB request-line cap
 )
 
 func fatal(f string, args ...any) {
@@ -39,32 +54,46 @@ func main() {
 	log.SetPrefix("guest-agent: ")
 	log.SetFlags(log.Lmicroseconds)
 
+	go serve(execPort, handleExec, false) // sequential: P3 gate semantics
+	go serve(ptyPort, handlePTY, true)    // concurrent: reconnects must never queue
+	go serve(followPort, handleFollow, true)
+	select {} // init respawns us on crash; we never exit on our own
+}
+
+// serve binds one vsock port and loops accept → handler. Sequential handlers
+// run inline (accept loop waits); concurrent handlers take a goroutine per
+// connection and own closing their fd.
+func serve(port uint32, h func(int), concurrent bool) {
 	fd, err := unix.Socket(unix.AF_VSOCK, unix.SOCK_STREAM, 0)
 	if err != nil {
 		fatal("socket: %v", err)
 	}
-	sa := &unix.SockaddrVM{CID: cidAny, Port: listenPort}
+	sa := &unix.SockaddrVM{CID: cidAny, Port: port}
 	if err := unix.Bind(fd, sa); err != nil {
-		fatal("bind vsock:%d: %v", listenPort, err)
+		fatal("bind vsock:%d: %v", port, err)
 	}
 	if err := unix.Listen(fd, 8); err != nil {
-		fatal("listen: %v", err)
+		fatal("listen vsock:%d: %v", port, err)
 	}
-	log.Printf("listening on vsock port %d", listenPort)
-
+	log.Printf("listening on vsock port %d", port)
 	for {
 		cfd, _, err := unix.Accept(fd)
 		if err != nil {
-			log.Printf("accept: %v", err)
+			log.Printf("accept vsock:%d: %v", port, err)
 			continue
 		}
-		handle(cfd)
-		unix.Close(cfd)
+		if concurrent {
+			go h(cfd)
+		} else {
+			h(cfd)
+			unix.Close(cfd)
+		}
 	}
 }
 
-// handle serves exactly one command per connection.
-func handle(cfd int) {
+// handleExec serves exactly one command per connection (verbatim P3 body,
+// frozen: the box gate and cmd/vsockexec depend on the exact wire shape).
+func handleExec(cfd int) {
 	f := os.NewFile(uintptr(cfd), "vsock")
 	defer f.Close()
 
