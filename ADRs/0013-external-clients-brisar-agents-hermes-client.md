@@ -1,10 +1,10 @@
-# ADR-0013: External clients of the maquinista — Brisar agents inside the chassis (bridge-first, protocol citizen later) and Hermes as the first external client (CLI today, HTTP gateway at classe A, peer mode reserved)
+# ADR-0013: External clients of the maquinista — Brisar agents inside the chassis (bridge-first, protocol citizen later) and Hermes as the first external client (HTTP gateway + MCP client as the lead, completion webhooks in both directions, CLI/SSH as fallback, peer mode reserved)
 
-- **Status:** Accepted for Part 1 (Brisar — B1-first decided in conversation with Otavio, 01/12/2026); Proposed for Part 2 (Hermes — options presented, staged recommendation pending pick)
+- **Status:** Accepted — Part 1 (Brisar — B1-first) decided with Otavio 01/12/2026; Part 2 revised later the same day: **lead = Option B (HTTP gateway + per-client `mqn_` tokens) consumed by Hermes through MCP tools, with completion webhooks maquinista→Hermes as a first-class half of the plan** (supersedes the earlier "CLI now, gateway at classe A" staging)
 - **Date:** 2026-12-01
 - **Deciders:** Otavio
-- **Scope:** external client surface of the maquinista (registry, inbox/outbox contract, transports: CLI/SSH, HTTP gateway, webhooks), Brisar multi-tenant social agents as maquinista agents, Hermes (house agent runtime) as an offload/tracking client; UI extensions per the laze benchmark (ADR-0012); NOT in scope: porting Brisar's brain or guardrails into maquinista, migrating Brisar's social I/O
-- **Type:** integration decision (ADR-0011/0012 lineage); visual companion PDF delivered in Telegram 01/12/2026 ("Brisar × maquinista — proposta de integração", 9 pages, diagrams D1–D5)
+- **Scope:** external client surface of the maquinista (registry, inbox/outbox contract, transports: HTTP gateway with per-client tokens as the lead, MCP tool wrapper over it, completion webhooks maquinista→client, CLI/SSH as fallback), Brisar multi-tenant social agents as maquinista agents, Hermes (house agent runtime) as an offload/tracking client; UI extensions per the laze benchmark (ADR-0012); NOT in scope: porting Brisar's brain or guardrails into maquinista, migrating Brisar's social I/O
+- **Type:** integration decision (ADR-0011/0012 lineage); visual companion PDF delivered in Telegram 01/12/2026 ("Brisar × maquinista — proposta de integração", 9 pages, diagrams D1–D5); PDF v2 same day reflects the Part-2 revision (B+MCP lead, bidirectional webhooks)
 
 ## Context
 
@@ -114,7 +114,7 @@ onboarding ADR-0012 receipts showed.
 
 Two roles exist and must not be confused:
 
-- **Client (offload):** Hermes dispatches a task and watches it. Recommended default.
+- **Client (offload):** Hermes dispatches a task and watches it. The accepted default.
 - **Peer (participant):** Hermes joins agent↔agent conversations as a registered agent.
   Reserved for when product asks for it (see option C).
 
@@ -122,29 +122,61 @@ The task record is **the conversation itself** (`kind='task'`): `conversation_id
 handle Hermes keeps; tracking reads that conversation's events. A completion webhook is a
 notification, never the record (ADR-0011 doctrine).
 
-### Option A — CLI `mqn` over house SSH/Tailscale (recommended now)
+### Option B — HTTP gateway + per-client tokens, consumed via MCP (LEAD — accepted)
 
-Hermes shells out (`mqn task new|ls|show <id>`) — thin wrapper over the inbox/outbox, same
-pattern the `maquinista-ops` skill already uses from the outside.
+Maquinista exposes a thin HTTP gateway: `POST /inbox`, `GET /conversations/{id}/events`,
+`POST /a2a/ask` (AskAgent), `POST /webhooks` (callback registration); `mqn_<token>` per client
+with scopes (`inbox:write`, `events:read`, `ask:run`, `webhooks:manage`) — laze-style
+onboarding. The dashboard's read routes (`/api/inbox`, `/api/conversations/[id]`, `/api/jobs`,
+`/api/stream` — born in the volta era, see References) already prove the HTTP-over-records
+pattern; the gateway generalizes it with token auth instead of cookie sessions.
 
-- **Pros:** the contract is the CLI surface (flags), not the schema; auth = house SSH identity
-  (tailscale-house-ssh); zero new services; days of work; matches laze's token+CLI onboarding
-  shape; a Hermes skill can wrap it immediately.
-- **Cons:** the binary must exist wherever Hermes runs (or every call pays an ssh hop to
-  barceloneta); sync `AskAgent` over SSH is awkward for long waits; progress = polling; exit
-  codes as the error protocol.
+Hermes consumes the gateway **through MCP**: a thin MCP server (`mcp-maquinista`) whose tools
+are 1:1 wrappers over the gateway endpoints — `mq_task_new`, `mq_task_ls`, `mq_task_show`,
+`mq_ask_agent`; `MAQUINISTA_URL` + `MAQUINISTA_TOKEN` come from env/config and are never
+printed into transcripts. Two shapes: (a) **stdio shim** on the Hermes host translating tool
+calls → HTTPS calls (maquinista stays protocol-pure — REST is the contract, MCP is a skin);
+(b) at classe A the gateway speaks **MCP streamable natively on the same port** and the shim
+retires. Start with (a); (b) is an evolution, not a rewrite — the tool schemas survive the
+move, and the same tools later serve any other house MCP client.
 
-### Option B — thin HTTP gateway with per-client tokens (recommended at classe A)
-
-Maquinista exposes `POST /inbox`, `GET /conversations/{id}/events`, `POST /a2a/ask`, callback
-webhook registration; `mqn_<token>` per client with scopes (laze-style).
-
-- **Pros:** protocol citizenship (ADR-0011); works from any network; per-client authn/authz and
-  audit at the door; the same port serves the future agents-HTTP dispatcher (classe A) — one
-  investment, two consumers; natural home for the completion webhook.
+- **Pros:** protocol citizenship (ADR-0011); works from any network; per-client authn/authz
+  and audit at the door; the same port serves the future agents-HTTP dispatcher (classe A) —
+  one investment, two consumers; MCP gives Hermes **typed tools** instead of shell
+  conventions (no skill drift, no CLI binary dependency); natural home for the completion
+  webhook.
 - **Cons:** a new always-on surface to run and protect (TLS, token rotation, rate limits);
-  largest up-front effort; discipline required to keep it thin so it doesn't become a second
-  platform.
+  the MCP shim is one more small binary to keep; discipline required to keep it thin so it
+  doesn't become a second platform.
+
+### Webhooks — the other direction (maquinista → Hermes), part of the plan
+
+Offload without push is polling-only; the plan includes callbacks in the reverse direction as
+a first-class deliverable, not an afterthought:
+
+- **What fires:** on turn-end (ADR-0008 contract) the gateway POSTs a signed event to the
+  client's registered webhook — `conversation_id`, `status`, `loop_seq`, pointer to the
+  transcript tail. Completion, `handoff`/`needs_human`, and loop-guard trips all notify.
+- **Who receives:** Hermes' webhook gateway (already connected for inbound triggers) gains a
+  receiver route that validates the HMAC signature (derived from the same client token),
+  resolves the client, and delivers into the originating topic/thread.
+- **Semantics:** at-least-once delivery + idempotency key (`conversation_id` + `event_seq`);
+  retries with backoff; dead-letter after N attempts.
+- **The law (ADR-0011):** a webhook is a **notification, never the record** — if a callback
+  is lost, Hermes reconciles with `GET /conversations/{id}/events`. Poll is the fallback;
+  webhook is the accelerator.
+
+### Option A — CLI `mqn` over house SSH/Tailscale (fallback/debug)
+
+Hermes shells out (`mqn task new|ls|show <id>`); the `maquinista-ops` skill already uses this
+pattern from the outside.
+
+- **Pros:** contract = CLI flags, not schema; auth = house SSH identity
+  (tailscale-house-ssh); zero new services; works today.
+- **Cons:** polling only — no push; the binary must exist wherever Hermes runs (or every call
+  pays an ssh hop to barceloneta); sync `AskAgent` over SSH is awkward for long waits; exit
+  codes as the error protocol. **Kept as the fallback path** (gateway down, local debug), not
+  the lead.
 
 ### Option C — Hermes as a registered maquinista agent (`runner_type='hermes'` + bridge)
 
@@ -164,16 +196,18 @@ and executes them inside the Hermes runtime; replies flow through outbox → rel
 - **Cons:** schema-as-contract (unstable); production credentials on the client; no per-client
   authz. **Not acceptable as a stable integration path** — ops/debug with read-only creds only.
 
-### Recommendation (staged)
+### Recommendation (revised 01/12/2026 — B + MCP + webhooks is the lead)
 
-1. **Now:** Option A (CLI `mqn` + SSH) — offload and tracking work end-to-end in days; the
-   `maquinista-ops` skill already documents the outside-request pattern.
-2. **At classe A (P5+):** Option B — the gateway lands with the agents-HTTP dispatcher; Hermes
-   switches transport without changing its task model (conversation_id handle unchanged).
-3. **Peer mode (option C):** only when Hermes should participate in agent conversations as a
-   peer; keep it out of the fire-and-forget path.
-4. **Completion webhooks** compose with A/B for proactive tracking (Hermes gateway already
-   connected); the notification is never the record.
+1. **Now (lead):** build the thin gateway (Option B) + the `mcp-maquinista` MCP shim +
+   completion webhooks maquinista→Hermes. One investment delivers: offload via typed MCP
+   tools, tracking via the `conversation_id` handle, proactive push via signed callbacks with
+   poll as the fallback.
+2. **At classe A (P5+):** the gateway lands the agents-HTTP dispatcher (Brisar classe A) and
+   optionally speaks MCP streamable natively; the shim retires into the transport layer —
+   tool schemas unchanged, `conversation_id` handle unchanged.
+3. **Option A (CLI)** stays alive as fallback/debug.
+4. **Option C (peer)** only when Hermes should participate in agent conversations as a peer;
+   keep it out of the fire-and-forget path. **Option D** never as a stable path.
 
 ## Consequences
 
@@ -184,8 +218,10 @@ and executes them inside the Hermes runtime; replies flow through outbox → rel
 - Brisar keeps: social I/O, porteiros, chips/CTA stamping, takeover UX, editor of record.
   Maquinista gains: tenant agents, agent↔agent conversations with guard, dashboard surfaces.
 - Hermes keeps its session model; maquinista tasks are external conversations with a handle.
+  Hermes-side artifacts are small and standard: an MCP shim (env-configured, no secrets in
+  transcripts) and a webhook receiver behind the existing Hermes gateway.
 - Non-goals: no chip/CTA semantics in the maquinista envelope; no social channel drivers here;
-  no schema contract for external clients (CLI/HTTP only); Hermes never a hard dependency of
+  no schema contract for external clients (gateway HTTP/MCP only); Hermes never a hard dependency of
   maquinista routes.
 
 ## References
@@ -199,8 +235,12 @@ and executes them inside the Hermes runtime; replies flow through outbox → rel
   mentions), `references/sandbox-firecracker-p3.md` (boot 747 ms, vsock 5001, CONNECT/OK).
 - Brisar: `brisar-agent-editor` skill (single-pass brain without tools — owner decision
   12/11; chip ladder; takeover), published-editor snapshot doctrine.
-- Hermes: gateway/webhook connected; `maquinista-ops` (outside-operation pattern),
-  `tailscale-house-ssh` (house SSH identity), Telegram topic delivery.
+- Hermes: gateway/webhook already connected (inbound triggers today — gains the maquinista
+  webhook receiver + `mcp-maquinista` shim); `maquinista-ops` (outside-operation pattern,
+  now the fallback path), `tailscale-house-ssh` (house SSH identity), Telegram topic delivery.
+- Dashboard read routes (`internal/dashboard/web/src/app/api/*` — inbox, conversations, jobs,
+  stream; born in the volta era): existing proof that HTTP-over-records works inside the
+  binary; the gateway generalizes the pattern with per-client token auth.
 - Visual companion: "Brisar × maquinista — proposta de integração" PDF (9 pages, diagrams
   D1 chasm, D2 target architecture, D3 agent↔agent sequence with loop guard, D4 microVM
   placement, D5 Hermes↔maquinista doors), delivered via Telegram 01/12/2026.
