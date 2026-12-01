@@ -46,11 +46,9 @@ type ptySession struct {
 // handlePTY serves one PTY-channel connection: request line → status frame
 // → bidirectional frame stream until exit or detach.
 func handlePTY(cfd int) {
-	f := os.NewFile(uintptr(cfd), "vsock-pty")
-	defer f.Close()
-	conn, err := net.FileConn(f)
+	conn, err := vsockConnFromFD(cfd, "vsock-pty")
 	if err != nil {
-		log.Printf("pty: fileconn: %v", err)
+		log.Printf("pty: conn: %v", err)
 		return
 	}
 	defer conn.Close()

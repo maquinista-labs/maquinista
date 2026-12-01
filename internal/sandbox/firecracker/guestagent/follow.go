@@ -31,11 +31,9 @@ const followChunk = 64 << 10
 // credentials and the provider is the only client; confinement (e.g.
 // session-dir prefix) is a hardening backlog item, not a P4 gate.
 func handleFollow(cfd int) {
-	f := os.NewFile(uintptr(cfd), "vsock-follow")
-	defer f.Close()
-	conn, err := net.FileConn(f)
+	conn, err := vsockConnFromFD(cfd, "vsock-follow")
 	if err != nil {
-		log.Printf("follow: fileconn: %v", err)
+		log.Printf("follow: conn: %v", err)
 		return
 	}
 	defer conn.Close()
