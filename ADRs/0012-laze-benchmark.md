@@ -62,7 +62,8 @@ Features read off the screenshots (dated 01/12):
 
 - **Origin — Laze is a union, not a rewrite** ("Antes do Laze" slide): Forge (personal
   agent setups), rush (Alex's open harness, GitHub), Gateway (models/keys/costs),
-  LangWatch (auth/SSO/design system), Siesta (memory, born from OptMem). The talk's own
+  LangWatch (auth/SSO/design system), Siesta (`github.com/langwatch/siesta`, memory born
+  from `github.com/VictorTaelin/OptMem`). The talk's own
   frame is the **company harness** — assembled from pieces you already own. Same shape as
   this ADR's option C.
 - **The interactive deck is real and is the flagship artifact:** Rogério presented the
@@ -210,7 +211,20 @@ dashboard toward Laze's shape along seven missing features, falsifier-first:
   traced API calls, 873 compactions, context cost grows as size^2.5, compaction window
   250k–450k — compaction summaries drop facts, so memory-outside-context is load-bearing
   (Siesta's design: append-only log + a short summary in every prompt + naps the tools
-  check).
+  check). Mechanics (siesta README, fetched 01/12): the compaction core is a port of
+  `VictorTaelin/OptMem` — append-only log of one-line memories (280 bytes, fixed width,
+  position is identity), a bounded wake of summaries over aligned power-of-two ranges
+  (`zoom` opens a tree node into its halves, `recall` searches the raw log), each pair
+  compressed by the working agent itself ("same as optmem: it has the context and it's on
+  the same account"). Siesta adds: wake re-injected into the prompt every turn via hooks,
+  provenance tags, naps checked by string rules (no model) that refuse a summary dropping
+  a quote or pinned span. The Grokbot contrast (ADR-0011): Grokbot/OpenBot's
+  harness-native auto-compaction squeezes the context in place — whatever the summary
+  drops is gone (the context-tax finding above). OptMem/Siesta compact a permanent
+  side-log instead: raw entries are never edited, so a dropped fact stays recoverable
+  (zoom/recall); siesta's 12-day audit on the Laze agents measured 14% of 467
+  post-compaction facts existing only in the wake, 23% late-session. Same loop shape
+  (memory as a first-class, agent-written step), opposite loss model.
 
 ### Falsifier-first work items
 
@@ -241,8 +255,10 @@ visible milestone; S-1a alone proves or kills the artifact capability Otavio nam
 
 - **Laze the product:** closed-source; nothing to adopt. Screenshots remain the reference
   spec for parity targets.
-- **Siesta port:** young third-party engine; maquinista's memory seam (F-7) keeps the
-  backend swappable instead. Revisit if Siesta ships a stable standalone API.
+- **Siesta port:** young third-party engine, license "private for now" (repo README,
+  fetched 01/12; OptMem ships no LICENSE file either) — nothing legal to vendor;
+  maquinista's memory seam (F-7) keeps the backend swappable instead. Revisit if Siesta
+  ships a stable standalone API.
 - **Video-call integration:** a LangWatch team-ritual feature; maquinista's operator loop
   (Otavio + guests) has no need. Revisit if maquinista ever runs a real team.
 - **Task/project-board lane (rush / Kanban Code):** LangWatch's daily driver is a task
@@ -290,6 +306,10 @@ visible milestone; S-1a alone proves or kills the artifact capability Otavio nam
   01/12 via r.jina.ai).
 - `github.com/langwatch/siesta` — "The engine behind Laze memory" (org repositories page,
   fetched 01/12).
+- `github.com/VictorTaelin/OptMem` — Victor Taelin's OptMem, "Permanent memory for AI
+  agents. A 426-token prompt, a script, plug and play" — the compaction core siesta ports
+  (fetched 01/12: README + `memo` script; no LICENSE file; ecosystem ports exist for
+  Hermes, Pi, OpenCode).
 - maquinista: `arch/dashboard.md`, `arch/messaging.md`, `arch/routing.md` (multi-user defer
   quote; MAQ-45/46), `arch/soul-and-identity.md`, `internal/a2a/a2a.go`,
   `internal/a2a/subagent.go:31`, `internal/db/migrations/{007,009,023}_*.sql`,
