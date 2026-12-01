@@ -1,10 +1,10 @@
 # ADR-0013: External clients of the maquinista — Brisar agents inside the chassis (bridge-first, protocol citizen later) and Hermes as the first external client (HTTP gateway + MCP client as the lead, completion webhooks in both directions, CLI/SSH as fallback, peer mode reserved)
 
-- **Status:** Accepted — Part 1 (Brisar — B1-first) decided with Otavio 01/12/2026; Part 2 revised later the same day: **lead = Option B (HTTP gateway + per-client `mqn_` tokens) consumed by Hermes through MCP tools, with completion webhooks maquinista→Hermes as a first-class half of the plan** (supersedes the earlier "CLI now, gateway at classe A" staging). **Eight decisions approved by Otavio 01/12/2026** (recorded under "Decisions" below; the visual PDF's §11 mirrors them): turn-taking (mention in channel, single responder in task); Hermes v1 = poll, push at P4; NIC-less guest ⇒ text-only brain with side effects in Brisar; `tenant_id` + per-turn cost from P2; P3 gate — unisolated brain only for internal tenants until the sandbox lands; artifact pointer at P2, full R2 pipeline at P5a; three typed guard triggers; gateway with zero business logic.
+- **Status:** Accepted — Part 1 (Brisar — B1-first) decided with Otavio 01/12/2026; Part 2 revised later the same day: **lead = Option B (HTTP gateway + per-client `mqn_` tokens) consumed by Hermes through MCP tools, with completion webhooks maquinista→Hermes as a first-class half of the plan** (supersedes the earlier "CLI now, gateway at classe A" staging). **Nine decisions approved by Otavio 01/12/2026** (recorded under "Decisions" below; the visual PDF's §12 mirrors them — the ninth is the per-tenant migration/cutover, §9 of the PDF): turn-taking (mention in channel, single responder in task); Hermes v1 = poll, push at P4; NIC-less guest ⇒ text-only brain with side effects in Brisar; `tenant_id` + per-turn cost from P2; P3 gate — unisolated brain only for internal tenants until the sandbox lands; artifact pointer at P2, full R2 pipeline at P5a; three typed guard triggers; gateway with zero business logic; migration as a per-tenant switch (M0–M4) with a mirror before the flip and one-command rollback.
 - **Date:** 2026-12-01
 - **Deciders:** Otavio
 - **Scope:** external client surface of the maquinista (registry, inbox/outbox contract, transports: HTTP gateway with per-client tokens as the lead, MCP tool wrapper over it, completion webhooks maquinista→client, CLI/SSH as fallback), Brisar multi-tenant social agents as maquinista agents, Hermes (house agent runtime) as an offload/tracking client; UI extensions per the laze benchmark (ADR-0012); NOT in scope: porting Brisar's brain or guardrails into maquinista, migrating Brisar's social I/O
-- **Type:** integration decision (ADR-0011/0012 lineage); visual companion PDF delivered in Telegram 01/12/2026 ("Brisar × maquinista — proposta de integração", 9 pages, diagrams D1–D5); PDF v2 same day reflects the Part-2 revision (B+MCP lead, bidirectional webhooks)
+- **Type:** integration decision (ADR-0011/0012 lineage); visual companion PDF delivered in Telegram 01/12/2026 ("Brisar × maquinista — proposta de integração", 9 pages, diagrams D1–D5); PDF v2 same day reflects the Part-2 revision (B+MCP lead, bidirectional webhooks); **v4 (12 pages) adds §9 migration/cutover with the M0–M4 ladder, §12 grows to nine decisions**
 
 ## Context
 
@@ -137,11 +137,74 @@ tenant — the same lzl_-style onboarding ADR-0012 receipts showed.
   the microVM.
 - **P4 — web channels + webhook (3–4 d):** web dispatcher + SSE + Slack-shaped chat +
   memberships; Hermes webhook receiver (signed push) — **only now**, with the channel, not in v1.
+- **P4.5 — per-tenant cutover (M0–M4, 2–3 d):** mirror → internal dual-run → external canary →
+  flip by binding → decommission the pane after 7 clean days. Gates: text parity ≥ 95%,
+  delivery 100%, p95 ≤ legacy + 1 s, rollback < 5 min. See *Migration* below.
 - **P5a — full artifacts (1–2 d):** R2 upload + preview + managed SHA-256; pointer mode ends.
 - **P5b — vault/scopes/cap (1–2 d):** per-agent scopes naming the rule on refusal; per-tenant
   cap; proxy audit (request, never value).
 - **P5c — onboarding + classe A (3–5 d):** `mqn_` onboarding CLI for Brisar tenants;
   bridge `--http` mode (agents-HTTP dispatcher).
+
+## Migration — when an agent actually moves (M0–M4)
+
+The cutover is **not a date in the plan, it is a per-tenant switch** — and it only unlocks when
+four doors are true. Until then every Brisar agent stays in its tmux pane. Answer to "is this
+part of the plan?": it wasn't explicit in v3; it is now (phase P4.5, decision 9).
+
+| Door | Truth that must exist | Phase | If missing |
+|------|----------------------|-------|------------|
+| Conveyor | turn enters `agent_inbox`, leaves `agent_outbox`, brain called by `brisar-bridge`, synthetic transcript published | P1 | the agent goes mute |
+| Decide/act boundary | DM, chips, stamp, buttons, publishing run in the **Brisar process** from the returned text; nothing inside the brain | P1 (Brisar refactor) | a brain in a NIC-less guest cannot act; the reply lands without its effect |
+| Observability | `tenant_id` + `turn_cost` per turn, guard visible on the dashboard | P2 | blind cutover: no cost, error or loop per tenant |
+| Isolation | Firecracker guest + credential proxy + allowlist, with a network-cut rehearsal | P3 | decision 5: external tenant cannot move; the rehearsal is what proves the brain is text-only |
+
+Door two is the underestimated one — it is not infra, it is a Brisar refactor. While the brain
+needs a socket to answer, moving it into an egress-denied guest breaks the service.
+
+**The ladder.** Each rung carries one proof before the next:
+
+- **M0 — mirror (shadow).** The same stimulus hits both paths: the legacy pane answers *and
+  delivers*; the new path runs the whole turn and delivers nothing (ghost text). Nothing changes
+  for the lead by construction. Evidence: 30–50 replayed real turns, normalised text diff,
+  latency, cost.
+- **M1 — internal dual-run.** One internal tenant answers from the new path; the legacy pane
+  stays warm in standby. Catches what the mirror cannot: stuck queue, retry, lost NOTIFY.
+- **M2 — external canary.** **One** external tenant, chosen by Adriana (not the vó first), 48 h
+  under the gates. First moment a real lead receives a guest-produced reply.
+- **M3 — flip by tenant.** The switch is a binding line
+  (`MAQUINISTA_ROUTE_<tenant>=maquinista|legacy`), not a deploy. Rollback = change the word,
+  reload the binding: target < 5 min, rehearsed and timed before M2.
+- **M4 — decommission the pane.** After 7 days with no fallback fired, that tenant's pane becomes
+  debug only (same `brisar-bridge`, `tmux` backend). The old path is never deleted — it is the
+  house's permanent plan B.
+
+**Gates (invisible is measured, not believed):**
+
+| Proof | How | Pass only if |
+|-------|-----|--------------|
+| Text parity | 50 real turns replayed on both paths, normalised diff | ≥ 95% identical; the rest explained by temperature, never by missing context |
+| Delivery | `agent_outbox` rows vs channel ACK over 48 h | 100%, zero dropped, zero duplicated (idempotency on `origin_channel` + `external_msg_id`) |
+| Latency | p95 of the full turn (inbox → ACK) vs legacy at the same hour | ≤ legacy + 1 s |
+| Context | 10-turn thread that **crosses** the cutover mid-conversation | zero context loss (history comes from Brisar each turn, never from the guest) |
+| Economy | cost per turn + guard fires | inside the tenant cap; guard fires only in tests, never in the canary |
+| Rollback | timed rehearsal back to legacy | < 5 min, one command, no deploy, no message stuck in the queue |
+
+**Six invariants of invisibility.** Identity (same account, same `agent_id`, same published
+persona — the guest reads the editor snapshot, there is no second copy). Address (same @, same
+channel). History (brain is stateless; history arrives per call; no guest-local memory to
+migrate — that is why the flip can happen mid-conversation). Effects (Brisar still sends; equal
+text + equal `meta.route` = equal experience). Timing (relay already delivers at turn end; no
+new streaming). Failure (every path has a way back — bridge down ⇒ pane takes over, proxy denies
+⇒ refusal names the rule, guest won't boot ⇒ queue holds via `SKIP LOCKED` + retry; nothing is
+lost because the record is the table, never the notification).
+
+**When not to cut over.** Tenant with a flow mid-review in the editor (freeze until published —
+a moving snapshot hides copy regressions behind a runtime change); campaign week / tenant peak
+(canary runs in a warm window); P3 sandbox not landed (external tenant stays put — decision 5;
+internal may run M1 on `tmux`). Dual-run doubles that tenant's cost for the canary window — it is
+migration budget with an end date, kept as a separate cap line so it doesn't pollute the P2
+economy metric.
 
 ## Part 2 — Hermes as an external client (offload + tracking)
 
@@ -245,7 +308,7 @@ and executes them inside the Hermes runtime; replies flow through outbox → rel
 4. **Option C (peer)** only when Hermes should participate in agent conversations as a peer;
    keep it out of the fire-and-forget path. **Option D** never as a stable path.
 
-## Decisions (approved by Otavio 01/12/2026 — mirrors PDF §11)
+## Decisions (approved by Otavio 01/12/2026 — mirrors PDF §12)
 
 1. **Turn-taking:** channel = wake only by explicit @mention; task = single responder (assignee);
    A2A pair = counted ping-pong. (`turn_policy` in the envelope.)
@@ -256,6 +319,9 @@ and executes them inside the Hermes runtime; replies flow through outbox → rel
 6. **Artifact pointer at P2; full R2/SHA-256 pipeline at P5a.**
 7. **Guard with three typed triggers:** `counter` · `no-mention` · `replay`.
 8. **Gateway non-goal:** zero business logic — transport + authn/authz + audit only.
+9. **Migration is a per-tenant switch, not an event:** mirror before the flip, external canary on
+   one tenant, rollback in one command, legacy pane decommissioned only after 7 clean days
+   (M0–M4, phase P4.5). Derived from the cutover question, 01/12.
 
 ## Consequences
 
@@ -268,6 +334,9 @@ and executes them inside the Hermes runtime; replies flow through outbox → rel
 - Hermes keeps its session model; maquinista tasks are external conversations with a handle.
   Hermes-side artifacts are small and standard: an MCP shim (env-configured, no secrets in
   transcripts) and a webhook receiver behind the existing Hermes gateway.
+- Cutover is invisible by measurement, not by hope: identity, address, history, effects, timing
+  and failure each have an invariant and a gate (text parity, delivery 100%, p95 vs legacy,
+  mid-conversation flip, timed rollback). The legacy pane survives as the permanent plan B.
 - Non-goals: no chip/CTA semantics in the maquinista envelope; no social channel drivers here;
   no schema contract for external clients (gateway HTTP/MCP only); Hermes never a hard dependency of
   maquinista routes. **Gateway stays logic-free (decided 01/12):** transport + authn/authz + audit
@@ -291,7 +360,7 @@ and executes them inside the Hermes runtime; replies flow through outbox → rel
 - Dashboard read routes (`internal/dashboard/web/src/app/api/*` — inbox, conversations, jobs,
   stream; born in the volta era): existing proof that HTTP-over-records works inside the
   binary; the gateway generalizes the pattern with per-client token auth.
-- Visual companion: "Brisar × maquinista — proposta de integração" PDF **v3** (9 pages, diagrams
+- Visual companion: "Brisar × maquinista — proposta de integração" PDF **v4** (12 pages, diagrams
   D1 chasm, D2 target architecture, D3 agent↔agent sequence with loop guard, D4 microVM placement,
-  D5 Hermes↔maquinista doors with poll v1 / webhook P4), §11 = the eight approved decisions,
-  delivered via Telegram 01/12/2026.
+  D5 Hermes↔maquinista doors with poll v1 / webhook P4, plus the M0–M4 cutover ladder), §9 =
+  migration/cutover, §12 = the nine approved decisions, delivered via Telegram 01/12/2026.
