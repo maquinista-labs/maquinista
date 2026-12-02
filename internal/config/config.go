@@ -32,6 +32,12 @@ type Config struct {
 	TmuxSessionName string
 	SandboxBackend  string
 
+	// P4 firecracker backend: guest image assets + per-VM runtime state.
+	// Empty ⇒ defaults under $HOME (sandbox-assets / sandbox-run) — never
+	// /tmp (plan gate 8: VM state must survive tmpfiles cleanup).
+	SandboxAssetsDir string
+	SandboxRunDir    string
+
 	// Agent settings
 	ClaudeCommand string
 
@@ -265,6 +271,24 @@ func Load(envFile ...string) (*Config, error) {
 	if sandboxBackend == "" {
 		sandboxBackend = "tmux"
 	}
+	// P4: firecracker backend dirs. Defaults live under $HOME; explicit env
+	// overrides are tilde-expanded like the other path settings.
+	sandboxAssetsDir := expandHome(strings.TrimSpace(os.Getenv("MAQUINISTA_SANDBOX_ASSETS_DIR")))
+	if sandboxAssetsDir == "" {
+		home, herr := os.UserHomeDir()
+		if herr != nil {
+			return nil, fmt.Errorf("resolve sandbox assets dir: %w", herr)
+		}
+		sandboxAssetsDir = filepath.Join(home, "sandbox-assets")
+	}
+	sandboxRunDir := expandHome(strings.TrimSpace(os.Getenv("MAQUINISTA_SANDBOX_RUN_DIR")))
+	if sandboxRunDir == "" {
+		home, herr := os.UserHomeDir()
+		if herr != nil {
+			return nil, fmt.Errorf("resolve sandbox run dir: %w", herr)
+		}
+		sandboxRunDir = filepath.Join(home, "sandbox-run")
+	}
 
 	maxAgentsPerUser := 2
 	if v := strings.TrimSpace(os.Getenv("MAQUINISTA_MAX_AGENTS_PER_USER")); v != "" {
@@ -284,6 +308,8 @@ func Load(envFile ...string) (*Config, error) {
 		SandboxDir:            sandboxDir,
 		TmuxSessionName:       sessionName,
 		SandboxBackend:        sandboxBackend,
+		SandboxAssetsDir:      sandboxAssetsDir,
+		SandboxRunDir:         sandboxRunDir,
 		ClaudeCommand:         claudeCmd,
 		MaquinistaBin:         maquinistaBin,
 		MonitorPollInterval:   pollInterval,

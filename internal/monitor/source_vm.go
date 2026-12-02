@@ -2,6 +2,7 @@ package monitor
 
 import (
 	"bufio"
+	"encoding/json"
 	"log"
 	"os"
 	"path/filepath"
@@ -17,9 +18,11 @@ import (
 // The firecracker provider mirrors each guest runner's transcript files
 // under <RunDir>/<agentID>/transcript/*.jsonl (guest follow channel →
 // transcriptMirror). This source discovers those mirrors and parses them
-// with the existing claude-format JSONL machinery — the mirror is
-// byte-identical to what ClaudeSource would read on the host, so no parser
-// changes are needed.
+// in the runner's own format: the mirror is byte-identical to the guest's
+// session file, so claude-format mirrors reuse the claude parser and
+// pi-format mirrors (sniffed from the pi session header) reuse parsePiLine
+// — exactly what PiSource reads on the host (P4-7: pi + z.ai is the
+// default sandbox runner).
 //
 // It is purely additive: the tmux path keeps its own sources (claude / pi /
 // opencode / openclaude read host-filesystem transcripts) and sidecar is
@@ -35,6 +38,7 @@ type VMSource struct {
 	root         string // firecracker RunDir (parent of per-agent dirs)
 	monitorState *state.MonitorState
 	pendingTools map[string]PendingTool
+	piFormat     map[string]bool // mirror path → pi-format (sniffed once per file)
 }
 
 // vmMirrorTTL bounds discovery: a mirror file untouched for this long means
@@ -47,6 +51,7 @@ func NewVMSource(runDir string, ms *state.MonitorState) *VMSource {
 		root:         runDir,
 		monitorState: ms,
 		pendingTools: make(map[string]PendingTool),
+		piFormat:     make(map[string]bool),
 	}
 }
 
@@ -83,9 +88,9 @@ func (v *VMSource) DiscoverSessions() []ActiveSession {
 	return sessions
 }
 
-// ReadNewEntries parses new claude-format JSONL lines from the agent's
-// newest mirror file, resetting the offset on rotation (newest file changed)
-// or truncation.
+// ReadNewEntries parses new JSONL lines from the agent's newest mirror file,
+// in the runner's own format (claude or pi — sniffed from the file header),
+// resetting the offset on rotation (newest file changed) or truncation.
 func (v *VMSource) ReadNewEntries(session ActiveSession, lastOffset int64) ([]ParsedEntry, int64, error) {
 	path, ok := v.newestMirror(session.WindowID)
 	if !ok {
@@ -116,20 +121,40 @@ func (v *VMSource) ReadNewEntries(session ActiveSession, lastOffset int64) ([]Pa
 		}
 	}
 
-	var entries []*Entry
+	pi := v.mirrorIsPI(path)
+
+	var claudeEntries []*Entry
+	var entries []ParsedEntry
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 1024*1024), 1024*1024)
 	var bytesRead int64
+	var lastLineLen int
+	var lastLineParsed bool
 	for scanner.Scan() {
 		line := scanner.Bytes()
+		lastLineLen = len(line)
 		bytesRead += int64(len(line)) + 1
+		if pi {
+			// pi format: parsePiLine yields the conversation entries
+			// directly (the same parser PiSource uses on the host);
+			// session-header and metadata lines parse to nil and are
+			// skipped.
+			if pe := parsePiLine(line); pe != nil {
+				entries = append(entries, *pe)
+				lastLineParsed = true
+			} else {
+				lastLineParsed = false
+			}
+			continue
+		}
+		lastLineParsed = false
 		e, err := ParseLine(line)
 		if err != nil {
 			log.Printf("vm source: JSONL parse error at %s+%d: %v", path, offset+bytesRead, err)
 			continue
 		}
 		if e != nil {
-			entries = append(entries, e)
+			claudeEntries = append(claudeEntries, e)
 		}
 	}
 	if err := scanner.Err(); err != nil {
@@ -138,17 +163,58 @@ func (v *VMSource) ReadNewEntries(session ActiveSession, lastOffset int64) ([]Pa
 	}
 
 	newOffset := offset + bytesRead
-	if len(entries) == 0 {
-		// Advance past metadata/unknown lines (pi entries parse to nil here).
+	if pi {
+		// pi mid-append hold-back (PISource semantics): an unterminated
+		// final line means pi is mid-write — hold the offset at the line
+		// start so the completed line is read exactly once later. If the
+		// held line already parsed (complete JSON, newline not yet
+		// flushed), drop that entry too: it is re-read on the next poll.
+		if bytesRead > 0 && !endsWithNewline(f, newOffset) && lastLineLen > 0 {
+			newOffset -= int64(lastLineLen) + 1
+			if lastLineParsed && len(entries) > 0 {
+				entries = entries[:len(entries)-1]
+			}
+		}
+		if newOffset != lastOffset {
+			v.monitorState.UpdateOffset(session.Key, "", path, newOffset)
+		}
+		return entries, newOffset, nil
+	}
+
+	if len(claudeEntries) == 0 {
+		// Advance past metadata/unknown lines.
 		if bytesRead > 0 {
 			v.monitorState.UpdateOffset(session.Key, "", path, newOffset)
 		}
 		return nil, newOffset, nil
 	}
 
-	parsed := ParseEntries(entries, v.pendingTools)
+	parsed := ParseEntries(claudeEntries, v.pendingTools)
 	v.monitorState.UpdateOffset(session.Key, "", path, newOffset)
 	return parsed, newOffset, nil
+}
+
+// mirrorIsPI reports whether the mirror holds a pi session transcript:
+// sniffed from the file's first line (pi writes a {"type":"session",...}
+// header; claude-format transcripts never carry it). The result is cached
+// per path — a mirror's format never changes mid-file.
+func (v *VMSource) mirrorIsPI(path string) bool {
+	if pi, ok := v.piFormat[path]; ok {
+		return pi
+	}
+	pi := false
+	if f, err := os.Open(path); err == nil {
+		sc := bufio.NewScanner(f)
+		if sc.Scan() {
+			var h piSessionHeader
+			if json.Unmarshal(sc.Bytes(), &h) == nil && h.Type == "session" {
+				pi = true
+			}
+		}
+		f.Close()
+	}
+	v.piFormat[path] = pi
+	return pi
 }
 
 // newestMirror returns the freshest mirror file for an agent — the live one

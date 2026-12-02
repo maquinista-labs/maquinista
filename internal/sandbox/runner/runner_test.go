@@ -26,9 +26,12 @@ func TestProfileTable(t *testing.T) {
 			wantCommand: "claude --dangerously-skip-permissions",
 		},
 		{
-			name:        "pi",
-			wantBinary:  "pi",
-			wantGlob:    "~/.pi/agent/sessions/*/*.jsonl",
+			name:       "pi",
+			wantBinary: "pi",
+			wantGlob:   "~/.pi/agent/sessions/*/*.jsonl",
+			// P4-7: placeholder z.ai key — the egress proxy replaces the
+			// Authorization header host-side (credential_ref ZAI).
+			wantEnv:     map[string]string{"ZAI_API_KEY": "sandbox-egress-placeholder"},
 			wantCommand: "pi",
 		},
 		{

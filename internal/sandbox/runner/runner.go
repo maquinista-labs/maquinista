@@ -51,8 +51,18 @@ var profiles = map[string]Profile{
 		// pi stores one JSONL per session under $PI_CODING_AGENT_DIR/sessions
 		// (default ~/.pi/agent/sessions — internal/monitor/source_pi.go);
 		// the guest sets no PI_CODING_AGENT_DIR, so the default applies.
+		//
+		// Provider/auth (P4-7 — pi + z.ai GLM, Otavio 03/12: pi instead of
+		// claude/anthropic): mkrootfs.sh bakes the box-verified zai config
+		// (models.json provider zai, openai-completions, glm-5.3-flash;
+		// settings.json defaultProvider/defaultModel). ZAI_API_KEY here is
+		// a PLACEHOLDER: pi sends it as the Authorization header and the
+		// egress proxy replaces it host-side (rule credential_ref ZAI →
+		// MAQUINISTA_EGRESS_CRED_ZAI), so no real key ever enters the VM.
+		// Spawn merges Env into the guest env caller-wins.
 		Name:           "pi",
 		Binary:         "pi",
+		Env:            map[string]string{"ZAI_API_KEY": "sandbox-egress-placeholder"},
 		TranscriptGlob: "~/.pi/agent/sessions/*/*.jsonl",
 	},
 	"opencode": {

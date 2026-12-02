@@ -24,6 +24,7 @@
 // (provider Attach docs; DB reconcile is P5+), so the gate covers TERM only.
 //
 // Env:
+//
 //	MAQUINISTA_KVM_GATE=1              enable the gate (absent ⇒ skip)
 //	MAQUINISTA_KVM_GATE_ASSETS=dir     default ~/sandbox-assets
 //	MAQUINISTA_KVM_GATE_RUNDIR=dir     default ~/sandbox-gate-run (plan gate 8: never /tmp)
@@ -32,8 +33,10 @@ package firecracker
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
@@ -47,8 +50,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/maquinista-labs/maquinista/internal/egress"
+	"github.com/maquinista-labs/maquinista/internal/monitor"
 	"github.com/maquinista-labs/maquinista/internal/sandbox/firecracker/protocol"
 	"github.com/maquinista-labs/maquinista/internal/sandbox/firecracker/vsockdial"
+	"github.com/maquinista-labs/maquinista/internal/state"
 )
 
 // ---------------------------------------------------------------- harness
@@ -380,6 +386,156 @@ func TestKVMGate(t *testing.T) {
 			t.Fatalf("FC processes alive under %s after 3 cycles: %s", runBase, left)
 		}
 		t.Log("GATE cycles: 3× spawn/kill, zero FC processes left under the gate run dir ✓")
+	})
+
+	// (g)+(h) EGRESS + PI-ZAI (P4-7, Otavio 03/12: pi instead of
+	// claude/anthropic). A second provider with the egress factory wired:
+	// git clone through the allowlisted CONNECT tunnel, a 403 + audit row
+	// for a non-allowlisted host, Authorization injection for the
+	// credentialed z.ai host, then a REAL pi session on z.ai GLM whose
+	// transcript lands in the provider mirror and parses through VMSource
+	// exactly the way the daemon will. Hermetic store: the fake egress
+	// store carries the per-agent rules and captures audit rows; the
+	// DB-backed store is unit-tested separately and wired in cmd_start.
+	store := &fakeEgressStore{rules: []egress.Rule{
+		{AgentID: "gate2", Host: "github.com", Scheme: "https"},
+		{AgentID: "gate2", Host: "api.z.ai", Scheme: "https", CredentialRef: "ZAI"},
+		{AgentID: "gate3", Host: "github.com", Scheme: "https"},
+		{AgentID: "gate3", Host: "api.z.ai", Scheme: "https", CredentialRef: "ZAI"},
+	}}
+	p2 := NewProvider(cfg, nil)
+	p2.Egress = func(agentID string) *egress.Proxy {
+		// Same shape as cmd_start's egressFactory; the hermetic store is
+		// the only delta. An agent with no rules gets nil → no proxy env.
+		rules, rerr := store.RulesForAgent(context.Background(), agentID)
+		if rerr != nil || len(rules) == 0 {
+			return nil
+		}
+		return egress.NewProxy(agentID, store, egress.NewEnvCredentialSource(), log.New(io.Discard, "", 0))
+	}
+
+	// gateExecUp blocks until the guest agent answers the exec channel
+	// (boot takes a couple of seconds; gateExec itself Fatals on dial
+	// errors, so readiness is polled here first).
+	gateExecUp := func(t *testing.T, uds string) {
+		t.Helper()
+		gateWaitFor(t, 30*time.Second, "guest exec channel", func() bool {
+			conn, derr := vsockdial.DialUDS(uds, protocol.PortExec)
+			if derr != nil {
+				return false
+			}
+			conn.Close()
+			return true
+		})
+	}
+
+	t.Run("g_egress_clone_403_audit", func(t *testing.T) {
+		env := gateEnv()
+		env["RUNNER_TYPE"] = "generic"
+		h2, serr := p2.Spawn("gate", "gate2", "/work", "", env)
+		if serr != nil {
+			t.Fatalf("gate2 spawn: %v\nserial tail: %s", serr, gateSerialTail(filepath.Join(runBase, "gate2")))
+		}
+		gi := h2.(*Instance)
+		gateTrack(gi)
+		uds := gi.vmuxUDS()
+		gateExecUp(t, uds)
+
+		// Proxy env reaches guest children: the provider injected it.
+		if out := gateExec(t, uds, "env | grep -c '^HTTPS_PROXY='"); !strings.Contains(out, "1") {
+			t.Fatalf("HTTPS_PROXY missing from guest env (egress not wired): %q", out)
+		}
+
+		// Non-allowlisted host: 403 fail-closed + an audit row.
+		code := strings.TrimSpace(gateExec(t, uds, "curl -s -o /dev/null -w '%{http_code}' http://example.com/"))
+		if code != "403" {
+			t.Fatalf("example.com = %q, want 403 (fail-closed)", code)
+		}
+		gateWaitFor(t, 5*time.Second, "audit row for example.com", func() bool {
+			for _, a := range store.audit {
+				if a.Host == "example.com" && a.Status == 403 && !a.Allowed {
+					return true
+				}
+			}
+			return false
+		})
+
+		// Allowlisted CONNECT tunnel: git clone works end to end.
+		gateExec(t, uds, "git clone --depth 1 https://github.com/octocat/Hello-World /work/hw")
+		gateExec(t, uds, "test -d /work/hw/.git")
+
+		// Credentialed host: the proxy replaces the guest placeholder with
+		// the real key host-side. A 401 would mean the placeholder leaked.
+		if cred := os.Getenv("MAQUINISTA_EGRESS_CRED_ZAI"); cred != "" {
+			code := strings.TrimSpace(gateExec(t, uds, "curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' http://api.z.ai/api/coding/paas/v4/chat/completions"))
+			if code == "401" || code == "" || code == "000" {
+				t.Fatalf("z.ai credentialed call failed (http %q) — Authorization injection broken", code)
+			}
+			t.Logf("GATE egress: z.ai accepted the injected credential (http %s — body rejected, auth fine)", code)
+		} else {
+			t.Log("z.ai leg skipped: MAQUINISTA_EGRESS_CRED_ZAI not set in gate env")
+		}
+
+		_ = gi.Kill()
+		gateUntrack(gi)
+		gateAssertNoFC(t, filepath.Join(runBase, "gate2"), 5*time.Second)
+		t.Logf("GATE egress: proxy env ✓; example.com 403 + audit ✓ (%d audit rows); git clone via CONNECT ✓; kill clean", len(store.audit))
+	})
+
+	t.Run("h_pi_zai_transcript", func(t *testing.T) {
+		if os.Getenv("MAQUINISTA_EGRESS_CRED_ZAI") == "" {
+			t.Skip("P4-7 pi leg needs MAQUINISTA_EGRESS_CRED_ZAI (real z.ai key) in the gate env")
+		}
+		env := gateEnv()
+		env["RUNNER_TYPE"] = "pi" // profile: pi binary + placeholder key + transcript glob
+		h3, serr := p2.Spawn("gate", "gate3", "/work", "", env)
+		if serr != nil {
+			t.Fatalf("gate3 spawn: %v\nserial tail: %s", serr, gateSerialTail(filepath.Join(runBase, "gate3")))
+		}
+		gi := h3.(*Instance)
+		gateTrack(gi)
+		uds := gi.vmuxUDS()
+		gateExecUp(t, uds)
+
+		// Drive the pi TUI: one deterministic prompt. The placeholder key
+		// rides the profile env; the proxy swaps in the real credential.
+		if kerr := gi.SendKeysWithDelay("responda exatamente: PI_ZAI_GATE_OK", 100); kerr != nil {
+			t.Fatalf("sendkeys: %v", kerr)
+		}
+
+		// pi writes the session under ~/.pi/agent/sessions in the guest;
+		// the provider mirror lands it at <runBase>/gate3/transcript.
+		mirrorDir := filepath.Join(runBase, "gate3", "transcript")
+		gateWaitFor(t, 60*time.Second, "pi mirror file", func() bool {
+			es, rerr := os.ReadDir(mirrorDir)
+			return rerr == nil && len(es) > 0
+		})
+
+		// Parse through VMSource exactly like the daemon does (pi-format
+		// sniff + parsePiLine), polling until the answer arrives.
+		vms := monitor.NewVMSource(runBase, state.NewMonitorState())
+		sess := monitor.ActiveSession{Key: "vm:gate3", WindowID: "gate3"}
+		var got string
+		var off int64
+		gateWaitFor(t, 180*time.Second, "pi/z.ai assistant answer", func() bool {
+			entries, newOff, rerr := vms.ReadNewEntries(sess, off)
+			if rerr != nil {
+				return false
+			}
+			off = newOff
+			for _, e := range entries {
+				if e.Role == "assistant" && strings.Contains(e.Text, "PI_ZAI_GATE_OK") {
+					got = e.Text
+					return true
+				}
+			}
+			return false
+		})
+		t.Logf("GATE pi-zai: real GLM-5.3-Flash answer through the egress proxy ✓: %q", gateTail(got, 120))
+
+		_ = gi.Kill()
+		gateUntrack(gi)
+		gateAssertNoFC(t, filepath.Join(runBase, "gate3"), 5*time.Second)
 	})
 }
 

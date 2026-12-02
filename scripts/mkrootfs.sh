@@ -69,6 +69,60 @@ mkdir -p "$STAGE/work"
 # No networking stack of any kind: vsock only.
 rm -rf "$STAGE/etc/network"
 
+echo "== install guest runners: node + pi (z.ai) + git + curl"
+# P4-7: the default runner is pi on z.ai GLM (Otavio 03/12 — pi instead of
+# claude/anthropic). The build host needs network here: apk (Alpine CDN)
+# and npm (registry). pi-coding-agent 0.73.1 is the deployed box version —
+# do NOT bump until fork/session equivalence is verified (pi skill).
+APK="$STAGE/sbin/apk.static"
+[ -x "$APK" ] || APK="$STAGE/sbin/apk"
+"$APK" --root "$STAGE" --arch x86_64 --initdb add nodejs npm git curl
+HOME="$STAGE/root" npm install --prefix "$STAGE/usr" -g @mariozechner/pi-coding-agent@0.73.1
+
+# pi provider config: the box-verified zai/openai-completions setup with two
+# sandbox deltas (plan P4-7):
+#   1. baseUrl http:// (not https) — credentialed hosts refuse CONNECT, so
+#      the guest speaks plain http to the local egress proxy, which rewrites
+#      the scheme upstream and injects the real Authorization header.
+#   2. no apiKey field — pi takes it from ZAI_API_KEY, which the runner
+#      profile sets to a placeholder (the real key stays in the daemon env
+#      as MAQUINISTA_EGRESS_CRED_ZAI; nothing secret is baked into the
+#      image).
+mkdir -p "$STAGE/root/.pi/agent"
+cat > "$STAGE/root/.pi/agent/models.json" <<'EOF'
+{
+  "providers": {
+    "zai": {
+      "baseUrl": "http://api.z.ai/api/coding/paas/v4",
+      "api": "openai-completions",
+      "models": [
+        {
+          "id": "glm-5.3-flash",
+          "name": "GLM-5.3-Flash",
+          "reasoning": true,
+          "input": ["text"],
+          "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+          "contextWindow": 200000,
+          "maxTokens": 131072,
+          "compat": {
+            "supportsDeveloperRole": false,
+            "thinkingFormat": "zai",
+            "zaiToolStream": true
+          }
+        }
+      ]
+    }
+  }
+}
+EOF
+cat > "$STAGE/root/.pi/agent/settings.json" <<'EOF'
+{
+  "lastChangelogVersion": "0.73.1",
+  "defaultProvider": "zai",
+  "defaultModel": "glm-5.3-flash"
+}
+EOF
+
 echo "== build image ($SIZE) via mke2fs -d"
 rm -f "$OUT"
 MKE2FS=$(command -v mke2fs || echo /sbin/mke2fs)  # ssh non-login shells often miss /sbin in PATH

@@ -140,6 +140,21 @@ func (p *Provider) Spawn(session, id, dir, cmd string, env map[string]string) (s
 		}
 		cmd = prof.Command()
 		transcriptGlob = prof.TranscriptGlob
+		// Profile env defaults ride the spawn (P4-7): pi's placeholder
+		// ZAI_API_KEY and friends. Caller-provided keys win, so a test or
+		// the daemon can override any profile default.
+		if len(prof.Env) > 0 {
+			merged := make(map[string]string, len(env)+len(prof.Env))
+			for k, v := range env {
+				merged[k] = v
+			}
+			for k, v := range prof.Env {
+				if _, ok := merged[k]; !ok {
+					merged[k] = v
+				}
+			}
+			env = merged
+		}
 	}
 
 	p.mu.Lock()
