@@ -441,14 +441,23 @@ func TestKVMGate(t *testing.T) {
 		uds := gi.vmuxUDS()
 		gateExecUp(t, uds)
 
-		// Proxy env reaches guest children: the provider injected it.
-		if out := gateExec(t, uds, "env | grep -c '^HTTPS_PROXY='"); !strings.Contains(out, "1") {
-			t.Fatalf("HTTPS_PROXY missing from guest env (egress not wired): %q", out)
+		// The proxy env lives on the PTY child only (the P3 exec channel
+		// shows the guest-agent's own env), so drive the shell in the pane
+		// and land results in /work files that exec can read back.
+		send := func(cmdLine, marker string, within time.Duration) {
+			t.Helper()
+			if kerr := gi.SendKeysWithDelay(cmdLine, 100); kerr != nil {
+				t.Fatalf("sendkeys %q: %v", cmdLine, kerr)
+			}
+			gateWaitPane(t, gi, marker, within)
 		}
 
+		// Proxy env reached the PTY child.
+		send("echo PROXY=$HTTPS_PROXY", "PROXY=http://127.0.0.1:3128", 10*time.Second)
+
 		// Non-allowlisted host: 403 fail-closed + an audit row.
-		code := strings.TrimSpace(gateExec(t, uds, "curl -s -o /dev/null -w '%{http_code}' http://example.com/"))
-		if code != "403" {
+		send("curl -s -o /dev/null -w '%{http_code}' http://example.com/ > /work/ex.code; echo EX_WROTE", "EX_WROTE", 15*time.Second)
+		if code := strings.TrimSpace(string(gateGuestFile(t, uds, "/work/ex.code"))); code != "403" {
 			t.Fatalf("example.com = %q, want 403 (fail-closed)", code)
 		}
 		gateWaitFor(t, 5*time.Second, "audit row for example.com", func() bool {
@@ -461,13 +470,14 @@ func TestKVMGate(t *testing.T) {
 		})
 
 		// Allowlisted CONNECT tunnel: git clone works end to end.
-		gateExec(t, uds, "git clone --depth 1 https://github.com/octocat/Hello-World /work/hw")
+		send("git clone --depth 1 https://github.com/octocat/Hello-World /work/hw && echo CLONE_OK", "CLONE_OK", 60*time.Second)
 		gateExec(t, uds, "test -d /work/hw/.git")
 
 		// Credentialed host: the proxy replaces the guest placeholder with
 		// the real key host-side. A 401 would mean the placeholder leaked.
 		if cred := os.Getenv("MAQUINISTA_EGRESS_CRED_ZAI"); cred != "" {
-			code := strings.TrimSpace(gateExec(t, uds, "curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' http://api.z.ai/api/coding/paas/v4/chat/completions"))
+			send("curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' http://api.z.ai/api/coding/paas/v4/chat/completions > /work/zai.code; echo ZAI_WROTE", "ZAI_WROTE", 20*time.Second)
+			code := strings.TrimSpace(string(gateGuestFile(t, uds, "/work/zai.code")))
 			if code == "401" || code == "" || code == "000" {
 				t.Fatalf("z.ai credentialed call failed (http %q) — Authorization injection broken", code)
 			}
@@ -479,7 +489,7 @@ func TestKVMGate(t *testing.T) {
 		_ = gi.Kill()
 		gateUntrack(gi)
 		gateAssertNoFC(t, filepath.Join(runBase, "gate2"), 5*time.Second)
-		t.Logf("GATE egress: proxy env ✓; example.com 403 + audit ✓ (%d audit rows); git clone via CONNECT ✓; kill clean", len(store.audit))
+		t.Logf("GATE egress: proxy env in PTY ✓; example.com 403 + audit ✓ (%d audit rows); git clone via CONNECT ✓; kill clean", len(store.audit))
 	})
 
 	t.Run("h_pi_zai_transcript", func(t *testing.T) {
@@ -497,19 +507,36 @@ func TestKVMGate(t *testing.T) {
 		uds := gi.vmuxUDS()
 		gateExecUp(t, uds)
 
+		// Health check first: pi + node + the baked z.ai config must load
+		// non-interactively (any breakage shows here, not as a silent
+		// mirror timeout).
+		ver := gateExec(t, uds, "pi --version 2>&1 | head -1")
+		t.Logf("pi --version: %q", gateTail(strings.TrimSpace(ver), 80))
+
 		// Drive the pi TUI: one deterministic prompt. The placeholder key
 		// rides the profile env; the proxy swaps in the real credential.
+		// Give the TUI a few seconds to paint before typing.
+		time.Sleep(4 * time.Second)
 		if kerr := gi.SendKeysWithDelay("responda exatamente: PI_ZAI_GATE_OK", 100); kerr != nil {
 			t.Fatalf("sendkeys: %v", kerr)
 		}
 
 		// pi writes the session under ~/.pi/agent/sessions in the guest;
-		// the provider mirror lands it at <runBase>/gate3/transcript.
+		// the provider mirror lands it at <runBase>/gate3/transcript. On
+		// timeout, dump the pane — a crashed pi shows there.
 		mirrorDir := filepath.Join(runBase, "gate3", "transcript")
-		gateWaitFor(t, 60*time.Second, "pi mirror file", func() bool {
+		mirrorUp := func() bool {
 			es, rerr := os.ReadDir(mirrorDir)
 			return rerr == nil && len(es) > 0
-		})
+		}
+		mirrorDeadline := time.Now().Add(45 * time.Second)
+		for !mirrorUp() {
+			if time.Now().After(mirrorDeadline) {
+				pane, _ := gi.CapturePane(true)
+				t.Fatalf("pi mirror never appeared; pane tail: %q", gateTail(pane, 600))
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
 
 		// Parse through VMSource exactly like the daemon does (pi-format
 		// sniff + parsePiLine), polling until the answer arrives.
