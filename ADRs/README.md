@@ -20,3 +20,6 @@ Status lifecycle: Proposto → Aceito → Depreciado/Substituído.
 | [0010](0010-sandbox-provider-seam.md) | sandbox.Provider — execution-substrate seam with tmux as first backend | Proposto |
 | [0011](0011-openbot-x2-benchmark.md) | OpenBot ×2 benchmark — stay the course on chat-native execution; adopt ACP runner adapter, task lifecycle verbs, spec'd product API | Proposto |
 | [0012](0012-laze-benchmark.md) | Laze benchmark — keep chassis and web UI; evolve toward web channels, agent members with durable context, permissions, collaboration, artifact apps | Proposto |
+| [0013](0013-external-clients-brisar-agents-hermes-client.md) | External clients of the maquinista — origin + shared contract (ten protocol decisions); split 02/12/2026 into 0014 (Brisar) and 0015 (Hermes) | Aceito (dividido) |
+| [0014](0014-brisar-agents-inside-maquinista.md) | Brisar agents inside the maquinista — classes, envelope v1, runner contract, phases (P0 gate → P5c), migration M0–M4 | Aceito |
+| [0015](0015-hermes-external-client.md) | Hermes as first external client — HTTP gateway + `mqn_` tokens, MCP tools, completion webhooks at P4, CLI fallback | Aceito |
