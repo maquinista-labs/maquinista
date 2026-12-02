@@ -26,13 +26,14 @@ echo "== install guest-agent + init files"
 # dies at boot with "can't run '/sbin/guest-agent': No such file or directory"
 # (missing interpreter), which reads as a broken image instead of a build flag.
 # Build with CGO_ENABLED=0; refuse to bake anything else.
-if ! head -c 4000 "$ASSETS/guestagent" | grep -aq 'statically linked\|Go BuildID'; then
-  echo "mkrootfs: $ASSETS/guestagent is not a Go binary — refusing" >&2
-  exit 1
-fi
-if command -v file >/dev/null && file "$ASSETS/guestagent" | grep -q 'dynamically linked'; then
-  echo "mkrootfs: $ASSETS/guestagent is dynamically linked; Alpine has no glibc — rebuild with CGO_ENABLED=0" >&2
-  exit 1
+# Build with CGO_ENABLED=0; refuse to bake anything else. `file` is the
+# authority — byte-grepping the first bytes misses Go build IDs that live
+# deep in the debug info (box binary: "Go build" only at ~1.8 MB).
+if command -v file >/dev/null; then
+  if ! file "$ASSETS/guestagent" | grep -q 'statically linked'; then
+    echo "mkrootfs: $ASSETS/guestagent is not a static binary — refusing (build with CGO_ENABLED=0)" >&2
+    exit 1
+  fi
 fi
 install -m 755 "$ASSETS/guestagent" "$STAGE/sbin/guest-agent"
 
@@ -74,10 +75,32 @@ echo "== install guest runners: node + pi (z.ai) + git + curl"
 # claude/anthropic). The build host needs network here: apk (Alpine CDN)
 # and npm (registry). pi-coding-agent 0.73.1 is the deployed box version —
 # do NOT bump until fork/session equivalence is verified (pi skill).
-APK="$STAGE/sbin/apk.static"
-[ -x "$APK" ] || APK="$STAGE/sbin/apk"
-"$APK" --root "$STAGE" --arch x86_64 --initdb add nodejs npm git curl
+APK="$STAGE/sbin/apk"
+# Alpine ≥3.21 ships a DYNAMIC apk (musl + libcrypto) that can't run on the
+# glibc build host — execute it through the stage's own musl loader with the
+# stage's lib path (the static apk.static no longer ships in minirootfs).
+LOADER="$STAGE/lib/ld-musl-x86_64.so.1"
+if [ ! -x "$LOADER" ]; then
+  echo "mkrootfs: musl loader missing from minirootfs — cannot install guest packages" >&2
+  exit 1
+fi
+# --no-scripts: post-install/trigger scripts need chroot (unprivileged build
+# can't). The only lossy one is update-ca-certificates — regenerate the bundle
+# by hand right after (guest git does its own TLS inside the CONNECT tunnel).
+LD_LIBRARY_PATH="$STAGE/usr/lib" "$LOADER" "$APK" --root "$STAGE" --arch x86_64 --initdb --no-scripts add nodejs npm git curl
+mkdir -p "$STAGE/etc/ssl/certs"
+cat "$STAGE"/usr/share/ca-certificates/mozilla/*.crt > "$STAGE/etc/ssl/certs/ca-certificates.crt" 2>/dev/null || true
+for bin in node git curl; do
+  if [ ! -x "$STAGE/usr/bin/$bin" ]; then
+    echo "mkrootfs: $bin missing or not executable in stage — refusing to bake" >&2
+    exit 1
+  fi
+done
 HOME="$STAGE/root" npm install --prefix "$STAGE/usr" -g @mariozechner/pi-coding-agent@0.73.1
+if [ ! -x "$STAGE/usr/bin/pi" ]; then
+  echo "mkrootfs: pi missing or not executable after npm install — refusing to bake" >&2
+  exit 1
+fi
 
 # pi provider config: the box-verified zai/openai-completions setup with two
 # sandbox deltas (plan P4-7):
