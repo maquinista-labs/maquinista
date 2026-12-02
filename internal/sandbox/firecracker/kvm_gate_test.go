@@ -452,14 +452,18 @@ func TestKVMGate(t *testing.T) {
 			gateWaitPane(t, gi, marker, within)
 		}
 
-		// Proxy env reached the PTY child.
+		// Proxy env reached the PTY child (output-only marker: the typed
+		// command line can't contain the expanded value).
 		send("echo PROXY=$HTTPS_PROXY", "PROXY=http://127.0.0.1:3128", 10*time.Second)
 
-		// Non-allowlisted host: 403 fail-closed + an audit row.
-		send("curl -s -o /dev/null -w '%{http_code}' http://example.com/ > /work/ex.code; echo EX_WROTE", "EX_WROTE", 15*time.Second)
-		if code := strings.TrimSpace(string(gateGuestFile(t, uds, "/work/ex.code"))); code != "403" {
-			t.Fatalf("example.com = %q, want 403 (fail-closed)", code)
-		}
+		// Non-allowlisted host: 403 fail-closed + an audit row. Fire via
+		// the pane, poll the result file via exec — pane markers would
+		// match the echoed command text, not the output.
+		_ = gi.SendKeysWithDelay("curl -s -o /dev/null -w '%{http_code}' http://example.com/ > /work/ex.code", 100)
+		gateWaitFor(t, 25*time.Second, "example.com 403 via proxy", func() bool {
+			b, ok := gateTryFile(uds, "/work/ex.code")
+			return ok && strings.TrimSpace(string(b)) == "403"
+		})
 		gateWaitFor(t, 5*time.Second, "audit row for example.com", func() bool {
 			for _, a := range store.audit {
 				if a.Host == "example.com" && a.Status == 403 && !a.Allowed {
@@ -470,14 +474,22 @@ func TestKVMGate(t *testing.T) {
 		})
 
 		// Allowlisted CONNECT tunnel: git clone works end to end.
-		send("git clone --depth 1 https://github.com/octocat/Hello-World /work/hw && echo CLONE_OK", "CLONE_OK", 60*time.Second)
-		gateExec(t, uds, "test -d /work/hw/.git")
+		_ = gi.SendKeysWithDelay("git clone --depth 1 https://github.com/octocat/Hello-World /work/hw", 100)
+		gateWaitFor(t, 60*time.Second, "clone landed in /work/hw", func() bool {
+			_, ok := gateTryFile(uds, "/work/hw/.git/HEAD")
+			return ok
+		})
 
 		// Credentialed host: the proxy replaces the guest placeholder with
 		// the real key host-side. A 401 would mean the placeholder leaked.
 		if cred := os.Getenv("MAQUINISTA_EGRESS_CRED_ZAI"); cred != "" {
-			send("curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' http://api.z.ai/api/coding/paas/v4/chat/completions > /work/zai.code; echo ZAI_WROTE", "ZAI_WROTE", 20*time.Second)
-			code := strings.TrimSpace(string(gateGuestFile(t, uds, "/work/zai.code")))
+			_ = gi.SendKeysWithDelay("curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' http://api.z.ai/api/coding/paas/v4/chat/completions > /work/zai.code", 100)
+			gateWaitFor(t, 30*time.Second, "z.ai status code file", func() bool {
+				b, ok := gateTryFile(uds, "/work/zai.code")
+				return ok && strings.TrimSpace(string(b)) != ""
+			})
+			b, _ := gateTryFile(uds, "/work/zai.code")
+			code := strings.TrimSpace(string(b))
 			if code == "401" || code == "" || code == "000" {
 				t.Fatalf("z.ai credentialed call failed (http %q) — Authorization injection broken", code)
 			}
@@ -513,12 +525,34 @@ func TestKVMGate(t *testing.T) {
 		ver := gateExec(t, uds, "pi --version 2>&1 | head -1")
 		t.Logf("pi --version: %q", gateTail(strings.TrimSpace(ver), 80))
 
-		// Drive the pi TUI: one deterministic prompt. The placeholder key
-		// rides the profile env; the proxy swaps in the real credential.
-		// Give the TUI a few seconds to paint before typing.
-		time.Sleep(4 * time.Second)
-		if kerr := gi.SendKeysWithDelay("responda exatamente: PI_ZAI_GATE_OK", 100); kerr != nil {
+		// Readiness signal: the pi footer shows the model from the baked
+		// settings.json. Type only after it paints — keys sent during the
+		// TUI's terminal setup are swallowed.
+		gateWaitPane(t, gi, "glm-5.3-flash", 30*time.Second)
+		time.Sleep(1 * time.Second)
+		if kerr := gi.SendKeysWithDelay("responda exatamente: PI_ZAI_GATE_OK", 60); kerr != nil {
 			t.Fatalf("sendkeys: %v", kerr)
+		}
+		// Confirm the text landed in the input (TUIs can eat early keys —
+		// retry once, then fail with the pane).
+		typed := func() bool {
+			pane, _ := gi.CapturePane(true)
+			return strings.Contains(pane, "PI_ZAI_GATE_OK")
+		}
+		dl := time.Now().Add(6 * time.Second)
+		for !typed() && time.Now().Before(dl) {
+			time.Sleep(300 * time.Millisecond)
+		}
+		if !typed() {
+			_ = gi.SendKeysWithDelay("responda exatamente: PI_ZAI_GATE_OK", 60)
+			dl = time.Now().Add(6 * time.Second)
+			for !typed() && time.Now().Before(dl) {
+				time.Sleep(300 * time.Millisecond)
+			}
+		}
+		if !typed() {
+			pane, _ := gi.CapturePane(true)
+			t.Fatalf("typed text never showed in the pi input; pane tail: %q", gateTail(pane, 400))
 		}
 
 		// pi writes the session under ~/.pi/agent/sessions in the guest;
@@ -673,6 +707,37 @@ func gateGuestFile(t *testing.T, uds, path string) []byte {
 		t.Fatalf("base64 decode %s: %v (out %q)", path, err, gateTail(out, 120))
 	}
 	return b
+}
+
+// gateTryFile reads a guest file via exec, tolerating absence/errors — for
+// polling (gateGuestFile Fatals, which kills a poll loop).
+func gateTryFile(uds, path string) ([]byte, bool) {
+	conn, err := vsockdial.DialUDS(uds, protocol.PortExec)
+	if err != nil {
+		return nil, false
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(10 * time.Second))
+	if _, err := fmt.Fprintf(conn, "cat %s\n", path); err != nil {
+		return nil, false
+	}
+	buf := make([]byte, 0, 256)
+	tmp := make([]byte, 256)
+	for {
+		n, rerr := conn.Read(tmp)
+		if n > 0 {
+			buf = append(buf, tmp[:n]...)
+			if i := lastExitMarker(buf); i >= 0 {
+				if string(buf[i:]) != "__EXIT__:0\n" {
+					return nil, false
+				}
+				return buf[:i], true
+			}
+		}
+		if rerr != nil {
+			return nil, false
+		}
+	}
 }
 
 func gateReadMirror(path string) []byte {
