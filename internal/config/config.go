@@ -12,11 +12,11 @@ import (
 
 type Config struct {
 	// Telegram settings
-	TelegramBotToken    string
-	AllowedUsers        []int64
-	AllowedGroups       []int64
-	QueueTopicID        int64
-	ApprovalsTopicID    int64
+	TelegramBotToken string
+	AllowedUsers     []int64
+	AllowedGroups    []int64
+	QueueTopicID     int64
+	ApprovalsTopicID int64
 
 	// UserRepos maps a Telegram user id to the repo roots they may drive
 	// (MAQ-45, ADR-0009 F0). Parsed from USER_REPOS as comma-separated
@@ -27,8 +27,8 @@ type Config struct {
 	UserRepos map[int64][]string
 
 	// Directories and sessions
-	MaquinistaDir        string
-	SandboxDir           string
+	MaquinistaDir   string
+	SandboxDir      string
 	TmuxSessionName string
 	SandboxBackend  string
 
@@ -51,8 +51,14 @@ type Config struct {
 	DefaultProject    string
 	PlannerPromptPath string
 
-	// Default agent runner — valid values listed by runner.Names().
+	// Default agent runner — valid values listed by runner.Names(). Unset in
+	// the environment it reads "pi" (the house default); startup then degrades
+	// to an installed runner via runner.ResolveDefault.
 	DefaultRunner string
+
+	// DefaultRunnerExplicit is true when MAQUINISTA_DEFAULT_RUNNER was set, i.e.
+	// the operator chose this runner and resolution must not substitute another.
+	DefaultRunnerExplicit bool
 
 	// DefaultAgent is the agent id auto-spawned by `maquinista start` when
 	// no agent with that id is already registered. The spawned tmux window
@@ -231,8 +237,14 @@ func Load(envFile ...string) (*Config, error) {
 	plannerPromptPath := os.Getenv("MAQUINISTA_PLANNER_PROMPT")
 
 	defaultRunner := os.Getenv("MAQUINISTA_DEFAULT_RUNNER")
+	// An empty value means "no operator choice": pi is the house default (see
+	// runner.DefaultRunnerName — not imported here, config sits below runner in
+	// the dependency order). Startup degrades to an installed runner when the pi
+	// binary is absent (runner.ResolveDefault); DefaultRunnerExplicit records the
+	// distinction so resolution never substitutes a runner the operator asked for.
+	defaultRunnerExplicit := defaultRunner != ""
 	if defaultRunner == "" {
-		defaultRunner = "claude"
+		defaultRunner = "pi"
 	}
 
 	defaultAgent := strings.TrimSpace(os.Getenv("MAQUINISTA_DEFAULT_AGENT"))
@@ -264,31 +276,32 @@ func Load(envFile ...string) (*Config, error) {
 	}
 
 	return &Config{
-		TelegramBotToken:    token,
-		AllowedUsers:        users,
-		AllowedGroups:       groups,
-		UserRepos:           userRepos,
-		MaquinistaDir:            dir,
-		SandboxDir:               sandboxDir,
-		TmuxSessionName:     sessionName,
-		SandboxBackend:      sandboxBackend,
-		ClaudeCommand:       claudeCmd,
-		MaquinistaBin:            maquinistaBin,
-		MonitorPollInterval: pollInterval,
-		DatabaseURL:         os.Getenv("DATABASE_URL"),
-		ScriptsDir:          scriptsDir,
-		QueueTopicID:        queueTopicID,
-		ApprovalsTopicID:    approvalsTopicID,
-		DefaultProject:      defaultProject,
-		PlannerPromptPath:   plannerPromptPath,
-		DefaultRunner:       defaultRunner,
-		DefaultAgent:        defaultAgent,
-		DefaultAgentCWD:     defaultAgentCWD,
-		MailboxOutbound:      parseBoolEnv(os.Getenv("MAILBOX_OUTBOUND")),
-		MailboxInboundTopics: parseTopicList(os.Getenv("MAILBOX_INBOUND_TOPICS")),
-		MailboxDispatcher:    parseBoolEnv(os.Getenv("MAILBOX_DISPATCHER")),
-		MaxAgentsPerUser:     maxAgentsPerUser,
-		Dashboard:            loadDashboardConfig(),
+		TelegramBotToken:      token,
+		AllowedUsers:          users,
+		AllowedGroups:         groups,
+		UserRepos:             userRepos,
+		MaquinistaDir:         dir,
+		SandboxDir:            sandboxDir,
+		TmuxSessionName:       sessionName,
+		SandboxBackend:        sandboxBackend,
+		ClaudeCommand:         claudeCmd,
+		MaquinistaBin:         maquinistaBin,
+		MonitorPollInterval:   pollInterval,
+		DatabaseURL:           os.Getenv("DATABASE_URL"),
+		ScriptsDir:            scriptsDir,
+		QueueTopicID:          queueTopicID,
+		ApprovalsTopicID:      approvalsTopicID,
+		DefaultProject:        defaultProject,
+		PlannerPromptPath:     plannerPromptPath,
+		DefaultRunner:         defaultRunner,
+		DefaultRunnerExplicit: defaultRunnerExplicit,
+		DefaultAgent:          defaultAgent,
+		DefaultAgentCWD:       defaultAgentCWD,
+		MailboxOutbound:       parseBoolEnv(os.Getenv("MAILBOX_OUTBOUND")),
+		MailboxInboundTopics:  parseTopicList(os.Getenv("MAILBOX_INBOUND_TOPICS")),
+		MailboxDispatcher:     parseBoolEnv(os.Getenv("MAILBOX_DISPATCHER")),
+		MaxAgentsPerUser:      maxAgentsPerUser,
+		Dashboard:             loadDashboardConfig(),
 	}, nil
 }
 

@@ -178,11 +178,17 @@ Maquinista supports pluggable agent runners via the `--runner` flag:
 
 | Runner | Description |
 |--------|-------------|
-| `claude` | Claude Code CLI (default) |
+| `pi` | pi coding agent (`@mariozechner/pi-coding-agent`), JSONL session store — **default** |
+| `claude` | Claude Code CLI (fallback when `pi` is not installed) |
 | `opencode` | OpenCode CLI |
 | `openclaude` | Claude Code via an OpenAI-compatible proxy |
-| `pi` | pi coding agent (`@mariozechner/pi-coding-agent`), JSONL session store |
 | `custom` | Arbitrary binary with Go template commands |
+
+`MAQUINISTA_DEFAULT_RUNNER` unset means `pi`. At startup the configured runner
+is resolved against what is actually installed: an unknown name — or `pi` on a
+box without the binary — falls back along `pi` → `claude` → `opencode` →
+`openclaude` and logs the substitution. Setting the variable explicitly pins
+that runner; no substitution happens.
 
 ```bash
 maquinista run --runner opencode --agents 2
@@ -196,7 +202,8 @@ minimal, multi-provider coding agent CLI by Mario Zechner. Install it:
 
     npm install -g @mariozechner/pi-coding-agent
 
-Tell maquinista to use it:
+pi is the default runner — nothing to set. To pin it explicitly (and pin the
+runner on installs where the binary is missing):
 
     export MAQUINISTA_DEFAULT_RUNNER=pi
 

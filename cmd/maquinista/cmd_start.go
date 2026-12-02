@@ -29,9 +29,9 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/pipeline"
 	"github.com/maquinista-labs/maquinista/internal/relay"
 	"github.com/maquinista-labs/maquinista/internal/runner"
+	sandboxtmux "github.com/maquinista-labs/maquinista/internal/sandbox/tmux"
 	"github.com/maquinista-labs/maquinista/internal/scheduler"
 	"github.com/maquinista-labs/maquinista/internal/sidecar"
-	sandboxtmux "github.com/maquinista-labs/maquinista/internal/sandbox/tmux"
 	"github.com/maquinista-labs/maquinista/internal/state"
 	"github.com/maquinista-labs/maquinista/internal/taskscheduler"
 	"github.com/maquinista-labs/maquinista/internal/tmux"
@@ -158,12 +158,19 @@ func runOrchestratorSupervised(ctx context.Context) error {
 		return fmt.Errorf("creating bot: %w", err)
 	}
 
-	// Set the default runner for agent spawning.
-	if defaultRunner, rErr := runner.Get(cfg.DefaultRunner); rErr == nil {
-		b.SetDefaultRunner(defaultRunner)
+	// Set the default runner for agent spawning. An unknown name — or the
+	// built-in default pi being absent from this install — degrades to an
+	// installed runner instead of spawning panes that cannot boot. The resolved
+	// name is written back so reconcile and tier-3 spawn agree with the bot.
+	if r, note := runner.ResolveDefault(cfg.DefaultRunner, cfg.DefaultRunnerExplicit); r != nil {
+		if note != "" {
+			log.Printf("Warning: %s", note)
+		}
+		cfg.DefaultRunner = r.Name()
+		b.SetDefaultRunner(r)
 		log.Printf("Default runner: %s", cfg.DefaultRunner)
 	} else {
-		log.Printf("Warning: unknown default runner %q, falling back to claude", cfg.DefaultRunner)
+		log.Printf("Warning: %s", note)
 	}
 
 	// One-time cleanup: the legacy session_map.json and the soul prompts/
