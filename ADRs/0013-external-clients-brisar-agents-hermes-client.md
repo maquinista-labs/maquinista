@@ -4,7 +4,7 @@
 - **Date:** 2026-12-01
 - **Deciders:** Otavio
 - **Scope:** external client surface of the maquinista (registry, inbox/outbox contract, transports: HTTP gateway with per-client tokens as the lead, MCP tool wrapper over it, completion webhooks maquinista→client, CLI/SSH as fallback), Brisar multi-tenant social agents as maquinista agents, Hermes (house agent runtime) as an offload/tracking client; UI extensions per the laze benchmark (ADR-0012); NOT in scope: porting Brisar's brain or guardrails into maquinista, migrating Brisar's social I/O
-- **Type:** integration decision (ADR-0011/0012 lineage); visual companion PDF delivered in Telegram 01/12/2026 ("Brisar × maquinista — proposta de integração", 9 pages, diagrams D1–D5); PDF v2 same day reflects the Part-2 revision (B+MCP lead, bidirectional webhooks); **v4 (12 pages) adds §9 migration/cutover with the M0–M4 ladder, §12 grows to nine decisions**; **v5 (13 pages, 02/12) adds §4 "tasks live in Linear" with diagram D6 — ten decisions, and the maquinista explicitly gains no task manager**
+- **Type:** integration decision (ADR-0011/0012 lineage); visual companion PDF delivered in Telegram 01/12/2026 ("Brisar × maquinista — proposta de integração", 9 pages, diagrams D1–D5); PDF v2 same day reflects the Part-2 revision (B+MCP lead, bidirectional webhooks); **v4 (12 pages) adds §9 migration/cutover with the M0–M4 ladder, §12 grows to nine decisions**; **v5 (13 pages, 02/12) adds §4 "tasks live in Linear" with diagram D6 — ten decisions, and the maquinista explicitly gains no task manager**; **rev5 in-tree (02/12): phases are executed validate-first — P0 becomes a gate over six truths with evidence in `docs/run-logs/` (no build; the three-trigger guard moves to P2, where it is built)**
 
 ## Context
 
@@ -121,11 +121,39 @@ dashboard, Brisar console gets its tenant filtered view; artifacts: **P2 ships t
 **P5a** (decided 01/12: pointer ≠ pipeline); Vault policies per agent; onboarding token+CLI per
 tenant — the same lzl_-style onboarding ADR-0012 receipts showed.
 
-### Phases (approved 01/12 — mirrors PDF §8; supersedes the earlier draft numbering)
+### Phases (approved 01/12 — mirrors PDF §8; supersedes the earlier draft numbering; **rev5 02/12 reads them validate-first**)
 
-- **P0 — spike rewritten (1 d):** premise end-to-end on one A2A: 2 agents, 1 conversation, 6
-  turns, guard firing and visible on the dashboard; measure per-turn latency. Falsifies the
-  single-pass-brain assumption before any build.
+**How a phase is executed (validate-first — rule added 02/12/2026).** A phase in this ADR is a
+**gate over truths**, not a build list. Running a phase means walking its checklist against what
+already runs and recording evidence; code is written **only for the gap**, and only up to the
+phase's budget — if the gap is bigger than the budget, the phase is re-planned, never silently
+grown. A phase is done when its rows are green *with evidence*, not when code merged. When the
+phase is **already running live** — as this one is, in the Telegram topic *Maquinista revamp*,
+with run-logs in `docs/run-logs/` (`2026-11-30-sandbox-p0.md` and `2026-12-01-sandbox-p3.md` are
+the model: probe, verdict, stop-if-red) — the job is to **collect the evidence and close the
+rows**, not to re-implement the path. The one build always allowed inside a gate:
+**instrumentation that makes a truth observable.**
+
+- **P0 — premise gate (validation only, no build; ~½ day of walking, revised 02/12):** the A2A
+  path already exists in the tree (`internal/relay` fanout + mention parsing, `internal/a2a`,
+  `agent_inbox`/`agent_outbox`, dashboard reads `agent_outbox` directly). P0 writes **no feature**:
+  it runs the rehearsal **in the live topic** and closes the six rows below; verdict + evidence go
+  to `docs/run-logs/<date>-p0-a2a-premise.md`, linked from here. Guard fires are **not** a P0
+  row: the three-trigger guard is built at P2 and does not exist yet — P0 validates only what it
+  claims.
+
+| # | Truth that must exist | Where it is observed | If red |
+|---|----------------------|----------------------|--------|
+| 1 | two agents hold **one conversation**, ≥ 6 turns, with no hand-written DB row | the topic + `conversations`/`agent_inbox` | not a rehearsal — small patch to the path and re-run; never build a fixture |
+| 2 | every turn shows **who spoke** and under which turn policy | dashboard + transcript | attribution is P1/P2 input, not a P0 patch |
+| 3 | every turn reaches `agent_outbox` and the channel, 100 % delivered, no duplicate | `agent_outbox` + `channel_deliveries` | the conveyor is not real — first gap of P1 |
+| 4 | per-turn latency measured (p50/p95) in the run-log | run-log CSV, same shape as the sandbox bench | instrument it — the allowed build |
+| 5 | the **single-pass-brain premise** is confirmed or falsified, naming the turn where context/memory broke | run-log notes | feeds P1/P2 scope: what the brain actually needs |
+| 6 | the rehearsal is **re-runnable from the topic in one step**, no manual SQL | the topic's own commands | it is a demo, not a gate — record it as such and stop |
+
+P0 exits when the six rows carry a verdict. A red row that needs more than a patch means the
+premise fails and the phase order is re-planned — that is what a gate is for.
+
 - **P1 — bridge runner (2–3 d):** `brisar-bridge` + `BridgeRunner` + `TranscriptSource`; real
   Brisar agents in Telegram/dashboard; tmux fallback.
 - **P2 — envelope + guard + budget (1–2 d, parallel to P1):** envelope v1 with typed renderer;
