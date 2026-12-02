@@ -21,6 +21,12 @@
 //	             to the host mirror. Waits for the file to exist (pi/claude
 //	             create transcripts lazily); the host aborts by closing.
 //
+// Plus the P4-6 egress forwarder (plain TCP, no vsock listener): 127.0.0.1:
+// 3128 pipes each accepted connection to the host over a GUEST-initiated
+// vsock conn (AF_VSOCK CID 2, port 5004), which Firecracker lands on the
+// host unix socket <uds_path>_5004 — the egress HTTP proxy (internal/egress)
+// serves there. Best-effort: the guest stays operable without it.
+//
 // Driven by busybox init (/etc/inittab: "::respawn:/sbin/guest-agent"), so
 // a crashed agent is respawned; the respawn closes our pty master, the
 // orphaned child gets SIGHUP and dies — no orphan processes by construction.
@@ -54,6 +60,11 @@ func main() {
 	log.SetPrefix("guest-agent: ")
 	log.SetFlags(log.Lmicroseconds)
 
+	// P4-6 egress: start the loopback forwarder before anything can need
+	// it. A failure to start is logged inside startEgressForwarder and must
+	// NOT take PID 1 down — the guest stays fully operable (exec/PTY/
+	// follow) without egress.
+	startEgressForwarder(realEgressDial)
 	go serve(execPort, handleExec, false) // sequential: P3 gate semantics
 	go serve(ptyPort, handlePTY, true)    // concurrent: reconnects must never queue
 	go serve(followPort, handleFollow, true)

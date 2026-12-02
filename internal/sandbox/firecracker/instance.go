@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"regexp"
 	"sync"
@@ -62,7 +63,8 @@ type Instance struct {
 	writeMu  sync.Mutex // serializes stdin frame writes
 	mu       sync.Mutex
 	conn     net.Conn
-	follow   []net.Conn // transcript follow conns (closed on Kill)
+	follow   []net.Conn  // transcript follow conns (closed on Kill)
+	closers  []io.Closer // host-side resources owned by this VM (egress)
 	ring     ringBuf
 	dead     bool
 	killOnce sync.Once
@@ -236,9 +238,19 @@ func (i *Instance) Kill() error {
 		conn := i.conn
 		proc := i.proc
 		closeVM := i.closeVM
+		closers := i.closers
+		i.closers = nil
 		i.mu.Unlock()
 		if conn != nil {
 			conn.Close() // unblocks pump (already dead-marked)
+		}
+		// Host-side resources (the egress listener and its socket file) die
+		// with the instance: a stale unix socket would block the next boot of
+		// this agent, and a live listener would outlive its VM.
+		for _, c := range closers {
+			if err := c.Close(); err != nil {
+				log.Printf("firecracker: %s: close: %v", i.id, err)
+			}
 		}
 		switch {
 		case proc != nil:
@@ -252,6 +264,15 @@ func (i *Instance) Kill() error {
 		}
 	})
 	return nil
+}
+
+// addCloser registers a host-side resource that must be released when this
+// instance dies. Callers add before the VM can be killed; Kill drains the
+// list exactly once.
+func (i *Instance) addCloser(c io.Closer) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.closers = append(i.closers, c)
 }
 
 // TranscriptSink consumes framed follow-channel traffic: a header frame

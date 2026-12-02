@@ -15,6 +15,7 @@ package firecracker
 
 import (
 	"fmt"
+	"log"
 	"os"
 	"regexp"
 	"sync"
@@ -64,6 +65,13 @@ const adoptionTimeout = 2 * time.Second
 type Provider struct {
 	cfg      Config
 	launcher Launcher
+
+	// Egress, when set, decides per agent whether the host serves the P4-6
+	// egress proxy for that VM. Injected (not imported): this package stays
+	// free of the database and of the allowlist policy, and a nil Egress
+	// means egress is off — the guest still boots, just with no outbound
+	// path and no proxy env in its children.
+	Egress EgressFactory
 
 	mu      sync.Mutex
 	vms     map[string]*Instance // live instances by agent id
@@ -159,6 +167,24 @@ func (p *Provider) Spawn(session, id, dir, cmd string, env map[string]string) (s
 		return nil, fmt.Errorf("firecracker: guest %s not ready: %w", id, err)
 	}
 
+	// P4-6: start the host egress proxy BEFORE the guest can run anything, so
+	// the first command a runner issues already has a working HTTP_PROXY. A
+	// failure here is logged, not fatal: the VM stays usable, just with no
+	// outbound path (and no proxy env, so children fail loudly rather than
+	// hammering a dead proxy).
+	var egressSrv *egressServer
+	if p.Egress != nil {
+		if px := p.Egress(id); px != nil {
+			srv, eerr := serveEgress(uds, px)
+			if eerr != nil {
+				log.Printf("firecracker: egress disabled for %s: %v", id, eerr)
+			} else {
+				egressSrv = srv
+				env = egressEnv(env)
+			}
+		}
+	}
+
 	inst, err := ptyAttach(uds, protocol.PTYRequest{
 		Cmd:  []string{"/bin/sh", "-c", cmd},
 		Cwd:  dir,
@@ -166,10 +192,17 @@ func (p *Provider) Spawn(session, id, dir, cmd string, env map[string]string) (s
 		Rows: 24, Cols: 80,
 	})
 	if err != nil {
+		if egressSrv != nil {
+			egressSrv.Close()
+		}
 		proc.Stop()
 		return nil, fmt.Errorf("firecracker: pty spawn %s: %w", id, err)
 	}
 	inst.init(id, runDir, proc)
+	if egressSrv != nil {
+		// Owned by the instance: Kill closes it and drops the socket file.
+		inst.addCloser(egressSrv)
+	}
 	if transcriptGlob != "" {
 		if err := p.startTranscriptMirror(inst, transcriptGlob); err != nil {
 			proc.Stop()

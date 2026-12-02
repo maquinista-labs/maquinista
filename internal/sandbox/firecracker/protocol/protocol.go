@@ -41,7 +41,23 @@ const (
 	PortPTY = 5002
 	// PortFollow is the P4 transcript follow channel (FollowRequest + raw bytes).
 	PortFollow = 5003
+
+	// PortEgress is the P4-6 egress channel. Unlike 5001-5003 it is
+	// GUEST-initiated: the guest agent dials AF_VSOCK CID 2 (the host) on
+	// this port and Firecracker bridges each such connection to the host
+	// unix socket <uds_path>_5004, where the provider serves the egress
+	// HTTP proxy (internal/egress). Nothing is served on this port inside
+	// the guest — the guest's loopback forwarder (127.0.0.1:3128) pipes
+	// into it. The direction and the <uds>_<port> naming are proven by
+	// docs/run-logs/2026-12-02-sandbox-p4-egress-probe.md.
+	PortEgress = 5004
 )
+
+// EgressLoopback is where the guest agent serves the loopback forwarder that
+// children point their HTTP(S)_PROXY at. It lives in protocol (not in the
+// guest agent) because both sides of the boundary depend on it: the guest
+// binds it and the host bakes it into every child environment.
+const EgressLoopback = "127.0.0.1:3128"
 
 // Frame types for the PTY channel.
 const (
