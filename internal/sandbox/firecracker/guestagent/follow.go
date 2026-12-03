@@ -242,19 +242,21 @@ func expandHome(p string) string {
 	return p
 }
 
-// runnerHome resolves the transcript owner's home. The guest agent is PID 1
-// under rc.sandbox, whose init environment carries no HOME — os.UserHomeDir
-// (plain $HOME on unix) fails there and every "~/..." transcript glob (pi,
-// claude) would pass through literal and match nothing (hit in the P4-7 box
-// gate: the pi session file existed in the guest but the mirror never
-// streamed). Fall back to the passwd database before giving up: under
-// CGO_ENABLED=0 os/user is pure-Go and reads /etc/passwd, which the mkrootfs
-// image always ships (agent runs as root, home /root).
+// runnerHome resolves the transcript owner's home. The guest agent runs
+// under busybox init, which exports HOME=/ for every child (seen on the box
+// in the P4-7 gate: "follow open /.pi/agent/sessions/*/*.jsonl" — the pi
+// session file existed under /root/.pi but the glob pointed at the root
+// dir). So plain $HOME is not trusted: HOME unset or set to "/" (never a
+// real transcript owner's home) falls through to the passwd database, which
+// under CGO_ENABLED=0 os/user reads pure-Go from /etc/passwd (agent runs as
+// root, home /root). Both layers failing returns "" and expandHome logs
+// loudly — the follow open line is the place to look when a transcript
+// never mirrors.
 func runnerHome() string {
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
+	if home, err := os.UserHomeDir(); err == nil && home != "" && home != "/" {
 		return home
 	}
-	if u, err := user.Current(); err == nil && u.HomeDir != "" {
+	if u, err := user.Current(); err == nil && u.HomeDir != "" && u.HomeDir != "/" {
 		return u.HomeDir
 	}
 	return ""

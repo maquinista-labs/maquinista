@@ -8,12 +8,11 @@ import (
 	"testing"
 )
 
-// P4-7 box gate: the guest agent runs as PID 1 under rc.sandbox, whose init
-// environment carries no HOME — os.UserHomeDir fails and every "~/..."
-// transcript glob passed through literal and matched nothing (the pi session
-// file existed in the guest but the mirror never streamed). runnerHome must
-// fall back to the passwd database, and expandHome must never hand a literal
-// "~/" pattern to the glob when a home can be resolved.
+// P4-7 box gate: the guest agent runs under busybox init, whose child
+// environment carries no HOME — or worse, HOME=/ (init's own default), which
+// makes os.UserHomeDir SUCCEED with a useless root. Both shapes must fall
+// through to the passwd database, and expandHome must never hand a literal
+// "~/"-or-"/" pattern to the glob when a home can be resolved.
 func TestExpandHomeWithoutEnv(t *testing.T) {
 	t.Setenv("HOME", "")
 	// user.Current under CGO_ENABLED=0 reads /etc/passwd, which CI and the
@@ -30,6 +29,24 @@ func TestExpandHomeWithoutEnv(t *testing.T) {
 	}
 	if want := u.HomeDir + "/.pi/agent/sessions/*/*.jsonl"; got != want {
 		t.Fatalf("expandHome = %q, want %q", got, want)
+	}
+}
+
+// The exact box failure (P4-7 gate, 03/12): busybox init exports HOME=/, so
+// UserHomeDir returns ("/", nil), the passwd fallback never ran, and the
+// agent polled "/.pi/agent/sessions/*/*.jsonl" — one level off, matching
+// nothing, while the session sat under /root/.pi. HOME=/ must be treated as
+// no home at all.
+func TestExpandHomeWithRootHome(t *testing.T) {
+	t.Setenv("HOME", "/")
+	u, err := user.Current()
+	if err != nil || u.HomeDir == "" || u.HomeDir == "/" {
+		t.Skip("no usable passwd home for current user; fallback untestable")
+	}
+
+	got := expandHome("~/.pi/agent/sessions/*/*.jsonl")
+	if want := u.HomeDir + "/.pi/agent/sessions/*/*.jsonl"; got != want {
+		t.Fatalf("expandHome = %q, want %q (HOME=/ must fall back to passwd)", got, want)
 	}
 }
 
