@@ -183,6 +183,10 @@ const agent = new EnvHttpProxyAgent({ bodyTimeout: 0, headersTimeout: 0, proxyTu
 const builtInFetch = globalThis.fetch;
 globalThis.fetch = (input, init) => builtInFetch(input, { ...init, dispatcher: init?.dispatcher || agent });
 EOF
+# npm installs pi as a symlink (usr/bin/pi → ../lib/.../cli.js); `cat >`
+# would follow it and rewrite dist/cli.js with this wrapper (exec self-loop)
+# — remove the link first, then write a real file.
+rm -f "$STAGE/usr/bin/pi"
 cat > "$STAGE/usr/bin/pi" <<'EOF'
 #!/bin/sh
 # P4-7: preload wraps fetch with a proxyTunnel:false undici dispatcher —
