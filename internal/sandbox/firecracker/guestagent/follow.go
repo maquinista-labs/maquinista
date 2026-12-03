@@ -11,6 +11,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"time"
@@ -226,16 +227,37 @@ func streamFrames(conn net.Conn, f *os.File, n int64) (int64, error) {
 
 // expandHome resolves a leading "~/" against the runner user's home (the
 // guest agent runs as the transcript owner). Paths without the prefix pass
-// through unchanged.
+// through unchanged. An unresolvable home is logged LOUDLY and the pattern
+// passes through literal — which then simply matches no files; the follow
+// open log line below is the place to look when a transcript never appears.
 func expandHome(p string) string {
 	if p == "~" || strings.HasPrefix(p, "~/") {
-		home, err := os.UserHomeDir()
-		if err != nil || home == "" {
+		home := runnerHome()
+		if home == "" {
+			log.Printf("follow: cannot expand %q: no HOME and no passwd home", p)
 			return p
 		}
 		return filepath.Join(home, strings.TrimPrefix(p[1:], "/"))
 	}
 	return p
+}
+
+// runnerHome resolves the transcript owner's home. The guest agent is PID 1
+// under rc.sandbox, whose init environment carries no HOME — os.UserHomeDir
+// (plain $HOME on unix) fails there and every "~/..." transcript glob (pi,
+// claude) would pass through literal and match nothing (hit in the P4-7 box
+// gate: the pi session file existed in the guest but the mirror never
+// streamed). Fall back to the passwd database before giving up: under
+// CGO_ENABLED=0 os/user is pure-Go and reads /etc/passwd, which the mkrootfs
+// image always ships (agent runs as root, home /root).
+func runnerHome() string {
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return home
+	}
+	if u, err := user.Current(); err == nil && u.HomeDir != "" {
+		return u.HomeDir
+	}
+	return ""
 }
 
 // connAlive reports whether the host side is still there. The host sends
