@@ -695,7 +695,18 @@ func runOrchestratorSupervised(ctx context.Context) error {
 		}
 	}
 
-	err = b.Run(ctx)
+	if cfg.TelegramPolling {
+		err = b.Run(ctx)
+	} else {
+		// Dispatcher-only mode (MAQUINISTA_TELEGRAM_POLLING=off): the bot
+		// leg skips getUpdates so a second isolated daemon may share the
+		// same bot token's poll (P4 orchestrator E2E runs beside prod).
+		// Relay + dispatcher above still deliver outbox rows to Telegram.
+		// ctx is signal-wired by daemonize; park until shutdown.
+		log.Println("telegram: polling disabled (MAQUINISTA_TELEGRAM_POLLING=off) — dispatcher-only mode")
+		<-ctx.Done()
+		err = nil
+	}
 
 	log.Println("Saving state...")
 	if saveErr := ms.ForceSave(msPath); saveErr != nil {

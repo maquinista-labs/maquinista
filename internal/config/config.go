@@ -49,6 +49,13 @@ type Config struct {
 	// to the control topic surface without waiting out a full 30s poll.
 	TelegramPollSec int
 
+	// Master switch for the bot's getUpdates loop (MAQUINISTA_TELEGRAM_POLLING,
+	// default on; "0"/"false"/"off"/"no" disables). Off = dispatcher-only mode:
+	// relay + dispatcher keep delivering to Telegram, but no poller runs, so a
+	// second isolated daemon (P4 E2E) may share the same bot token's poll with
+	// production without 409-conflicting it.
+	TelegramPolling bool
+
 	// CLI binary path (for bridge)
 	MaquinistaBin string
 
@@ -240,6 +247,20 @@ func Load(envFile ...string) (*Config, error) {
 		telegramPollSec = n
 	}
 
+	// MAQUINISTA_TELEGRAM_POLLING: master switch for the bot's getUpdates
+	// loop. Default on; the falsy spellings disable ONLY the poller (relay +
+	// dispatcher keep running) so an isolated daemon can share one bot token
+	// with a polling daemon (P4 orchestrator E2E). Unknown values fail loudly.
+	telegramPolling := true
+	switch v := strings.ToLower(strings.TrimSpace(os.Getenv("MAQUINISTA_TELEGRAM_POLLING"))); v {
+	case "", "1", "true", "on", "yes":
+		// polling stays on
+	case "0", "false", "off", "no":
+		telegramPolling = false
+	default:
+		return nil, fmt.Errorf("invalid MAQUINISTA_TELEGRAM_POLLING %q: want on/off (or 1/0/true/false/yes/no)", v)
+	}
+
 	scriptsDir := os.Getenv("MAQUINISTA_SCRIPTS_DIR")
 
 	var queueTopicID int64
@@ -328,6 +349,7 @@ func Load(envFile ...string) (*Config, error) {
 		MaquinistaBin:         maquinistaBin,
 		MonitorPollInterval:   pollInterval,
 		TelegramPollSec:       telegramPollSec,
+		TelegramPolling:       telegramPolling,
 		DatabaseURL:           os.Getenv("DATABASE_URL"),
 		ScriptsDir:            scriptsDir,
 		QueueTopicID:          queueTopicID,
