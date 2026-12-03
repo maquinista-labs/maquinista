@@ -110,7 +110,21 @@ func reconcileAgentPanes(ctx context.Context, cfg *config.Config, pool *pgxpool.
 		// Already live? The DB-tracked tmux_window may be stale after a
 		// daemon restart — the tmux session was torn down, so the id we
 		// remembered won't resolve. tmuxWindowExists guards against that.
-		if a.TmuxWindow != "" && tmuxWindowExists(cfg.TmuxSessionName, a.TmuxWindow) {
+		//
+		// VM-backed agents (firecracker) have NO tmux pane by design —
+		// their tmux_window column carries the provider instance id, so
+		// tmuxWindowExists is always false and would respawn-loop against
+		// the provider's "instance already running" guard. Ask the
+		// provider instead: Attach answers liveness from the registry or
+		// the run-dir VM socket (and re-adopts instances that survived a
+		// daemon restart).
+		live := a.TmuxWindow != "" && tmuxWindowExists(cfg.TmuxSessionName, a.TmuxWindow)
+		if !live && prov.Backend() == "firecracker" && a.TmuxWindow != "" {
+			if inst, aerr := prov.Attach(cfg.TmuxSessionName, a.TmuxWindow); aerr == nil && inst != nil && inst.Alive() {
+				continue
+			}
+		}
+		if live {
 			continue
 		}
 		if dupSessions[a.SessionID] {

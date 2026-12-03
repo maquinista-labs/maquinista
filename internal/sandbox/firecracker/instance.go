@@ -146,6 +146,10 @@ func (i *Instance) alive() bool {
 	return !i.dead
 }
 
+// Alive implements sandbox.Instance: the handle's VM-side connection has
+// not been marked dead (crash, exit, or a deadInstance from Attach).
+func (i *Instance) Alive() bool { return i.alive() }
+
 func (i *Instance) vmuxUDS() string { return i.runDir + "/vmux.sock" }
 
 func (i *Instance) markDead(code int) {
