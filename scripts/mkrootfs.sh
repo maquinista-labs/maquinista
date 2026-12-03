@@ -56,6 +56,15 @@ mount -t devtmpfs none /dev 2>/dev/null || true
 mkdir -p /dev/pts
 mount -t devpts devpts /dev/pts 2>/dev/null || true
 hostname sandbox
+# P4-7 egress: the loopback forwarder is the guest's first TCP user (the
+# exec/pty/follow channels are all vsock), and nothing here brings lo up —
+# the 127.0.0.1 address stays assigned but its route is gone, so the forwarder
+# binds fine yet every connect to it fails with ENETUNREACH (gate g symptom:
+# curl RC=7 → proxy code 000, "Network unreachable" on 127.0.0.1). Bring lo up
+# before init respawns the agent; egress must never block boot, hence || true.
+# ip/ifconfig are NOT busybox applets in this image (verified via debugfs —
+# "applet not found"), hence iproute2 in the apk add below.
+ip link set lo up 2>/dev/null || true
 EOF
 chmod 755 "$STAGE/etc/rc.sandbox"
 
@@ -87,7 +96,7 @@ fi
 # --no-scripts: post-install/trigger scripts need chroot (unprivileged build
 # can't). The only lossy one is update-ca-certificates — regenerate the bundle
 # by hand right after (guest git does its own TLS inside the CONNECT tunnel).
-LD_LIBRARY_PATH="$STAGE/usr/lib" "$LOADER" "$APK" --root "$STAGE" --arch x86_64 --initdb --no-scripts add nodejs npm git curl
+LD_LIBRARY_PATH="$STAGE/usr/lib" "$LOADER" "$APK" --root "$STAGE" --arch x86_64 --initdb --no-scripts add nodejs npm git curl iproute2
 mkdir -p "$STAGE/etc/ssl/certs"
 cat "$STAGE"/usr/share/ca-certificates/mozilla/*.crt > "$STAGE/etc/ssl/certs/ca-certificates.crt" 2>/dev/null || true
 for bin in node git curl; do
@@ -96,6 +105,12 @@ for bin in node git curl; do
     exit 1
   fi
 done
+# iproute2 lands in sbin on Alpine (usr/sbin or sbin depending on release) —
+# checked separately from the usr/bin loop above.
+if [ ! -x "$STAGE/usr/sbin/ip" ] && [ ! -x "$STAGE/sbin/ip" ]; then
+  echo "mkrootfs: ip missing after iproute2 install — refusing to bake" >&2
+  exit 1
+fi
 HOME="$STAGE/root" npm install --prefix "$STAGE/usr" -g @mariozechner/pi-coding-agent@0.73.1
 if [ ! -x "$STAGE/usr/bin/pi" ]; then
   echo "mkrootfs: pi missing or not executable after npm install — refusing to bake" >&2
