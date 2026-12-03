@@ -161,6 +161,36 @@ cat > "$STAGE/root/.pi/agent/settings.json" <<'EOF'
 }
 EOF
 
+# pi proxy preload (P4-7, 03/12): undici's ProxyAgent TUNNELS http:// targets
+# via CONNECT, but the egress proxy refuses CONNECT to credentialed hosts —
+# the host injects the real Authorization on the absolute-form path, so the
+# guest must never open an end-to-end tunnel to them. pi builds
+# EnvHttpProxyAgent without proxyTunnel:false, which made every model call
+# die as "Connection error." (verified on the box: undici sends CONNECT for
+# http://, the proxy 403s, the openai SDK wraps it as APIConnectionError).
+# The fix is a node --import preload that wraps globalThis.fetch with a
+# proxyTunnel:false dispatcher: http targets go absolute-form through the
+# proxy (the curl path), https targets keep CONNECT, no_proxy stays direct.
+UNDICI="$STAGE/usr/lib/node_modules/@mariozechner/pi-coding-agent/node_modules/undici/index.js"
+CLIJS="$STAGE/usr/lib/node_modules/@mariozechner/pi-coding-agent/dist/cli.js"
+if [ ! -f "$UNDICI" ] || ! grep -q "EnvHttpProxyAgent" "$CLIJS"; then
+  echo "mkrootfs: pi vendored undici/cli.js layout changed — proxy preload guard failed, refusing to bake" >&2
+  exit 1
+fi
+cat > "$STAGE/usr/lib/pi-proxy-preload.mjs" <<'EOF'
+import { EnvHttpProxyAgent } from "/usr/lib/node_modules/@mariozechner/pi-coding-agent/node_modules/undici/index.js";
+const agent = new EnvHttpProxyAgent({ bodyTimeout: 0, headersTimeout: 0, proxyTunnel: false });
+const builtInFetch = globalThis.fetch;
+globalThis.fetch = (input, init) => builtInFetch(input, { ...init, dispatcher: init?.dispatcher || agent });
+EOF
+cat > "$STAGE/usr/bin/pi" <<'EOF'
+#!/bin/sh
+# P4-7: preload wraps fetch with a proxyTunnel:false undici dispatcher —
+# see /usr/lib/pi-proxy-preload.mjs for the full rationale.
+exec node --import /usr/lib/pi-proxy-preload.mjs /usr/lib/node_modules/@mariozechner/pi-coding-agent/dist/cli.js "$@"
+EOF
+chmod 755 "$STAGE/usr/bin/pi"
+
 echo "== build image ($SIZE) via mke2fs -d"
 rm -f "$OUT"
 MKE2FS=$(command -v mke2fs || echo /sbin/mke2fs)  # ssh non-login shells often miss /sbin in PATH
