@@ -8,6 +8,8 @@ package firecracker
 import (
 	"encoding/json"
 	"fmt"
+	"io"
+	"log"
 	"net"
 	"regexp"
 	"sync"
@@ -61,7 +63,8 @@ type Instance struct {
 	writeMu  sync.Mutex // serializes stdin frame writes
 	mu       sync.Mutex
 	conn     net.Conn
-	follow   []net.Conn // transcript follow conns (closed on Kill)
+	follow   []net.Conn  // transcript follow conns (closed on Kill)
+	closers  []io.Closer // host-side resources owned by this VM (egress)
 	ring     ringBuf
 	dead     bool
 	killOnce sync.Once
@@ -235,9 +238,19 @@ func (i *Instance) Kill() error {
 		conn := i.conn
 		proc := i.proc
 		closeVM := i.closeVM
+		closers := i.closers
+		i.closers = nil
 		i.mu.Unlock()
 		if conn != nil {
 			conn.Close() // unblocks pump (already dead-marked)
+		}
+		// Host-side resources (the egress listener and its socket file) die
+		// with the instance: a stale unix socket would block the next boot of
+		// this agent, and a live listener would outlive its VM.
+		for _, c := range closers {
+			if err := c.Close(); err != nil {
+				log.Printf("firecracker: %s: close: %v", i.id, err)
+			}
 		}
 		switch {
 		case proc != nil:
@@ -253,11 +266,33 @@ func (i *Instance) Kill() error {
 	return nil
 }
 
+// addCloser registers a host-side resource that must be released when this
+// instance dies. Callers add before the VM can be killed; Kill drains the
+// list exactly once.
+func (i *Instance) addCloser(c io.Closer) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.closers = append(i.closers, c)
+}
+
+// TranscriptSink consumes framed follow-channel traffic: a header frame
+// names each guest transcript file before its first byte (first file and
+// every rotation), data frames carry the raw appended bytes.
+type TranscriptSink interface {
+	// StartFile notes the guest file whose bytes follow (the mirror opens
+	// or truncates its local copy here).
+	StartFile(guestPath string)
+	// Append appends bytes of the most recently started guest file.
+	Append(chunk []byte)
+}
+
 // TailTranscript opens the transcript follow channel (port 5003) for the
-// guest path and streams raw bytes into sink until the instance dies or the
-// guest closes the conn. sink must be safe for the single goroutine calling
-// it. Byte-identical passthrough — the sink is an append-only mirror.
-func (i *Instance) TailTranscript(path string, sink func(chunk []byte)) error {
+// guest path — a literal file or a glob, which the guest polls with
+// rotation — and consumes the frame stream into sink until the instance
+// dies or the guest closes the conn. When the stream ends the sink is
+// closed (if it implements io.Closer), which flushes the mirror file.
+// sink must be safe for the single goroutine calling it.
+func (i *Instance) TailTranscript(path string, sink TranscriptSink) error {
 	conn, err := vsockdial.DialUDS(i.vmuxUDS(), protocol.PortFollow)
 	if err != nil {
 		return fmt.Errorf("firecracker: follow dial %s: %w", path, err)
@@ -281,14 +316,26 @@ func (i *Instance) TailTranscript(path string, sink func(chunk []byte)) error {
 
 	go func() {
 		defer conn.Close()
-		buf := make([]byte, 64<<10)
-		for {
-			n, rerr := conn.Read(buf)
-			if n > 0 {
-				sink(buf[:n])
+		defer func() {
+			if c, ok := sink.(io.Closer); ok {
+				c.Close() // stream over (VM died / Kill): flush the mirror
 			}
-			if rerr != nil {
+		}()
+		for {
+			typ, payload, err := protocol.ReadFrame(conn)
+			if err != nil {
 				return
+			}
+			switch typ {
+			case protocol.FrameTranscriptFile:
+				var h protocol.TranscriptFilePayload
+				if json.Unmarshal(payload, &h) == nil && h.Path != "" {
+					sink.StartFile(h.Path)
+				}
+			case protocol.FrameTranscriptData:
+				if len(payload) > 0 {
+					sink.Append(payload)
+				}
 			}
 		}
 	}()

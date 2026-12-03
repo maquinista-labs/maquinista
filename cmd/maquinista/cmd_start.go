@@ -18,6 +18,7 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/config"
 	"github.com/maquinista-labs/maquinista/internal/db"
 	"github.com/maquinista-labs/maquinista/internal/dispatcher"
+	"github.com/maquinista-labs/maquinista/internal/egress"
 	"github.com/maquinista-labs/maquinista/internal/gh"
 	"github.com/maquinista-labs/maquinista/internal/git"
 	"github.com/maquinista-labs/maquinista/internal/inboxecho"
@@ -29,6 +30,8 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/pipeline"
 	"github.com/maquinista-labs/maquinista/internal/relay"
 	"github.com/maquinista-labs/maquinista/internal/runner"
+	"github.com/maquinista-labs/maquinista/internal/sandbox"
+	"github.com/maquinista-labs/maquinista/internal/sandbox/firecracker"
 	sandboxtmux "github.com/maquinista-labs/maquinista/internal/sandbox/tmux"
 	"github.com/maquinista-labs/maquinista/internal/scheduler"
 	"github.com/maquinista-labs/maquinista/internal/sidecar"
@@ -296,6 +299,13 @@ func runOrchestratorSupervised(ctx context.Context) error {
 	mon.AddSource(opencodeSrc)
 	mon.AddSource(openclaudeSrc)
 	mon.AddSource(piSrc)
+	// P4-7: firecracker agents stream guest transcripts through the
+	// provider's per-VM mirror (<RunDir>/<agentID>/transcript) instead of
+	// host session files; the VM source parses them in the runner's own
+	// format (claude or pi — sniffed from the file header).
+	if cfg.SandboxBackend == "firecracker" {
+		mon.AddSource(monitor.NewVMSource(cfg.SandboxRunDir, ms))
+	}
 	mon.PlanHandler = b.HandlePlanFromMonitor
 
 	sp := bot.NewStatusPoller(b, mon, pool)
@@ -314,12 +324,21 @@ func runOrchestratorSupervised(ctx context.Context) error {
 			pool = p
 		}
 	}
+	// P4-7: box convention — the pi z.ai key lives in ZAI_API_KEY in the
+	// daemon env. Map it to the egress credential ref unless the operator
+	// already set the egress form explicitly. env → env only, never logged.
+	if cfg.SandboxBackend == "firecracker" && os.Getenv("MAQUINISTA_EGRESS_CRED_ZAI") == "" {
+		if k := os.Getenv("ZAI_API_KEY"); k != "" {
+			_ = os.Setenv("MAQUINISTA_EGRESS_CRED_ZAI", "bearer:"+k)
+		}
+	}
 	var sidecarMgr *sidecar.Manager
 	if pool != nil {
 		b.SetPool(pool)
 		// P1 seam: resolve the sandbox provider once for the daemon.
-		// Unknown backend falls back to tmux (default) with a log line.
-		prov, provErr := sandboxtmux.For(cfg.SandboxBackend)
+		// Unknown backend falls back to tmux (default) with a log line;
+		// firecracker builds with the egress factory wired (P4-7).
+		prov, provErr := sandboxProvider(cfg, pool)
 		if provErr != nil {
 			log.Printf("sandbox: %v (falling back to tmux)", provErr)
 			prov = sandboxtmux.Provider{}
@@ -705,5 +724,45 @@ func runDashboardAgentReconcile(ctx context.Context, cfg *config.Config, pool *p
 				}
 			}
 		}
+	}
+}
+
+// sandboxProvider resolves cfg.SandboxBackend to a sandbox provider (P4-7).
+// The firecracker backend builds the real VM provider with the egress proxy
+// factory (per-agent allowlist from the DB + credentials from the daemon
+// env); every other backend resolves through the tmux registry (unknown ⇒
+// error, the caller falls back to plain tmux).
+func sandboxProvider(cfg *config.Config, pool *pgxpool.Pool) (sandbox.Provider, error) {
+	if cfg.SandboxBackend != "firecracker" {
+		return sandboxtmux.For(cfg.SandboxBackend)
+	}
+	fcCfg := firecracker.DefaultConfig(cfg.SandboxAssetsDir, cfg.SandboxRunDir)
+	p := firecracker.NewProvider(fcCfg, nil) // nil ⇒ the real Firecracker launcher
+	if pool != nil {
+		p.Egress = egressFactory(pool)
+	}
+	return p, nil
+}
+
+// egressFactory binds the P4-6 egress machinery to firecracker spawns. An
+// agent whose allowlist is empty — or whose rule lookup fails — gets nil:
+// no proxy and no proxy env, so guest children fail loudly instead of
+// silently egressing.
+func egressFactory(pool *pgxpool.Pool) firecracker.EgressFactory {
+	store := egress.NewPGStore(pool)
+	creds := egress.NewEnvCredentialSource()
+	logger := log.New(os.Stderr, "egress ", log.LstdFlags)
+	return func(agentID string) *egress.Proxy {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		rules, err := store.RulesForAgent(ctx, agentID)
+		if err != nil {
+			log.Printf("egress: rules lookup failed for %s: %v (spawn without egress)", agentID, err)
+			return nil
+		}
+		if len(rules) == 0 {
+			return nil
+		}
+		return egress.NewProxy(agentID, store, creds, logger)
 	}
 }

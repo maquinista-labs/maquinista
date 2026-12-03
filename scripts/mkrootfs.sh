@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# mkrootfs.sh — build the sandbox guest rootfs image (P3).
+# mkrootfs.sh — build the sandbox guest rootfs image (P3/P4).
 #
 # Inputs (paths, all required):
 #   $1 = assets dir  : alpine.tar.gz (Alpine minirootfs), guestagent (agent binary)
@@ -22,6 +22,19 @@ echo "== unpack alpine minirootfs"
 tar -xzf "$ASSETS/alpine.tar.gz" -C "$STAGE" --no-same-owner
 
 echo "== install guest-agent + init files"
+# Alpine has no glibc: a CGO/dynamically linked agent installs fine and then
+# dies at boot with "can't run '/sbin/guest-agent': No such file or directory"
+# (missing interpreter), which reads as a broken image instead of a build flag.
+# Build with CGO_ENABLED=0; refuse to bake anything else.
+# Build with CGO_ENABLED=0; refuse to bake anything else. `file` is the
+# authority — byte-grepping the first bytes misses Go build IDs that live
+# deep in the debug info (box binary: "Go build" only at ~1.8 MB).
+if command -v file >/dev/null; then
+  if ! file "$ASSETS/guestagent" | grep -q 'statically linked'; then
+    echo "mkrootfs: $ASSETS/guestagent is not a static binary — refusing (build with CGO_ENABLED=0)" >&2
+    exit 1
+  fi
+fi
 install -m 755 "$ASSETS/guestagent" "$STAGE/sbin/guest-agent"
 
 cat > "$STAGE/etc/inittab" <<'EOF'
@@ -38,17 +51,149 @@ cat > "$STAGE/etc/rc.sandbox" <<'EOF'
 mount -t proc none /proc
 mount -t sysfs none /sys
 mount -t devtmpfs none /dev 2>/dev/null || true
+# P4: the PTY channel spawns children under a real pty (openpty → /dev/pts/N);
+# devtmpfs provides /dev/ptmx but the slave side needs devpts mounted.
+mkdir -p /dev/pts
+mount -t devpts devpts /dev/pts 2>/dev/null || true
 hostname sandbox
+# P4-7 egress: the loopback forwarder is the guest's first TCP user (the
+# exec/pty/follow channels are all vsock), and nothing here brings lo up —
+# the 127.0.0.1 address stays assigned but its route is gone, so the forwarder
+# binds fine yet every connect to it fails with ENETUNREACH (gate g symptom:
+# curl RC=7 → proxy code 000, "Network unreachable" on 127.0.0.1). Bring lo up
+# before init respawns the agent; egress must never block boot, hence || true.
+# ip/ifconfig are NOT busybox applets in this image (verified via debugfs —
+# "applet not found"), hence iproute2 in the apk add below.
+ip link set lo up 2>/dev/null || true
 EOF
 chmod 755 "$STAGE/etc/rc.sandbox"
 
 cat > "$STAGE/etc/fstab" <<'EOF'
 proc  /proc  proc     defaults 0 0
 sysfs /sys   sysfs    defaults 0 0
+devpts /dev/pts devpts defaults 0 0
 EOF
 echo "sandbox" > "$STAGE/etc/hostname"
+# Runner workspace: P4 spawns agent sessions with cwd=/work.
+mkdir -p "$STAGE/work"
 # No networking stack of any kind: vsock only.
 rm -rf "$STAGE/etc/network"
+
+echo "== install guest runners: node + pi (z.ai) + git + curl"
+# P4-7: the default runner is pi on z.ai GLM (Otavio 03/12 — pi instead of
+# claude/anthropic). The build host needs network here: apk (Alpine CDN)
+# and npm (registry). pi-coding-agent 0.73.1 is the deployed box version —
+# do NOT bump until fork/session equivalence is verified (pi skill).
+APK="$STAGE/sbin/apk"
+# Alpine ≥3.21 ships a DYNAMIC apk (musl + libcrypto) that can't run on the
+# glibc build host — execute it through the stage's own musl loader with the
+# stage's lib path (the static apk.static no longer ships in minirootfs).
+LOADER="$STAGE/lib/ld-musl-x86_64.so.1"
+if [ ! -x "$LOADER" ]; then
+  echo "mkrootfs: musl loader missing from minirootfs — cannot install guest packages" >&2
+  exit 1
+fi
+# --no-scripts: post-install/trigger scripts need chroot (unprivileged build
+# can't). The only lossy one is update-ca-certificates — regenerate the bundle
+# by hand right after (guest git does its own TLS inside the CONNECT tunnel).
+LD_LIBRARY_PATH="$STAGE/usr/lib" "$LOADER" "$APK" --root "$STAGE" --arch x86_64 --initdb --no-scripts add nodejs npm git curl iproute2
+mkdir -p "$STAGE/etc/ssl/certs"
+cat "$STAGE"/usr/share/ca-certificates/mozilla/*.crt > "$STAGE/etc/ssl/certs/ca-certificates.crt" 2>/dev/null || true
+for bin in node git curl; do
+  if [ ! -x "$STAGE/usr/bin/$bin" ]; then
+    echo "mkrootfs: $bin missing or not executable in stage — refusing to bake" >&2
+    exit 1
+  fi
+done
+# iproute2 lands in sbin on Alpine (usr/sbin or sbin depending on release) —
+# checked separately from the usr/bin loop above.
+if [ ! -x "$STAGE/usr/sbin/ip" ] && [ ! -x "$STAGE/sbin/ip" ]; then
+  echo "mkrootfs: ip missing after iproute2 install — refusing to bake" >&2
+  exit 1
+fi
+HOME="$STAGE/root" npm install --prefix "$STAGE/usr" -g @mariozechner/pi-coding-agent@0.73.1
+if [ ! -x "$STAGE/usr/bin/pi" ]; then
+  echo "mkrootfs: pi missing or not executable after npm install — refusing to bake" >&2
+  exit 1
+fi
+
+# pi provider config: the box-verified zai/openai-completions setup with two
+# sandbox deltas (plan P4-7):
+#   1. baseUrl http:// (not https) — credentialed hosts refuse CONNECT, so
+#      the guest speaks plain http to the local egress proxy, which rewrites
+#      the scheme upstream and injects the real Authorization header.
+#   2. no apiKey field — pi takes it from ZAI_API_KEY, which the runner
+#      profile sets to a placeholder (the real key stays in the daemon env
+#      as MAQUINISTA_EGRESS_CRED_ZAI; nothing secret is baked into the
+#      image).
+mkdir -p "$STAGE/root/.pi/agent"
+cat > "$STAGE/root/.pi/agent/models.json" <<'EOF'
+{
+  "providers": {
+    "zai": {
+      "baseUrl": "http://api.z.ai/api/coding/paas/v4",
+      "api": "openai-completions",
+      "models": [
+        {
+          "id": "glm-5.3-flash",
+          "name": "GLM-5.3-Flash",
+          "reasoning": true,
+          "input": ["text"],
+          "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+          "contextWindow": 200000,
+          "maxTokens": 131072,
+          "compat": {
+            "supportsDeveloperRole": false,
+            "thinkingFormat": "zai",
+            "zaiToolStream": true
+          }
+        }
+      ]
+    }
+  }
+}
+EOF
+cat > "$STAGE/root/.pi/agent/settings.json" <<'EOF'
+{
+  "lastChangelogVersion": "0.73.1",
+  "defaultProvider": "zai",
+  "defaultModel": "glm-5.3-flash"
+}
+EOF
+
+# pi proxy preload (P4-7, 03/12): undici's ProxyAgent TUNNELS http:// targets
+# via CONNECT, but the egress proxy refuses CONNECT to credentialed hosts —
+# the host injects the real Authorization on the absolute-form path, so the
+# guest must never open an end-to-end tunnel to them. pi builds
+# EnvHttpProxyAgent without proxyTunnel:false, which made every model call
+# die as "Connection error." (verified on the box: undici sends CONNECT for
+# http://, the proxy 403s, the openai SDK wraps it as APIConnectionError).
+# The fix is a node --import preload that wraps globalThis.fetch with a
+# proxyTunnel:false dispatcher: http targets go absolute-form through the
+# proxy (the curl path), https targets keep CONNECT, no_proxy stays direct.
+UNDICI="$STAGE/usr/lib/node_modules/@mariozechner/pi-coding-agent/node_modules/undici/index.js"
+CLIJS="$STAGE/usr/lib/node_modules/@mariozechner/pi-coding-agent/dist/cli.js"
+if [ ! -f "$UNDICI" ] || ! grep -q "EnvHttpProxyAgent" "$CLIJS"; then
+  echo "mkrootfs: pi vendored undici/cli.js layout changed — proxy preload guard failed, refusing to bake" >&2
+  exit 1
+fi
+cat > "$STAGE/usr/lib/pi-proxy-preload.mjs" <<'EOF'
+import { EnvHttpProxyAgent } from "/usr/lib/node_modules/@mariozechner/pi-coding-agent/node_modules/undici/index.js";
+const agent = new EnvHttpProxyAgent({ bodyTimeout: 0, headersTimeout: 0, proxyTunnel: false });
+const builtInFetch = globalThis.fetch;
+globalThis.fetch = (input, init) => builtInFetch(input, { ...init, dispatcher: init?.dispatcher || agent });
+EOF
+# npm installs pi as a symlink (usr/bin/pi → ../lib/.../cli.js); `cat >`
+# would follow it and rewrite dist/cli.js with this wrapper (exec self-loop)
+# — remove the link first, then write a real file.
+rm -f "$STAGE/usr/bin/pi"
+cat > "$STAGE/usr/bin/pi" <<'EOF'
+#!/bin/sh
+# P4-7: preload wraps fetch with a proxyTunnel:false undici dispatcher —
+# see /usr/lib/pi-proxy-preload.mjs for the full rationale.
+exec node --import /usr/lib/pi-proxy-preload.mjs /usr/lib/node_modules/@mariozechner/pi-coding-agent/dist/cli.js "$@"
+EOF
+chmod 755 "$STAGE/usr/bin/pi"
 
 echo "== build image ($SIZE) via mke2fs -d"
 rm -f "$OUT"

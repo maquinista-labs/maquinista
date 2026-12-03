@@ -15,6 +15,7 @@ package firecracker
 
 import (
 	"fmt"
+	"log"
 	"os"
 	"regexp"
 	"sync"
@@ -23,6 +24,7 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/sandbox"
 	"github.com/maquinista-labs/maquinista/internal/sandbox/firecracker/protocol"
 	"github.com/maquinista-labs/maquinista/internal/sandbox/firecracker/vsockdial"
+	"github.com/maquinista-labs/maquinista/internal/sandbox/runner"
 )
 
 // Config sets where VM assets and per-VM state live.
@@ -63,6 +65,13 @@ const adoptionTimeout = 2 * time.Second
 type Provider struct {
 	cfg      Config
 	launcher Launcher
+
+	// Egress, when set, decides per agent whether the host serves the P4-6
+	// egress proxy for that VM. Injected (not imported): this package stays
+	// free of the database and of the allowlist policy, and a nil Egress
+	// means egress is off — the guest still boots, just with no outbound
+	// path and no proxy env in its children.
+	Egress EgressFactory
 
 	mu      sync.Mutex
 	vms     map[string]*Instance // live instances by agent id
@@ -107,9 +116,45 @@ func (p *Provider) EnsureSession(session string) error {
 // Spawn boots (or reuses) the agent's VM and PTY-spawns the command inside.
 // cmd is one shell line run as /bin/sh -c <cmd>; env replaces the guest
 // child environment entirely (guests hold no credentials — protocol doc).
+//
+// cmd == "" selects the runner profile from env["RUNNER_TYPE"]
+// (internal/sandbox/runner): the profile's shell line becomes the command
+// and, when the profile carries a TranscriptGlob, Spawn also opens the
+// follow channel and mirrors the guest transcript under
+// <RunDir>/<id>/transcript/ — the durable record the monitor parses. A
+// mirror that cannot start fails the spawn: without it the session produces
+// no agent_outbox rows, which is exactly the failure the P4 gate exists to
+// catch.
 func (p *Provider) Spawn(session, id, dir, cmd string, env map[string]string) (sandbox.Instance, error) {
 	if !vmIDRe.MatchString(id) {
 		return nil, fmt.Errorf("firecracker: bad instance id %q", id)
+	}
+
+	// Profile resolution happens BEFORE the VM boots: a bad runner name must
+	// not cost a boot cycle.
+	var transcriptGlob string
+	if cmd == "" {
+		prof, err := runner.Lookup(env["RUNNER_TYPE"])
+		if err != nil {
+			return nil, fmt.Errorf("firecracker: spawn %s: %w", id, err)
+		}
+		cmd = prof.Command()
+		transcriptGlob = prof.TranscriptGlob
+		// Profile env defaults ride the spawn (P4-7): pi's placeholder
+		// ZAI_API_KEY and friends. Caller-provided keys win, so a test or
+		// the daemon can override any profile default.
+		if len(prof.Env) > 0 {
+			merged := make(map[string]string, len(env)+len(prof.Env))
+			for k, v := range env {
+				merged[k] = v
+			}
+			for k, v := range prof.Env {
+				if _, ok := merged[k]; !ok {
+					merged[k] = v
+				}
+			}
+			env = merged
+		}
 	}
 
 	p.mu.Lock()
@@ -137,6 +182,24 @@ func (p *Provider) Spawn(session, id, dir, cmd string, env map[string]string) (s
 		return nil, fmt.Errorf("firecracker: guest %s not ready: %w", id, err)
 	}
 
+	// P4-6: start the host egress proxy BEFORE the guest can run anything, so
+	// the first command a runner issues already has a working HTTP_PROXY. A
+	// failure here is logged, not fatal: the VM stays usable, just with no
+	// outbound path (and no proxy env, so children fail loudly rather than
+	// hammering a dead proxy).
+	var egressSrv *egressServer
+	if p.Egress != nil {
+		if px := p.Egress(id); px != nil {
+			srv, eerr := serveEgress(uds, px)
+			if eerr != nil {
+				log.Printf("firecracker: egress disabled for %s: %v", id, eerr)
+			} else {
+				egressSrv = srv
+				env = egressEnv(env)
+			}
+		}
+	}
+
 	inst, err := ptyAttach(uds, protocol.PTYRequest{
 		Cmd:  []string{"/bin/sh", "-c", cmd},
 		Cwd:  dir,
@@ -144,12 +207,37 @@ func (p *Provider) Spawn(session, id, dir, cmd string, env map[string]string) (s
 		Rows: 24, Cols: 80,
 	})
 	if err != nil {
+		if egressSrv != nil {
+			egressSrv.Close()
+		}
 		proc.Stop()
 		return nil, fmt.Errorf("firecracker: pty spawn %s: %w", id, err)
 	}
 	inst.init(id, runDir, proc)
+	if egressSrv != nil {
+		// Owned by the instance: Kill closes it and drops the socket file.
+		inst.addCloser(egressSrv)
+	}
+	if transcriptGlob != "" {
+		if err := p.startTranscriptMirror(inst, transcriptGlob); err != nil {
+			proc.Stop()
+			return nil, fmt.Errorf("firecracker: transcript mirror %s: %w", id, err)
+		}
+	}
 	p.track(inst)
 	return inst, nil
+}
+
+// startTranscriptMirror opens the follow channel for the profile glob and
+// mirrors every guest transcript file under <runDir>/transcript/. The
+// follow conn is owned by the instance (closed on Kill); the mirror file is
+// closed by the follow goroutine when the stream ends.
+func (p *Provider) startTranscriptMirror(inst *Instance, glob string) error {
+	mirror, err := newTranscriptMirror(inst.runDir + "/transcript")
+	if err != nil {
+		return err
+	}
+	return inst.TailTranscript(glob, mirror)
 }
 
 // Attach re-opens a handle to a running instance.

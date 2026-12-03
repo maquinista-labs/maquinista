@@ -18,9 +18,12 @@
 // the agent itself.
 //
 // Port 5003 (transcript follow): the host sends ONE JSON line
-// (FollowRequest); the reply is raw file bytes — no framing. The host mirror
-// is an append-only byte sink, so passthrough keeps it byte-identical to the
-// guest transcript.
+// (FollowRequest); the reply is a frame stream — one FrameTranscriptFile
+// header before the first byte of each transcript file (the request path may
+// be a glob, and runners rotate files per session), then FrameTranscriptData
+// frames carrying raw appended file bytes. The host mirror is append-only
+// per file: a header frame names the file to (re)open/truncate, so offsets
+// never mix across files.
 package protocol
 
 import (
@@ -38,7 +41,23 @@ const (
 	PortPTY = 5002
 	// PortFollow is the P4 transcript follow channel (FollowRequest + raw bytes).
 	PortFollow = 5003
+
+	// PortEgress is the P4-6 egress channel. Unlike 5001-5003 it is
+	// GUEST-initiated: the guest agent dials AF_VSOCK CID 2 (the host) on
+	// this port and Firecracker bridges each such connection to the host
+	// unix socket <uds_path>_5004, where the provider serves the egress
+	// HTTP proxy (internal/egress). Nothing is served on this port inside
+	// the guest — the guest's loopback forwarder (127.0.0.1:3128) pipes
+	// into it. The direction and the <uds>_<port> naming are proven by
+	// docs/run-logs/2026-12-02-sandbox-p4-egress-probe.md.
+	PortEgress = 5004
 )
+
+// EgressLoopback is where the guest agent serves the loopback forwarder that
+// children point their HTTP(S)_PROXY at. It lives in protocol (not in the
+// guest agent) because both sides of the boundary depend on it: the guest
+// binds it and the host bakes it into every child environment.
+const EgressLoopback = "127.0.0.1:3128"
 
 // Frame types for the PTY channel.
 const (
@@ -46,6 +65,21 @@ const (
 	FrameOutput byte = 0x02 // guest→host: bytes from the pty (stdout+stderr)
 	FrameExit   byte = 0x03 // guest→host: ExitPayload JSON, terminal event
 	FrameStatus byte = 0x04 // guest→host: StatusPayload JSON, after request
+)
+
+// Frame types for the follow channel (port 5003). Header-then-data keeps the
+// stream self-describing when the followed file changes: the host mirror
+// switches files exactly when a header frame arrives, never mid-stream.
+const (
+	// FrameTranscriptFile is a guest→host header frame carrying a
+	// TranscriptFilePayload: the guest file whose bytes follow. Sent before
+	// the first byte of EVERY followed file — the first match and every
+	// rotation to a newer file.
+	FrameTranscriptFile byte = 0x05
+	// FrameTranscriptData carries raw appended bytes of the file named by the
+	// most recent header frame. Concatenated per file it is byte-identical
+	// to the guest transcript.
+	FrameTranscriptData byte = 0x06
 )
 
 // MaxPayload caps a single frame payload. Guards against garbage after a
@@ -72,9 +106,12 @@ type PTYRequest struct {
 }
 
 // FollowRequest is the one-line JSON request that opens the follow channel.
-// Offset clamps down to the current file size when the VM restarted under a
-// stale host offset (follow from now), and the guest waits for the file to
-// exist — pi/claude transcripts are created lazily.
+// Path may be a literal file or a glob: the guest waits for the first match
+// (pi/claude create transcripts lazily), then follows the newest match by
+// mtime, rotating to newer files as they appear — each rotation announced by
+// a FrameTranscriptFile header. Offset applies to the FIRST matched file and
+// clamps down to its current size when the VM restarted under a stale host
+// offset (follow from now); every rotated file is streamed from zero.
 type FollowRequest struct {
 	Path   string `json:"path"`
 	Offset int64  `json:"offset"`
@@ -93,6 +130,14 @@ type StatusPayload struct {
 	OK       bool   `json:"ok"`
 	Attached bool   `json:"attached"`
 	Error    string `json:"error,omitempty"`
+}
+
+// TranscriptFilePayload is the header frame of the follow channel: it names
+// the guest transcript file whose bytes follow. The host mirror derives its
+// local file name from the basename, so a rotation (new session file)
+// becomes a new local mirror file instead of corrupted appends.
+type TranscriptFilePayload struct {
+	Path string `json:"path"`
 }
 
 // WriteFrame writes one frame: type byte, 4-byte BE length, payload.

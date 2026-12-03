@@ -54,6 +54,8 @@ All consumers use `LISTEN` + a poll fallback (10 s) so a missed `NOTIFY`
 | `task_context` | Per-task journal (observations, verdicts, results, fix/salvage rows); freeze observations carry `cause` — `silent_success` (no respawn budget burned) vs `true_freeze` (counts against `MAQUINISTA_WATCHDOG_RESPAWN_CAP`), NULL = unclassified (ADR-0008) |
 | `job_registry` | Scheduled jobs (cron + hooks) |
 | `soul_templates` | Reusable soul templates |
+| `sandbox_egress_rules` | P4-6 per-agent egress allowlist read by the host-side egress proxy (host, upstream scheme, credential_ref — never the secret); cascade-deletes with the agent |
+| `sandbox_egress_audit` | P4-6 egress audit trail: one row per allowed request/tunnel and per block (reason, status, bytes); no FK — the security log outlives agent rows |
 
 ## Connection pooling
 

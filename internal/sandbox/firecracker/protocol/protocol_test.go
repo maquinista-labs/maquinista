@@ -107,3 +107,79 @@ func TestWriteFrameRejectsOversizedPayload(t *testing.T) {
 		t.Fatal("oversized payload accepted")
 	}
 }
+
+func TestTranscriptFileFrameRoundtrip(t *testing.T) {
+	var buf bytes.Buffer
+	payload, err := json.Marshal(TranscriptFilePayload{Path: "/root/.claude/projects/x/abc.jsonl"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFrame(&buf, FrameTranscriptFile, payload); err != nil {
+		t.Fatal(err)
+	}
+	typ, got, err := ReadFrame(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if typ != FrameTranscriptFile {
+		t.Fatalf("type = %#x, want %#x", typ, FrameTranscriptFile)
+	}
+	var h TranscriptFilePayload
+	if err := json.Unmarshal(got, &h); err != nil {
+		t.Fatal(err)
+	}
+	if h.Path != "/root/.claude/projects/x/abc.jsonl" {
+		t.Fatalf("path = %q", h.Path)
+	}
+}
+
+// TestFollowFrameStream documents the follow-channel shape: exactly one
+// header frame before the first byte of each file, data frames between.
+func TestFollowFrameStream(t *testing.T) {
+	var buf bytes.Buffer
+	header, _ := json.Marshal(TranscriptFilePayload{Path: "/g/a.jsonl"})
+	if err := WriteFrame(&buf, FrameTranscriptFile, header); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFrame(&buf, FrameTranscriptData, []byte("line1\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFrame(&buf, FrameTranscriptData, []byte("line2\n")); err != nil {
+		t.Fatal(err)
+	}
+	header2, _ := json.Marshal(TranscriptFilePayload{Path: "/g/b.jsonl"})
+	if err := WriteFrame(&buf, FrameTranscriptFile, header2); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFrame(&buf, FrameTranscriptData, []byte("new\n")); err != nil {
+		t.Fatal(err)
+	}
+
+	var files []string
+	var data []byte
+	for buf.Len() > 0 {
+		typ, payload, err := ReadFrame(&buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch typ {
+		case FrameTranscriptFile:
+			var h TranscriptFilePayload
+			if err := json.Unmarshal(payload, &h); err != nil {
+				t.Fatal(err)
+			}
+			files = append(files, h.Path)
+		case FrameTranscriptData:
+			data = append(data, payload...)
+		default:
+			t.Fatalf("unexpected frame %#x", typ)
+		}
+	}
+	if got := strings.Join(files, ","); got != "/g/a.jsonl,/g/b.jsonl" {
+		t.Fatalf("header frames = %q", got)
+	}
+	// Data frames concatenate per file; the consumer resets on headers.
+	if string(data) != "line1\nline2\nnew\n" {
+		t.Fatalf("data = %q", data)
+	}
+}
