@@ -204,7 +204,7 @@ func (b *Bot) Run(ctx context.Context) error {
 		default:
 		}
 
-		updates, err := b.getUpdatesRaw(offset, 30)
+		updates, err := b.getUpdatesRaw(offset, b.pollTimeout())
 		if err != nil {
 			log.Printf("Error getting updates: %v", err)
 			continue
@@ -222,6 +222,16 @@ func (b *Bot) Run(ctx context.Context) error {
 			cleanupCache(offset - 1000)
 		}
 	}
+}
+
+// pollTimeout returns the Telegram long-poll timeout in seconds: the
+// configured value (MAQUINISTA_TELEGRAM_POLL, default 30), guarding the
+// zero value that direct struct construction (tests) leaves behind.
+func (b *Bot) pollTimeout() int {
+	if b.config.TelegramPollSec > 0 {
+		return b.config.TelegramPollSec
+	}
+	return 30
 }
 
 // handleUpdate routes an update to the appropriate handler.

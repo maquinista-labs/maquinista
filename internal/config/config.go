@@ -44,6 +44,11 @@ type Config struct {
 	// Monitor
 	MonitorPollInterval float64
 
+	// Telegram long-poll timeout in seconds (MAQUINISTA_TELEGRAM_POLL,
+	// default 30). P4 E2E: tests drop this to ~5s so ctrl messages posted
+	// to the control topic surface without waiting out a full 30s poll.
+	TelegramPollSec int
+
 	// CLI binary path (for bridge)
 	MaquinistaBin string
 
@@ -226,6 +231,15 @@ func Load(envFile ...string) (*Config, error) {
 		}
 	}
 
+	telegramPollSec := 30
+	if v := os.Getenv("MAQUINISTA_TELEGRAM_POLL"); v != "" {
+		n, perr := strconv.Atoi(v)
+		if perr != nil || n < 1 {
+			return nil, fmt.Errorf("invalid MAQUINISTA_TELEGRAM_POLL %q: want seconds >= 1", v)
+		}
+		telegramPollSec = n
+	}
+
 	scriptsDir := os.Getenv("MAQUINISTA_SCRIPTS_DIR")
 
 	var queueTopicID int64
@@ -313,6 +327,7 @@ func Load(envFile ...string) (*Config, error) {
 		ClaudeCommand:         claudeCmd,
 		MaquinistaBin:         maquinistaBin,
 		MonitorPollInterval:   pollInterval,
+		TelegramPollSec:       telegramPollSec,
 		DatabaseURL:           os.Getenv("DATABASE_URL"),
 		ScriptsDir:            scriptsDir,
 		QueueTopicID:          queueTopicID,
