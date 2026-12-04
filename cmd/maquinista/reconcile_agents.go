@@ -121,10 +121,12 @@ func reconcileAgentPanes(ctx context.Context, cfg *config.Config, pool *pgxpool.
 		live := a.TmuxWindow != "" && tmuxWindowExists(cfg.TmuxSessionName, a.TmuxWindow)
 		if !live && prov.Backend() == "firecracker" && a.TmuxWindow != "" {
 			if inst, aerr := prov.Attach(cfg.TmuxSessionName, a.TmuxWindow); aerr == nil && inst != nil && inst.Alive() {
+				promoteAdoptedAgent(ctx, pool, a.ID)
 				continue
 			}
 		}
 		if live {
+			promoteAdoptedAgent(ctx, pool, a.ID)
 			continue
 		}
 		if dupSessions[a.SessionID] {
@@ -141,6 +143,30 @@ func reconcileAgentPanes(ctx context.Context, cfg *config.Config, pool *pgxpool.
 		respawned++
 	}
 	return respawned, nil
+}
+
+// promoteAdoptedAgent marks a parked agent live again once its pane is
+// proven up. The reconcile query deliberately includes status='stopped'
+// so daemon restarts can re-adopt parked panes, but the attach-alive
+// path used to leave the row 'stopped' — the sidecar manager only boots
+// sidecars for running/idle/working agents, so the adopted instance
+// served nobody until a human flipped the status (observed 04/12 with
+// the firecracker E2E stack: VM alive, agent unreachable). Mirrors the
+// respawn path's status write, restricted to rows that are actually
+// parked so already-running agents keep their catch-up epoch untouched.
+func promoteAdoptedAgent(ctx context.Context, pool *pgxpool.Pool, agentID string) {
+	upCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	ct, err := pool.Exec(upCtx, `
+		UPDATE agents
+		SET status = 'running', last_seen = NOW(), started_at = NOW()
+		WHERE id = $1 AND status = 'stopped'
+	`, agentID)
+	if err != nil {
+		log.Printf("reconcile: promote adopted agent %s: %v", agentID, err)
+	} else if ct.RowsAffected() > 0 {
+		log.Printf("reconcile: %s pane proven live (adopted); status stopped -> running", agentID)
+	}
 }
 
 // respawnAgent recreates a tmux window for a known agent row. Reuses
