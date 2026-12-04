@@ -59,7 +59,7 @@ func TestSweepStaleWindowBindings_StaleBindingCleared(t *testing.T) {
 
 	res, err := SweepStaleWindowBindings(ctx, pool, noSuchSession, func(string) ([]tmux.Window, error) {
 		return nil, nil // post-restart: no windows at all yet
-	})
+	}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,7 +86,7 @@ func TestSweepStaleWindowBindings_CollisionLiveRowReported(t *testing.T) {
 
 	res, err := SweepStaleWindowBindings(ctx, pool, noSuchSession, func(string) ([]tmux.Window, error) {
 		return []tmux.Window{win("@7", "impl-other-r2"), win("@9", "impl-other-r2")}, nil
-	})
+	}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +111,7 @@ func TestSweepStaleWindowBindings_CollisionDeadRowSilent(t *testing.T) {
 
 	res, err := SweepStaleWindowBindings(ctx, pool, noSuchSession, func(string) ([]tmux.Window, error) {
 		return []tmux.Window{win("@3", "impl-young-r2")}, nil
-	})
+	}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +132,7 @@ func TestSweepStaleWindowBindings_HealthyUntouched(t *testing.T) {
 
 	res, err := SweepStaleWindowBindings(ctx, pool, noSuchSession, func(string) ([]tmux.Window, error) {
 		return []tmux.Window{win("@12", "reviewer-alive-r2"), win("@13", "someone-else")}, nil
-	})
+	}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,7 +154,7 @@ func TestSweepStaleWindowBindings_NoSessionClearsAll(t *testing.T) {
 
 	res, err := SweepStaleWindowBindings(ctx, pool, noSuchSession, func(string) ([]tmux.Window, error) {
 		return nil, errors.New("no such session")
-	})
+	}, "")
 	if err != nil {
 		t.Fatalf("sweep must tolerate a missing session: %v", err)
 	}
@@ -165,5 +165,28 @@ func TestSweepStaleWindowBindings_NoSessionClearsAll(t *testing.T) {
 		if got := bindingOf(t, ctx, pool, id); got != "" {
 			t.Fatalf("%s binding = %q, want empty", id, got)
 		}
+	}
+}
+
+// TestSweepSkipsFirecrackerBackend: with the firecracker sandbox backend,
+// tmux_window carries the provider INSTANCE id, not a pane id — pane
+// resolution is meaningless and clearing would erase the only handle the
+// boot reconcile uses for provider adoption (Attach+Alive keeps a VM that
+// survived a restart). The sweep must not touch any binding.
+func TestSweepSkipsFirecrackerBackend(t *testing.T) {
+	ctx, pool := setupBindings(t)
+	seedAgent(t, ctx, pool, "e2e-pi", "running", "e2e-pi")
+
+	res, err := SweepStaleWindowBindings(ctx, pool, noSuchSession, func(string) ([]tmux.Window, error) {
+		return nil, nil // no panes at all — irrelevant under firecracker
+	}, "firecracker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Cleared != 0 || res.Mismatched != 0 {
+		t.Fatalf("res = %+v, want sweep no-op under firecracker", res)
+	}
+	if got := bindingOf(t, ctx, pool, "e2e-pi"); got != "e2e-pi" {
+		t.Fatalf("VM binding = %q, want kept (provider adoption handle)", got)
 	}
 }

@@ -242,7 +242,7 @@ func runOrchestratorSupervised(ctx context.Context) error {
 		// bindings and reports live-row collisions ONCE, loud, instead of
 		// letting the churn repeat silently.
 		sweepCtx, sweepCancel := context.WithTimeout(context.Background(), 15*time.Second)
-		if res, err := agent.SweepStaleWindowBindings(sweepCtx, pool, cfg.TmuxSessionName, tmux.ListWindows); err != nil {
+		if res, err := agent.SweepStaleWindowBindings(sweepCtx, pool, cfg.TmuxSessionName, tmux.ListWindows, cfg.SandboxBackend); err != nil {
 			log.Printf("reconcile: window-binding sweep failed: %v (continuing)", err)
 		} else {
 			if res.Cleared > 0 {

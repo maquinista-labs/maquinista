@@ -56,9 +56,20 @@ type WindowLister func(session string) ([]tmux.Window, error)
 // does not resolve to a live pane named for the row's own id. See the
 // package-comment above for the failure this closes. sessionName is only
 // a label here (list is injected); pass cfg.TmuxSessionName.
-func SweepStaleWindowBindings(ctx context.Context, pool *pgxpool.Pool, sessionName string, list WindowLister) (BindingSweepResult, error) {
+//
+// sandboxBackend is the daemon-wide sandbox backend. When it is
+// "firecracker" the sweep is a no-op: VM-backed rows carry the provider
+// INSTANCE id in tmux_window, not a pane id, so pane resolution is
+// meaningless for them — clearing would erase the only handle the boot
+// reconcile has for provider adoption (Attach+Alive keeps a VM that
+// survived a daemon restart, instead of double-spawning a fresh one).
+// Liveness for VM agents is the provider's job, not this sweep's.
+func SweepStaleWindowBindings(ctx context.Context, pool *pgxpool.Pool, sessionName string, list WindowLister, sandboxBackend string) (BindingSweepResult, error) {
 	var res BindingSweepResult
 	if pool == nil {
+		return res, nil
+	}
+	if sandboxBackend == "firecracker" {
 		return res, nil
 	}
 
