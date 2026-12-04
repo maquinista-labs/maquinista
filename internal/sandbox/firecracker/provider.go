@@ -303,13 +303,14 @@ func (p *Provider) Attach(session, id string) (sandbox.Instance, error) {
 	//     session is invisible, so a failure fails the attach — reconcile
 	//     answers by respawning fresh.
 	if p.Egress != nil {
-		if px := p.Egress(id); px != nil {
-			srv, eerr := serveEgress(uds, px)
-			if eerr != nil {
-				log.Printf("firecracker: egress re-serve for adopted %s: %v", id, eerr)
-			} else {
-				inst.addCloser(srv)
-			}
+		px := p.Egress(id)
+		if px == nil {
+			log.Printf("firecracker: egress factory returned no proxy for adopted %s (no rules?)", id)
+		} else if srv, eerr := serveEgress(uds, px); eerr != nil {
+			log.Printf("firecracker: egress re-serve for adopted %s: %v", id, eerr)
+		} else {
+			inst.addCloser(srv)
+			log.Printf("firecracker: egress re-served for adopted %s", id)
 		}
 	}
 	if glob := attachProfileGlob(runDir); glob != "" {
