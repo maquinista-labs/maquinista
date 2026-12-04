@@ -193,6 +193,20 @@ func runOrchestratorSupervised(ctx context.Context) error {
 	}
 	b.SetMonitorState(ms)
 
+	// Establish the DB pool BEFORE the sandbox provider: the firecracker
+	// egress factory captures the pool at construction (RulesForAgent at
+	// egress time). A pool built only after this point left p.Egress nil
+	// for the whole daemon lifetime — adopted VMs silently had no egress
+	// (observed 04/12: pi drives died with "Connection error." while the
+	// daemon logged nothing).
+	if pool == nil && cfg.DatabaseURL != "" {
+		if p, dbErr := db.Connect(cfg.DatabaseURL); dbErr != nil {
+			log.Printf("monitor: cannot connect DB: %v", dbErr)
+		} else {
+			pool = p
+		}
+	}
+
 	// P4: resolve the sandbox provider ONCE for the daemon, before any
 	// reconcile. An explicit firecracker backend must not silently degrade
 	// to tmux — if the VM provider cannot be built, fail the daemon loudly:
@@ -207,17 +221,6 @@ func runOrchestratorSupervised(ctx context.Context) error {
 
 	liveBindings := b.ReconcileState()
 	log.Printf("Startup: %d live bindings recovered", liveBindings)
-
-	// Ensure a DB pool is available before constructing monitor sources — the
-	// Phase A DB-backed session discovery requires it. Sources tolerate a
-	// nil pool (no sessions discovered until the pool lands).
-	if pool == nil && cfg.DatabaseURL != "" {
-		if p, dbErr := db.Connect(cfg.DatabaseURL); dbErr != nil {
-			log.Printf("monitor: cannot connect DB: %v", dbErr)
-		} else {
-			pool = p
-		}
-	}
 
 	// Phase B of json-state-migration: let state.State route its read/write
 	// paths through Postgres when a pool is available. Without this, the
