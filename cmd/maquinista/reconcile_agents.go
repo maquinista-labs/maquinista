@@ -121,12 +121,12 @@ func reconcileAgentPanes(ctx context.Context, cfg *config.Config, pool *pgxpool.
 		live := a.TmuxWindow != "" && tmuxWindowExists(cfg.TmuxSessionName, a.TmuxWindow)
 		if !live && prov.Backend() == "firecracker" && a.TmuxWindow != "" {
 			if inst, aerr := prov.Attach(cfg.TmuxSessionName, a.TmuxWindow); aerr == nil && inst != nil && inst.Alive() {
-				promoteAdoptedAgent(ctx, pool, a.ID)
+				adoptLiveAgent(ctx, cfg, pool, botState, prov, a.ID, a.TmuxWindow)
 				continue
 			}
 		}
 		if live {
-			promoteAdoptedAgent(ctx, pool, a.ID)
+			adoptLiveAgent(ctx, cfg, pool, botState, prov, a.ID, a.TmuxWindow)
 			continue
 		}
 		if dupSessions[a.SessionID] {
@@ -143,6 +143,25 @@ func reconcileAgentPanes(ctx context.Context, cfg *config.Config, pool *pgxpool.
 		respawned++
 	}
 	return respawned, nil
+}
+
+// adoptLiveAgent completes adoption of a live pane for a parked row: the
+// status promotion (see promoteAdoptedAgent) plus the window-runner wiring
+// the monitor needs. Firecracker sessions are discovered by the vm
+// transcript source, which owns windows mapped to the "vm" runner — mapping
+// them to the agent's runner type (the tmux convention) would make every
+// source skip the session and no transcript would ever reach the outbox.
+func adoptLiveAgent(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, botState *state.State, prov sandbox.Provider, agentID, windowID string) {
+	promoteAdoptedAgent(ctx, pool, agentID)
+	if botState == nil {
+		return
+	}
+	runnerName := cfg.DefaultRunner
+	if prov.Backend() == "firecracker" {
+		runnerName = "vm"
+	}
+	botState.SetWindowRunner(windowID, runnerName)
+	_ = botState.Save(filepath.Join(cfg.MaquinistaDir, "state.json"))
 }
 
 // promoteAdoptedAgent marks a parked agent live again once its pane is
@@ -332,7 +351,13 @@ func respawnAgent(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, b
 	}
 
 	if botState != nil {
-		botState.SetWindowRunner(windowID, cfg.DefaultRunner)
+		runnerName := cfg.DefaultRunner
+		if prov.Backend() == "firecracker" {
+			// VM sessions are discovered by the vm transcript source,
+			// which owns windows mapped to "vm" — not the agent runner.
+			runnerName = "vm"
+		}
+		botState.SetWindowRunner(windowID, runnerName)
 		botState.SetWindowDisplayName(windowID, agentID)
 		_ = botState.Save(filepath.Join(cfg.MaquinistaDir, "state.json"))
 	}
