@@ -146,6 +146,10 @@ func (i *Instance) alive() bool {
 	return !i.dead
 }
 
+// Alive implements sandbox.Instance: the handle's VM-side connection has
+// not been marked dead (crash, exit, or a deadInstance from Attach).
+func (i *Instance) Alive() bool { return i.alive() }
+
 func (i *Instance) vmuxUDS() string { return i.runDir + "/vmux.sock" }
 
 func (i *Instance) markDead(code int) {
@@ -293,6 +297,15 @@ type TranscriptSink interface {
 // closed (if it implements io.Closer), which flushes the mirror file.
 // sink must be safe for the single goroutine calling it.
 func (i *Instance) TailTranscript(path string, sink TranscriptSink) error {
+	return i.TailTranscriptFrom(path, 0, sink)
+}
+
+// TailTranscriptFrom opens the follow channel with an explicit start offset
+// into the first matched guest file. The guest clamps an over-large offset
+// down to the file's current size, so a large value means "stream only
+// appends from now on" — used by Attach so a re-opened follow never replays
+// the transcript's history into a fresh mirror.
+func (i *Instance) TailTranscriptFrom(path string, offset int64, sink TranscriptSink) error {
 	conn, err := vsockdial.DialUDS(i.vmuxUDS(), protocol.PortFollow)
 	if err != nil {
 		return fmt.Errorf("firecracker: follow dial %s: %w", path, err)
@@ -301,7 +314,7 @@ func (i *Instance) TailTranscript(path string, sink TranscriptSink) error {
 	i.follow = append(i.follow, conn)
 	i.mu.Unlock()
 
-	b, err := json.Marshal(protocol.FollowRequest{Path: path, Offset: 0})
+	b, err := json.Marshal(protocol.FollowRequest{Path: path, Offset: offset})
 	if err != nil {
 		conn.Close()
 		return err

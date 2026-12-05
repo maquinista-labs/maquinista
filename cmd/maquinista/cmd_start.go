@@ -193,12 +193,12 @@ func runOrchestratorSupervised(ctx context.Context) error {
 	}
 	b.SetMonitorState(ms)
 
-	liveBindings := b.ReconcileState()
-	log.Printf("Startup: %d live bindings recovered", liveBindings)
-
-	// Ensure a DB pool is available before constructing monitor sources — the
-	// Phase A DB-backed session discovery requires it. Sources tolerate a
-	// nil pool (no sessions discovered until the pool lands).
+	// Establish the DB pool BEFORE the sandbox provider: the firecracker
+	// egress factory captures the pool at construction (RulesForAgent at
+	// egress time). A pool built only after this point left p.Egress nil
+	// for the whole daemon lifetime — adopted VMs silently had no egress
+	// (observed 04/12: pi drives died with "Connection error." while the
+	// daemon logged nothing).
 	if pool == nil && cfg.DatabaseURL != "" {
 		if p, dbErr := db.Connect(cfg.DatabaseURL); dbErr != nil {
 			log.Printf("monitor: cannot connect DB: %v", dbErr)
@@ -206,6 +206,21 @@ func runOrchestratorSupervised(ctx context.Context) error {
 			pool = p
 		}
 	}
+
+	// P4: resolve the sandbox provider ONCE for the daemon, before any
+	// reconcile. An explicit firecracker backend must not silently degrade
+	// to tmux — if the VM provider cannot be built, fail the daemon loudly:
+	// every VM-backed agent would otherwise respawn as a host tmux pane
+	// whose transcript mirror and PTY semantics diverge from what the P4
+	// turn pipeline expects.
+	prov, provErr := sandboxProvider(cfg, pool)
+	if provErr != nil {
+		return fmt.Errorf("sandbox backend %q unavailable: %w", cfg.SandboxBackend, provErr)
+	}
+	log.Printf("sandbox backend: %s", prov.Backend())
+
+	liveBindings := b.ReconcileState()
+	log.Printf("Startup: %d live bindings recovered", liveBindings)
 
 	// Phase B of json-state-migration: let state.State route its read/write
 	// paths through Postgres when a pool is available. Without this, the
@@ -230,7 +245,7 @@ func runOrchestratorSupervised(ctx context.Context) error {
 		// bindings and reports live-row collisions ONCE, loud, instead of
 		// letting the churn repeat silently.
 		sweepCtx, sweepCancel := context.WithTimeout(context.Background(), 15*time.Second)
-		if res, err := agent.SweepStaleWindowBindings(sweepCtx, pool, cfg.TmuxSessionName, tmux.ListWindows); err != nil {
+		if res, err := agent.SweepStaleWindowBindings(sweepCtx, pool, cfg.TmuxSessionName, tmux.ListWindows, cfg.SandboxBackend); err != nil {
 			log.Printf("reconcile: window-binding sweep failed: %v (continuing)", err)
 		} else {
 			if res.Cleared > 0 {
@@ -251,7 +266,7 @@ func runOrchestratorSupervised(ctx context.Context) error {
 		// Claude's context carries across restarts.
 		if cwd, cwdErr := resolveStartCWD(cfg); cwdErr == nil {
 			respawnCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-			if n, err := reconcileAgentPanes(respawnCtx, cfg, pool, b.State(), cwd); err != nil {
+			if n, err := reconcileAgentPanes(respawnCtx, cfg, pool, b.State(), cwd, prov); err != nil {
 				log.Printf("reconcile: %v", err)
 			} else if n > 0 {
 				log.Printf("reconcile: respawned %d agent pane(s) after restart", n)
@@ -335,14 +350,10 @@ func runOrchestratorSupervised(ctx context.Context) error {
 	var sidecarMgr *sidecar.Manager
 	if pool != nil {
 		b.SetPool(pool)
-		// P1 seam: resolve the sandbox provider once for the daemon.
-		// Unknown backend falls back to tmux (default) with a log line;
-		// firecracker builds with the egress factory wired (P4-7).
-		prov, provErr := sandboxProvider(cfg, pool)
-		if provErr != nil {
-			log.Printf("sandbox: %v (falling back to tmux)", provErr)
-			prov = sandboxtmux.Provider{}
-		}
+		// P1 seam: prov was already resolved before the boot reconcile —
+		// this block only wires it into the sidecar manager. (P4: no
+		// second sandboxProvider call, and no tmux fallback for an
+		// explicit firecracker backend.)
 		sidecarMgr = sidecar.NewManager(pool, cfg.TmuxSessionName, activeInboxMap.Set, prov)
 		if n, err := sidecarMgr.Boot(ctx); err != nil {
 			log.Printf("sidecar manager: boot error: %v", err)
@@ -372,7 +383,7 @@ func runOrchestratorSupervised(ctx context.Context) error {
 		// Also syncs the sidecar manager so newly-online agents get
 		// their own inbox goroutine within the next reconcile tick.
 		if cwd, cwdErr := resolveStartCWD(cfg); cwdErr == nil {
-			go runDashboardAgentReconcile(ctx, cfg, pool, b.State(), cwd, sidecarMgr)
+			go runDashboardAgentReconcile(ctx, cfg, pool, b.State(), cwd, sidecarMgr, prov)
 			log.Println("dashboard: periodic agent reconcile started")
 		}
 
@@ -687,7 +698,18 @@ func runOrchestratorSupervised(ctx context.Context) error {
 		}
 	}
 
-	err = b.Run(ctx)
+	if cfg.TelegramPolling {
+		err = b.Run(ctx)
+	} else {
+		// Dispatcher-only mode (MAQUINISTA_TELEGRAM_POLLING=off): the bot
+		// leg skips getUpdates so a second isolated daemon may share the
+		// same bot token's poll (P4 orchestrator E2E runs beside prod).
+		// Relay + dispatcher above still deliver outbox rows to Telegram.
+		// ctx is signal-wired by daemonize; park until shutdown.
+		log.Println("telegram: polling disabled (MAQUINISTA_TELEGRAM_POLLING=off) — dispatcher-only mode")
+		<-ctx.Done()
+		err = nil
+	}
 
 	log.Println("Saving state...")
 	if saveErr := ms.ForceSave(msPath); saveErr != nil {
@@ -702,7 +724,7 @@ func runOrchestratorSupervised(ctx context.Context) error {
 // panes. After each reconcile pass it syncs the sidecar manager so that
 // newly-online agents get their own inbox goroutine within the same tick.
 // Runs as a background goroutine; terminates on ctx cancel.
-func runDashboardAgentReconcile(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, botState *state.State, defaultCWD string, mgr *sidecar.Manager) {
+func runDashboardAgentReconcile(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, botState *state.State, defaultCWD string, mgr *sidecar.Manager, prov sandbox.Provider) {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 
@@ -712,7 +734,7 @@ func runDashboardAgentReconcile(ctx context.Context, cfg *config.Config, pool *p
 			log.Println("dashboard: agent reconcile stopped")
 			return
 		case <-ticker.C:
-			if n, err := reconcileAgentPanes(ctx, cfg, pool, botState, defaultCWD); err != nil {
+			if n, err := reconcileAgentPanes(ctx, cfg, pool, botState, defaultCWD, prov); err != nil {
 				log.Printf("dashboard: reconcile error: %v", err)
 			} else if n > 0 {
 				log.Printf("dashboard: provisioned %d new agent pane(s)", n)

@@ -156,6 +156,46 @@ func (m *Manager) ActiveCount() int {
 	return len(m.running)
 }
 
+// driverFor selects the PTY driver for agentID by backend (P4): agents
+// running in Firecracker VMs drive through the provider instance's PTY;
+// tmux agents keep the send-keys driver.
+func (m *Manager) driverFor(agentID string) PtyDriver {
+	if m.prov.Backend() == "firecracker" {
+		return vmDriver{m: m, agentID: agentID}
+	}
+	return m.makeTmuxDriver(agentID)
+}
+
+// vmDriver forwards inbox text into a Firecracker VM agent's PTY via the
+// sandbox provider (P4: orchestrator-driven sandbox sessions). The instance
+// id lives in the agents row's tmux_window column — the reconcile writes
+// inst.ID() there for both backends, so the same column stays the handle.
+type vmDriver struct {
+	m       *Manager
+	agentID string
+}
+
+// Drive attaches to the agent's VM at drive time and sends text. Attach
+// never probes liveness (ADR-0010): a gone instance surfaces on
+// SendKeysWithDelay and the inbox row fails with retry, mirroring the tmux
+// driver's vanished-window contract.
+func (d vmDriver) Drive(ctx context.Context, text string) error {
+	var vmID string
+	if err := d.m.pool.QueryRow(ctx,
+		`SELECT tmux_window FROM agents WHERE id=$1`, d.agentID,
+	).Scan(&vmID); err != nil {
+		return fmt.Errorf("sidecar %s: lookup vm id: %w", d.agentID, err)
+	}
+	if vmID == "" {
+		return fmt.Errorf("sidecar %s: no vm id set", d.agentID)
+	}
+	inst, attErr := d.m.prov.Attach(d.m.session, vmID)
+	if attErr != nil {
+		return fmt.Errorf("sidecar %s: attach vm %s: %w", d.agentID, vmID, attErr)
+	}
+	return inst.SendKeysWithDelay(text, 500)
+}
+
 func (m *Manager) spawnLocked(agentID string) {
 	ctx, cancel := context.WithCancel(m.parentCtx)
 	done := make(chan struct{})
@@ -163,7 +203,7 @@ func (m *Manager) spawnLocked(agentID string) {
 	cfg := DefaultConfig(agentID)
 	cfg.OnClaim = m.onClaim
 
-	driver := m.makeTmuxDriver(agentID)
+	driver := m.driverFor(agentID)
 	s := New(m.pool, cfg, driver, noopTailer{})
 
 	go func() {

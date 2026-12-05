@@ -19,8 +19,8 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/git"
 	"github.com/maquinista-labs/maquinista/internal/mailbox"
 	"github.com/maquinista-labs/maquinista/internal/memory"
+	"github.com/maquinista-labs/maquinista/internal/sandbox"
 	"github.com/maquinista-labs/maquinista/internal/state"
-	sandboxtmux "github.com/maquinista-labs/maquinista/internal/sandbox/tmux"
 )
 
 // reconcileAgentPanes walks every persistent agent (role='user',
@@ -38,7 +38,7 @@ import (
 // come up before the bot starts accepting messages. Each respawn
 // blocks up to 15s waiting for the TUI to be ready; errors are logged
 // and the next agent proceeds.
-func reconcileAgentPanes(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, botState *state.State, defaultCWD string) (int, error) {
+func reconcileAgentPanes(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, botState *state.State, defaultCWD string, prov sandbox.Provider) (int, error) {
 	if pool == nil {
 		return 0, nil
 	}
@@ -110,7 +110,23 @@ func reconcileAgentPanes(ctx context.Context, cfg *config.Config, pool *pgxpool.
 		// Already live? The DB-tracked tmux_window may be stale after a
 		// daemon restart — the tmux session was torn down, so the id we
 		// remembered won't resolve. tmuxWindowExists guards against that.
-		if a.TmuxWindow != "" && tmuxWindowExists(cfg.TmuxSessionName, a.TmuxWindow) {
+		//
+		// VM-backed agents (firecracker) have NO tmux pane by design —
+		// their tmux_window column carries the provider instance id, so
+		// tmuxWindowExists is always false and would respawn-loop against
+		// the provider's "instance already running" guard. Ask the
+		// provider instead: Attach answers liveness from the registry or
+		// the run-dir VM socket (and re-adopts instances that survived a
+		// daemon restart).
+		live := a.TmuxWindow != "" && tmuxWindowExists(cfg.TmuxSessionName, a.TmuxWindow)
+		if !live && prov.Backend() == "firecracker" && a.TmuxWindow != "" {
+			if inst, aerr := prov.Attach(cfg.TmuxSessionName, a.TmuxWindow); aerr == nil && inst != nil && inst.Alive() {
+				adoptLiveAgent(ctx, cfg, pool, botState, prov, a.ID, a.TmuxWindow)
+				continue
+			}
+		}
+		if live {
+			adoptLiveAgent(ctx, cfg, pool, botState, prov, a.ID, a.TmuxWindow)
 			continue
 		}
 		if dupSessions[a.SessionID] {
@@ -120,13 +136,56 @@ func reconcileAgentPanes(ctx context.Context, cfg *config.Config, pool *pgxpool.
 				log.Printf("reconcile: clear duplicate session_id for %s: %v", a.ID, err)
 			}
 		}
-		if err := respawnAgent(ctx, cfg, pool, botState, defaultCWD, a.ID, a.CWD, a.RunnerType, a.SessionID, a.WorkspaceScope, a.RepoRoot); err != nil {
+		if err := respawnAgent(ctx, cfg, pool, botState, defaultCWD, a.ID, a.CWD, a.RunnerType, a.SessionID, a.WorkspaceScope, a.RepoRoot, prov); err != nil {
 			log.Printf("reconcile: respawn %s: %v", a.ID, err)
 			continue
 		}
 		respawned++
 	}
 	return respawned, nil
+}
+
+// adoptLiveAgent completes adoption of a live pane for a parked row: the
+// status promotion (see promoteAdoptedAgent) plus the window-runner wiring
+// the monitor needs. Firecracker sessions are discovered by the vm
+// transcript source, which owns windows mapped to the "vm" runner — mapping
+// them to the agent's runner type (the tmux convention) would make every
+// source skip the session and no transcript would ever reach the outbox.
+func adoptLiveAgent(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, botState *state.State, prov sandbox.Provider, agentID, windowID string) {
+	promoteAdoptedAgent(ctx, pool, agentID)
+	if botState == nil {
+		return
+	}
+	runnerName := cfg.DefaultRunner
+	if prov.Backend() == "firecracker" {
+		runnerName = "vm"
+	}
+	botState.SetWindowRunner(windowID, runnerName)
+	_ = botState.Save(filepath.Join(cfg.MaquinistaDir, "state.json"))
+}
+
+// promoteAdoptedAgent marks a parked agent live again once its pane is
+// proven up. The reconcile query deliberately includes status='stopped'
+// so daemon restarts can re-adopt parked panes, but the attach-alive
+// path used to leave the row 'stopped' — the sidecar manager only boots
+// sidecars for running/idle/working agents, so the adopted instance
+// served nobody until a human flipped the status (observed 04/12 with
+// the firecracker E2E stack: VM alive, agent unreachable). Mirrors the
+// respawn path's status write, restricted to rows that are actually
+// parked so already-running agents keep their catch-up epoch untouched.
+func promoteAdoptedAgent(ctx context.Context, pool *pgxpool.Pool, agentID string) {
+	upCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	ct, err := pool.Exec(upCtx, `
+		UPDATE agents
+		SET status = 'running', last_seen = NOW(), started_at = NOW()
+		WHERE id = $1 AND status = 'stopped'
+	`, agentID)
+	if err != nil {
+		log.Printf("reconcile: promote adopted agent %s: %v", agentID, err)
+	} else if ct.RowsAffected() > 0 {
+		log.Printf("reconcile: %s pane proven live (adopted); status stopped -> running", agentID)
+	}
 }
 
 // respawnAgent recreates a tmux window for a known agent row. Reuses
@@ -136,7 +195,7 @@ func reconcileAgentPanes(ctx context.Context, cfg *config.Config, pool *pgxpool.
 // When workspaceScope is "agent" or "task" and workspaceRepoRoot is
 // populated, the tmux window opens in the resolved worktree dir and
 // the worktree is created on demand if missing (restart path).
-func respawnAgent(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, botState *state.State, defaultCWD, agentID, cwd, runnerType, sessionID, workspaceScope, workspaceRepoRoot string) error {
+func respawnAgent(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, botState *state.State, defaultCWD, agentID, cwd, runnerType, sessionID, workspaceScope, workspaceRepoRoot string, prov sandbox.Provider) error {
 	if cwd == "" {
 		cwd = defaultCWD
 	}
@@ -198,15 +257,12 @@ func respawnAgent(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, b
 	// resume-aware command line.
 	//
 	// P1 seam (plans/draft/sandbox-deployment.md rev 2): the session and
-	// window now go through sandbox.Provider. An unknown backend name
-	// falls back to tmux so a bad env var can never strand agents offline.
-	prov, provErr := sandboxtmux.For(cfg.SandboxBackend)
-	if provErr != nil {
-		log.Printf("reconcile: sandbox: %v (falling back to tmux)", provErr)
-		prov = sandboxtmux.Provider{}
-	}
+	// window now go through sandbox.Provider. P4: the provider is built
+	// once by the daemon (cmd_start.sandboxProvider) and threaded here so
+	// VM-backed agents respawn into real Firecracker instances instead of
+	// silently falling back to tmux.
 	if err := prov.EnsureSession(cfg.TmuxSessionName); err != nil {
-		return fmt.Errorf("ensure tmux session: %w", err)
+		return fmt.Errorf("ensure sandbox session: %w", err)
 	}
 
 	// hasSoul controls --system-prompt injection; we hit the soul table
@@ -222,21 +278,36 @@ func respawnAgent(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, b
 	}
 
 	runnerCmd, env := agentspawn.ResolveRunnerCmd(cfg, agentID, cwd, hasSoul, sessionID)
+	if prov.Backend() == "firecracker" {
+		// P4 orchestrator-driven VMs: the guest runs the static runner
+		// profile (internal/sandbox/runner) resolved from env["RUNNER_TYPE"]
+		// inside the rootfs — host-shaped command lines (soul render
+		// subshells, host paths, --resume flags) are meaningless inside the
+		// microVM. cmd="" also makes Spawn start the transcript mirror that
+		// VMSource tails into agent_outbox. NB: the agent row's cwd must be
+		// a guest path (e.g. /work) when the backend is firecracker.
+		runnerCmd = ""
+	}
 	inst, err := prov.Spawn(cfg.TmuxSessionName, agentID, cwd, runnerCmd, env)
 	if err != nil {
-		return fmt.Errorf("new tmux window: %w", err)
+		return fmt.Errorf("sandbox spawn %s: %w", agentID, err)
 	}
 	windowID := inst.ID()
 	label := "fresh"
 	if sessionID != "" {
 		label = "resume=" + sessionID
 	}
-	log.Printf("reconcile: respawned %s at %s:%s (cwd=%s, runner=%s, %s)",
-		agentID, cfg.TmuxSessionName, windowID, cwd, runnerCmd, label)
+	log.Printf("reconcile: respawned %s at %s:%s (backend=%s, cwd=%s, runner=%q, %s)",
+		agentID, cfg.TmuxSessionName, windowID, prov.Backend(), cwd, runnerCmd, label)
 
 	// Wait for the runner TUI so the inbox consumer's first send-keys
 	// lands on a live prompt. Same timeout we use in tier-3 spawn.
-	if err := agentspawn.WaitForReady(cfg.TmuxSessionName, windowID, 15*time.Second); err != nil {
+	// VM agents skip this: readiness is only observable at PTY I/O time
+	// (ADR-0010) and the VM boots asynchronously — a gone instance
+	// surfaces on the first drive and fails the inbox row with retry.
+	if prov.Backend() == "firecracker" {
+		log.Printf("reconcile: %s booting in VM (readiness checked at first drive)", agentID)
+	} else if err := agentspawn.WaitForReady(cfg.TmuxSessionName, windowID, 15*time.Second); err != nil {
 		log.Printf("reconcile: %s not ready within timeout: %v", agentID, err)
 		// If the pane is already gone and we were resuming a session, the
 		// session ID is stale. Kill the dead window, clear session_id and
@@ -248,7 +319,7 @@ func respawnAgent(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, b
 			clearCtx, clearCancel := context.WithTimeout(ctx, 3*time.Second)
 			_, _ = pool.Exec(clearCtx, `UPDATE agents SET session_id = '' WHERE id = $1`, agentID)
 			clearCancel()
-			return respawnAgent(ctx, cfg, pool, botState, defaultCWD, agentID, cwd, runnerType, "", workspaceScope, workspaceRepoRoot)
+			return respawnAgent(ctx, cfg, pool, botState, defaultCWD, agentID, cwd, runnerType, "", workspaceScope, workspaceRepoRoot, prov)
 		}
 	}
 
@@ -280,7 +351,13 @@ func respawnAgent(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, b
 	}
 
 	if botState != nil {
-		botState.SetWindowRunner(windowID, cfg.DefaultRunner)
+		runnerName := cfg.DefaultRunner
+		if prov.Backend() == "firecracker" {
+			// VM sessions are discovered by the vm transcript source,
+			// which owns windows mapped to "vm" — not the agent runner.
+			runnerName = "vm"
+		}
+		botState.SetWindowRunner(windowID, runnerName)
 		botState.SetWindowDisplayName(windowID, agentID)
 		_ = botState.Save(filepath.Join(cfg.MaquinistaDir, "state.json"))
 	}

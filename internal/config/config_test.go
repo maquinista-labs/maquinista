@@ -14,6 +14,7 @@ func clearEnv() {
 		"MAQUINISTA_DASHBOARD_LISTEN", "MAQUINISTA_DASHBOARD_AUTH",
 		"MAQUINISTA_DASHBOARD_THEME", "MAQUINISTA_DASHBOARD_NODE_BIN",
 		"MAQUINISTA_MAX_AGENTS_PER_USER",
+		"MAQUINISTA_TELEGRAM_POLLING",
 	} {
 		os.Unsetenv(key)
 	}
@@ -66,6 +67,54 @@ func TestLoad_Defaults(t *testing.T) {
 	}
 	if cfg.MaxAgentsPerUser != 2 {
 		t.Errorf("MaxAgentsPerUser = %d, want default 2", cfg.MaxAgentsPerUser)
+	}
+	if !cfg.TelegramPolling {
+		t.Errorf("TelegramPolling = false, want default true")
+	}
+}
+
+// MAQUINISTA_TELEGRAM_POLLING turns off ONLY the bot poller (dispatcher-only
+// daemon, P4 E2E): relay + dispatcher must stay usable while a second daemon
+// owns the same bot token's getUpdates. Pin every accepted spelling.
+func TestLoad_TelegramPollingToggle(t *testing.T) {
+	for _, tc := range []struct {
+		val string
+		on  bool
+	}{
+		{"", true},
+		{"1", true},
+		{"true", true},
+		{"on", true},
+		{"yes", true},
+		{"OFF", false},
+		{"0", false},
+		{"false", false},
+		{"no", false},
+	} {
+		clearEnv()
+		os.Setenv("TELEGRAM_BOT_TOKEN", "test-token")
+		os.Setenv("ALLOWED_USERS", "123")
+		os.Setenv("MAQUINISTA_DIR", t.TempDir())
+		if tc.val != "" {
+			os.Setenv("MAQUINISTA_TELEGRAM_POLLING", tc.val)
+		}
+
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("MAQUINISTA_TELEGRAM_POLLING=%q: unexpected error: %v", tc.val, err)
+		}
+		if cfg.TelegramPolling != tc.on {
+			t.Errorf("MAQUINISTA_TELEGRAM_POLLING=%q: TelegramPolling = %v, want %v", tc.val, cfg.TelegramPolling, tc.on)
+		}
+	}
+
+	clearEnv()
+	os.Setenv("TELEGRAM_BOT_TOKEN", "test-token")
+	os.Setenv("ALLOWED_USERS", "123")
+	os.Setenv("MAQUINISTA_DIR", t.TempDir())
+	os.Setenv("MAQUINISTA_TELEGRAM_POLLING", "maybe")
+	if _, err := Load(); err == nil {
+		t.Errorf("MAQUINISTA_TELEGRAM_POLLING=maybe: want error, got nil")
 	}
 }
 

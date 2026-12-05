@@ -91,3 +91,22 @@ func (i Instance) CapturePane(withAnsi bool) (string, error) {
 func (i Instance) Kill() error {
 	return basetmux.KillWindow(i.session, i.id)
 }
+
+// Alive implements sandbox.Instance: the window still exists in the
+// session (liveness was previously only observable at I/O time; the
+// reconcile now asks this instead of respawning missing panes blind).
+func (i Instance) Alive() bool {
+	if i.id == "" {
+		return false
+	}
+	windows, err := basetmux.ListWindows(i.session)
+	if err != nil {
+		return false
+	}
+	for _, w := range windows {
+		if w.ID == i.id {
+			return true
+		}
+	}
+	return false
+}

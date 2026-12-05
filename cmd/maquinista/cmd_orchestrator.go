@@ -27,10 +27,21 @@ import (
 // runOrchestratorSupervised, called from the daemonize.Run
 // foreground path.
 
-// maquinistaDir resolves ~/.maquinista (falling back to /tmp if
-// $HOME is unset). Both the orchestrator PID / log paths and the
-// legacy maquinista.pid live under it.
+// maquinistaDir resolves the daemon state dir: MAQUINISTA_DIR when set
+// (expanded ~), otherwise ~/.maquinista (falling back to /tmp if
+// $HOME is unset). PID / log files live under it. Honoring
+// MAQUINISTA_DIR here (matching internal/config) lets E2E daemons run
+// beside the production daemon without sharing PID files.
 func maquinistaDir() string {
+	if v := os.Getenv("MAQUINISTA_DIR"); v != "" {
+		if strings.HasPrefix(v, "~") {
+			if home, err := os.UserHomeDir(); err == nil {
+				v = filepath.Join(home, strings.TrimPrefix(v, "~"))
+			}
+		}
+		_ = os.MkdirAll(v, 0o755)
+		return v
+	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "/tmp/maquinista"

@@ -183,7 +183,10 @@ func ResolveRunnerCmd(cfg *config.Config, agentID, cwd string, hasSoul bool, res
 		"AGENT_ID":    agentID,
 		"RUNNER_TYPE": cfg.DefaultRunner,
 	}
-	if cfg.DatabaseURL != "" {
+	// P4: env crosses the vsock into the guest for firecracker — the
+	// daemon's DB credentials must never reach the VM. Guests run
+	// profile-managed runners (internal/sandbox/runner) with no DB access.
+	if cfg.DatabaseURL != "" && cfg.SandboxBackend != "firecracker" {
 		env["DATABASE_URL"] = cfg.DatabaseURL
 	}
 	r, rerr := runner.Get(cfg.DefaultRunner)

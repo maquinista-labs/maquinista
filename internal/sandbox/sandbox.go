@@ -65,6 +65,13 @@ type Instance interface {
 
 	// Kill terminates the instance.
 	Kill() error
+
+	// Alive reports whether the underlying instance is reachable right
+	// now: tmux checks the window still exists; firecracker checks the
+	// registry/VM socket. Dead handles (the seam's "gone" answer) are
+	// always false. Reconcile-style callers use this instead of probing
+	// I/O so a live VM-backed agent is never respawned.
+	Alive() bool
 }
 
 // Stats is per-instance resource accounting (P6: dashboard cost feed,

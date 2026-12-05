@@ -16,8 +16,11 @@ package firecracker
 import (
 	"fmt"
 	"log"
+	"math"
 	"os"
+	"path/filepath"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -175,6 +178,13 @@ func (p *Provider) Spawn(session, id, dir, cmd string, env map[string]string) (s
 		return nil, fmt.Errorf("firecracker: launch %s: %w", id, err)
 	}
 
+	// Persist the runner profile for daemon-restart adoption: Attach must
+	// re-open the transcript follow with the profile's glob, and the spawn
+	// env that carried RUNNER_TYPE is gone by then (VM registry is P5+).
+	if werr := os.WriteFile(filepath.Join(runDir, "profile.txt"), []byte(env["RUNNER_TYPE"]+"\n"), 0o644); werr != nil {
+		log.Printf("firecracker: persist profile for %s: %v", id, werr)
+	}
+
 	// Readiness = the P3 exec channel answering `true` (guest agent up).
 	uds := proc.VsockUDS()
 	if err := execProbe(uds, p.cfg.BootTimeout); err != nil {
@@ -280,8 +290,60 @@ func (p *Provider) Attach(session, id string) (sandbox.Instance, error) {
 	conn.closeVM = true // Kill on an adopted instance must stop the VM too
 	inst = conn
 	inst.init(id, runDir, nil)
+	// P4 adoption wiring: a daemon restart lost the two host-side runtime
+	// services the spawn path created, leaving the adopted VM's agent
+	// invisible (no transcript mirror) and mute (no egress):
+	//   - the egress proxy. The guest's frozen env points at the stable
+	//     <vmux.sock>_5004 UDS, so re-serving restores model egress for the
+	//     already-running runner. Mirroring the spawn contract, a failure
+	//     is logged, not fatal.
+	//   - the transcript follow. Reopened "from now" (the guest clamps the
+	//     offset to the file's live size) so the fresh mirror never replays
+	//     history into the monitor. Like the spawn path, a mirror-less
+	//     session is invisible, so a failure fails the attach — reconcile
+	//     answers by respawning fresh.
+	if p.Egress != nil {
+		px := p.Egress(id)
+		if px == nil {
+			log.Printf("firecracker: egress factory returned no proxy for adopted %s (no rules?)", id)
+		} else if srv, eerr := serveEgress(uds, px); eerr != nil {
+			log.Printf("firecracker: egress re-serve for adopted %s: %v", id, eerr)
+		} else {
+			inst.addCloser(srv)
+			log.Printf("firecracker: egress re-served for adopted %s", id)
+		}
+	}
+	if glob := attachProfileGlob(runDir); glob != "" {
+		mirror, merr := newTranscriptMirror(inst.runDir + "/transcript")
+		if merr != nil {
+			inst.Kill()
+			return nil, fmt.Errorf("firecracker: transcript mirror attach %s: %w", id, merr)
+		}
+		if err := inst.TailTranscriptFrom(glob, math.MaxInt64, mirror); err != nil {
+			inst.Kill()
+			return nil, fmt.Errorf("firecracker: transcript follow attach %s: %w", id, err)
+		}
+	}
 	p.track(inst)
 	return inst, nil
+}
+
+// attachProfileGlob resolves the transcript glob of an adopted VM's runner.
+// Spawn persists the runner name in runDir/profile.txt; VMs spawned before
+// that marker existed fall back to the P4-7 default sandbox runner (pi).
+func attachProfileGlob(runDir string) string {
+	name := "pi"
+	if b, err := os.ReadFile(filepath.Join(runDir, "profile.txt")); err == nil {
+		if n := strings.TrimSpace(string(b)); n != "" {
+			name = n
+		}
+	}
+	prof, err := runner.Lookup(name)
+	if err != nil {
+		log.Printf("firecracker: adopted profile %q: %v", name, err)
+		return ""
+	}
+	return prof.TranscriptGlob
 }
 
 // track registers the instance and wires the crash watchdog.
