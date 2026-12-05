@@ -698,3 +698,29 @@ func TestRingTrimAndANSIScrub(t *testing.T) {
 		t.Fatalf("ring tail = %q, want bcdef", s)
 	}
 }
+
+// P4-8 drive (05/12): the guest PTY replaces the child environment with
+// req.Env, so a caller env without PATH left pi unable to spawn `sh`
+// (`spawn sh ENOENT` on every bash tool call). Defaults must fill in
+// caller-wins.
+func TestWithGuestDefaultsCallerWins(t *testing.T) {
+	got := withGuestDefaults(map[string]string{"PATH": "/custom", "FOO": "bar"})
+	if got["PATH"] != "/custom" {
+		t.Fatalf("PATH = %q, caller must win", got["PATH"])
+	}
+	if got["HOME"] == "" || got["TERM"] == "" {
+		t.Fatalf("HOME/TERM not defaulted: %v", got)
+	}
+	if got["FOO"] != "bar" {
+		t.Fatalf("FOO lost: %v", got)
+	}
+
+	full := map[string]string{"PATH": "/a", "HOME": "/h", "TERM": "t"}
+	if got := withGuestDefaults(full); len(got) != 3 {
+		t.Fatalf("complete env must pass through unchanged, got %v", got)
+	}
+
+	if got := withGuestDefaults(nil); got["PATH"] == "" {
+		t.Fatalf("nil env must still get PATH, got %v", got)
+	}
+}

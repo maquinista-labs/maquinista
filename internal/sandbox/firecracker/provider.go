@@ -160,6 +160,15 @@ func (p *Provider) Spawn(session, id, dir, cmd string, env map[string]string) (s
 		}
 	}
 
+	// P4-8 drive (05/12): guestagent/pty.go replaces the whole child
+	// environment with req.Env ("COMPLETE environment" contract), but the
+	// daemon's env carried no PATH/HOME/TERM — pi booted and reached its
+	// model fine (config lookup falls back to getpwuid), yet every tool
+	// spawn failed with `spawn sh ENOENT` (node resolves bare "sh" via
+	// PATH). Baseline defaults here, caller-wins, mirroring egressEnv's
+	// merge style.
+	env = withGuestDefaults(env)
+
 	p.mu.Lock()
 	if inst := p.vms[id]; inst != nil && inst.alive() {
 		p.mu.Unlock()
@@ -236,6 +245,38 @@ func (p *Provider) Spawn(session, id, dir, cmd string, env map[string]string) (s
 	}
 	p.track(inst)
 	return inst, nil
+}
+
+// withGuestDefaults fills the baseline guest environment caller-wins: only
+// keys the caller (or profile merge) did not set. The guest PTY handler
+// treats req.Env as the COMPLETE child environment, so a missing PATH makes
+// every bare-binary spawn inside the VM fail with ENOENT.
+func withGuestDefaults(env map[string]string) map[string]string {
+	defaults := [][2]string{
+		{"PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"},
+		{"HOME", "/root"},
+		{"TERM", "xterm-256color"},
+	}
+	missing := false
+	for _, kv := range defaults {
+		if _, ok := env[kv[0]]; !ok {
+			missing = true
+			break
+		}
+	}
+	if !missing {
+		return env
+	}
+	out := make(map[string]string, len(env)+len(defaults))
+	for k, v := range env {
+		out[k] = v
+	}
+	for _, kv := range defaults {
+		if _, ok := out[kv[0]]; !ok {
+			out[kv[0]] = kv[1]
+		}
+	}
+	return out
 }
 
 // startTranscriptMirror opens the follow channel for the profile glob and
