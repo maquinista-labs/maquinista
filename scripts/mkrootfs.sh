@@ -122,14 +122,32 @@ fi
 #   1. baseUrl http:// (not https) — credentialed hosts refuse CONNECT, so
 #      the guest speaks plain http to the local egress proxy, which rewrites
 #      the scheme upstream and injects the real Authorization header.
-#   2. no apiKey field — pi takes it from ZAI_API_KEY, which the runner
-#      profile sets to a placeholder (the real key stays in the daemon env
-#      as MAQUINISTA_EGRESS_CRED_ZAI; nothing secret is baked into the
-#      image).
+#   2. Custom providers need an apiKey in models.json (pi throws without
+#      one); the value baked here is the shared egress placeholder — the
+#      proxy replaces Authorization host-side from MAQUINISTA_EGRESS_CRED_<REF>,
+#      so nothing secret is baked into the image. 05/12: default flipped to
+#      the openrouter provider (z.ai out of balance; zai entry kept for the
+#      recharge switch — flipping settings.json + the egress rule is enough).
 mkdir -p "$STAGE/root/.pi/agent"
 cat > "$STAGE/root/.pi/agent/models.json" <<'EOF'
 {
   "providers": {
+    "openrouter": {
+      "baseUrl": "http://openrouter.ai/api/v1",
+      "api": "openai-completions",
+      "apiKey": "sandbox-egress-placeholder",
+      "models": [
+        {
+          "id": "google/gemini-2.5-flash-lite",
+          "name": "Gemini 2.5 Flash Lite (OpenRouter)",
+          "reasoning": false,
+          "input": ["text"],
+          "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+          "contextWindow": 1048576,
+          "maxTokens": 65536
+        }
+      ]
+    },
     "zai": {
       "baseUrl": "http://api.z.ai/api/coding/paas/v4",
       "api": "openai-completions",
@@ -156,8 +174,8 @@ EOF
 cat > "$STAGE/root/.pi/agent/settings.json" <<'EOF'
 {
   "lastChangelogVersion": "0.73.1",
-  "defaultProvider": "zai",
-  "defaultModel": "glm-5.3-flash"
+  "defaultProvider": "openrouter",
+  "defaultModel": "google/gemini-2.5-flash-lite"
 }
 EOF
 
