@@ -138,7 +138,7 @@ cat > "$STAGE/root/.pi/agent/models.json" <<'EOF'
       "apiKey": "sandbox-egress-placeholder",
       "models": [
         {
-          "id": "google/gemini-2.5-flash-lite",
+          "id": "nvidia/nemotron-3.5-lightning:free",
           "name": "Gemini 2.5 Flash Lite (OpenRouter)",
           "reasoning": false,
           "input": ["text"],
@@ -175,7 +175,7 @@ cat > "$STAGE/root/.pi/agent/settings.json" <<'EOF'
 {
   "lastChangelogVersion": "0.73.1",
   "defaultProvider": "openrouter",
-  "defaultModel": "google/gemini-2.5-flash-lite"
+  "defaultModel": "nvidia/nemotron-3.5-lightning:free"
 }
 EOF
 
