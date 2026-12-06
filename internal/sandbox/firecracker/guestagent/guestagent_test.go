@@ -278,6 +278,51 @@ func TestFollowStreamAppend(t *testing.T) {
 	}
 }
 
+// TestFollowAdoptStreamsOnlyTail: the adopt path requests a huge offset
+// ("follow from now"). The guest clamps it to the file size and — after the
+// P4-8 drive bug — must SEEK the fd to that offset: the first send was
+// replaying the file's head into the fresh mirror. Two consecutive appends
+// also prove the poll loop keeps running after the first send.
+func TestFollowAdoptStreamsOnlyTail(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "t.jsonl")
+	os.WriteFile(path, []byte("head\n"), 0o644)
+
+	host, guest := net.Pipe()
+	done := make(chan struct{})
+	go func() { followServe(guest); close(done) }()
+
+	fmt.Fprintf(host, `{"path":%q,"offset":9223372036854775807}`+"\n", path)
+	mustFollowHeader(t, host, path)
+
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.WriteString("tail1\n")
+	f.Close()
+	if got := mustFollowData(t, host); got != "tail1\n" {
+		t.Fatalf("first append = %q, want only the tail (head replay bug?)", got)
+	}
+
+	f, err = os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.WriteString("tail2\n")
+	f.Close()
+	if got := mustFollowData(t, host); got != "tail2\n" {
+		t.Fatalf("second append = %q, loop died after first send?", got)
+	}
+
+	host.Close()
+	select {
+	case <-done:
+	case <-time.After(testTimeout):
+		t.Fatal("followServe did not return after host close")
+	}
+}
+
 func TestFollowWaitsForLazyFile(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "late.jsonl") // does not exist yet

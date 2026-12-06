@@ -124,6 +124,7 @@ func followServe(conn net.Conn) {
 			sent += n
 			cur.offset += n
 			if err != nil {
+				log.Printf("follow %s: stream broke after %d bytes: %v", cur.path, sent, err)
 				return // host closed or stream broke: done
 			}
 		} else if size < cur.offset {
@@ -160,10 +161,21 @@ func switchTo(conn net.Conn, req protocol.FollowRequest, prev *followTarget, pat
 			log.Printf("follow %s: offset %d > size %d, clamping", path, offset, info.Size())
 			offset = info.Size()
 		}
+		if offset > 0 {
+			// Adopt case: the fd opens at 0 but the bookkeeping offset is
+			// past the head. streamFrames reads sequentially from the fd's
+			// position, so without this Seek the first send would replay
+			// the file's HEAD into the fresh mirror (seen live in the P4-8
+			// drive: mirror got the first 698 bytes instead of the tail).
+			if _, err := f.Seek(offset, io.SeekStart); err != nil {
+				f.Close()
+				return nil, fmt.Errorf("seek %s to %d: %w", path, offset, err)
+			}
+		}
 	}
 	header, err := json.Marshal(protocol.TranscriptFilePayload{Path: path})
 	if err == nil {
-		err = protocol.WriteFrame(conn, protocol.FrameTranscriptFile, header)
+		err = writeFrame(conn, protocol.FrameTranscriptFile, header)
 	}
 	if err != nil {
 		f.Close()
@@ -198,6 +210,18 @@ func newestGlobMatch(pattern string) (string, time.Time) {
 	return best, bestT
 }
 
+// writeFrame writes one frame under a bounded deadline. Without it a host
+// that stops draining wedges the follow goroutine silently forever — the
+// P4-8 drive stall — because vsock writes block once the transport buffer
+// fills and nothing in the loop ever notices. Ten seconds of no progress is
+// a dead host: return the error and let the follow exit loudly.
+func writeFrame(conn net.Conn, typ byte, payload []byte) error {
+	if err := conn.SetWriteDeadline(time.Now().Add(10 * time.Second)); err == nil {
+		defer conn.SetWriteDeadline(time.Time{})
+	}
+	return protocol.WriteFrame(conn, typ, payload)
+}
+
 // streamFrames copies exactly n bytes from the file as FrameTranscriptData
 // frames of at most followChunk each.
 func streamFrames(conn net.Conn, f *os.File, n int64) (int64, error) {
@@ -210,7 +234,7 @@ func streamFrames(conn net.Conn, f *os.File, n int64) (int64, error) {
 		}
 		m, rerr := f.Read(buf[:chunk])
 		if m > 0 {
-			if werr := protocol.WriteFrame(conn, protocol.FrameTranscriptData, buf[:m]); werr != nil {
+			if werr := writeFrame(conn, protocol.FrameTranscriptData, buf[:m]); werr != nil {
 				return written, werr
 			}
 			written += int64(m)
@@ -266,8 +290,19 @@ func runnerHome() string {
 // nothing after the request line, so any readable byte would be a protocol
 // violation and is treated as "still alive"; a timeout means alive, EOF or
 // a real error means gone.
+//
+// SetReadDeadline's error is checked: on a conn whose deadlines silently
+// fail (the P4-8 drive stall — the stale in-VM agent lacked the poller
+// registration), an ignored error turns the probe read into a forever-block
+// and the follow freezes right after its first send. A deadline-set failure
+// means the conn is not healthy (closed pipe errors here too) — exit so the
+// failure is loud ("follow done" in the serial log) instead of a silent
+// wedge; writeFrame's bounded write deadline is the backstop for a host
+// that dies mid-stream.
 func connAlive(conn net.Conn) bool {
-	conn.SetReadDeadline(time.Now().Add(1 * time.Millisecond))
+	if err := conn.SetReadDeadline(time.Now().Add(10 * time.Millisecond)); err != nil {
+		return false
+	}
 	_, err := conn.Read(make([]byte, 1))
 	conn.SetReadDeadline(time.Time{})
 	if err == nil {

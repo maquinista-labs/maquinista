@@ -247,8 +247,16 @@ func respawnAgent(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, b
 	// Temporarily override the daemon's default runner so
 	// resolveRunnerCommand / EnvOverrides / SpawnFunc all pick this
 	// agent's runner. Restored when we're done.
+	//
+	// "vm" is NOT a guest runner profile: it's the monitor's window-runner
+	// marker (firecracker windows are owned by the vm transcript source,
+	// see adoptLiveAgent). Some agents rows carry runner_type='vm' from
+	// the P4 e2e spawn path; feeding it to env["RUNNER_TYPE"] made the
+	// firecracker spawn fail forever with `unknown runner "vm"` and the
+	// VM never booted on a cold restart (P4-8 drive, 05/12). The guest
+	// still runs the daemon's default runner in that case.
 	savedRunner := cfg.DefaultRunner
-	if runnerType != "" {
+	if runnerType != "" && runnerType != "vm" {
 		cfg.DefaultRunner = runnerType
 	}
 	defer func() { cfg.DefaultRunner = savedRunner }()
