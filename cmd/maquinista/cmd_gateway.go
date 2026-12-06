@@ -1,0 +1,189 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/maquinista-labs/maquinista/internal/gateway"
+	"github.com/spf13/cobra"
+)
+
+// gatewayCmd — ADR-0015 v1 external-client HTTP gateway. Two faces:
+//
+//	maquinista gateway serve            run the HTTP gateway
+//	maquinista gateway token add|list|revoke   per-client mqn_ tokens
+var gatewayCmd = &cobra.Command{
+	Use:   "gateway",
+	Short: "HTTP gateway for external clients (ADR-0015)",
+	Long: `Thin HTTP surface over the conveyor (agent_inbox/agent_outbox/a2a):
+POST /inbox, GET /conversations/{id}[/events], POST /a2a/ask and
+/webhooks registration. Auth is per-client mqn_ Bearer tokens with
+scopes; every request is audited into gateway_audit. Zero business
+logic — decisions live in the maquinista or in the client (ADR-0013
+decision 8).`,
+}
+
+var gatewayServeAddr string
+
+var gatewayServeCmd = &cobra.Command{
+	Use:   "serve",
+	Short: "Run the gateway HTTP server",
+	RunE: func(cmd *cobra.Command, args []string) error {
+		if err := connectDB(); err != nil {
+			return err
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		sigCh := make(chan os.Signal, 1)
+		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+		go func() {
+			<-sigCh
+			log.Println("gateway: shutdown")
+			cancel()
+		}()
+		cfg := gateway.DefaultConfig(gatewayServeAddr)
+		log.Printf("gateway: listening on %s", cfg.Addr)
+		return gateway.Run(ctx, pool, cfg)
+	},
+}
+
+var gatewayTokenCmd = &cobra.Command{
+	Use:   "token",
+	Short: "Manage per-client gateway tokens (mqn_)",
+}
+
+var (
+	gatewayTokenScopes string
+	gatewayTokenAll    bool
+)
+
+var gatewayTokenAddCmd = &cobra.Command{
+	Use:   "add <client-name>",
+	Short: "Mint a token for a client (shown once)",
+	Args:  cobra.ExactArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		if err := connectDB(); err != nil {
+			return err
+		}
+		scopes := gateway.AllScopes
+		if !gatewayTokenAll {
+			scopes = nil
+			for _, s := range splitComma(gatewayTokenScopes) {
+				switch s {
+				case gateway.ScopeInboxWrite, gateway.ScopeEventsRead,
+					gateway.ScopeAskRun, gateway.ScopeWebhooksManage:
+					scopes = append(scopes, s)
+				default:
+					return fmt.Errorf("unknown scope %q (valid: %s, or --all)",
+						s, joinComma(gateway.AllScopes))
+				}
+			}
+			if len(scopes) == 0 {
+				return fmt.Errorf("no scopes requested — pass --scopes or --all")
+			}
+		}
+		token, id, err := gateway.CreateClient(cmd.Context(), pool, args[0], scopes)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("client  %s\nid      %s\nscopes  %s\n\ntoken   %s\n\nGive the token to the client (MAQUINISTA_TOKEN). It is stored\nhashed only — this is the last time the plaintext is visible.\n",
+			args[0], id, joinComma(scopes), token)
+		return nil
+	},
+}
+
+var gatewayTokenListCmd = &cobra.Command{
+	Use:   "list",
+	Short: "List gateway clients (tokens are never shown)",
+	RunE: func(cmd *cobra.Command, args []string) error {
+		if err := connectDB(); err != nil {
+			return err
+		}
+		rows, err := gateway.ListClients(cmd.Context(), pool)
+		if err != nil {
+			return err
+		}
+		if len(rows) == 0 {
+			fmt.Println("no gateway clients — add one with `gateway token add <name>`")
+			return nil
+		}
+		for _, r := range rows {
+			status := "active"
+			if r.RevokedAt != nil {
+				status = "revoked"
+			}
+			lastUsed := "never"
+			if r.LastUsedAt != nil {
+				lastUsed = r.LastUsedAt.Format("2006-01-02 15:04")
+			}
+			fmt.Printf("%s  %-20s %-8s scopes=%s last_used=%s\n",
+				r.ID, r.Name, status, joinComma(r.Scopes), lastUsed)
+		}
+		return nil
+	},
+}
+
+var gatewayTokenRevokeCmd = &cobra.Command{
+	Use:   "revoke <client-name>",
+	Short: "Revoke a client's token (effective immediately)",
+	Args:  cobra.ExactArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		if err := connectDB(); err != nil {
+			return err
+		}
+		ok, err := gateway.RevokeClient(cmd.Context(), pool, args[0])
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("client %q not found or already revoked", args[0])
+		}
+		fmt.Printf("revoked %s\n", args[0])
+		return nil
+	},
+}
+
+func splitComma(s string) []string {
+	var out []string
+	for _, part := range strings.Split(s, ",") {
+		if part = strings.TrimSpace(part); part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
+}
+
+func joinComma(list []string) string { return strings.Join(list, ",") }
+
+// runGatewayInProcess starts the gateway inside a running daemon
+// (orchestrator) when MAQUINISTA_GATEWAY_LISTEN is set. Empty ⇒ the
+// gateway is not started — it stays an explicit, opt-in surface
+// (ADR-0015: "a new always-on surface to run and protect").
+func runGatewayInProcess(ctx context.Context, p *pgxpool.Pool, addr string) {
+	if addr == "" || p == nil {
+		return
+	}
+	go func() {
+		cfg := gateway.DefaultConfig(addr)
+		log.Printf("gateway: listening on %s", cfg.Addr)
+		if err := gateway.Run(ctx, p, cfg); err != nil && ctx.Err() == nil {
+			log.Printf("gateway: %v", err)
+		}
+	}()
+}
+
+func init() {
+	gatewayCmd.AddCommand(gatewayServeCmd, gatewayTokenCmd)
+	gatewayTokenCmd.AddCommand(gatewayTokenAddCmd, gatewayTokenListCmd, gatewayTokenRevokeCmd)
+	gatewayServeCmd.Flags().StringVar(&gatewayServeAddr, "addr", ":8901", "listen address")
+	gatewayTokenAddCmd.Flags().StringVar(&gatewayTokenScopes, "scopes",
+		"inbox:write,events:read,ask:run", "comma-separated scopes")
+	gatewayTokenAddCmd.Flags().BoolVar(&gatewayTokenAll, "all", false, "grant all scopes (incl. webhooks:manage)")
+	rootCmd.AddCommand(gatewayCmd)
+}

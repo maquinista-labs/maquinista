@@ -34,7 +34,7 @@ SKIP_DASHBOARD ?=
 
 .PHONY: build build-go test vet clean up down \
         dashboard-test dashboard-web-dev dashboard-web-test \
-        dashboard-e2e dashboard-e2e-install
+        dashboard-e2e dashboard-e2e-install mcp-maquinista
 
 # Default target: one-shot fresh build. Re-runs npm install only when
 # package.json changed; re-packages the standalone tarball only when
@@ -50,6 +50,12 @@ $(BINARY): $(GO_SRC) $(DASHBOARD_STANDALONE_TGZ)
 # currently-committed tarball (real or placeholder).
 build-go:
 	go build $(LDFLAGS) -o $(BINARY) $(BUILD_DIR)
+
+# mcp-maquinista: the ADR-0015 MCP stdio shim (tools 1:1 over the
+# gateway). Built separately from the orchestrator binary — it ships
+# to client hosts (e.g. the Hermes box), not to barceloneta.
+mcp-maquinista:
+	go build $(LDFLAGS) -o mcp-maquinista ./cmd/mcp-maquinista
 
 # Tarball rule. Depends on every web source; any edit triggers a
 # rebuild + repackage on the next `make build`.
