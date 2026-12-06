@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 
 import { getPool } from "@/lib/db";
+import { CANONICAL_A2A_ENVELOPE } from "@/lib/soul-envelope";
 
 export const dynamic = "force-dynamic";
 
@@ -34,6 +35,7 @@ export async function POST(request: Request) {
       goal,
       core_truths = "",
       boundaries = "",
+      a2a_envelope,
       vibe = "",
       continuity = "",
       allow_delegation = false,
@@ -78,12 +80,19 @@ export async function POST(request: Request) {
       );
     }
 
-    // Insert
+    // Insert. ADR-0018 D1: the envelope section is protocol, born with
+    // the template. An absent or empty body value falls back to the
+    // canonical section — the dashboard must never create an
+    // envelope-less template (only the CLI/DB can, deliberately).
+    const envelope =
+      typeof a2a_envelope === "string" && a2a_envelope.trim() !== ""
+        ? a2a_envelope
+        : CANONICAL_A2A_ENVELOPE;
     await pool.query(
       `INSERT INTO soul_templates
-        (id, name, tagline, role, goal, core_truths, boundaries, vibe, continuity, allow_delegation, max_iter)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-      [id, name, tagline || null, role, goal, core_truths, boundaries, vibe, continuity, allow_delegation, max_iter],
+        (id, name, tagline, role, goal, core_truths, boundaries, a2a_envelope, vibe, continuity, allow_delegation, max_iter)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+      [id, name, tagline || null, role, goal, core_truths, boundaries, envelope, vibe, continuity, allow_delegation, max_iter],
     );
 
     return NextResponse.json(

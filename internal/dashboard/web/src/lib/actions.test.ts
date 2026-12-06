@@ -111,4 +111,42 @@ describe("spawnAgentFromDashboard (validation branches)", () => {
     });
     expect(result.kind).toBe("invalid_soul_template");
   });
+
+  it("clones a2a_envelope into agent_souls (ADR-0018 D1)", async () => {
+    // The happy path runs in a transaction, so mock pool.connect() and
+    // capture the soul-clone INSERT: its column list AND the SELECT must
+    // both carry a2a_envelope, or the spawned agent renders without the
+    // protocol section — the exact failure mode D1 eliminates.
+    const soulInserts: string[] = [];
+    const client = {
+      query: vi.fn(async (sql: string) => {
+        if (sql.includes("INSERT INTO agent_souls")) soulInserts.push(sql);
+        if (sql.startsWith("SELECT 1 FROM soul_templates")) return { rows: [] };
+        return { rows: [], rowCount: 1 };
+      }),
+      release: vi.fn(),
+    };
+    const pool = {
+      query: vi.fn(async () => ({ rows: [1] })),
+      connect: vi.fn(async () => client),
+    } as unknown as Pool;
+
+    const result = await spawnAgentFromDashboard(pool, {
+      handle: "coder",
+      runner: "claude",
+      model: null,
+      soulTemplateID: "default",
+      cwd: "/tmp",
+    });
+    expect(result).toEqual({ kind: "created", id: "coder" });
+    expect(soulInserts).toHaveLength(1);
+    const insert = soulInserts[0];
+    const columns = insert.slice(
+      insert.indexOf("("),
+      insert.indexOf(")"),
+    );
+    expect(columns).toContain("a2a_envelope");
+    const select = insert.slice(insert.indexOf("SELECT"));
+    expect(select).toContain("a2a_envelope");
+  });
 });
