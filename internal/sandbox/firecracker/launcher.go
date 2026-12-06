@@ -96,6 +96,27 @@ func (l *firecrackerLauncher) rootfs() (string, error) {
 	return path, nil
 }
 
+// materializeDisk gives the VM its own writable copy of the rootfs image.
+// Booting the shared base rw means concurrent VMs journal-replay the same
+// ext4 — the second mount sees mid-replay metadata and symlinks like
+// /bin/sh resolve to garbage (ENOENT on every guest exec). One sparse copy
+// per VM boot isolates journals at the cost of a few hundred MB of real
+// blocks; stale copies are removed before the copy and by Stop().
+func (l *firecrackerLauncher) materializeDisk(runDir string) (string, error) {
+	base, err := l.rootfs()
+	if err != nil {
+		return "", err
+	}
+	disk := filepath.Join(runDir, "disk.img")
+	if err := os.Remove(disk); err != nil && !os.IsNotExist(err) {
+		return "", fmt.Errorf("stale disk %s: %w", disk, err)
+	}
+	if out, err := exec.Command("cp", "--sparse=always", base, disk).CombinedOutput(); err != nil {
+		return "", fmt.Errorf("disk copy %s -> %s: %w: %s", base, disk, err, out)
+	}
+	return disk, nil
+}
+
 // Launch boots one VM and waits until the FC process accepts its API socket.
 // It returns immediately after process start — readiness of the GUEST agent
 // is the provider's exec probe, not the launcher's business.
@@ -111,7 +132,7 @@ func (l *firecrackerLauncher) Launch(spec VMSpec) (VMProcess, error) {
 	if err != nil {
 		return nil, err
 	}
-	rootfs, err := l.rootfs()
+	rootfs, err := l.materializeDisk(spec.RunDir)
 	if err != nil {
 		return nil, err
 	}
@@ -165,7 +186,7 @@ func (l *firecrackerLauncher) Launch(spec VMSpec) (VMProcess, error) {
 
 	// The waiter goroutine owns cmd.Wait for the process lifetime; done
 	// closes exactly once on exit and gates every reader.
-	p := &fcProcess{cmd: cmd, uds: vmuxSock, done: make(chan struct{})}
+	p := &fcProcess{cmd: cmd, uds: vmuxSock, disk: rootfs, done: make(chan struct{})}
 	go func() {
 		p.waitErr = cmd.Wait()
 		close(p.done)
@@ -190,6 +211,7 @@ func (l *firecrackerLauncher) Launch(spec VMSpec) (VMProcess, error) {
 type fcProcess struct {
 	cmd     *exec.Cmd
 	uds     string
+	disk    string // per-VM rootfs copy, removed on Stop
 	done    chan struct{}
 	waitErr error // valid only after done is closed
 }
@@ -200,6 +222,7 @@ func (p *fcProcess) Done() <-chan struct{} { return p.done }
 
 // Stop: SIGTERM the process group, wait up to 5s, then SIGKILL. Returns
 // after the process is reaped — callers can rely on "no orphan FC".
+// The per-VM disk copy goes with it: no orphans on storage either.
 func (p *fcProcess) Stop() error {
 	if p.cmd.Process == nil {
 		return nil
@@ -207,10 +230,10 @@ func (p *fcProcess) Stop() error {
 	syscall.Kill(-p.cmd.Process.Pid, syscall.SIGTERM) // negative pid = group
 	select {
 	case <-p.done:
-		return nil
 	case <-time.After(5 * time.Second):
 		_ = p.cmd.Process.Kill()
 		<-p.done
-		return nil
 	}
+	os.Remove(p.disk)
+	return nil
 }
