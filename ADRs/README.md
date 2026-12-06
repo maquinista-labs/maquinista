@@ -23,4 +23,6 @@ Status lifecycle: Proposto → Aceito → Depreciado/Substituído.
 | [0013](0013-external-clients-brisar-agents-hermes-client.md) | External clients of the maquinista — origin + shared contract (ten protocol decisions); split 02/12/2026 into 0014 (Brisar) and 0015 (Hermes) | Aceito (dividido) |
 | [0014](0014-brisar-agents-inside-maquinista.md) | Brisar agents inside the maquinista — classes, envelope v1, runner contract, phases (P0 gate → P5c), migration M0–M4 | Aceito |
 | [0015](0015-hermes-external-client.md) | Hermes as first external client — HTTP gateway + `mqn_` tokens, MCP tools, completion webhooks at P4, CLI fallback | Aceito |
-| [0016](0016-repo-generic-pipeline.md) | Repo-generic pipeline — the target repo becomes task data (`repo:` issue label + `MAQUINISTA_REPOS` registry + per-repo gate profile) | Proposto |
+| [0016](0016-repo-generic-pipeline.md) | Repo-generic pipeline — the target repo becomes task data (repos registry, per-task worktrees, gate profiles, run-log state) | Proposto |
+| [0017](0017-operator-cards.md) | Operator cards — human-action tickets get a type (`operator` label), a channel (Operator queue topic), and a view (dashboard Operator page) | Aceito (06/12/2026) |
+| [0017](0017-operator-cards.md) | Operator cards — human-action tickets get a type (`operator` label), a channel (Operator queue topic), and a view (dashboard Operator page) | Aceito (06/12/2026) |
