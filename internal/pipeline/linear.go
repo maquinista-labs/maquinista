@@ -298,6 +298,153 @@ func (p *linearProvider) CommentOnIssue(ctx context.Context, issueID, body strin
 	return p.client.CommentOnIssue(ctx, issueID, body)
 }
 
+// ---- operator cards (ADR-0017, ADR-0018 D5) -------------------------------
+//
+// Cards that need human action carry the `operator` label — the queue-class
+// label mutually exclusive with `pipeline` (ADR-0017 §1). Filing is used by
+// the daemon doctor (ADR-0018 D5: live agents with an empty session_id) and
+// later by the ADR-0017 watcher legs; the dedup lives with the card's system
+// of record (operator_cards table), never here — this surface is fire-and-
+// report, exactly-once is the caller's job, same stance as AddIssueLink.
+
+// OperatorLabelName is ADR-0017's human-action label. First-class queue
+// marker: a card is either machine-claimable (pipeline) or human-actioned
+// (operator), never both.
+const OperatorLabelName = "operator"
+
+// IssueRef identifies a filed operator card on the board.
+type IssueRef struct {
+	ID  string // provider's stable id (update/close handle)
+	Key string // human key ("MAQ-77")
+	URL string
+}
+
+// resolveOperatorLabelID returns the id of the team's (or workspace-wide)
+// `operator` label, creating the team label when missing. A label scoped to
+// a different team is ignored — this team must own its marker.
+func (c *LinearClient) resolveOperatorLabelID(ctx context.Context, teamID string) (string, error) {
+	var out struct {
+		IssueLabels struct {
+			Nodes []struct {
+				ID   string `json:"id"`
+				Team *struct {
+					ID string `json:"id"`
+				} `json:"team"`
+			} `json:"nodes"`
+		} `json:"issueLabels"`
+	}
+	doc := `query($n: String!) { issueLabels(filter: { name: { eq: $n } }) { nodes { id team { id } } } }`
+	if err := c.gql(ctx, doc, map[string]any{"n": OperatorLabelName}, &out); err != nil {
+		return "", err
+	}
+	for _, n := range out.IssueLabels.Nodes {
+		if n.Team == nil || n.Team.ID == teamID {
+			return n.ID, nil
+		}
+	}
+	// Missing on this team → create it (ADR-0017: the label must exist; an
+	// unlabeled operator card is by construction invisible to the machine).
+	var created struct {
+		IssueLabelCreate struct {
+			IssueLabel struct {
+				ID string `json:"id"`
+			} `json:"issueLabel"`
+		} `json:"issueLabelCreate"`
+	}
+	create := `mutation($n: String!, $t: String!) {
+	  issueLabelCreate(input: { name: $n, teamId: $t }) { issueLabel { id } }
+	}`
+	if err := c.gql(ctx, create, map[string]any{"n": OperatorLabelName, "t": teamID}, &created); err != nil {
+		return "", fmt.Errorf("pipeline: creating %s label: %w", OperatorLabelName, err)
+	}
+	return created.IssueLabelCreate.IssueLabel.ID, nil
+}
+
+// FileOperatorCard creates the board-side operator card: an issue in teamID
+// carrying the `operator` label, placed in "Todo" when that state exists
+// (ADR-0017's watcher reads active states; a card parked in Backlog would
+// re-create MAQ-60's silent morning). Returns the issue reference.
+func (c *LinearClient) FileOperatorCard(ctx context.Context, teamID, title, description string) (IssueRef, error) {
+	labelID, err := c.resolveOperatorLabelID(ctx, teamID)
+	if err != nil {
+		return IssueRef{}, fmt.Errorf("pipeline: resolve %s label: %w", OperatorLabelName, err)
+	}
+	// Todo placement is best-effort: teams may rename the column; the card
+	// still files, only in the team's default state.
+	stateID := ""
+	if states, err := c.WorkflowStates(ctx, teamID); err == nil {
+		stateID = states["Todo"]
+	}
+
+	var out struct {
+		IssueCreate struct {
+			Issue struct {
+				ID         string `json:"id"`
+				Identifier string `json:"identifier"`
+				URL        string `json:"url"`
+			} `json:"issue"`
+			Success bool `json:"success"`
+		} `json:"issueCreate"`
+	}
+	doc := `mutation($t: String!, $title: String!, $d: String!, $l: [String!], $s: String) {
+	  issueCreate(input: { teamId: $t, title: $title, description: $d, labelIds: $l, stateId: $s }) {
+	    issue { id identifier url }
+	    success
+	  }
+	}`
+	vars := map[string]any{"t": teamID, "title": title, "d": description, "l": []string{labelID}}
+	if stateID != "" {
+		vars["s"] = stateID
+	}
+	if err := c.gql(ctx, doc, vars, &out); err != nil {
+		return IssueRef{}, err
+	}
+	iss := out.IssueCreate.Issue
+	if iss.ID == "" {
+		return IssueRef{}, fmt.Errorf("pipeline: issueCreate returned no issue")
+	}
+	return IssueRef{ID: iss.ID, Key: iss.Identifier, URL: iss.URL}, nil
+}
+
+// CloseOperatorCard moves a filed card to Done (ADR-0017: closure lines —
+// the queue reads as a ledger of human debts; a healed card must not linger
+// as open debt). Best-effort by contract: callers log failures and retry on
+// their next pass.
+func (c *LinearClient) CloseOperatorCard(ctx context.Context, teamID, issueID string) error {
+	states, err := c.WorkflowStates(ctx, teamID)
+	if err != nil {
+		return err
+	}
+	doneID, ok := states["Done"]
+	if !ok {
+		return fmt.Errorf("pipeline: team has no Done state")
+	}
+	_, err = c.UpdateIssueState(ctx, issueID, doneID)
+	return err
+}
+
+// LinearCardFiler adapts LinearClient to the doctor.Filer contract
+// (structural typing — the doctor defines the interface, this type
+// satisfies it). One instance per daemon; teamID from the tickets env.
+type LinearCardFiler struct {
+	Client *LinearClient
+	TeamID string
+}
+
+// FileOperatorCard implements doctor.Filer.
+func (f LinearCardFiler) FileOperatorCard(ctx context.Context, title, body string) (id, key, url string, err error) {
+	ref, err := f.Client.FileOperatorCard(ctx, f.TeamID, title, body)
+	if err != nil {
+		return "", "", "", err
+	}
+	return ref.ID, ref.Key, ref.URL, nil
+}
+
+// CloseOperatorCard implements doctor.Filer.
+func (f LinearCardFiler) CloseOperatorCard(ctx context.Context, issueID string) error {
+	return f.Client.CloseOperatorCard(ctx, f.TeamID, issueID)
+}
+
 // RecentComments implements CommentFetcher (MAQ-11). Author is the email
 // when the API exposes it, else the display name, else the account name.
 func (p *linearProvider) RecentComments(ctx context.Context, issueIDs []string, since time.Time) ([]IssueComment, error) {
