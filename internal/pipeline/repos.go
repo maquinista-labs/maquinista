@@ -1,0 +1,183 @@
+package pipeline
+
+// Deployment-level repo registry (ADR-0016 decision 3, R-02): which repo a
+// ticket targets stops being one global knob (WorktreeRepoEnv) and becomes
+// config data. MAQUINISTA_REPOS maps a `repo:<slug>` label to the repo it
+// names — inline JSON in the env value, or the `@/path/to/file` form:
+//
+//	MAQUINISTA_REPOS='{"arapuka":{"path":"~/code/arapuka","gate":"none"}}'
+//	MAQUINISTA_REPOS=@/etc/maquinista/repos.json
+//
+// Entry fields: path (required; repo root sibling worktrees are provisioned
+// from), base (default origin/main; merge base), gate (default "go"; "none"
+// is the one explicit per-repo opt-out — R-04 turns it into a loud, logged
+// task observation at claim time). Validation is eager and typed: bad JSON,
+// an unknown gate value, a missing path or an unknown slug surface as
+// errors the caller must show a human — never a silent fallback to another
+// repo (the wrong-repo worktree is the incident this registry exists to
+// prevent). Unset/blank env = zero-config: ResolveOrDefault falls back to
+// the deployment repo (WorktreeRepo), identical to today. DB-backed
+// registry stays rejected (Option D) until ADR-0014 P3 tenancy demands it.
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// ReposEnv is the env var carrying the registry: inline JSON or @file.
+const ReposEnv = "MAQUINISTA_REPOS"
+
+// RepoBaseDefault is the merge base when an entry (or the deployment
+// default) configures none.
+const RepoBaseDefault = "origin/main"
+
+const (
+	// GateProfileGo is the default gate profile (current build+test legs).
+	GateProfileGo = "go"
+	// GateProfileNone is the explicit per-repo opt-out (ADR-0016 decision
+	// 3): legal only when configured, loudly logged downstream — never a
+	// silent default.
+	GateProfileNone = "none"
+)
+
+// RepoEntry is one registry row: what a `repo:<slug>` label points at.
+type RepoEntry struct {
+	// Path is the repo root sibling worktrees are provisioned from
+	// (EnsureIssueWorktree). `~/` is expanded like the other path settings.
+	Path string `json:"path"`
+	// Base is the merge base; default origin/main.
+	Base string `json:"base,omitempty"`
+	// Gate is the merge-gate profile ("go" | "none"); default go.
+	Gate string `json:"gate,omitempty"`
+}
+
+// ReposConfigError reports malformed MAQUINISTA_REPOS config: bad JSON, an
+// unreadable @file, an empty slug/path, or a gate value outside
+// go|none. Typed so callers can distinguish config rot (deployment-wide,
+// fix the env) from an unknown slug (per-ticket, fix the label or the
+// registry entry).
+type ReposConfigError struct{ Err error }
+
+func (e *ReposConfigError) Error() string {
+	return fmt.Sprintf("pipeline: %s: %v", ReposEnv, e.Err)
+}
+
+func (e *ReposConfigError) Unwrap() error { return e.Err }
+
+// UnknownRepoError reports a repo:<slug> label with no registry entry.
+// Never guessed around: the claim path turns this into a precise
+// pending_approval observation (needs a human to add the entry).
+type UnknownRepoError struct{ Slug string }
+
+func (e UnknownRepoError) Error() string {
+	return fmt.Sprintf("pipeline: %s: no registry entry for repo slug %q", ReposEnv, e.Slug)
+}
+
+// RepoRegistry is the parsed slug → entry map. A nil *RepoRegistry is a
+// valid empty registry (zero-config deployments).
+type RepoRegistry struct {
+	repos map[string]RepoEntry
+}
+
+// RepoRegistryFromEnv parses MAQUINISTA_REPOS. Unset or blank → nil, nil
+// (zero-config; callers treat a nil registry as empty).
+func RepoRegistryFromEnv() (*RepoRegistry, error) {
+	return ParseRepoRegistry(os.Getenv(ReposEnv))
+}
+
+// ParseRepoRegistry parses raw (inline JSON or @file) into a registry,
+// applying defaults (base origin/main, gate go) and validating every entry
+// eagerly. Unset/blank input → nil registry, nil error.
+func ParseRepoRegistry(raw string) (*RepoRegistry, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+
+	data := []byte(raw)
+	if strings.HasPrefix(raw, "@") {
+		file := expandHome(strings.TrimSpace(strings.TrimPrefix(raw, "@")))
+		if file == "" {
+			return nil, &ReposConfigError{fmt.Errorf("@file form needs a path after '@'")}
+		}
+		b, err := os.ReadFile(file)
+		if err != nil {
+			return nil, &ReposConfigError{fmt.Errorf("read %s: %v", file, err)}
+		}
+		data = b
+	}
+
+	var entries map[string]RepoEntry
+	if err := json.Unmarshal(data, &entries); err != nil {
+		return nil, &ReposConfigError{fmt.Errorf("invalid JSON: %v", err)}
+	}
+
+	reg := &RepoRegistry{repos: make(map[string]RepoEntry, len(entries))}
+	for slug, e := range entries {
+		if strings.TrimSpace(slug) == "" {
+			return nil, &ReposConfigError{fmt.Errorf("entry with empty slug")}
+		}
+		if strings.TrimSpace(e.Path) == "" {
+			return nil, &ReposConfigError{fmt.Errorf("entry %q: path is required", slug)}
+		}
+		switch gate := strings.TrimSpace(e.Gate); gate {
+		case "":
+			e.Gate = GateProfileGo
+		case GateProfileGo, GateProfileNone:
+			e.Gate = gate
+		default:
+			return nil, &ReposConfigError{fmt.Errorf("entry %q: unknown gate %q (want %s|%s)", slug, e.Gate, GateProfileGo, GateProfileNone)}
+		}
+		if base := strings.TrimSpace(e.Base); base == "" {
+			e.Base = RepoBaseDefault
+		} else {
+			e.Base = base
+		}
+		e.Path = expandHome(strings.TrimSpace(e.Path))
+		reg.repos[slug] = e
+	}
+	return reg, nil
+}
+
+// Resolve maps a repo slug to its registry entry. Unknown slug →
+// UnknownRepoError (typed; the caller refuses loudly, never guesses).
+func (r *RepoRegistry) Resolve(slug string) (RepoEntry, error) {
+	if r != nil {
+		if e, ok := r.repos[slug]; ok {
+			return e, nil
+		}
+	}
+	return RepoEntry{}, UnknownRepoError{Slug: slug}
+}
+
+// ResolveOrDefault maps a ticket's repo pointer to its entry. An empty
+// pointer — no `repo:<slug>` label — is the deployment repo default
+// (WorktreeRepo, base origin/main, gate go): today's zero-config behavior,
+// unchanged. A nil registry with a label is every slug unknown.
+func (r *RepoRegistry) ResolveOrDefault(repoSlug string) (RepoEntry, error) {
+	if repoSlug == "" {
+		root, err := WorktreeRepo()
+		if err != nil {
+			return RepoEntry{}, fmt.Errorf("pipeline: deployment repo default: %w", err)
+		}
+		return RepoEntry{Path: root, Base: RepoBaseDefault, Gate: GateProfileGo}, nil
+	}
+	return r.Resolve(repoSlug)
+}
+
+// expandHome expands a leading `~/` against the user's home directory
+// (same convention as internal/config path settings); unresolvable home
+// leaves the path untouched.
+func expandHome(path string) string {
+	if strings.HasPrefix(path, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return path
+		}
+		return filepath.Join(home, path[2:])
+	}
+	return path
+}
