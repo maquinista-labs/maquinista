@@ -317,6 +317,12 @@ func superviseDashboard(ctx context.Context, listen string) error {
 			// middleware always sees the Go-side default ("password")
 			// even when the operator hasn't set the env var explicitly.
 			"MAQUINISTA_DASHBOARD_AUTH=" + authMode,
+			// MAQ-58: the sandbox GC route execs the EXISTING
+			// `maquinista sandbox disk gc` verb, which needs the binary
+			// path. Resolve it the way config.Load does (env or our own
+			// executable); empty means the route fails closed with a
+			// clear "unavailable" answer instead of guessing paths.
+			"MAQUINISTA_BIN=" + resolveDashboardMaquinistaBin(),
 		}, source.Env...),
 		WorkDir:        source.WorkDir,
 		LogPath:        logPath,
@@ -335,6 +341,21 @@ func superviseDashboard(ctx context.Context, listen string) error {
 	}
 	fmt.Fprintln(os.Stdout, "dashboard: stopped")
 	return nil
+}
+
+// resolveDashboardMaquinistaBin mirrors config.Load's resolution:
+// MAQUINISTA_BIN env, falling back to this process's own executable.
+// The dashboard's GC route (MAQ-58) runs `maquinista sandbox disk gc`
+// through it; an unresolvable path yields "" and the route reports
+// the verb as unavailable rather than guessing.
+func resolveDashboardMaquinistaBin() string {
+	if bin := strings.TrimSpace(os.Getenv("MAQUINISTA_BIN")); bin != "" {
+		return bin
+	}
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		return exe
+	}
+	return ""
 }
 
 // dashboardChildSource describes how to spawn the dashboard's Node

@@ -25,6 +25,97 @@ export type AgentListItem = {
   unread_inbox_count: number;
   /** persona slug from agent_settings, e.g. "planner" or "main". */
   persona: string | null;
+  /**
+   * VM substrate info (MAQ-58) — present only for VM-backed rows
+   * (runner_type='vm', the monitor's window-ownership marker); null
+   * for tmux rows. Derived read-only from the sandbox store, never
+   * guessed: state is "absent" when the store knows nothing.
+   */
+  vm?: VmInfo | null;
+};
+
+// --- sandbox substrate (MAQ-58) ------------------------------------------
+// Wire shapes for the VM surface. All filesystem-derived fields come
+// from lib/sandbox.ts (read-only over the sandbox store); DB fields
+// from sandbox_egress_rules / sandbox_egress_audit (migration 043).
+
+export type VmInstanceState =
+  | "running" // live firecracker process references this run dir
+  | "adopted" // VM alive but agents.status='stopped' — daemon hasn't promoted the row yet
+  | "hibernated" // no live process, FC snapshot artifacts present
+  | "stopped" // run dir exists, no live process
+  | "absent"; // nothing on disk for this instance
+
+/** One overlay image — same shape as `maquinista sandbox disk ls --json` files[]. */
+export type OverlayFile = {
+  agent_id: string;
+  path: string;
+  /** Budgeted size (st_size). */
+  apparent_bytes: number;
+  /** Bytes actually charged (sparse holes are free). */
+  allocated_bytes: number;
+  mod_time: string;
+};
+
+export type VmInfo = {
+  /** Provider instance id — agents.tmux_window carries it for VM rows. */
+  instance_id: string;
+  state: VmInstanceState;
+  /** mtime of the run dir's config.json (launch time), or null. */
+  booted_at: string | null;
+  /** The agent's writable overlay, or null when the store has none. */
+  overlay: OverlayFile | null;
+};
+
+export type SandboxDiskStats = {
+  files: number;
+  apparent_bytes: number;
+  allocated_bytes: number;
+  /** Free bytes on the overlay filesystem, or null when unknown. */
+  free_bytes: number | null;
+};
+
+/**
+ * Sandbox disk summary — mirrors `maquinista sandbox disk ls --json`
+ * ({dir, stats, files}) plus the display budget
+ * (SANDBOX_MAX_VMS × SANDBOX_VM_DISK_MB; admission control, P6, is the
+ * real enforcer — this surface only shows the headroom).
+ */
+export type SandboxDiskSummary = {
+  dir: string;
+  stats: SandboxDiskStats;
+  budget: { max_vms: number; per_vm_bytes: number; total_bytes: number };
+  files: OverlayFile[];
+};
+
+/** One row of sandbox_egress_rules — what a guest may reach. */
+export type EgressRule = {
+  agent_id: string;
+  host: string;
+  scheme: string;
+  /** Host-side credential ref; null = anonymous host. */
+  credential_ref: string | null;
+};
+
+/**
+ * One row of sandbox_egress_audit — the host-side egress proxy's
+ * trail. allowed=false rows are the isolation proof (fail-closed); the
+ * UI must keep them visible, not filter them out.
+ */
+export type EgressAuditRow = {
+  id: number;
+  agent_id: string;
+  /** null when the agent row was deleted — the audit outlives agents. */
+  agent_handle: string | null;
+  ts: string;
+  host: string;
+  method: string;
+  path: string;
+  allowed: boolean;
+  /** ok | not_allowlisted | connect_refused | redirect_blocked | db_error | no_credential */
+  reason: string;
+  status: number | null;
+  bytes: number | null;
 };
 
 export type InboxRow = {

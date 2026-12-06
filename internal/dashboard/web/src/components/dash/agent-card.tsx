@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 
+import { BackendBadge } from "@/components/dash/backend-badge";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
 import { cn, displayName } from "@/lib/utils";
@@ -79,9 +80,12 @@ export function AgentCard({ agent }: { agent: AgentListItem }) {
           >
             {displayName(agent)}
           </span>
+          {/* Execution substrate (MAQ-58): vm badge + instance state
+              for VM rows, quiet tmux badge otherwise. */}
+          <BackendBadge runner={agent.runner} vm={agent.vm} />
           <span className="ml-auto text-xs text-muted-foreground">
-            {agent.runner}
-            {agent.model ? ` · ${agent.model}` : ""}
+            {agent.runner !== "vm" && agent.runner}
+            {agent.runner !== "vm" && agent.model ? ` · ${agent.model}` : ""}
           </span>
           {agent.unread_inbox_count > 0 && (
             <Badge

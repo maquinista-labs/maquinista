@@ -293,6 +293,25 @@ async function globalSetup() {
         ...process.env,
         HOME: homeDir,
         MAQUINISTA_DASHBOARD_LISTEN: listen,
+        // Minimal daemon env so config.Load succeeds and the auth
+        // posture below is honored: without TELEGRAM_BOT_TOKEN the
+        // load fails and superviseDashboard falls back to its safe
+        // "password" default, 401-ing every /api spec (the fixture
+        // has no login flow — auth.spec documents auth-mode none).
+        TELEGRAM_BOT_TOKEN: "e2e-fixture-token",
+        ALLOWED_USERS: "123456",
+        // MAQ-58: the sandbox GC route execs the existing
+        // `maquinista sandbox disk gc` verb through the binary —
+        // point MAQUINISTA_BIN at the same build the fixture runs.
+        MAQUINISTA_BIN: bin,
+        // Pin the fixture auth posture — do NOT pass ambient env
+        // through here: a runner inside the maquinista pipeline (or
+        // any shell with the production .env sourced) carries
+        // MAQUINISTA_DASHBOARD_AUTH=password, and one ambient var
+        // would 401 every /api spec (auth.spec documents the fixture
+        // as auth-mode none). Everything else the fixture needs is
+        // already isolated (tmp HOME, fixture Postgres, built bin).
+        MAQUINISTA_DASHBOARD_AUTH: "none",
         ...(pg ? { DATABASE_URL: pg.url } : {}),
       },
       stdio: ["ignore", "inherit", "inherit"],
