@@ -1,15 +1,15 @@
 # ADR-0005: Linear-Driven PR Iteration Pipeline — tlc-spec-lean Execution via maquinista Agent Sessions
 
-- **Status:** Aceito (2026-10-09, Otavio — de facto live: 43+ issues shipped through the pipeline since late Sep 2026)
+- **Status:** Accepted (2026-10-09, owner — de facto live: 43+ issues shipped through the pipeline since late Sep 2026)
 - **Date:** 2026-10-01
-- **Deciders:** Otavio
+- **Deciders:** repo owner
 - **Scope:** Linear ↔ maquinista bridge (intake + board mirror), tlc-spec-lean execution contract for task agents, reviewer/arbiter/fixer/merger agent roles, PR review-loop state machine, merge path (rebase + GH PR merge)
 - **Depends on:** existing task engine (migrations 001/003/011), merge queue (002), workspaces (028), A2A (018), Telegram relay; tlc-spec-lean skill contract (Tech Leads Club 1.0.0)
 - **Bootstrap:** this pipeline's first customer is its own build — the EX tasks below are filed as the first Linear tickets and executed through the pipeline itself once EX-01/EX-02 land
 
 ## Context
 
-Otavio wants agents that iterate on PRs autonomously: a Linear task gets picked
+the owner wants agents that iterate on PRs autonomously: a Linear task gets picked
 up, a spec is written in a worktree, a worker implements it, a PR is opened,
 review agents judge it, changes-requested rounds loop until approved, and a
 merger rebases and merges. Today that loop is hand-driven.
@@ -44,7 +44,7 @@ tlc-spec-lean defines the execution contract each task agent will follow:
 never the author (rule 5). Precedent in this repo: `.specs/features/pi-integration/`.
 
 Linear ground truth, verified via GraphQL API 2026-10-01: the API key in
-circulation is **Adriana's account** (viewer = Adriana Höher Dorneles) and the
+circulation is **the ops owner's account** (viewer = ops owner) and the
 workspace holds exactly **one team, BRI (BRISAAI)** — the Brisa product board.
 The pipeline needs its own team + custom workflow states so board automation
 never touches the product board. Linear's state *types* are only six
@@ -153,7 +153,7 @@ Done ◀───────────────┘            merger: reba
   spawn merger agent; unresolvable → Needs Human with conflict files.
 - **Spec visibility**: plan.md ships inside the PR, so the tlc human-stop moves
   to PR review; tasks labeled `plan-gate` instead stop at `pending_approval`
-  right after the plan for Otavio to read before any build.
+  right after the plan for the owner to read before any build.
 - **Verification**: `verification.md` written by an independent verifier session
   (A2A subagent) is a hard precondition for the PR-open signal; default tlc
   profile `light`, label `profile:standard` escalates.
@@ -210,7 +210,7 @@ in round 1–2 instead of burning rounds, and the box can push PRs at all.
 
 ## References
 
-- Linear GraphQL, verified 2026-10-01: viewer = Adriana Höher Dorneles; teams = [BRI] only (list-teams) — motivates the dedicated MAQ team
+- Linear GraphQL, verified 2026-10-01: viewer = ops owner; teams = [BRI] only (list-teams) — motivates the dedicated MAQ team
 - `internal/db/migrations/001_initial.sql` (tasks), `002_worktrees_and_merge_queue.sql` (merge_queue), `003_levante.sql:37-59` (pending_approval cascade), `011_task_pipeline.sql:5-28` (pr columns + review state), `028_seed_default_agents.sql` (soul seeds)
 - `cmd/maquinista/cmd_merge.go:81-118` (MergeNoFF + ConflictError ledger), `cmd_approve.go` (pending_approval → ready)
 - `arch/orchestration.md`, `arch/workspaces.md`, `arch/messaging.md` (read 2026-10-01)

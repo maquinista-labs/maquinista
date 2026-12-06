@@ -1,8 +1,8 @@
 # ADR-0017: Operator cards — human-action tickets get a type, a channel, and a view
 
-- **Status:** Accepted — decided with Otavio 06/12/2026 (found the same day; see Context for the incident that forced it).
+- **Status:** Accepted — decided with the owner 06/12/2026 (found the same day; see Context for the incident that forced it).
 - **Date:** 2026-12-06
-- **Deciders:** Otavio
+- **Deciders:** repo owner
 - **Scope:** `internal/pipeline` (bridge tick: new operator-watcher leg), the Linear
   label surface for team MAQ, Telegram topic provisioning, the dashboard
   (Go side + Next.js view), docs (`arch/pipeline.md`, maquinista-ops ticket

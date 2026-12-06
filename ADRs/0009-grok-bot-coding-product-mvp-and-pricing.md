@@ -1,11 +1,11 @@
 # ADR-0009: A Grok-Bot-Style Coding Agent Product on Top of Maquinista — Landscape, Gaps, MVP and Pricing
 
-- **Status:** Aceito (2026-10-09 — Otavio ratified the direction in chat; see Rev 2. Remaining unanswered items moved to §Still open and gate the fase ADRs, not this one)
+- **Status:** Accepted (2026-10-09 — the owner ratified the direction in chat; see Rev 2. Remaining unanswered items moved to §Still open and gate the phase ADRs, not this one)
 - **Date:** 2026-10-09
-- **Amended:** 2026-10-09 — **Rev 2** (Otavio, chat): (1) landscape comparison refocused **Telegram-native**; (2) product surface = **our own IDE/app** — the existing dashboard splits out of the maquinista binary into a standalone web app, composed with the Telegram leg on top of maquinista execution; (3) agent execution isolated in **gVisor/microVM** sandboxes (ADR-0004's sandbox knob gets its concrete first value)
-- **Amended:** 2026-10-09 — **Rev 3** (Otavio, chat): pricing model decided — **BYOK only from day 1** (user's own OpenRouter/z.ai/Claude keys or runner-CLI subscription auth); we charge a **fixed platform subscription (ARR-style) on top of measured infrastructure cost** — never tokens. Predictable for us as we scale, predictable for the user (model spend stays on their own provider plans). Rev 1 pricing ladder marked superseded.
-- **Amended:** 2026-10-09 — **Rev 4** (Otavio, chat): product is **B2C only** — individual developers, no team/enterprise tiers, ever; concrete **price estimates added** (Free / $9.90 / $24.90) derived from the infra-cost formula, pre-F0 calibration. "ARR-style" reads as MRR under B2C.
-- **Deciders:** Otavio
+- **Amended:** 2026-10-09 — **Rev 2** (the owner, chat): (1) landscape comparison refocused **Telegram-native**; (2) product surface = **our own IDE/app** — the existing dashboard splits out of the maquinista binary into a standalone web app, composed with the Telegram leg on top of maquinista execution; (3) agent execution isolated in **gVisor/microVM** sandboxes (ADR-0004's sandbox knob gets its concrete first value)
+- **Amended:** 2026-10-09 — **Rev 3** (the owner, chat): pricing model decided — **BYOK only from day 1** (user's own OpenRouter/z.ai/Claude keys or runner-CLI subscription auth); we charge a **fixed platform subscription (ARR-style) on top of measured infrastructure cost** — never tokens. Predictable for us as we scale, predictable for the user (model spend stays on their own provider plans). Rev 1 pricing ladder marked superseded.
+- **Amended:** 2026-10-09 — **Rev 4** (the owner, chat): product is **B2C only** — individual developers, no team/enterprise tiers, ever; concrete **price estimates added** (Free / $9.90 / $24.90) derived from the infra-cost formula, pre-F0 calibration. "ARR-style" reads as MRR under B2C.
+- **Deciders:** repo owner
 - **Scope:** Product exploration — "what would a Grok-Bot analog for coding look like built on maquinista". Landscape snapshot (market-analysis type, re-runnable), capability have/miss inventory, priority-rated gap backlog, MVP fases, pricing ladders. NOT a build authorization; each fase that touches the repo state machine gets its own MAQ ticket + spec.
 - **Type:** 9 (market analysis snapshot) + 8 (product/GTM) hybrid; the landscape tables carry their own re-run procedure.
 
@@ -13,7 +13,7 @@
 
 ### The product thesis
 
-Grok Bot (x.ai, launched Sep 2026) proved the UX: you message a teammate-shaped bot in chat, it goes away, does computer work, and comes back "when your approval is needed" (verified: x.ai/bot, x.ai/news/team-bots, fetched 2026-10-09). The coding analog — **message a bot in your pocket, it opens a session on your repo, ships a PR through review, and asks you only when a gate needs a human** — is exactly what maquinista already does internally for its own repo (ADR-0005, Aceito: 43+ issues shipped through the pipeline; ADR-0008 turn-end contract fully live as of MAQ-43/44, deployed `6afae8c` 2026-10-09).
+Grok Bot (x.ai, launched Sep 2026) proved the UX: you message a teammate-shaped bot in chat, it goes away, does computer work, and comes back "when your approval is needed" (verified: x.ai/bot, x.ai/news/team-bots, fetched 2026-10-09). The coding analog — **message a bot in your pocket, it opens a session on your repo, ships a PR through review, and asks you only when a gate needs a human** — is exactly what maquinista already does internally for its own repo (ADR-0005, Accepted: 43+ issues shipped through the pipeline; ADR-0008 turn-end contract fully live as of MAQ-43/44, deployed `6afae8c` 2026-10-09).
 
 The question this ADR answers: what exists in that category, what maquinista has and lacks for a hosted multi-user version, what an MVP looks like, and what to charge.
 
@@ -75,7 +75,7 @@ All OSS stars fetched via api.github.com 2026-10-09.
 | Multi-runner LLM backend | claude/pi/codex commands (config.go:166,205); runs glm-5.3-flash today | Cost dial per tier — flash-class for cheap plans, premium models metered |
 | Human-rendered notifications | MAQ-37: [MAQ-n] headlines, plain-language status, links on every note | Consumer-grade UX already enforced by pipeline review |
 | Dashboard | Embedded Next.js + Go supervisor, SSE (port 8900) | Web surface exists; needs auth hardening before public |
-| Ticket bridge | Linear intake + board mirror; ADR-0006 provider seam (Proposto) | Task intake generalizes to user stories |
+| Ticket bridge | Linear intake + board mirror; ADR-0006 provider seam (Proposed) | Task intake generalizes to user stories |
 | Operational proof | 77.8k LOC Go, 47 migrations, 43+ issues shipped, deploy script + health checks | It is not a demo; it runs daily |
 
 ### What maquinista is missing (priority-rated; greps stamped 2026-10-09)
@@ -107,7 +107,7 @@ All OSS stars fetched via api.github.com 2026-10-09.
 
 **Recommendation: A, with B as the free moat** (self-host single-tenant edition OSS — it feeds the hosted product and matches the openclaw-era distribution reality; hosted multi-tenant core stays closed). C and D rejected: we lose every differentiation we already own.
 
-### Product shape (Rev 2 — decided by Otavio, 2026-10-09)
+### Product shape (Rev 2 — decided by the owner, 2026-10-09)
 
 1. **Telegram-native wedge** — the comparison and GTM focus stay on Telegram; other channels remain cheap later legs, not the launch story.
 2. **Our own IDE/app** — the existing dashboard splits OUT of the maquinista binary into a standalone web app: repo/session browser, diffs, review verdicts, approvals, cost per task. The Telegram leg and the web app are two faces of the same core (both read `agent_outbox`/Postgres + notify fabric today; a real API seam lands with F1). The embedded dashboard stays as fallback while the split is in flight.
@@ -116,7 +116,7 @@ All OSS stars fetched via api.github.com 2026-10-09.
 ## MVP (fases; each = MAQ ticket + spec, state-machine-first)
 
 - **F0 — Invite pilot (weeks, zero new infra).** 5–10 hand-invited users on the existing box: allowlist entries + one repo each, flash-class runner, BYO repo via deploy-key. Proves demand + measures real cost/task + breaks the single-user assumptions in the wild. *DoD: 3 external users ship ≥1 merged PR each; cost-per-task ledger (manual) exists.*
-- **F1 — Tenant seam + onboarding.** Tenant column + scoping (state machine untouched), gVisor sandbox per session (Rev 2 tech; microVM later), GitHub App install + Telegram identity link, per-user audit log, dashboard split into the standalone web app (Rev 2 product shape), **per-user credentials vault — BYOK is a day-1 requirement (Rev 3)**: OpenRouter/z.ai/Claude keys or CLI subscription auth, injected only into the owning user's sandbox. *DoD: a stranger goes from repo URL to first PR without Otavio touching the box.*
+- **F1 — Tenant seam + onboarding.** Tenant column + scoping (state machine untouched), gVisor sandbox per session (Rev 2 tech; microVM later), GitHub App install + Telegram identity link, per-user audit log, dashboard split into the standalone web app (Rev 2 product shape), **per-user credentials vault — BYOK is a day-1 requirement (Rev 3)**: OpenRouter/z.ai/Claude keys or CLI subscription auth, injected only into the owning user's sandbox. *DoD: a stranger goes from repo URL to first PR without the owner touching the box.*
 - **F2 — Metering + billing.** Fixed platform subscription (Stripe) — **no token billing (Rev 3)**; usage ledger repurposed for infra-cost attribution (session wall-clock, storage, bandwidth) + quotas. *DoD: first $ collected; infra cost per active user measured within ±20% and the tier formula calibrated.*
 - **F3 — Public launch.** Pricing ladder live, OTel cost tracing per task (ADR-0007 item), verdict guards + benchmark gate on reviewer quality, second runner tier GA. *DoD: public signup; weekly cohort retention reported.*
 
@@ -124,7 +124,7 @@ All OSS stars fetched via api.github.com 2026-10-09.
 
 ## Pricing
 
-### Rev 3 — pricing model DECIDED (Otavio, 2026-10-09): BYOK + fixed platform subscription
+### Rev 3 — pricing model DECIDED (the owner, 2026-10-09): BYOK + fixed platform subscription
 
 - **BYOK only from the beginning.** Every session runs on the user's own model access: OpenRouter / z.ai / Anthropic keys — or their existing **subscriptions via runner CLI auth** (the runner seam already spawns `claude`/`codex`/`pi` CLIs, which authenticate natively against Claude Max / ChatGPT / z.ai coding plans). Per-user credentials live in a vault (F1) injected only into that user's sandbox.
 - **We never bill tokens.** No credits, no pass-through, no margin on model spend.
@@ -132,7 +132,7 @@ All OSS stars fetched via api.github.com 2026-10-09.
 - **Tier numbers are a formula, calibrated by F0:** `tier price ≈ measured infra cost per active user × margin factor × concurrency allowance`. The F0 cost-ledger DoD is the calibration input; exact tiers land in the F2 pricing ADR. Free tier: BYOK with a small concurrent-session footprint cap.
 - **Value framing:** the user pays for the platform — pipeline, review gates, self-healing, hard isolation, the app — never for tokens.
 
-### Rev 4 — B2C only + price estimates (Otavio, 2026-10-09)
+### Rev 4 — B2C only + price estimates (the owner, 2026-10-09)
 
 - **B2C only.** Individual developers on their own repos and their own model plans. No Teams/Enterprise tiers, no per-seat billing, no admin consoles — this product never sells to teams. The Teams rung of every earlier ladder (Rev 1's $40/seat, Copilot-Business-style anchors) is dead; Q1 below narrows accordingly.
 - **Estimated COGS per active BYOK user** (pre-F0, order-of-magnitude): one Hetzner-class dedicated box ≈ $50/mo carrying 30–50 bursty gVisor sessions → ~$1.0–1.7/user in session infra, + ~$0.5–1.0 storage (worktrees, Postgres), + ~$0.5 bandwidth ≈ **$2–3.5 per active user/mo** at launch density, falling as box fill rises. F0's cost-ledger DoD replaces this estimate within ±20%.

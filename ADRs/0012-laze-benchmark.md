@@ -1,22 +1,22 @@
 # ADR-0012: Laze benchmark — keep the maquinista chassis and web UI; evolve the dashboard toward Laze's shape: web channels, agent members with durable context, a permission model, human collaboration, and agent-published artifact apps
 
-- **Status:** Proposto (pending Otavio's ok); amended 05/12/2026 — microVM agents as first-class UI citizens (Otavio directive; see the amendment at the end of this file)
+- **Status:** Proposed (pending owner approval); amended 2026-12-05 — microVM agents as first-class UI citizens (owner directive; see the amendment at the end of this file)
 - **Date:** 2026-12-01
-- **Deciders:** Otavio
+- **Deciders:** repo owner
 - **Scope:** dashboard product surface (ADR-0002/0003 chassis retained), channel and membership model, agent context/memory seam, permissions, multi-user collaboration, artifact/interactive-presentation publishing; positions maquinista against LangWatch's Laze
 - **Type:** benchmark (ADR-0007/0011 lineage); the reading half lives in today's reader note — this file carries the decision
 
 ## Context
 
-Otavio asked (01/12, Telegram, after a LangWatch pairing session with Rogério Chaves —
-six screenshots shared): Rogério has a new product called **Laze**, similar to maquinista.
+The owner asked (01/12, Telegram, after a LangWatch pairing session with the Laze founder —
+six screenshots shared): the founder has a new product called **Laze**, similar to maquinista.
 Directive: **keep our web UI**, but move it closer to Laze's shape — channels, agents that
 keep their own context, agents that can interact with each other, per-agent permissions, and
 multi-human collaboration. Write an ADR about the missing features, **including interactive
-presentation capabilities** — Rogério demonstrated "artifacts as HTML apps via Cloudflare"
+presentation capabilities** — the founder demonstrated "artifacts as HTML apps via Cloudflare"
 (share link resolved to `github.com/langwatch`, fetched 2026-12-01 via r.jina.ai).
 
-A second evidence wave landed hours later: ~18 screenshots of Rogério's TechLeads.club
+A second evidence wave landed hours later: ~18 screenshots of the founder's TechLeads.club
 live talk (*"Trabalhando com agentes em equipe: construindo um company harness"*, 30/11,
 watched 01/12) — the talk itself was presented **from a Laze artifact deck**, and the walk
 goes through Vault, Machines, agent onboarding, and gated agent actions. Receipts below;
@@ -38,24 +38,24 @@ Features read off the screenshots (dated 01/12):
 - **Web-native chat UI, Slack-shaped:** dark sidebar with workspace switcher, ⌘K search,
   channels list (`laze-planning`, `daily-change-report`, `analytics-launch`…), a **Projects**
   section, an **"Agents and DMs"** section listing named agents with handles
-  (`Rogério Video Maker`, `Baby Coach`, `Copilot`, `The Judge Lab`, `Andrei's Claude Code`,
+  (`the demo video-maker agent`, `Baby Coach`, `Copilot`, `The Judge Lab`, `a community Claude Code showcase`,
   `Auto-Improving Agents for ArangeDB`), feed, threads, badges.
 - **Agents are first-class members:** @-mentionable by handle in channels and DMs
-  ("@Andrei's Claude Code … can you talk to it?"); agents reply in-channel with APP badges;
+  ("@a community Claude Code showcase … can you talk to it?"); agents reply in-channel with APP badges;
   agents hold DM conversations with humans (the Baby Coach baby-care thread: feeding
   schedules, vitamin reminders, a "Diário do Noah" tracking app in the right panel).
-- **Agent ↔ agent interaction with a loop guard:** *"Rogério Video Maker's last message to
-  Andrei's Claude Code in a conversation was not delivered, because they keep stopping at
+- **Agent ↔ agent interaction with a loop guard:** *"the demo video-maker agent's last message to
+  a community Claude Code showcase in a conversation was not delivered, because they keep stopping at
   12 messages in a row and Laze treats that as a loop"* — a per-pair consecutive-message cap.
 - **Agents converse alongside humans with collaboration context:** system lines like
-  *"Chating on conversation … with Rogério Chaves, Adéric Luccas"*; member avatars,
+  *"Chating on conversation … with the Laze founder, a Laze team member"*; member avatars,
   "Add members", video-call overlay in channel/DM headers.
 - **Interactive artifacts as hosted HTML apps:** agents build and publish web apps that get
   real URLs on a Cloudflare-backed subdomain — `twin-lab--langwatch-f9rde22.lazeapps.com`
   ("Verl tab now plays the full 1080p masters, not the compressed copies"), preview cards
   ("Twin lab — Open this app in Laze"), and a right-hand panel that runs the app beside the
   chat (the Diário do Noah app: tabs, sliders, vitamin buttons, weekly calendar).
-- **Permissions:** Otavio reports (from Rogério's demo) that agents have their own
+- **Permissions:** the owner reports (from the founder's demo) that agents have their own
   permissions — governing what each agent may do and which members see/interact with what.
 
 ### TLC talk receipts (30/11 live, watched 01/12)
@@ -66,7 +66,7 @@ Features read off the screenshots (dated 01/12):
   from `github.com/VictorTaelin/OptMem`). The talk's own
   frame is the **company harness** — assembled from pieces you already own. Same shape as
   this ADR's option C.
-- **The interactive deck is real and is the flagship artifact:** Rogério presented the
+- **The interactive deck is real and is the flagship artifact:** the founder presented the
   whole 86-slide talk from `tlc-do-pr-as-4-horas-da-manh--langwatch-99de22.lazeapps.com`
   — thumbnail sidebar, hash routing (`/#36`), Present button, Export PDF button. Fetched
   01/12 the URL 404s (`app_not_found`) but on Cloudflare infrastructure with
@@ -80,7 +80,7 @@ Features read off the screenshots (dated 01/12):
   attribution ("Used 11 days ago by Product", "Denied 8 h ago"). The concrete permissions
   receipt behind F-6.
 - **In-chat grants + memory events:** Post-deploy Verifier asks to read the oncall
-  calendar → *"Allowed once by Rogério Chaves"* inline; vault key
+  calendar → *"Allowed once by the Laze founder"* inline; vault key
   `oncall-rotation-google-service-account` minted; system line *"Post-deploy Verifier
   composed a memory. At 395K tokens."* — permission grants and memory writes surface as
   channel messages.
@@ -139,7 +139,7 @@ Features read off the screenshots (dated 01/12):
 | Agent membership | Agents listed beside humans, handles, APP badges, DMs | Agents in own table; joins via bindings | Missing (member model) |
 | Agent context | Durable memory engine (Siesta: append-only + compression) | `agent_memory` KV + transcripts + session-id reuse | Partial — deeper seam needed |
 | Agent ↔ agent | Mention-driven, DM-capable, **12-in-a-row loop guard** | `internal/a2a` mentions + delegation, **no loop guard** | Guard missing |
-| Permissions | Per-agent permissions reported by Rogério's demo; Vault adds per-secret ask policies + attribution | Env-based: `USER_REPOS`, session cap, soul boundaries | Missing (model + tables) |
+| Permissions | Per-agent permissions reported by the founder's demo; Vault adds per-secret ask policies + attribution | Env-based: `USER_REPOS`, session cap, soul boundaries | Missing (model + tables) |
 | Secrets/vault | Vault: per-secret Auto/Always-ask/Never + usage attribution | Env vars/secrets, no policy layer | Missing (folded into F-6) |
 | Agent hosting | Machines page: shared cloud pool, per-agent CPU/Mem, resize | maquinista's core competency (box/queue management) | Parity — ours |
 | Human collaboration | Humans + agents co-members; calls; presence | Single-operator dashboard auth; no user identity | Missing |
@@ -168,7 +168,7 @@ Features read off the screenshots (dated 01/12):
 
 | Option | What it means | Verdict |
 |---|---|---|
-| A. Status quo | Telegram-only channels; dashboard stays a monitor | Rejected — Otavio's directive is to close the gap |
+| A. Status quo | Telegram-only channels; dashboard stays a monitor | Rejected — the owner's directive is to close the gap |
 | B. Adopt Laze | Closed source; screenshots-only spec | Rejected on availability alone |
 | C. **Evolve dashboard toward Laze's shape** (keep chassis) | Add channel/member model + web chat + permissions + artifacts to the embedded Next.js app | **Chosen** |
 | D. Embed a Slack-clone stack (Mattermost/Rocket.Chat) | Buy the chat UI, bridge agents into it | Rejected — second app surface, auth split, abandons the ADR-0003-validated embedded-binary deploy path |
@@ -207,7 +207,7 @@ dashboard toward Laze's shape along seven missing features, falsifier-first:
 - **F-7 Memory seam.** Agent-scoped durable memory beyond KV blocks: typed memory records
   rendered into souls at spawn (soul-and-identity extension), transcript-derived, with an
   engine seam so a Siesta-class backend can slot in later without callers changing. The
-  seam's rationale now has Rogério's own numbers (LangWatch blog, fetched 01/12): 287,748
+  seam's rationale now has the founder's own numbers (LangWatch blog, fetched 01/12): 287,748
   traced API calls, 873 compactions, context cost grows as size^2.5, compaction window
   250k–450k — compaction summaries drop facts, so memory-outside-context is load-bearing
   (Siesta's design: append-only log + a short summary in every prompt + naps the tools
@@ -249,7 +249,7 @@ own follow-up ADR for the grant schema before implementation.
 
 ~7–10 days of slices total (revised from 6–9: F-4 grew deck specifics — present mode,
 hash-routed slide navigation, PDF export); S-3a (channels + DMs in the web UI) is the
-visible milestone; S-1a alone proves or kills the artifact capability Otavio named.
+visible milestone; S-1a alone proves or kills the artifact capability the owner named.
 
 ## Non-adoptions
 
@@ -260,7 +260,7 @@ visible milestone; S-1a alone proves or kills the artifact capability Otavio nam
   maquinista's memory seam (F-7) keeps the backend swappable instead. Revisit if Siesta
   ships a stable standalone API.
 - **Video-call integration:** a LangWatch team-ritual feature; maquinista's operator loop
-  (Otavio + guests) has no need. Revisit if maquinista ever runs a real team.
+  (the owner + guests) has no need. Revisit if maquinista ever runs a real team.
 - **Task/project-board lane (rush / Kanban Code):** LangWatch's daily driver is a task
   board with a queue and per-session cost annotations — a different product lane from
   maquinista's chat/ops surface. Revisit only if maquinista grows real team workflows.
@@ -284,11 +284,11 @@ visible milestone; S-1a alone proves or kills the artifact capability Otavio nam
 
 ## References
 
-- Six pairing screenshots of Laze production sessions (Otavio, 01/12, cached under
+- Six pairing screenshots of Laze production sessions (the owner, 01/12, cached under
   `~/.hermes/cache/images/img_*.jpg`) — sidebar/channels/agents, Baby Coach DM + Diário do
   Noah app panel, Twin lab `lazeapps.com` preview card + 12-message loop notice,
   `#daily-change-report` channel, models-launch channel thread, GitHub/siesta browsing.
-- ~18 screenshots of Rogério Chaves's TechLeads.club live talk *"Trabalhando com agentes
+- ~18 screenshots of the Laze founder's TechLeads.club live talk *"Trabalhando com agentes
   em equipe: construindo um company harness"* (30/11, watched 01/12, same cache dir) —
   "Antes do Laze" origin slide, elephant component map, the 86-slide artifact deck with
   Present/Export PDF, Vault page, Machines page, Connect-your-agent modal, Chief gated
@@ -317,9 +317,9 @@ visible milestone; S-1a alone proves or kills the artifact capability Otavio nam
 - Prior art in this lineage: ADR-0007 (kagent), ADR-0009 (product landscape/pricing),
   ADR-0011 (OpenBot ×2).
 
-## Amendment — 05/12/2026: microVM agents are first-class UI citizens (Otavio directive)
+## Amendment — 05/12/2026: microVM agents are first-class UI citizens (owner directive)
 
-The sandbox work landed after this ADR was written (ADR-0010 **Aceito** 05/12; sandbox
+The sandbox work landed after this ADR was written (ADR-0010 **Accepted** 05/12; sandbox
 plan §9 P4 closed green): agents now run inside Firecracker microVMs with an instance
 lifecycle (running / hibernated / stopped / adopted), a fail-closed egress proxy with its
 own audit table (`sandbox_egress_audit`), per-agent disk overlays, and VM-side transcripts

@@ -1,10 +1,10 @@
 # ADR-0004: Barceloneta NUC as the Execution Box — Owned Silicon First, Robot as Scale-Out
 
-- **Status:** Aceito (2026-10-09, Otavio — de facto live: maquinista runs and deploys on barceloneta since early Oct 2026)
+- **Status:** Accepted (2026-10-09, owner — de facto live: maquinista runs and deploys on barceloneta since early Oct 2026)
 - **Date:** 2026-10-01
 - **Amended:** 2026-10-02 — Phase 1/2: sandbox technology becomes a config knob
-  (template indirection), not a promotion event (Otavio, live discussion)
-- **Deciders:** Otavio
+  (template indirection), not a promotion event (the owner, live discussion)
+- **Deciders:** repo owner
 - **Scope:** execution infrastructure locus (existing home NUC vs. new rental), Substrate sandbox technology choice (gVisor vs. microVM), ate-env integration surface
 - **Depends on:** ADR-0002 (`Executor` port), ADR-0003 (Substrate/AX integration plan — this ADR revises its hardware decision, not its adapter/tenant design)
 - **Partially supersedes:** ADR-0003 §Decision (the "dedicated Hetzner Robot box" choice); everything else in 0003 carries over
@@ -14,7 +14,7 @@
 ADR-0003 (2026-09-21) chose a rented Hetzner Robot bare-metal box as the
 Substrate execution host, on the verified premise that neither playa nor
 Hetzner Cloud expose `/dev/kvm`, locking out Substrate's microVM mode. That
-premise never covered barceloneta — Otavio's always-on home server — which
+premise never covered barceloneta — the owner's always-on home server — which
 was verified **2026-10-01, by direct inspection**:
 
 - **Bare metal**: `systemd-detect-virt` → `none`; `/dev/kvm` present
@@ -51,7 +51,7 @@ Two upstream facts change the software picture since 0003 was written:
 Capacity honesty: 0003 sized the Robot at 8c/64 GB for ≤20 concurrent
 sandboxes. The NUC is 6C/8T at 15 W with 16 GB — Substrate's own pitch
 (30× oversubscription of *idle* actors, sub-500 ms suspend/resume) is
-precisely the mechanism that makes 16 GB viable for Otavio's actual scale
+precisely the mechanism that makes 16 GB viable for the owner's actual scale
 (1 tenant, 4–6 live agents, bursty activity). It is **not** viable as a
 multi-tenant scale-out host. The NUC is a pilot/single-tenant box; the
 Robot remains the scale-out path.

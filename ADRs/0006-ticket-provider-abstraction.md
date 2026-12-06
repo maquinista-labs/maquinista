@@ -1,8 +1,8 @@
 # ADR-0006: Ticket-Provider Abstraction — vendor-neutral pipeline core behind a TicketProvider seam
 
-- **Status:** Proposto (pending Otavio's ok)
+- **Status:** Proposed (pending owner approval)
 - **Date:** 2026-10-01
-- **Deciders:** Otavio
+- **Deciders:** repo owner
 - **Scope:** `internal/pipeline/` core (bridge, sync, config, cmd wiring), migration 034, the operator env contract, task metadata keys
 - **Supersedes:** the Linear-specific parts of ADR-0005 §Design (linear-bridge naming, `MAQUINISTA_LINEAR_*` env, Linear column names as stored values). ADR-0005's obligations carry over unchanged: 60 s intake bound, task-row-first single-owner claim, board mirror with retry, agents never call the ticket system directly.
 - **Depends on:** ADR-0005 (pipeline decision), migration 034 (unmerged PR #1 — the window that makes the in-place rename legal)
@@ -10,7 +10,7 @@
 ## Context
 
 ADR-0005 chose Linear as the human-facing board and EX-01 implemented the
-bridge against it. PR #1 review (Otavio, 01/10/2026) flagged the coupling:
+bridge against it. PR #1 review (the owner, 01/10/2026) flagged the coupling:
 "Code has references to linear it should be abstract to a ticket/kanban system
 that we could replace with integrations other than linear if needed."
 
@@ -108,7 +108,7 @@ vendor specifics (GraphQL, auth, envelope): linear.go (+ linear_test.go)
 
 ## References
 
-- PR #1 review directive (Otavio, 01/10/2026) — the must-fix before merge
+- PR #1 review directive (the owner, 01/10/2026) — the must-fix before merge
 - `.specs/features/ticket-abstraction/{plan,checks}.md` — this decision's
   execution spec (AC 1–13, checks C1–C14)
 - `internal/pipeline/provider.go` — `TicketProvider`, `Issue`, `Column`,

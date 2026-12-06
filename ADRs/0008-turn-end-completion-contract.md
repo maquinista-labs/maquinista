@@ -1,6 +1,6 @@
 # ADR-0008: Turn-End Completion Contract for Pipeline Agents — Watchdog Demoted to Backstop
 
-- **Status:** Aceito (2026-10-08, Otavio — implementation tracked in MAQ tickets)
+- **Status:** Accepted (2026-10-08, owner — implementation tracked in MAQ tickets)
 - **Amended by:** MAQ-54 (2026-10-15) — the silent-success re-arm must be a STATE
   TRANSITION, not a log line. ADR-0008 classified the cause and freed the budget,
   but left "re-armed" meaning a released fix row plus hope that an existing pass
@@ -15,7 +15,7 @@
   needs-human note when an expected spawn leg never materializes within the
   spawn-grace bound.
 - **Date:** 2026-10-08
-- **Deciders:** Otavio
+- **Deciders:** repo owner
 - **Scope:** implementor/reviewer/fixer completion signaling, freeze watchdog semantics (MAQ-31), respawn-cap ledger, monitor turn-end detection
 - **Depends on:** freeze watchdog (MAQ-31, arch/pipeline.md §Watchdog), transcript liveness veto (MAQ-9), worker/reviewer/fixer souls (migration 035), `maquinista-done` state transitions (dispatch.go, tools/tasks.go)
 - **Amends:** none — refines MAQ-31's freeze semantics without superseding them

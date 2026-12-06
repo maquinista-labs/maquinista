@@ -4,25 +4,25 @@ Architecture Decision Records for maquinista. Each ADR captures one decision
 with its context, options, and consequences at the time it was made. ADRs are
 never deleted; superseded ones link to their replacement.
 
-Status lifecycle: Proposto → Aceito → Depreciado/Substituído.
+Status lifecycle: Proposed → Accepted → Deprecated/Superseded.
 
 | ADR | Title | Status |
 |---|---|---|
-| [0001](0001-deepseek-harness-integration.md) | DeepSeek harness integration (thin claude-compatible runner) | Proposto |
-| [0002](0002-executor-port.md) | Executor port — decouple agent session I/O from tmux (ports & adapters) | Proposto |
-| [0003](0003-substrate-hetzner-multitenant.md) | Substrate/AX executor on dedicated Hetzner box, multi-tenant | Proposto |
-| [0004](0004-barceloneta-nuc-execution-box.md) | Barceloneta NUC as execution box — owned silicon first, Robot as scale-out | Aceito |
-| [0005](0005-linear-pr-iteration-pipeline.md) | Linear-driven PR iteration pipeline — tlc-spec-lean execution via maquinista agent sessions | Aceito |
-| [0006](0006-ticket-provider-abstraction.md) | Ticket-provider abstraction — vendor-neutral pipeline core behind a TicketProvider seam | Proposto |
-| [0007](0007-kagent-benchmark.md) | kagent benchmark — stay the course; adopt OTel tracing, checkpoint/fork, temporal verdict guards | Proposto |
-| [0008](0008-turn-end-completion-contract.md) | Turn-end completion contract for pipeline agents — watchdog demoted to backstop | Aceito |
-| [0009](0009-grok-bot-coding-product-mvp-and-pricing.md) | Grok-bot-style coding product on maquinista — landscape, gaps, MVP, pricing | Aceito (Rev 3) |
-| [0010](0010-sandbox-provider-seam.md) | sandbox.Provider — execution-substrate seam with tmux as first backend | Aceito (05/12/2026) |
-| [0011](0011-openbot-x2-benchmark.md) | OpenBot ×2 benchmark — stay the course on chat-native execution; adopt ACP runner adapter, task lifecycle verbs, spec'd product API | Proposto |
-| [0012](0012-laze-benchmark.md) | Laze benchmark — keep chassis and web UI; evolve toward web channels, agent members with durable context, permissions, collaboration, artifact apps | Proposto (emendado 05/12) |
-| [0013](0013-external-clients-brisar-agents-hermes-client.md) | External clients of the maquinista — origin + shared contract (ten protocol decisions); split 02/12/2026 into 0014 (Brisar) and 0015 (Hermes) | Aceito (dividido) |
-| [0014](0014-brisar-agents-inside-maquinista.md) | Brisar agents inside the maquinista — classes, envelope v1, runner contract, phases (P0 gate → P5c), migration M0–M4 | Aceito |
-| [0015](0015-hermes-external-client.md) | Hermes as first external client — HTTP gateway + `mqn_` tokens, MCP tools, completion webhooks at P4, CLI fallback | Aceito |
-| [0016](0016-repo-generic-pipeline.md) | Repo-generic pipeline — the target repo becomes task data (repos registry, per-task worktrees, gate profiles, run-log state) | Proposto |
-| [0017](0017-operator-cards.md) | Operator cards — human-action tickets get a type (`operator` label), a channel (Operator queue topic), and a view (dashboard Operator page) | Aceito (06/12/2026) |
-| [0018](0018-a2a-envelope-in-the-soul.md) | A2A envelope lives in the soul — P0 premise-walk verdict and mailbox hygiene (relay dedupe, EOF anchor, conversation backfill, doctor) | Aceito |
+| [0001](0001-deepseek-harness-integration.md) | DeepSeek harness integration (thin claude-compatible runner) | Proposed |
+| [0002](0002-executor-port.md) | Executor port — decouple agent session I/O from tmux (ports & adapters) | Proposed |
+| [0003](0003-substrate-hetzner-multitenant.md) | Substrate/AX executor on dedicated Hetzner box, multi-tenant | Proposed |
+| [0004](0004-barceloneta-nuc-execution-box.md) | Barceloneta NUC as execution box — owned silicon first, Robot as scale-out | Accepted |
+| [0005](0005-linear-pr-iteration-pipeline.md) | Linear-driven PR iteration pipeline — tlc-spec-lean execution via maquinista agent sessions | Accepted |
+| [0006](0006-ticket-provider-abstraction.md) | Ticket-provider abstraction — vendor-neutral pipeline core behind a TicketProvider seam | Proposed |
+| [0007](0007-kagent-benchmark.md) | kagent benchmark — stay the course; adopt OTel tracing, checkpoint/fork, temporal verdict guards | Proposed |
+| [0008](0008-turn-end-completion-contract.md) | Turn-end completion contract for pipeline agents — watchdog demoted to backstop | Accepted |
+| [0009](0009-grok-bot-coding-product-mvp-and-pricing.md) | Grok-bot-style coding product on maquinista — landscape, gaps, MVP, pricing | Accepted (Rev 3) |
+| [0010](0010-sandbox-provider-seam.md) | sandbox.Provider — execution-substrate seam with tmux as first backend | Accepted (05/12/2026) |
+| [0011](0011-openbot-x2-benchmark.md) | OpenBot ×2 benchmark — stay the course on chat-native execution; adopt ACP runner adapter, task lifecycle verbs, spec'd product API | Proposed |
+| [0012](0012-laze-benchmark.md) | Laze benchmark — keep chassis and web UI; evolve toward web channels, agent members with durable context, permissions, collaboration, artifact apps | Proposed (amended 2026-12-05) |
+| [0013](0013-external-clients-brisar-agents-hermes-client.md) | External clients of the maquinista — origin + shared contract (ten protocol decisions); split 02/12/2026 into 0014 (Brisar) and 0015 (Hermes) | Accepted (split) |
+| [0014](0014-brisar-agents-inside-maquinista.md) | Brisar agents inside the maquinista — classes, envelope v1, runner contract, phases (P0 gate → P5c), migration M0–M4 | Accepted |
+| [0015](0015-hermes-external-client.md) | Hermes as first external client — HTTP gateway + `mqn_` tokens, MCP tools, completion webhooks at P4, CLI fallback | Accepted |
+| [0016](0016-repo-generic-pipeline.md) | Repo-generic pipeline — the target repo becomes task data (repos registry, per-task worktrees, gate profiles, run-log state) | Proposed |
+| [0017](0017-operator-cards.md) | Operator cards — human-action tickets get a type (`operator` label), a channel (Operator queue topic), and a view (dashboard Operator page) | Accepted (2026-12-06) |
+| [0018](0018-a2a-envelope-in-the-soul.md) | A2A envelope lives in the soul — P0 premise-walk verdict and mailbox hygiene (relay dedupe, EOF anchor, conversation backfill, doctor) | Accepted |

@@ -1,8 +1,8 @@
 # ADR-0016: Repo-generic pipeline — the target repo becomes task data
 
-- **Status:** Proposto
+- **Status:** Proposed
 - **Date:** 2026-12-06
-- **Deciders:** Otavio
+- **Deciders:** repo owner
 - **Scope:** `internal/pipeline` (bridge intake, worktree provisioning, merge
   gate profile, merge queue), `internal/pipeline/linear.go` (provider),
   config surface, docs (`arch/pipeline.md`), the run-log state surface

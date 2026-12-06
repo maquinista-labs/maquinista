@@ -1,14 +1,14 @@
 # ADR-0011: OpenBot ×2 benchmark — stay the course on chat-native execution; adopt an ACP runner adapter, task lifecycle verbs, and a spec'd product API
 
-- **Status:** Proposto (pending Otavio's ok)
+- **Status:** Proposed (pending owner approval)
 - **Date:** 2026-11-30
-- **Deciders:** Otavio
+- **Deciders:** repo owner
 - **Scope:** runner subsystem (ADR-0002 port), pipeline task lifecycle, product API seam (ADR-0009 fase gate); positions maquinista against the two unrelated products named "OpenBot" and the Aug-2026 wave of harness runners / AI-coworker workspaces
 - **Type:** benchmark (ADR-0007 lineage); the reading half lives in the reader note of 30/11 — this file carries the decision
 
 ## Context
 
-Otavio asked (30/11, Telegram) for an ADR-style research doc comparing maquinista — backend,
+The owner asked (30/11, Telegram) for an ADR-style research doc comparing maquinista — backend,
 frontend product features, and protocols — against OpenBot, to decide what to incorporate and
 what not. He linked two share.google items that resolved to **two unrelated products sharing
 one name**, both born mid-August 2026, both ~13–14k★:

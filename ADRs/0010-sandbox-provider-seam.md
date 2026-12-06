@@ -1,8 +1,8 @@
 # ADR-0010: sandbox.Provider — Execution-Substrate Seam with tmux as First Backend
 
-- **Status:** **Aceito** (05/12/2026 — the promotion clause fired: P3 proved the Firecracker substrate with measured gates on 01/12, run-log `docs/run-logs/2026-12-01-sandbox-p3.md`, and the P4 bet closed green 03–05/12 — run-logs `2026-12-03-sandbox-p4-7.md`, `2026-12-04-sandbox-p4-adopted-egress.md`, `2026-12-05-sandbox-p4-full-cycle-drive.md`. tmux remains the default backend and permanent fallback.)
+- **Status:** **Accepted** (2026-12-05 — the promotion clause fired: P3 proved the Firecracker substrate with measured gates on 01/12, run-log `docs/run-logs/2026-12-01-sandbox-p3.md`, and the P4 bet closed green 03–05/12 — run-logs `2026-12-03-sandbox-p4-7.md`, `2026-12-04-sandbox-p4-adopted-egress.md`, `2026-12-05-sandbox-p4-full-cycle-drive.md`. tmux remains the default backend and permanent fallback.)
 - **Date:** 2026-11-30
-- **Deciders:** Otavio
+- **Deciders:** repo owner
 - **Scope:** introduces `internal/sandbox` (+ `internal/sandbox/tmux` adapter); wiring in `cmd/maquinista/reconcile_agents.go`, `cmd/maquinista/cmd_start.go`, `internal/sidecar/manager.go`, `internal/config`
 - **Depends on / feeds:** plan `plans/draft/sandbox-deployment.md` rev 2 (P1–P8); ADR-0004 (barceloneta as execution box — P3 target); narrows ADR-0002 (executor port) rather than executing it as written
 
@@ -17,11 +17,11 @@ green, and no observable change in `internal/sidecar`, `internal/monitor`,
 
 Two prior anchors:
 
-- **ADR-0002 (Proposto, 2026-09-21)** proposed `internal/executor`: a
+- **ADR-0002 (Proposed, 2026-09-21)** proposed `internal/executor`: a
   session-centric port over all 25 tmux functions (~90 call sites), with
   `TenantID` threaded from day one. Well-reasoned, never executed — the
   2–3-day migration never beat more urgent work.
-- **ADR-0004 (Aceito)** picked barceloneta (owned silicon) as the execution
+- **ADR-0004 (Accepted)** picked barceloneta (owned silicon) as the execution
   box, which is where P3 will boot real microVMs.
 
 External reference for the Firecracker phases: Anton's Nau Firecracker agent

@@ -1,8 +1,8 @@
 # ADR-0018: A2A envelope lives in the soul — P0 premise-walk verdict and mailbox hygiene
 
-- **Status:** Aceito (GO Otavio, 2026-12-06)
+- **Status:** Accepted (owner GO, 2026-12-06)
 - **Date:** 2026-12-06
-- **Deciders:** Otavio
+- **Deciders:** repo owner
 - **Scope:** `soul_templates` / `agent_souls` seeds (`internal/db/migrations/016_agent_souls.sql` line) and the soul→prompt surface, `internal/relay` (content dedupe, `conversation_id` backfill), the monitor sources' fresh-bind offset behavior (`internal/monitor/source_*.go`), and a daemon-side doctor for unregistered agents (`hook/hook.go`, `cmd/maquinista/cmd_start.go`, operator cards per ADR-0017). Extends ADR-0014 (envelope v1, P0 gate); supersedes nothing.
 
 ## Context

@@ -1,14 +1,14 @@
 # ADR-0013: External clients of the maquinista — Brisar agents inside the chassis (bridge-first, protocol citizen later) and Hermes as the first external client (HTTP gateway + MCP client as the lead, completion webhooks in both directions, CLI/SSH as fallback, peer mode reserved)
 
-- **Status:** Accepted — **split 02/12/2026: Part 1 → [ADR-0014](0014-brisar-agents-inside-maquinista.md), Part 2 → [ADR-0015](0015-hermes-external-client.md); this document keeps the shared context and the ten protocol decisions, which both children inherit.** Part 1 (Brisar — B1-first) decided with Otavio 01/12/2026; Part 2 revised later the same day: **lead = Option B (HTTP gateway + per-client `mqn_` tokens) consumed by Hermes through MCP tools, with completion webhooks maquinista→Hermes as a first-class half of the plan** (supersedes the earlier "CLI now, gateway at classe A" staging). **Ten decisions approved by Otavio 01–02/12/2026** (recorded under "Decisions" below; the visual PDF's §12 mirrors them — the ninth is the per-tenant migration/cutover, §9 of the PDF; the tenth is tasks-in-Linear, §4): turn-taking (mention in channel, single responder in task); Hermes v1 = poll, push at P4; NIC-less guest ⇒ text-only brain with side effects in Brisar; `tenant_id` + per-turn cost from P2; P3 gate — unisolated brain only for internal tenants until the sandbox lands; artifact pointer at P2, full R2 pipeline at P5a; three typed guard triggers; gateway with zero business logic; migration as a per-tenant switch (M0–M4) with a mirror before the flip and one-command rollback. **Tenth decision (02/12/2026): tasks live in Linear — agents create/move issues through their own skills (`linear-brisar`, `maquinista-ops`), maquinista's EXISTING intake bridge polls and claims them (ADR-0005/0006); the maquinista gains no task manager, no board and no task API — `kind='task'` conversations become the thread of the card, with `meta.ticket_issue_id`.**
+- **Status:** Accepted — **split 02/12/2026: Part 1 → [ADR-0014](0014-brisar-agents-inside-maquinista.md), Part 2 → [ADR-0015](0015-hermes-external-client.md); this document keeps the shared context and the ten protocol decisions, which both children inherit.** Part 1 (Brisar — B1-first) decided with the owner 01/12/2026; Part 2 revised later the same day: **lead = Option B (HTTP gateway + per-client `mqn_` tokens) consumed by Hermes through MCP tools, with completion webhooks maquinista→Hermes as a first-class half of the plan** (supersedes the earlier "CLI now, gateway at class A" staging). **Ten decisions approved by the owner 01–02/12/2026** (recorded under "Decisions" below; the visual PDF's §12 mirrors them — the ninth is the per-tenant migration/cutover, §9 of the PDF; the tenth is tasks-in-Linear, §4): turn-taking (mention in channel, single responder in task); Hermes v1 = poll, push at P4; NIC-less guest ⇒ text-only brain with side effects in Brisar; `tenant_id` + per-turn cost from P2; P3 gate — unisolated brain only for internal tenants until the sandbox lands; artifact pointer at P2, full R2 pipeline at P5a; three typed guard triggers; gateway with zero business logic; migration as a per-tenant switch (M0–M4) with a mirror before the flip and one-command rollback. **Tenth decision (02/12/2026): tasks live in Linear — agents create/move issues through their own skills (`linear-brisar`, `maquinista-ops`), maquinista's EXISTING intake bridge polls and claims them (ADR-0005/0006); the maquinista gains no task manager, no board and no task API — `kind='task'` conversations become the thread of the card, with `meta.ticket_issue_id`.**
 - **Date:** 2026-12-01
-- **Deciders:** Otavio
+- **Deciders:** repo owner
 - **Scope:** external client surface of the maquinista (registry, inbox/outbox contract, transports: HTTP gateway with per-client tokens as the lead, MCP tool wrapper over it, completion webhooks maquinista→client, CLI/SSH as fallback), Brisar multi-tenant social agents as maquinista agents, Hermes (house agent runtime) as an offload/tracking client; UI extensions per the laze benchmark (ADR-0012); NOT in scope: porting Brisar's brain or guardrails into maquinista, migrating Brisar's social I/O
 - **Type:** integration decision (ADR-0011/0012 lineage); visual companion PDF delivered in Telegram 01/12/2026 ("Brisar × maquinista — proposta de integração", 9 pages, diagrams D1–D5); PDF v2 same day reflects the Part-2 revision (B+MCP lead, bidirectional webhooks); **v4 (12 pages) adds §9 migration/cutover with the M0–M4 ladder, §12 grows to nine decisions**; **v5 (13 pages, 02/12) adds §4 "tasks live in Linear" with diagram D6 — ten decisions, and the maquinista explicitly gains no task manager**; **rev5 in-tree (02/12): phases are executed validate-first — P0 becomes a gate over six truths with evidence in `docs/run-logs/` (no build; the three-trigger guard moves to P2, where it is built)**
 
 ## Context
 
-Otavio asked (01/12, Telegram): *assuming we implement the microVM/UI-extensions solution with
+The owner asked (01/12, Telegram): *assuming we implement the microVM/UI-extensions solution with
 laze as in the maquinista ADRs, how do we integrate the Brisar agents so they run INSIDE the
 maquinista, and generate agent↔agent conversations in a format similar to openbot/grokbot/laze —
 what should the protocol/communication and suggested extensions look like; produce a PDF with
@@ -64,7 +64,7 @@ P0–P3, so it cannot start anywhere else; Hermes's path rides the same gateway 
 the sandbox lands. Two execution tracks, one contract. Below this size a split would only mint
 cross-references.
 
-## Decisions (approved by Otavio 01–02/12/2026 — mirrors PDF §12)
+## Decisions (approved by the owner 01–02/12/2026 — mirrors PDF §12)
 
 1. **Turn-taking:** channel = wake only by explicit @mention; task = single responder (whoever
    claimed the card); A2A pair = counted ping-pong. (`turn_policy` in the envelope.)
@@ -90,7 +90,7 @@ cross-references.
 - Maquinista becomes the conversation substrate for house agents (Brisar tenant agents now,
   Hermes tasks next) without owning their brains — the single-brain-per-tenant law holds.
 - The `TranscriptSource` seam and the sandbox provider seam (ADR-0010) absorb the new runners;
-  `internal/a2a` gains `loop_seq` + guard and (at classe A) HTTP envelopes.
+  `internal/a2a` gains `loop_seq` + guard and (at class A) HTTP envelopes.
 - Brisar keeps: social I/O, porteiros, chips/CTA stamping, takeover UX, editor of record.
   Maquinista gains: tenant agents, agent↔agent conversations with guard, dashboard surfaces.
 - Hermes keeps its session model; maquinista tasks are external conversations with a handle, while

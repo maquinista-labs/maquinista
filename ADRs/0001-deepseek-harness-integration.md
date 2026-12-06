@@ -1,8 +1,8 @@
 # ADR-0001: DeepSeek Harness Integration
 
-- **Status:** Proposto (pending Otavio's ok)
+- **Status:** Proposed (pending owner approval)
 - **Date:** 2026-09-21
-- **Deciders:** Otavio
+- **Deciders:** repo owner
 - **Scope:** maquinista runner subsystem (`internal/runner`, `internal/monitor`, bot/CLI surfaces)
 
 ## Context
