@@ -2,7 +2,7 @@
 
 - **Status:** Accepted — Part 2 revised 01/12/2026 (lead = Option B + MCP, webhooks as the other direction); **split out of ADR-0013 on 02/12/2026**.
 - **Date:** 2026-12-01 (split 2026-12-02)
-- **Deciders:** Otavio
+- **Deciders:** repo owner
 - **Scope:** the external-client surface of the maquinista for Hermes (and, by construction, any client of that class): HTTP gateway with per-client `mqn_` tokens, MCP tool wrappers over it, completion webhooks maquinista→Hermes, CLI/SSH as fallback, peer mode reserved. NOT in scope: Brisar's path as an agent (ADR-0014) and any business logic inside the gateway.
 - **Type:** integration decision (ADR-0011/0012 lineage) — **part 2 of 2 of ADR-0013**; visual companion is the same PDF (v5, diagrams D1–D6), §12 = the ten decisions.
 - **Contract (normative, not copied):** the **ten protocol decisions**, the turn policy and the "tasks live in Linear" rule live in [ADR-0013](0013-external-clients-brisar-agents-hermes-client.md) §Decisions and bind this ADR.
@@ -49,7 +49,7 @@ client's own ticket-system skill writes the Linear card, and the intake bridge p
 `MAQUINISTA_URL` + `MAQUINISTA_TOKEN` come from env/config and are never
 printed into transcripts. Two shapes: (a) **stdio shim** on the Hermes host translating tool
 calls → HTTPS calls (maquinista stays protocol-pure — REST is the contract, MCP is a skin);
-(b) at classe A the gateway speaks **MCP streamable natively on the same port** and the shim
+(b) at class A the gateway speaks **MCP streamable natively on the same port** and the shim
 retires. Start with (a); (b) is an evolution, not a rewrite — the tool schemas survive the
 move, and the same tools later serve any other house MCP client.
 

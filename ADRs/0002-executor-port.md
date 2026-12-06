@@ -1,8 +1,8 @@
 # ADR-0002: Executor Port — Decouple Agent Session I/O from tmux (Ports & Adapters)
 
-- **Status:** Proposto (pending Otavio's ok)
+- **Status:** Proposed (pending owner approval)
 - **Date:** 2026-09-21
-- **Deciders:** Otavio
+- **Deciders:** repo owner
 - **Scope:** `internal/tmux` and every call site that drives agent panes (sidecar, spawn, reconcile, bot, planner, monitor); introduces `internal/executor`
 - **Depends on / feeds:** prerequisite for ADR-0003 (Substrate executor); adjacent to ADR-0001 Option E (job-style runners need the same seam)
 

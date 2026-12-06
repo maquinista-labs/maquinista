@@ -1,13 +1,13 @@
 # ADR-0007: kagent benchmark — stay the course, adopt tracing, checkpoint/fork, and temporal verdict guards
 
-- **Status:** Proposto (pending Otavio's ok)
+- **Status:** Proposed (pending owner approval)
 - **Date:** 2026-10-02
-- **Deciders:** Otavio
+- **Deciders:** repo owner
 - **Scope:** maquinista runner subsystem, pipeline guard predicates, observability; positions the platform against the Oct-2026 wave of declarative agent infrastructure
 
 ## Context
 
-Otavio asked (02/10) for an ADR comparing kagent with maquinista + substrate and
+The owner asked (02/10) for an ADR comparing kagent with maquinista + substrate and
 extracting what we should improve. Four sources from the reading log this week:
 
 - **kagent** (`github.com/kagent-dev/kagent`, Solo.io, "Cloud Native Agentic AI", Go,

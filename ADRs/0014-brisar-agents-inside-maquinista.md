@@ -1,29 +1,29 @@
 # ADR-0014: Brisar agents inside the maquinista — runner contract, envelope v1, phases and per-tenant cutover
 
-- **Status:** Accepted — Part 1 decided with Otavio 01/12/2026; **split out of ADR-0013 on 02/12/2026**, phases read validate-first (rev5: P0 is a gate, not a build).
+- **Status:** Accepted — Part 1 decided with the owner 01/12/2026; **split out of ADR-0013 on 02/12/2026**, phases read validate-first (rev5: P0 is a gate, not a build).
 - **Date:** 2026-12-01 (split 2026-12-02)
-- **Deciders:** Otavio
+- **Deciders:** repo owner
 - **Scope:** Brisar's multi-tenant social agents as maquinista agents — classes of integration (B1 bridge-first), envelope v1 with the Brisar mapping, runner contract (transcript source, turn semantics, fallback), UI extensions from the laze benchmark, the phase ladder, and the per-tenant migration M0–M4. NOT in scope: porting Brisar's brain or guardrails into the maquinista, migrating Brisar's social I/O, and the external-client surface itself (that is ADR-0015).
 - **Type:** integration decision (ADR-0011/0012 lineage) — **part 1 of 2 of ADR-0013**; visual companion is the same PDF ("Brisar × maquinista — proposta de integração", v5, diagrams D1–D6).
 - **Contract (normative, not copied):** the **ten protocol decisions** live in [ADR-0013](0013-external-clients-brisar-agents-hermes-client.md) §Decisions and bind this ADR — envelope fields, turn policy, guard triggers, `tenant_id`/`turn_cost`, and the rule that tasks live in Linear are defined there, once, for both parts.
 - **Context:** [ADR-0013](0013-external-clients-brisar-agents-hermes-client.md) §Context (the chasm, the two clients) stays the shared background.
-- **Substrate closed (05/12):** the Firecracker premise this ADR leans on is proven — ADR-0010 promoted to **Aceito**; the sandbox plan's P4 closed green (a–h gates 8/8, boot ~727 ms, restart survival with adopted-VM egress re-serve, and the full daemon → `agent_outbox` → Telegram cycle green in one drive shot — run-logs `2026-12-03-sandbox-p4-7.md`, `2026-12-04-sandbox-p4-adopted-egress.md`, `2026-12-05-sandbox-p4-full-cycle-drive.md`). The **P3-gate row below** ("until the P3 sandbox worktree lands…") is satisfied. **P0 — the A2A premise walk — remains the open gate** before P1 (operator card [MAQ-60](https://linear.app/brisaai/issue/MAQ-60), filed 05/12; P1 parked as [MAQ-61](https://linear.app/brisaai/issue/MAQ-61) in Backlog until P0 exits).
+- **Substrate closed (05/12):** the Firecracker premise this ADR leans on is proven — ADR-0010 promoted to **Accepted**; the sandbox plan's P4 closed green (a–h gates 8/8, boot ~727 ms, restart survival with adopted-VM egress re-serve, and the full daemon → `agent_outbox` → Telegram cycle green in one drive shot — run-logs `2026-12-03-sandbox-p4-7.md`, `2026-12-04-sandbox-p4-adopted-egress.md`, `2026-12-05-sandbox-p4-full-cycle-drive.md`). The **P3-gate row below** ("until the P3 sandbox worktree lands…") is satisfied. **P0 — the A2A premise walk — remains the open gate** before P1 (operator card [MAQ-60](https://linear.app/brisaai/issue/MAQ-60), filed 05/12; P1 parked as [MAQ-61](https://linear.app/brisaai/issue/MAQ-61) in Backlog until P0 exits).
 
 ## Brisar as a maquinista agent
 
 ### Classes of integration (and the call)
 
-| Classe | O que é | Esforço | Veredito |
+| Class | What it is | Effort | Verdict |
 |---|---|---|---|
-| **A — protocol endpoint** | brain as an HTTP service speaking the A2A/AG-UI envelope inside the microVM; maquinista gains a dispatcher of agents-HTTP (Bot = endpoint, the OpenBot lesson) | 5–8 d | **ALVO FINAL (P5+)** |
-| **B1 — transcript-compat bridge shim** | `brisar-bridge` CLI inside the sandbox: receives the turn, calls the brain, writes a **synthetic transcript.jsonl** + thin `TranscriptSource`; monitor/relay/dashboard untouched | 2–3 d | **COMEÇAR AQUI (P0/P1)** |
-| **B2 — push-event runner** | non-interactive runner with an event stream (same class as dsh); extends `AgentRunner` | 3–5 d | **PLANO B do P0** |
-| **C — relocate the brain** | port guardrails/chips/takeover into maquinista | >> 10 d | **REJEITADO** — two brains per tenant breaks Brisar's single-source law (published editor) |
+| **A — protocol endpoint** | brain as an HTTP service speaking the A2A/AG-UI envelope inside the microVM; maquinista gains a dispatcher of agents-HTTP (Bot = endpoint, the OpenBot lesson) | 5–8 d | **FINAL TARGET (P5+)** |
+| **B1 — transcript-compat bridge shim** | `brisar-bridge` CLI inside the sandbox: receives the turn, calls the brain, writes a **synthetic transcript.jsonl** + thin `TranscriptSource`; monitor/relay/dashboard untouched | 2–3 d | **START HERE (P0/P1)** |
+| **B2 — push-event runner** | non-interactive runner with an event stream (same class as dsh); extends `AgentRunner` | 3–5 d | **PLAN B for P0** |
+| **C — relocate the brain** | port guardrails/chips/takeover into maquinista | >> 10 d | **REJECTED** — two brains per tenant breaks Brisar's single-source law (published editor) |
 
 Why B1 first: it is the only path that delivers the **complete** integration (conversations,
 mentions agent↔agent, relay to Telegram topics, dashboard visibility, transcript audit) with a
 single new binary and zero changes to the maquinista's existing conveyor. A stays the target —
-at classe A the Brisar bridge becomes a protocol citizen and the shim retires into the transport
+at class A the Brisar bridge becomes a protocol citizen and the shim retires into the transport
 layer.
 
 ### Envelope v1 (A2A, Brisar mapping)
@@ -160,7 +160,7 @@ needs a socket to answer, moving it into an egress-denied guest breaks the servi
   latency, cost.
 - **M1 — internal dual-run.** One internal tenant answers from the new path; the legacy pane
   stays warm in standby. Catches what the mirror cannot: stuck queue, retry, lost NOTIFY.
-- **M2 — external canary.** **One** external tenant, chosen by Adriana (not the vó first), 48 h
+- **M2 — external canary.** **One** external tenant, chosen by the ops owner (not the flagship tenant first), 48 h
   under the gates. First moment a real lead receives a guest-produced reply.
 - **M3 — flip by tenant.** The switch is a binding line
   (`MAQUINISTA_ROUTE_<tenant>=maquinista|legacy`), not a deploy. Rollback = change the word,
