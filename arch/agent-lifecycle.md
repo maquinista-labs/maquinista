@@ -34,6 +34,32 @@ vs `dead` (system gave up).
 `stop_requested = TRUE` is a soft flag. The reconcile loop skips agents
 with this flag set, keeping the tmux pane parked rather than respawning.
 
+### Session registration + the doctor (ADR-0018 D5)
+
+`agents.session_id` is written exclusively by the runner hook
+(`hook/hook.go`), which fires only when `AGENT_ID` + `DATABASE_URL` are
+present in the pane's env. The three spawn paths above all inject that
+env, so a **live row (running/idle/working/spawning) with an empty
+`session_id`** means the hook never fired: the monitor cannot pair the
+row with a transcript — zero outbox rows, zero errors, a silent black
+hole (P0 A2A incident 06/12/2026).
+
+The daemon doctor (`internal/doctor`, started in `cmd_start.go` after
+reconcile) sweeps at boot and every 5 min (`MAQUINISTA_DOCTOR_SWEEP`;
+spawn grace `MAQUINISTA_DOCTOR_GRACE`, default 3 m — a fresh pane's hook
+needs its startup seconds, and reconciled rows refresh `started_at`).
+Each live row past grace with an empty session_id files **one operator
+card** (ADR-0017): a row in `operator_cards` (dedup:
+`(kind, COALESCE(handle, agent_id))`, open-only partial unique index),
+a Pipeline-topic announcement, and — when the tickets env is configured —
+a Linear issue carrying the `operator` label in Todo
+(`pipeline.LinearCardFiler`). The card names the handle, pane/window and
+the expected spawn path; it never auto-repairs (no hand-built env
+injection, no state surgery). Cards auto-resolve when the premise heals
+(`session_id` registers, or the row leaves the live set) — `resolved_by`
+records `doctor:healed` / `doctor:agent-gone`, and the board copy closes
+to Done best-effort.
+
 ## Spawn paths
 
 There are three ways an agent comes into existence:

@@ -18,6 +18,7 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/config"
 	"github.com/maquinista-labs/maquinista/internal/db"
 	"github.com/maquinista-labs/maquinista/internal/dispatcher"
+	"github.com/maquinista-labs/maquinista/internal/doctor"
 	"github.com/maquinista-labs/maquinista/internal/egress"
 	"github.com/maquinista-labs/maquinista/internal/gh"
 	"github.com/maquinista-labs/maquinista/internal/git"
@@ -273,6 +274,26 @@ func runOrchestratorSupervised(ctx context.Context) error {
 			}
 			cancel()
 		}
+
+		// ADR-0018 D5: the doctor. A live agents row whose session_id stayed
+		// empty is the hook-never-fired failure class (P0 A2A 06/12: hours of
+		// silent stall, no outbox, no errors). Boot sweep after reconcile —
+		// respawned rows get started_at=NOW(), so the grace window masks the
+		// hook's startup seconds — then a periodic sweep. Findings file
+		// ADR-0017 operator cards and announce on the Pipeline topic; never
+		// auto-repaired here (the doctor flags, a human re-spawns/binds).
+		dcfg := doctor.ConfigFromEnv()
+		if tcfg := pipeline.FromEnv(); tcfg.Enabled() && (tcfg.Provider == "" || tcfg.Provider == "linear") {
+			dcfg.Filer = pipeline.LinearCardFiler{
+				Client: pipeline.NewLinearClient(tcfg.APIKey),
+				TeamID: tcfg.TeamID,
+			}
+		}
+		if _, err := doctor.SweepOnce(ctx, pool, dcfg); err != nil {
+			log.Printf("doctor: boot sweep: %v", err)
+		}
+		go doctor.Run(ctx, pool, dcfg)
+		log.Printf("doctor: started (sweep every %s, spawn grace %s)", dcfg.Interval, dcfg.Grace)
 	}
 
 	claudeSrc := monitor.NewClaudeSource(cfg, pool, b.State(), ms)
