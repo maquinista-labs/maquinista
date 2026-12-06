@@ -28,5 +28,6 @@ Tmux sessions live on the host — if `maquinista` crashes or gets OOM-killed, p
 ## TODOs
 - [x] Egress proxy + credential allowlist (DB-backed) — P4-6.
 - [x] Gate: PTY fidelity tests — escape passthrough and Ctrl+C delivery pass on barceloneta (`docs/run-logs/2026-12-02-sandbox-p4-gates.md`); live resize is out of v1 scope.
+- [x] Dashboard surface, read-only (MAQ-58): backend badge (`agents.runner_type='vm'` marker), instance state derived from the run dir + `/proc` (`running` / `adopted` / `hibernated` / `stopped` / `absent`), VM panel with overlay + egress allowlist + audit (fail-closed rows visible), fleet disk summary vs `SANDBOX_MAX_VMS` × per-VM budget, GC surfaced as a button that execs the existing `maquinista sandbox disk gc` verb via `MAQUINISTA_BIN`. See `arch/dashboard.md` §"Sandbox / VM surface" and `internal/dashboard/web/src/lib/sandbox.ts`.
 - [ ] E2E: provider → guest PTY → transcript mirror → monitor.outbox → relay → Telegram topic.
 - [ ] Multi-tenant config: how tenant_id flows from `agents` row → sandbox spawn env.

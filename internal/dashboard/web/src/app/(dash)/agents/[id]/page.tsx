@@ -5,10 +5,12 @@ import { notFound } from "next/navigation";
 
 import { AgentActions } from "@/components/dash/agent-actions";
 import { AgentDetailTabs } from "@/components/dash/agent-detail-tabs";
+import { BackendBadge } from "@/components/dash/backend-badge";
 import { Composer } from "@/components/dash/composer";
 import { RenameAgent } from "@/components/dash/rename-agent";
 import { getPool } from "@/lib/db";
 import { getAgent } from "@/lib/queries";
+import { withVmState } from "@/lib/sandbox";
 import { displayName } from "@/lib/utils";
 
 export const dynamic = "force-dynamic";
@@ -23,7 +25,8 @@ export default async function AgentDetailPage(props: {
   let error: string | null = null;
   let agent: Awaited<ReturnType<typeof getAgent>> = null;
   try {
-    agent = await getAgent(getPool(), id);
+    const found = await getAgent(getPool(), id);
+    agent = found ? (await withVmState([found]))[0] : null;
     if (!agent) notFoundFlag = true;
   } catch (err) {
     error = err instanceof Error ? err.message : String(err);
@@ -49,9 +52,16 @@ export default async function AgentDetailPage(props: {
             data-testid="agent-detail-runner"
             className="text-xs text-muted-foreground"
           >
-            {agent.runner}
-            {agent.model ? ` · ${agent.model}` : ""}
+            {agent.runner !== "vm" && agent.runner}
+            {agent.runner !== "vm" && agent.model ? ` · ${agent.model}` : ""}
           </span>
+        )}
+        {agent && (
+          <BackendBadge
+            runner={agent.runner}
+            vm={agent.vm}
+            size="lg"
+          />
         )}
         <div className="ml-auto">
           <AgentActions agentId={id} />

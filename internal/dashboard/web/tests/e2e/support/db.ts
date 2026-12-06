@@ -63,6 +63,10 @@ export async function cleanTables(): Promise<void> {
     await c.query("TRUNCATE TABLE webhook_handlers CASCADE");
     await c.query("TRUNCATE TABLE agent_settings CASCADE");
     await c.query("TRUNCATE TABLE agents CASCADE");
+    // sandbox_egress_audit has NO FK on agents (migration 043 — the
+    // security log outlives agent rows), so agents CASCADE does not
+    // cover it; truncate explicitly.
+    await c.query("TRUNCATE TABLE sandbox_egress_audit");
   });
 }
 
@@ -279,6 +283,62 @@ export async function countAudit(
       params,
     );
     return rows[0].n as number;
+  });
+}
+
+/** insertEgressRule writes one sandbox_egress_rules row (migration 043).
+ * Rules are keyed by (agent, host, scheme) — upsert semantics. */
+export async function insertEgressRule(args: {
+  agentId: string;
+  host: string;
+  scheme?: string;
+  credentialRef?: string | null;
+}): Promise<void> {
+  const { agentId, host, scheme = "https", credentialRef = null } = args;
+  await withDb(async (c) => {
+    await c.query(
+      `INSERT INTO sandbox_egress_rules (agent_id, host, scheme, credential_ref)
+       VALUES ($1,$2,$3,$4)
+       ON CONFLICT (agent_id, host, scheme) DO UPDATE SET
+         credential_ref = EXCLUDED.credential_ref`,
+      [agentId, host, scheme, credentialRef],
+    );
+  });
+}
+
+/** insertEgressAudit writes one sandbox_egress_audit row. Pass
+ * allowed=false + a reason + status for a fail-closed block row. */
+export async function insertEgressAudit(args: {
+  agentId: string;
+  host: string;
+  method?: string;
+  path?: string;
+  allowed?: boolean;
+  reason?: string;
+  status?: number | null;
+  bytes?: number | null;
+  ts?: Date;
+}): Promise<number> {
+  const {
+    agentId,
+    host,
+    method = "GET",
+    path: p = "/",
+    allowed = true,
+    reason = "ok",
+    status = 200,
+    bytes = 0,
+    ts = new Date(),
+  } = args;
+  return withDb(async (c) => {
+    const r = await c.query(
+      `INSERT INTO sandbox_egress_audit
+         (agent_id, ts, host, method, path, allowed, reason, status, bytes)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+       RETURNING id`,
+      [agentId, ts, host, method, p, allowed, reason, status, bytes],
+    );
+    return r.rows[0].id as number;
   });
 }
 

@@ -5,6 +5,7 @@ import { writeAudit } from "@/lib/audit";
 import { defaultModelFor, isKnownModel, isKnownRunner } from "@/lib/catalog";
 import { getPool } from "@/lib/db";
 import { listAgents } from "@/lib/queries";
+import { withVmState } from "@/lib/sandbox";
 
 // GET /api/agents — list every non-archived agent.
 // POST /api/agents — spawn a new agent (G.5 of dashboard-gaps).
@@ -14,7 +15,7 @@ export const revalidate = 0;
 export async function GET() {
   try {
     const pool = getPool();
-    const agents = await listAgents(pool);
+    const agents = await withVmState(await listAgents(pool));
     return NextResponse.json(
       { agents },
       { headers: { "Cache-Control": "no-store" } },

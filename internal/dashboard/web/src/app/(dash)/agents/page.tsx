@@ -5,10 +5,12 @@
 
 import { AgentsListClient } from "@/components/dash/agents-list-client";
 import { KpiStrip } from "@/components/dash/kpi-strip";
+import { SandboxCard } from "@/components/dash/sandbox-card";
 import { SpawnAgent } from "@/components/dash/spawn-agent";
 import { SystemHealthCard } from "@/components/dash/system-health-card";
 import { getPool } from "@/lib/db";
 import { computeKPIs, listAgents } from "@/lib/queries";
+import { withVmState } from "@/lib/sandbox";
 import type { AgentListItem, KPIs } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
@@ -20,7 +22,10 @@ export default async function AgentsPage() {
   let error: string | null = null;
   try {
     const pool = getPool();
-    [agents, kpis] = await Promise.all([listAgents(pool), computeKPIs(pool)]);
+    [agents, kpis] = await Promise.all([
+      withVmState(await listAgents(pool)),
+      computeKPIs(pool),
+    ]);
   } catch (err) {
     error = err instanceof Error ? err.message : String(err);
   }
@@ -47,6 +52,7 @@ export default async function AgentsPage() {
         <>
           <KpiStrip initial={kpis} />
           <AgentsListClient initial={agents} />
+          <SandboxCard />
           <SystemHealthCard />
         </>
       )}

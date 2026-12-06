@@ -56,6 +56,49 @@ points directly at a pre-built `.next/standalone` directory.
 | POST | `/api/agents/:id/archive` | Set `status='archived'` |
 | DELETE | `/api/agents/:id/delete` | Hard delete agent row |
 | GET/POST | `/api/agents/:id/workspaces` | List / create workspaces |
+| GET | `/api/agents/:id/sandbox` | VM panel payload: backend, instance state, overlay, egress rules + audit tail (MAQ-58) |
+| GET | `/api/sandbox/disk` | Overlay store summary (mirrors `sandbox disk ls --json`) + budget + GC dry-run candidates (MAQ-58) |
+| POST | `/api/sandbox/disk/gc` | Surface the existing `maquinista sandbox disk gc` verb via `MAQUINISTA_BIN` (MAQ-58) |
+| GET | `/api/sandbox/egress` | Recent `sandbox_egress_audit` rows, optional `?agent_id=` + `?limit=` (MAQ-58) |
+
+## Sandbox / VM surface (MAQ-58, ADR-0010/0012 amendment)
+
+The dashboard treats VM agents as first-class citizens **read-only**:
+
+- **Backend badge** — `agents.runner_type='vm'` is the monitor's
+  window-ownership marker for firecracker agents (see
+  `cmd/maquinista/reconcile_agents.go`, `adoptLiveAgent`); every other
+  value renders as the tmux backend. List + detail headers carry the
+  badge; VM rows add an instance-state chip.
+- **Instance state** is derived from the sandbox store, never guessed
+  (`web/src/lib/sandbox.ts`): `running` = live firecracker process
+  referencing the run dir (`/proc` scan for
+  `--config-file <runDir>/<id>/config.json`); `adopted` = VM alive but
+  the agents row still parked (`status='stopped'` — the window before
+  reconcile's promotion); `hibernated` = FC snapshot artifacts without
+  a live process; `stopped` = run dir without a process; `absent` =
+  nothing on disk. Boot age = mtime of the run dir's `config.json`.
+- **VM panel** (agent detail, third tab): instance id (`tmux_window`
+  for VM rows), state, boot age, the agent's overlay image (same shape
+  as `sandbox disk ls --json`), the egress allowlist, and the tail of
+  `sandbox_egress_audit`. Fail-closed rows (`allowed=false`, the
+  isolation proof) are highlighted and never filtered.
+- **Sandbox card** (`/agents` fleet view): overlay totals vs the
+  display budget (`SANDBOX_MAX_VMS` × `SANDBOX_VM_DISK_MB`, defaults
+  8 × 512 MiB — admission control P6 is the real enforcer), GC
+  dry-run candidates, and the global egress audit tail.
+- **GC button** execs the EXISTING verb — no new GC logic:
+  `POST /api/sandbox/disk/gc` runs `maquinista sandbox disk gc
+  --min-age <age> --yes` through `MAQUINISTA_BIN`, which
+  `cmd_dashboard.go` resolves (env or `os.Executable`) and forwards to
+  the Node child. Without it the route fails closed with 503. Writes
+  a `sandbox.disk.gc` dashboard_audit row.
+
+No new tables, no new JSON files: the store is read stat-only, and
+`sandbox_egress_rules` / `sandbox_egress_audit` (migration 043) are
+queried read-only. Sidecar/monitor behavior is untouched — VM
+transcripts already reach `agent_outbox` through the monitor's
+`VMSource`.
 
 ## Tunnel
 
