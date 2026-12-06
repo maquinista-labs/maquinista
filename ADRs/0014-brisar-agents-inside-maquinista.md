@@ -7,6 +7,7 @@
 - **Type:** integration decision (ADR-0011/0012 lineage) — **part 1 of 2 of ADR-0013**; visual companion is the same PDF ("Brisar × maquinista — proposta de integração", v5, diagrams D1–D6).
 - **Contract (normative, not copied):** the **ten protocol decisions** live in [ADR-0013](0013-external-clients-brisar-agents-hermes-client.md) §Decisions and bind this ADR — envelope fields, turn policy, guard triggers, `tenant_id`/`turn_cost`, and the rule that tasks live in Linear are defined there, once, for both parts.
 - **Context:** [ADR-0013](0013-external-clients-brisar-agents-hermes-client.md) §Context (the chasm, the two clients) stays the shared background.
+- **Substrate closed (05/12):** the Firecracker premise this ADR leans on is proven — ADR-0010 promoted to **Aceito**; the sandbox plan's P4 closed green (a–h gates 8/8, boot ~727 ms, restart survival with adopted-VM egress re-serve, and the full daemon → `agent_outbox` → Telegram cycle green in one drive shot — run-logs `2026-12-03-sandbox-p4-7.md`, `2026-12-04-sandbox-p4-adopted-egress.md`, `2026-12-05-sandbox-p4-full-cycle-drive.md`). The **P3-gate row below** ("until the P3 sandbox worktree lands…") is satisfied. **P0 — the A2A premise walk — remains the open gate** before P1 (operator card [MAQ-60](https://linear.app/brisaai/issue/MAQ-60), filed 05/12; P1 parked as [MAQ-61](https://linear.app/brisaai/issue/MAQ-61) in Backlog until P0 exits).
 
 ## Brisar as a maquinista agent
 

@@ -1,6 +1,6 @@
 # ADR-0012: Laze benchmark — keep the maquinista chassis and web UI; evolve the dashboard toward Laze's shape: web channels, agent members with durable context, a permission model, human collaboration, and agent-published artifact apps
 
-- **Status:** Proposto (pending Otavio's ok)
+- **Status:** Proposto (pending Otavio's ok); amended 05/12/2026 — microVM agents as first-class UI citizens (Otavio directive; see the amendment at the end of this file)
 - **Date:** 2026-12-01
 - **Deciders:** Otavio
 - **Scope:** dashboard product surface (ADR-0002/0003 chassis retained), channel and membership model, agent context/memory seam, permissions, multi-user collaboration, artifact/interactive-presentation publishing; positions maquinista against LangWatch's Laze
@@ -316,3 +316,26 @@ visible milestone; S-1a alone proves or kills the artifact capability Otavio nam
   `internal/dashboard/web/src/app/(dash)/`.
 - Prior art in this lineage: ADR-0007 (kagent), ADR-0009 (product landscape/pricing),
   ADR-0011 (OpenBot ×2).
+
+## Amendment — 05/12/2026: microVM agents are first-class UI citizens (Otavio directive)
+
+The sandbox work landed after this ADR was written (ADR-0010 **Aceito** 05/12; sandbox
+plan §9 P4 closed green): agents now run inside Firecracker microVMs with an instance
+lifecycle (running / hibernated / stopped / adopted), a fail-closed egress proxy with its
+own audit table (`sandbox_egress_audit`), per-agent disk overlays, and VM-side transcripts
+the monitor already reads (VMSource). None of it is visible in the dashboard. Directive
+(05/12, Telegram): **the microVM features must be usable from the UI.**
+
+This folds into the ladder as an **F-0 baseline** — smaller than F-1, independent of it:
+
+- backend badge per agent (`agents.runner_type`: `tmux` | `vm`) + instance lifecycle
+  states, including adoption/promotion (`stopped → running`) on daemon restart;
+- per-agent egress audit view (host, scheme, credential_ref, status — fail-closed 403
+  rows visible; that is the isolation proof operators care about);
+- sandbox disk summary (overlays, sizes, the existing GC surfaced — no new GC logic);
+- transcripts need NO work (VMSource is already uniform for the dashboard).
+
+Laze mapping: this is the "Machines" page parity — and ours is the stronger half (owned
+silicon, real isolation, egress receipts). Filed as
+[MAQ-58](https://linear.app/brisaai/issue/MAQ-58) (Todo + pipeline). The receipt surface
+completes ADR-0011's receipts doctrine for the execution substrate itself.

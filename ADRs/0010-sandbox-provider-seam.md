@@ -1,6 +1,6 @@
 # ADR-0010: sandbox.Provider — Execution-Substrate Seam with tmux as First Backend
 
-- **Status:** Proposto (auto-promotes to **Aceito** when P3 proves the Firecracker substrate with measured gates; until then every phase ships behind the tmux default)
+- **Status:** **Aceito** (05/12/2026 — the promotion clause fired: P3 proved the Firecracker substrate with measured gates on 01/12, run-log `docs/run-logs/2026-12-01-sandbox-p3.md`, and the P4 bet closed green 03–05/12 — run-logs `2026-12-03-sandbox-p4-7.md`, `2026-12-04-sandbox-p4-adopted-egress.md`, `2026-12-05-sandbox-p4-full-cycle-drive.md`. tmux remains the default backend and permanent fallback.)
 - **Date:** 2026-11-30
 - **Deciders:** Otavio
 - **Scope:** introduces `internal/sandbox` (+ `internal/sandbox/tmux` adapter); wiring in `cmd/maquinista/reconcile_agents.go`, `cmd/maquinista/cmd_start.go`, `internal/sidecar/manager.go`, `internal/config`
