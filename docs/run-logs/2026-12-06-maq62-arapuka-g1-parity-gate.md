@@ -40,3 +40,38 @@ No `.specs/` feature directory is added: the task defines no spec of its own —
 
 - Reviewer/merger: review **arapuka PR #1** (`gh pr view 1 -R otaviocarvalho/arapuka`); this maquinista PR is the run-log record only.
 - Operator: run the real probes on the drone and stage artifacts per `ops/qwen4/README.md`; absent Hearth evidence, G1 reports the prescribed P4 NO-GO until flip50 re-pointing is re-priced (ADR-0015/0010).
+
+## Round-2 addendum (06/12, implementor r2)
+
+### Review timeline — why round 1 got `request_changes`
+
+DB record order settles it: reviewer verdict `request_changes` landed **12:13:39**; the run-log commit `b0f998a` landed **12:16:25**. At inspection time the `maq62` branch genuinely had **zero diff** — the reviewer was right on the facts, and the run-log commit is the fix. The maquinista-side record is now reviewable as PR #68 (docs-only: 1 file, +42).
+
+### The recorded `test_failure` is a pre-existing environment flake, not a task regression
+
+The fixer leg's gate (`go test ./...` in this worktree, 12:49–12:53) failed. Hard evidence it is unrelated to MAQ-62:
+
+- **Byte-identical Go code.** `git diff origin/main...HEAD` on `maq62` = the run-log `.md` only. No Go file differs from main; any Go failure reproduces on pristine `origin/main`.
+- **Port collision, four tests.** `internal/sandbox/firecracker/guestagent` egress tests bind the fixed loopback port `127.0.0.1:3128` (`egressLoopback`, `egress_test.go`). This box carries an external `*:3128` listener (`ss -tln` shows LISTEN; no owning user process visible) → `bind: address already in use` → `TestEgressForwarderRoundTrip`, `TestEgressForwarderHalfClose`, `TestEgressForwarderDialFailureClosesClient`, `TestEgressStartFailureNonFatal` all fail with EADDRINUSE.
+- **The flake is transient occupancy.** A pristine `origin/main` worktree (`36c56e6`) ran the same package green minutes later when the port was momentarily free; my byte-identical branch failed it under simultaneous runs (two test binaries racing for the same fixed port).
+- **`TestFollowCancelNoLeak` (the test named in the recorded failure) passes in isolation** (0.22 s, 20/20 cancel iterations clean). Its log lines in the gate output are normal follow noise; the trigger class is full-suite parallel load, same environment-dependent family.
+- **Independent confirmation:** the fixer leg, unprompted, converged on the same workaround — `go test $(go list ./... | grep -v internal/sandbox/firecracker/guestagent) && go test ./internal/sandbox/firecracker/guestagent -skip 'EgressForwarder|EgressStart'`.
+
+The task's out-of-scope list explicitly forbids maquinista code changes, so the flake is **documented here, not patched here**. The proper fix (ephemeral `:0` port or skip-on-EADDRINUSE in `egress_test.go`) belongs to a separate maquinista task.
+
+### Re-proofs (r2, `~/code/arapuka.maq62` @ `c44f51f`, PR #1 still open + MERGEABLE)
+
+| Proof | Result |
+|-------|--------|
+| `python3 -m pytest ops/qwen4/tests -q` | **42 passed** in 1.32 s |
+| Empty artifacts dir → gate | **NO-GO 0/7, exit 1** — seven concrete staging reasons (P4 carries the prescribed ADR-0015/0010 flip50 reason), no tracebacks; `verdict.json` + STATUS.md rows written |
+| Passing fixture set → gate | **GO 7/7, exit 0**; P5 reports `eval/compare.py: overall before=0.78 after=0.68 delta=-0.10` |
+| P5 wired through real `eval/compare.py` vs real baseline | standalone `eval/compare.py --only overall bench/kvflip/eval_after_q4k_q4v.json <fixture> --min-delta -1.0` → `overall before=0.78 after=0.68 delta=-0.10`, exit 0; baseline overall 0.78125 confirmed on disk |
+| P5 below floor (`eval_candidate_below`) | **FAIL, exit 1** — `after answered 30 < before answered 32` |
+| `--min-delta -0.5` (weaker than −1.0) | **refused, exit 2**, "would weaken the ADR-0018 P5 floor" in stderr |
+| `--report-only` on NO-GO dir | **exit 0** |
+| `--help` | usage + all flags render |
+
+### Round-2 disposition
+
+Deliverable unchanged and green (arapuka `c44f51f` → PR #1); maquinista diff stays docs-only (this addendum). Nothing to fix in the artifact under review — the two round-1/round-2 pipeline objections (empty diff at review time; environment-port gate flake) are respectively already-resolved and documented-pre-existing.
