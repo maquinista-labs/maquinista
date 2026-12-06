@@ -94,6 +94,19 @@ func TestSpawnSubagent_CreatesAgentAndConversation(t *testing.T) {
 	if childAllow {
 		t.Error("child soul should have allow_delegation=FALSE so grandchildren aren't free to spawn")
 	}
+
+	// ADR-0018 D1: the child inherits the parent's envelope section —
+	// subagents are a2a peers too, protocol is born with the agent.
+	var parentEnv, childEnv string
+	if err := pool.QueryRow(ctx, `SELECT a2a_envelope FROM agent_souls WHERE agent_id='parent'`).Scan(&parentEnv); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT a2a_envelope FROM agent_souls WHERE agent_id=$1`, handle.ChildID).Scan(&childEnv); err != nil {
+		t.Fatal(err)
+	}
+	if childEnv == "" || childEnv != parentEnv {
+		t.Errorf("child a2a_envelope = %q, want parent's %q", childEnv, parentEnv)
+	}
 }
 
 func TestSpawnSubagent_ReturnsTimeoutErrOnWait(t *testing.T) {
