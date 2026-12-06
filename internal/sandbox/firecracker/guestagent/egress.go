@@ -60,9 +60,17 @@ func realEgressDial(_ context.Context) (net.Conn, error) {
 // is an enhancement, never a prerequisite — PID 1's exec/PTY/follow duties
 // must keep working when the forwarder cannot come up.
 func startEgressForwarder(dial egressDialer) {
-	ln, err := net.Listen("tcp", egressLoopback)
+	listenAndServeEgress(egressLoopback, dial)
+}
+
+// listenAndServeEgress is startEgressForwarder's address seam: the unit
+// tests exercise the log-and-continue path on an ephemeral address, since a
+// dev host may legitimately hold 3128 (barceloneta runs a Proxmox spiceproxy
+// on *:3128) — the production address stays exactly as wired above.
+func listenAndServeEgress(addr string, dial egressDialer) {
+	ln, err := net.Listen("tcp", addr)
 	if err != nil {
-		log.Printf("egress: listen %s: %v (continuing without egress)", egressLoopback, err)
+		log.Printf("egress: listen %s: %v (continuing without egress)", addr, err)
 		return
 	}
 	go serveEgressForwarder(ln, dial)

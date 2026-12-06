@@ -24,20 +24,27 @@ func waitUntil(t *testing.T, check func() bool) {
 	t.Fatal("condition did not hold in time")
 }
 
-// serveEgressTest starts the real forwarder on the real loopback address;
-// each host dial hands the test the host end of a real loopback TCP pair so
+// serveEgressTest starts the real forwarder on an EPHEMERAL loopback
+// address and returns it for the tests to dial. Not the production constant:
+// 127.0.0.1:3128 is not guaranteed free on a dev host (barceloneta runs a
+// Proxmox spiceproxy on *:3128), and the forwarder is address-agnostic — it
+// takes its listener. The production address itself is wired by
+// startEgressForwarder and exercised there, not here.
+//
+// Each host dial hands the test the host end of a real loopback TCP pair so
 // the test plays the host side without a VM.
 //
 // TCP, not net.Pipe: the half-close contract (a client that finished sending
 // must still receive its reply) rides on CloseWrite, and net.Pipe has no
 // half-close at all — a pipe-based fake would pass while the property it is
 // supposed to prove goes untested.
-func serveEgressTest(t *testing.T, dial egressDialer, dials chan<- net.Conn) {
+func serveEgressTest(t *testing.T, dial egressDialer, dials chan<- net.Conn) string {
 	t.Helper()
-	ln, err := net.Listen("tcp", egressLoopback)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Fatalf("listen %s: %v", egressLoopback, err)
+		t.Fatalf("listen loopback: %v", err)
 	}
+	addr := ln.Addr().String()
 	t.Cleanup(func() { ln.Close() })
 	go serveEgressForwarder(ln, func(ctx context.Context) (net.Conn, error) {
 		up, host, err := tcpPair()
@@ -50,6 +57,7 @@ func serveEgressTest(t *testing.T, dial egressDialer, dials chan<- net.Conn) {
 		}
 		return dial(ctx)
 	})
+	return addr
 }
 
 // tcpPair returns two connected loopback TCP conns: (forwarder side, host side).
@@ -87,9 +95,9 @@ func tcpPair() (net.Conn, net.Conn, error) {
 // client tears both ends down instead of leaking the vsock conn.
 func TestEgressForwarderRoundTrip(t *testing.T) {
 	dials := make(chan net.Conn, 4)
-	serveEgressTest(t, nil, dials)
+	addr := serveEgressTest(t, nil, dials)
 
-	client, err := net.Dial("tcp", egressLoopback)
+	client, err := net.Dial("tcp", addr)
 	if err != nil {
 		t.Fatalf("dial loopback: %v", err)
 	}
@@ -151,9 +159,9 @@ func TestEgressForwarderRoundTrip(t *testing.T) {
 // both io.Copy" proxy deadlocks exactly here.
 func TestEgressForwarderHalfClose(t *testing.T) {
 	dials := make(chan net.Conn, 4)
-	serveEgressTest(t, nil, dials)
+	addr := serveEgressTest(t, nil, dials)
 
-	client, err := net.Dial("tcp", egressLoopback)
+	client, err := net.Dial("tcp", addr)
 	if err != nil {
 		t.Fatalf("dial loopback: %v", err)
 	}
@@ -206,11 +214,11 @@ func TestEgressForwarderHalfClose(t *testing.T) {
 // semantics, not a hang.
 func TestEgressForwarderDialFailureClosesClient(t *testing.T) {
 	dials := make(chan net.Conn, 4)
-	serveEgressTest(t, func(context.Context) (net.Conn, error) {
+	addr := serveEgressTest(t, func(context.Context) (net.Conn, error) {
 		return nil, errors.New("host listener down")
 	}, dials)
 
-	client, err := net.Dial("tcp", egressLoopback)
+	client, err := net.Dial("tcp", addr)
 	if err != nil {
 		t.Fatalf("dial loopback: %v", err)
 	}
@@ -223,16 +231,18 @@ func TestEgressForwarderDialFailureClosesClient(t *testing.T) {
 }
 
 // TestEgressStartFailureNonFatal: boot wiring must tolerate a broken
-// forwarder — with the port already taken, startEgressForwarder logs and
-// returns, keeping PID 1 (and the dialer, which must never fire) intact.
+// forwarder — with the port already taken, the listen logs and returns,
+// keeping PID 1 (and the dialer, which must never fire) intact. Ephemeral
+// squat address through the listenAndServeEgress seam: on a host where
+// 3128 is externally held this path is the one production takes anyway.
 func TestEgressStartFailureNonFatal(t *testing.T) {
-	ln, err := net.Listen("tcp", egressLoopback)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Fatalf("squat %s: %v", egressLoopback, err)
+		t.Fatalf("squat loopback: %v", err)
 	}
 	defer ln.Close()
 
-	startEgressForwarder(func(context.Context) (net.Conn, error) {
+	listenAndServeEgress(ln.Addr().String(), func(context.Context) (net.Conn, error) {
 		t.Error("dialer called despite bind failure")
 		return nil, nil
 	})
