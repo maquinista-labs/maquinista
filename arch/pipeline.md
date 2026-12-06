@@ -866,6 +866,46 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
   `orchestrator start` (`DispatchConfig.Gh`) for the MAQ-16 PR surface; a
   nil runner disables it.
 
+## Run-log state (ADR-0016 R-08)
+
+The closure-ritual run-log is Postgres state, not a PR (ADR-0016 decision
+7 — the industry pattern: CI keeps logs system-side and posts links).
+Table `task_run_logs` (migration `045`, add-only): one row per task —
+`task_id` UNIQUE FK, `repo_slug` (owner/repo off the task worktree's
+origin remote; "" = deployment default until the R-02 registry lands),
+`pr_url` (the deliverable PR), `branch`, `verdict` (the review timeline,
+e.g. "2 review rounds: request_changes → approve"), `body` (the generated
+markdown document), `created_at`.
+
+- **Capture rides the guarded done-transition, exactly-once (EX-06
+  law).** In `internal/pipeline/runlog.go`, `completeDoneWithRunLog`
+  commits the flip (`status='done', pr_state='merged' WHERE
+  status='ready_to_merge'`) and the row insert atomically; the insert is
+  `ON CONFLICT (task_id) DO NOTHING`, so queue retries, the manual
+  mark-merged door (`tasks.MarkMerged` → `pipeline.CaptureRunLog`) and
+  the pr-closer webhook cannot double-write. Field composition
+  (`composeRunLog`) is best-effort reads BEFORE the tx opens — it can
+  degrade fields, never fail the transition. The gh merge flow captures
+  in `finishMergeGH` while the worktree still exists (step 7's cleanup
+  has not run yet), so the slug is readable.
+- **Foreign task: ZERO maquinista PRs.** The deliverable PR lives in the
+  target repo; the maquinista side is the row + links (pr_url points at
+  the foreign PR; the row lands via the manual mark-merged door). The
+  improvised run-log PR of MAQ-62 (PR #68) is what this replaces.
+- **Native task: row + export.** `maquinista runlog export <task-id>`
+  writes `docs/run-logs/<date>-<issue>-<slug>.md` generated from the row
+  (`pipeline.RunLogFileName`; the filename follows the frozen archive
+  convention). The file is derived state — byte-identical to the row's
+  `body` column, so row and archive cannot drift. Existing
+  `docs/run-logs/` files are a frozen archive; no backfill.
+- **Read paths.** `maquinista runlog list|show` (CLI, over
+  `db.RunLogList` / `db.RunLogForTask`); dispatch feeds the row to the
+  reviewer's context (`fetchRunLogSection` in `buildReviewPrompt` — same
+  channel as the criteria / salvage / human-comment sections; a task
+  re-entering review after a completed cycle ships its prior evidence as
+  review input, no row ships no section). The dashboard task-detail
+  render of the rows is the MAQ-58 hook point.
+
 ## GitHub comment commands (MAQ-12)
 
 `pipeline.RunCommentCommands` (in `internal/pipeline/comments.go`, wired in

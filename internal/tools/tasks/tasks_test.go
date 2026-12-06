@@ -268,3 +268,65 @@ func TestRelease_RetiresImplementorOnly(t *testing.T) {
 		t.Fatalf("second Release = (%d,%v), want (0,nil)", n, err)
 	}
 }
+
+// TestMarkMerged_CapturesRunLogExactlyOnce (ADR-0016 R-08, AC1+AC2): the
+// manual/foreign door captures the run-log row — links only, ZERO
+// maquinista PRs implied (the deliverable PR lives in the target repo) —
+// and a second mark-merged is a no-op on the row.
+func TestMarkMerged_CapturesRunLogExactlyOnce(t *testing.T) {
+	pool := setup(t)
+	ctx := context.Background()
+	if err := CreateTask(ctx, pool, Task{ID: "F1", Title: "foreign deliverable"}); err != nil {
+		t.Fatal(err)
+	}
+	// Foreign shape: the PR URL points at the target repo; no maquinista
+	// worktree artifacts.
+	if _, err := pool.Exec(ctx, `
+		UPDATE tasks SET pr_url = 'https://github.com/otaviocarvalho/arapuka/pull/1',
+		                 pr_state = 'open'
+		WHERE id = 'F1'
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO task_context (task_id, agent_id, kind, content)
+		VALUES ('F1', 'reviewer-f', 'verdict', 'VERDICT: approve')`); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := MarkMerged(ctx, pool, "F1"); err != nil {
+		t.Fatalf("MarkMerged: %v", err)
+	}
+	// The pr-closer webhook path can fire for the same merged PR — the row
+	// must survive it untouched.
+	if err := MarkMerged(ctx, pool, "F1"); err != nil {
+		t.Fatalf("MarkMerged again: %v", err)
+	}
+
+	var n int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM task_run_logs WHERE task_id = 'F1'`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("run-log rows = %d, want 1 (exactly-once)", n)
+	}
+
+	var prURL, verdict, body string
+	if err := pool.QueryRow(ctx, `SELECT pr_url, verdict, body FROM task_run_logs WHERE task_id = 'F1'`).
+		Scan(&prURL, &verdict, &body); err != nil {
+		t.Fatal(err)
+	}
+	if prURL != "https://github.com/otaviocarvalho/arapuka/pull/1" {
+		t.Errorf("pr_url = %q, want the foreign deliverable PR", prURL)
+	}
+	if verdict != "1 review round: approve" {
+		t.Errorf("verdict = %q", verdict)
+	}
+	if !strings.Contains(body, "otaviocarvalho/arapuka/pull/1") {
+		t.Errorf("body missing the foreign PR link:\n%s", body)
+	}
+
+	// Unknown task still errors.
+	if err := MarkMerged(ctx, pool, "nope"); err == nil {
+		t.Error("MarkMerged on unknown task should fail")
+	}
+}
