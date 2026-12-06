@@ -5,6 +5,14 @@ internalizes `scripts/deploy-barceloneta.sh` (MAQ-23); Otavio's
 auto-deploy-on-new-master-commit wiring (out of scope there) invokes this
 same verb later.
 
+> **Target state (2026-12-06):** per
+> [ADR-0020](../ADRs/0020-edge-delivery-topology.md) the engine tier
+> (orchestrator + gateway + Postgres) is **movable**: it stays colocated and
+> relocates as a unit while the public cloudflared-tunnel URL and the k8s
+> UI/router tier stay put. MAQ-90 proves the move (hot drill + cold host
+> swap); until then barceloneta is the only engine host and this file stays
+> box-specific.
+
 ## Layout
 
 - **playa** (`~/code/maquinista`) — dev box. Push to `origin/main` = the

@@ -8,6 +8,7 @@
 - **Scope:** execution infrastructure locus (existing home NUC vs. new rental), Substrate sandbox technology choice (gVisor vs. microVM), ate-env integration surface
 - **Depends on:** ADR-0002 (`Executor` port), ADR-0003 (Substrate/AX integration plan — this ADR revises its hardware decision, not its adapter/tenant design)
 - **Partially supersedes:** ADR-0003 §Decision (the "dedicated Hetzner Robot box" choice); everything else in 0003 carries over
+- **Amended:** 2026-12-06 — the engine tier is declared **movable** (orchestrator + gateway + Postgres colocate and move together; public URL stable) per [ADR-0020](0020-edge-delivery-topology.md); barceloneta remains the primary execution box, no hardware change
 
 ## Context
 

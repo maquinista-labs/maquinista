@@ -10,7 +10,7 @@ Status lifecycle: Proposed → Accepted → Deprecated/Superseded.
 |---|---|---|
 | [0001](0001-deepseek-harness-integration.md) | DeepSeek harness integration (thin claude-compatible runner) | Proposed |
 | [0002](0002-executor-port.md) | Executor port — decouple agent session I/O from tmux (ports & adapters) | Proposed |
-| [0003](0003-substrate-hetzner-multitenant.md) | Substrate/AX executor on dedicated Hetzner box, multi-tenant | Proposed |
+| [0003](0003-substrate-hetzner-multitenant.md) | Substrate/AX executor on dedicated Hetzner box, multi-tenant | Superseded (by 0004, 0010, 0012-amendment) |
 | [0004](0004-barceloneta-nuc-execution-box.md) | Barceloneta NUC as execution box — owned silicon first, Robot as scale-out | Accepted |
 | [0005](0005-linear-pr-iteration-pipeline.md) | Linear-driven PR iteration pipeline — tlc-spec-lean execution via maquinista agent sessions | Accepted |
 | [0006](0006-ticket-provider-abstraction.md) | Ticket-provider abstraction — vendor-neutral pipeline core behind a TicketProvider seam | Proposed |
@@ -26,3 +26,5 @@ Status lifecycle: Proposed → Accepted → Deprecated/Superseded.
 | [0016](0016-repo-generic-pipeline.md) | Repo-generic pipeline — the target repo becomes task data (repos registry, per-task worktrees, gate profiles, run-log state) | Proposed |
 | [0017](0017-operator-cards.md) | Operator cards — human-action tickets get a type (`operator` label), a channel (Operator queue topic), and a view (dashboard Operator page) | Accepted (2026-12-06) |
 | [0018](0018-a2a-envelope-in-the-soul.md) | A2A envelope lives in the soul — P0 premise-walk verdict and mailbox hygiene (relay dedupe, EOF anchor, conversation backfill, doctor) | Accepted |
+| [0019](0019-monorepo-vertical-slices.md) | Monorepo vertical slices — `maquinista-ui` / `maquinista-router` / `maquinista-agent`; dashboard splits out of the binary, zero DB cred in the UI tier | Proposed |
+| [0020](0020-edge-delivery-topology.md) | Edge & delivery topology — public HTTPS via cloudflared named tunnel, fixed k8s UI tier, movable engine tier | Proposed |

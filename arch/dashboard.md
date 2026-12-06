@@ -1,5 +1,17 @@
 # Dashboard
 
+> **Target state (2026-12-06):** this file describes the *current* embedded
+> architecture. The owner-approved target deck
+> (`plans/reference/target-architecture-deck.html`) and
+> [ADR-0019](../ADRs/0019-monorepo-vertical-slices.md) /
+> [ADR-0020](../ADRs/0020-edge-delivery-topology.md) move the dashboard out of
+> the binary into the `maquinista-ui` slice (stateless Deployment on
+> brisakube), route its data layer through the gateway via the new
+> `maquinista-router` (no more `node-postgres` DSN in the UI tier), and
+> replace the ephemeral quick tunnel with a named cloudflared tunnel + stable
+> hostname. The embedded path below stays live until MAQ-89 decommissions it;
+> from that task on, this file gets rewritten to the target state.
+
 ## Architecture
 
 The dashboard is a Next.js app embedded inside the maquinista binary and

@@ -1,0 +1,498 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<title>Maquinista — Arquitetura Alvo</title>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+<style>
+  @page { size: A4 landscape; margin: 0; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: #020617; font-family: 'JetBrains Mono', monospace; color: #e2e8f0; }
+  .page { width: 297mm; height: 209.5mm; page-break-after: always; padding: 7mm 10mm 5mm; overflow: hidden; position: relative; background: #020617; }
+  .hdr { display: flex; align-items: baseline; gap: 10px; margin-bottom: 3mm; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: #22d3ee; display: inline-block; position: relative; top: 1px; animation: pulse 2s infinite; }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .4; } }
+  .hdr h1 { font-size: 15px; margin: 0; font-weight: 700; letter-spacing: .5px; }
+  .hdr .sub { font-size: 9px; color: #94a3b8; }
+  .pagenum { position: absolute; top: 7mm; right: 10mm; font-size: 8px; color: #475569; }
+  svg { width: 100%; height: auto; display: block; }
+  .cards { display: grid; grid-template-columns: 1fr 1fr; gap: 3mm; margin-top: 3mm; }
+  .card { border: 1px solid #1e293b; border-radius: 8px; padding: 2.5mm 3.5mm; background: rgba(15, 23, 42, .6); }
+  .card-header { display: flex; align-items: center; gap: 6px; margin-bottom: 1.5mm; }
+  .card-dot { width: 7px; height: 7px; border-radius: 50%; }
+  .card-dot.cyan { background: #22d3ee; } .card-dot.emerald { background: #34d399; }
+  .card-dot.violet { background: #a78bfa; } .card-dot.amber { background: #fbbf24; }
+  .card h3 { font-size: 10.5px; margin: 0; font-weight: 700; }
+  .card ul { margin: 0; padding-left: 12px; }
+  .card li { font-size: 8.5px; color: #94a3b8; line-height: 1.55; }
+  .card li b { color: #e2e8f0; font-weight: 500; }
+</style>
+</head>
+<body>
+
+<!-- ═══════════════════ PÁGINA 1 — VISÃO GERAL ═══════════════════ -->
+<div class="page">
+  <div class="hdr"><span class="dot"></span><h1>maquinista — arquitetura alvo</h1><span class="sub">monorepo vertical slicing: maquinista-ui · maquinista-router · maquinista-agent — UI no k8s · engine movível · Postgres = system of record</span></div>
+  <div class="pagenum">1 / 3</div>
+  <svg viewBox="0 0 1180 690" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <pattern id="grid1" width="40" height="40" patternUnits="userSpaceOnUse"><path d="M 40 0 L 0 0 0 40" fill="none" stroke="#1e293b" stroke-width="0.5"/></pattern>
+      <marker id="p1c" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#22d3ee"/></marker>
+      <marker id="p1e" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#34d399"/></marker>
+      <marker id="p1v" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#a78bfa"/></marker>
+      <marker id="p1s" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#94a3b8"/></marker>
+    </defs>
+    <rect width="1180" height="690" fill="#020617"/>
+    <rect width="1180" height="690" fill="url(#grid1)"/>
+
+    <!-- fronteiras (regiões) -->
+    <rect x="30" y="100" width="460" height="370" rx="12" fill="rgba(251,191,36,0.03)" stroke="#fbbf24" stroke-width="1.5" stroke-dasharray="8,4" opacity="0.75"/>
+    <rect x="560" y="100" width="590" height="370" rx="12" fill="rgba(251,191,36,0.03)" stroke="#fbbf24" stroke-width="1.5" stroke-dasharray="8,4" opacity="0.75"/>
+    <text x="46" y="122" font-size="11" font-weight="700" fill="#fbbf24">brisakube · K3s — TIER DE UI (fixo)</text>
+    <text x="46" y="137" font-size="8" fill="#94a3b8">hoje no mesmo host do engine · separável</text>
+    <text x="576" y="122" font-size="11" font-weight="700" fill="#fbbf24">barceloneta — ENGINE (movível)</text>
+    <text x="576" y="137" font-size="8" fill="#94a3b8">systemd · tmux · firecracker · postgres local</text>
+
+    <!-- setas -->
+    <path d="M140,80 L140,146" stroke="#94a3b8" stroke-width="1.8" fill="none" marker-end="url(#p1s)"/>
+    <text x="150" y="120" font-size="8" fill="#64748b">HTTPS</text>
+    <path d="M170,202 L170,231" stroke="#94a3b8" stroke-width="1.8" fill="none" marker-end="url(#p1s)"/>
+    <path d="M170,330 L170,361" stroke="#22d3ee" stroke-width="2" fill="none" marker-end="url(#p1c)"/>
+    <text x="180" y="351" font-size="8" fill="#22d3ee">REST + SSE</text>
+    <path d="M450,412 C 560,412 720,330 876,222" stroke="#34d399" stroke-width="2" fill="none" marker-end="url(#p1e)"/>
+    <text x="615" y="352" font-size="8" fill="#34d399">cloudflare tunnel · HTTPS público</text>
+    <path d="M700,280 L700,396" stroke="#a78bfa" stroke-width="1.8" fill="none" marker-end="url(#p1v)"/>
+    <text x="708" y="345" font-size="8" fill="#a78bfa">SQL · LISTEN/NOTIFY</text>
+    <path d="M910,280 L910,311" stroke="#34d399" stroke-width="1.8" fill="none" marker-end="url(#p1e)"/>
+    <path d="M1040,280 L1057,311" stroke="#34d399" stroke-width="1.8" fill="none" marker-end="url(#p1e)"/>
+    <path d="M1060,375 L1060,396" stroke="#fb7185" stroke-width="1.5" fill="none" marker-end="url(#p1c)" opacity="0"/>
+    <path d="M1060,375 L1060,396" stroke="#34d399" stroke-width="1.5" fill="none" marker-end="url(#p1e)"/>
+    <path d="M600,280 L575,280 L575,510 L630,528" stroke="#94a3b8" stroke-width="1.5" fill="none" marker-end="url(#p1s)"/>
+    <text x="583" y="430" font-size="8" fill="#64748b" transform="rotate(-90 583 430)"></text>
+    <path d="M990,280 L990,505 L880,527" stroke="#94a3b8" stroke-width="1.5" fill="none" marker-end="url(#p1s)"/>
+    <text x="997" y="400" font-size="8" fill="#64748b">pipeline: tickets · PRs</text>
+    <path d="M1060,455 L1060,526" stroke="#94a3b8" stroke-width="1.5" fill="none" marker-end="url(#p1s)"/>
+    <text x="1068" y="500" font-size="8" fill="#64748b">saída única p/ internet</text>
+
+    <!-- navegador -->
+    <g>
+      <rect x="40" y="20" width="150" height="60" rx="6" fill="#0f172a"/>
+      <rect x="40" y="20" width="150" height="60" rx="6" fill="rgba(30,41,59,0.5)" stroke="#94a3b8" stroke-width="1.5"/>
+      <text x="54" y="45" font-size="12" font-weight="700" fill="#e2e8f0">Navegador</text>
+      <text x="54" y="62" font-size="9" fill="#94a3b8">operador · internet</text>
+    </g>
+
+    <!-- ingress -->
+    <g>
+      <rect x="70" y="150" width="200" height="52" rx="6" fill="#0f172a"/>
+      <rect x="70" y="150" width="200" height="52" rx="6" fill="rgba(30,41,59,0.5)" stroke="#94a3b8" stroke-width="1.5"/>
+      <text x="84" y="168" font-size="12" font-weight="700" fill="#e2e8f0">Ingress HTTPS</text>
+      <text x="84" y="183" font-size="8" fill="#94a3b8">k8s ingress · traefik · público</text>
+      <text x="84" y="196" font-size="7.5" fill="#64748b">sslip.io → brisadigital.com</text>
+    </g>
+
+    <!-- maquinista-ui -->
+    <g>
+      <rect x="70" y="235" width="380" height="95" rx="6" fill="#0f172a"/>
+      <rect x="70" y="235" width="380" height="95" rx="6" fill="rgba(8,51,68,0.4)" stroke="#22d3ee" stroke-width="1.5"/>
+      <text x="86" y="259" font-size="12" font-weight="700" fill="#e2e8f0">maquinista-ui</text>
+      <text x="86" y="277" font-size="9" fill="#94a3b8">Deployment k8s · Next.js standalone</text>
+      <text x="86" y="292" font-size="9" fill="#94a3b8">stateless · zero credencial de DB</text>
+      <text x="86" y="310" font-size="8" fill="#64748b">lê e escreve só via router API + SSE — nada toca o Postgres</text>
+    </g>
+
+    <!-- router -->
+    <g>
+      <rect x="70" y="365" width="380" height="95" rx="6" fill="#0f172a"/>
+      <rect x="70" y="365" width="380" height="95" rx="6" fill="rgba(6,78,59,0.4)" stroke="#34d399" stroke-width="1.5"/>
+      <text x="86" y="389" font-size="12" font-weight="700" fill="#e2e8f0">maquinista-router</text>
+      <text x="86" y="407" font-size="9" fill="#94a3b8">Service k8s · backend exclusivo da UI</text>
+      <text x="86" y="422" font-size="9" fill="#94a3b8">authn mqn_ (proxy) · rate-limit · SSE proxy</text>
+      <text x="86" y="440" font-size="8" fill="#64748b">sem estado · escala horizontal · único caminho até o engine</text>
+    </g>
+
+    <!-- engine -->
+    <g>
+      <rect x="590" y="150" width="530" height="130" rx="6" fill="#0f172a"/>
+      <rect x="590" y="150" width="530" height="130" rx="6" fill="rgba(6,78,59,0.4)" stroke="#34d399" stroke-width="1.5"/>
+      <text x="606" y="174" font-size="12" font-weight="700" fill="#e2e8f0">maquinista-agent — engine orchestrator</text>
+      <text x="606" y="192" font-size="9" fill="#94a3b8">bot Telegram · monitor · relay · dispatcher</text>
+      <text x="606" y="207" font-size="9" fill="#94a3b8">pipeline: bridge · dispatch · merger · scheduler</text>
+      <text x="606" y="222" font-size="8" fill="#64748b">unit systemd · reconcilia panes do DB no boot</text>
+    </g>
+
+    <!-- gateway (dentro do engine) -->
+    <g>
+      <rect x="880" y="168" width="215" height="95" rx="6" fill="#0f172a"/>
+      <rect x="880" y="168" width="215" height="95" rx="6" fill="rgba(136,19,55,0.4)" stroke="#fb7185" stroke-width="1.5"/>
+      <text x="894" y="192" font-size="12" font-weight="700" fill="#e2e8f0">gateway HTTP</text>
+      <text x="894" y="210" font-size="9" fill="#94a3b8">mqn_ tokens · scopes · audit</text>
+      <text x="894" y="226" font-size="8" fill="#64748b">ADR-0015 · usa o pool SQL do engine</text>
+      <text x="894" y="240" font-size="8" fill="#64748b">rotas = leituras do dashboard</text>
+      <text x="894" y="254" font-size="7.5" fill="#64748b">exposto via cloudflared · túnel de saída</text>
+    </g>
+
+    <!-- tmux / vms / egress -->
+    <g>
+      <rect x="840" y="315" width="140" height="60" rx="6" fill="#0f172a"/>
+      <rect x="840" y="315" width="140" height="60" rx="6" fill="rgba(6,78,59,0.4)" stroke="#34d399" stroke-width="1.5"/>
+      <text x="854" y="339" font-size="11" font-weight="700" fill="#e2e8f0">tmux panes</text>
+      <text x="854" y="356" font-size="9" fill="#94a3b8">agentes TUI</text>
+    </g>
+    <g>
+      <rect x="1000" y="315" width="120" height="60" rx="6" fill="#0f172a"/>
+      <rect x="1000" y="315" width="120" height="60" rx="6" fill="rgba(6,78,59,0.4)" stroke="#34d399" stroke-width="1.5"/>
+      <text x="1014" y="339" font-size="11" font-weight="700" fill="#e2e8f0">microVMs</text>
+      <text x="1014" y="356" font-size="9" fill="#94a3b8">sandbox FC</text>
+    </g>
+    <g>
+      <rect x="1000" y="400" width="120" height="55" rx="6" fill="#0f172a"/>
+      <rect x="1000" y="400" width="120" height="55" rx="6" fill="rgba(136,19,55,0.4)" stroke="#fb7185" stroke-width="1.5"/>
+      <text x="1014" y="422" font-size="11" font-weight="700" fill="#e2e8f0">egress proxy</text>
+      <text x="1014" y="439" font-size="8" fill="#94a3b8">key nunca no guest</text>
+    </g>
+
+    <!-- postgres -->
+    <g>
+      <rect x="590" y="400" width="220" height="60" rx="6" fill="#0f172a"/>
+      <rect x="590" y="400" width="220" height="60" rx="6" fill="rgba(76,29,149,0.4)" stroke="#a78bfa" stroke-width="1.5"/>
+      <text x="606" y="424" font-size="12" font-weight="700" fill="#e2e8f0">Postgres</text>
+      <text x="606" y="441" font-size="8" fill="#94a3b8">system of record · tudo durável aqui</text>
+    </g>
+
+    <!-- externos -->
+    <g>
+      <rect x="590" y="530" width="170" height="60" rx="6" fill="#0f172a"/>
+      <rect x="590" y="530" width="170" height="60" rx="6" fill="rgba(30,41,59,0.5)" stroke="#94a3b8" stroke-width="1.5"/>
+      <text x="604" y="554" font-size="11" font-weight="700" fill="#e2e8f0">Telegram API</text>
+      <text x="604" y="571" font-size="8" fill="#94a3b8">long poll · deliveries</text>
+    </g>
+    <g>
+      <rect x="790" y="530" width="170" height="60" rx="6" fill="#0f172a"/>
+      <rect x="790" y="530" width="170" height="60" rx="6" fill="rgba(30,41,59,0.5)" stroke="#94a3b8" stroke-width="1.5"/>
+      <text x="804" y="554" font-size="11" font-weight="700" fill="#e2e8f0">Linear · GitHub</text>
+      <text x="804" y="571" font-size="8" fill="#94a3b8">tickets · PRs do pipeline</text>
+    </g>
+    <g>
+      <rect x="980" y="530" width="150" height="60" rx="6" fill="#0f172a"/>
+      <rect x="980" y="530" width="150" height="60" rx="6" fill="rgba(120,53,15,0.3)" stroke="#fbbf24" stroke-width="1.5"/>
+      <text x="994" y="554" font-size="11" font-weight="700" fill="#e2e8f0">z.ai · openrouter</text>
+      <text x="994" y="571" font-size="8" fill="#94a3b8">modelos dos agentes</text>
+    </g>
+
+    <!-- legenda -->
+    <g font-size="8" fill="#94a3b8">
+      <rect x="40" y="622" width="14" height="10" rx="2" fill="rgba(8,51,68,0.6)" stroke="#22d3ee"/><text x="60" y="631">UI / frontend</text>
+      <rect x="170" y="622" width="14" height="10" rx="2" fill="rgba(6,78,59,0.6)" stroke="#34d399"/><text x="190" y="631">backend / engine</text>
+      <rect x="330" y="622" width="14" height="10" rx="2" fill="rgba(76,29,149,0.6)" stroke="#a78bfa"/><text x="350" y="631">dados</text>
+      <rect x="430" y="622" width="14" height="10" rx="2" fill="rgba(136,19,55,0.6)" stroke="#fb7185"/><text x="450" y="631">auth / segurança</text>
+      <rect x="580" y="622" width="14" height="10" rx="2" fill="rgba(30,41,59,0.6)" stroke="#94a3b8"/><text x="600" y="631">externo</text>
+      <rect x="690" y="622" width="14" height="10" rx="2" fill="none" stroke="#fbbf24" stroke-dasharray="4,3"/><text x="710" y="631">fronteira (movível)</text>
+    </g>
+    <text x="40" y="657" font-size="9" font-weight="700" fill="#a78bfa">monorepo · vertical slicing</text>
+    <text x="240" y="657" font-size="9" fill="#94a3b8">maquinista-ui (UI) · maquinista-router (backend da UI) · maquinista-agent (engine + gateway HTTP)</text>
+  </svg>
+</div>
+
+<!-- ═══════════════════ PÁGINA 2 — FLUXOS ═══════════════════ -->
+<div class="page">
+  <div class="hdr"><span class="dot"></span><h1>fluxos de dados</h1><span class="sub">leitura · live updates · ação — o router é o único caminho entre UI e engine (trecho k8s→host atravessa cloudflare tunnel)</span></div>
+  <div class="pagenum">2 / 3</div>
+  <svg viewBox="0 0 1180 690" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <pattern id="grid2" width="40" height="40" patternUnits="userSpaceOnUse"><path d="M 40 0 L 0 0 0 40" fill="none" stroke="#1e293b" stroke-width="0.5"/></pattern>
+      <marker id="p2c" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#22d3ee"/></marker>
+      <marker id="p2s" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#94a3b8"/></marker>
+      <marker id="p2v" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#a78bfa"/></marker>
+      <marker id="p2e" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#34d399"/></marker>
+    </defs>
+    <rect width="1180" height="690" fill="#020617"/>
+    <rect width="1180" height="690" fill="url(#grid2)"/>
+
+    <!-- FLUXO A -->
+    <text x="40" y="42" font-size="12" font-weight="700" fill="#22d3ee">① Fluxo A — Leitura (REST)</text>
+    <path d="M220,112 L256,112" stroke="#94a3b8" stroke-width="1.8" fill="none" marker-end="url(#p2s)"/>
+    <path d="M440,112 L476,112" stroke="#94a3b8" stroke-width="1.8" fill="none" marker-end="url(#p2s)"/>
+    <path d="M660,112 L696,112" stroke="#94a3b8" stroke-width="1.8" fill="none" marker-end="url(#p2s)"/>
+    <path d="M880,112 L916,112" stroke="#94a3b8" stroke-width="1.8" fill="none" marker-end="url(#p2s)"/>
+    <g><circle cx="238" cy="96" r="10" fill="#020617" stroke="#94a3b8" stroke-width="1.5"/><text x="238" y="100" font-size="10" font-weight="700" fill="#94a3b8" text-anchor="middle">1</text></g>
+    <g><circle cx="458" cy="96" r="10" fill="#020617" stroke="#94a3b8" stroke-width="1.5"/><text x="458" y="100" font-size="10" font-weight="700" fill="#94a3b8" text-anchor="middle">2</text></g>
+    <g><circle cx="678" cy="96" r="10" fill="#020617" stroke="#fb7185" stroke-width="1.5"/><text x="678" y="100" font-size="10" font-weight="700" fill="#fb7185" text-anchor="middle">3</text></g>
+    <g><circle cx="898" cy="96" r="10" fill="#020617" stroke="#a78bfa" stroke-width="1.5"/><text x="898" y="100" font-size="10" font-weight="700" fill="#a78bfa" text-anchor="middle">4</text></g>
+
+    <g>
+      <rect x="40" y="80" width="180" height="64" rx="6" fill="#0f172a"/><rect x="40" y="80" width="180" height="64" rx="6" fill="rgba(30,41,59,0.5)" stroke="#94a3b8" stroke-width="1.5"/>
+      <text x="54" y="105" font-size="11" font-weight="700" fill="#e2e8f0">Navegador</text><text x="54" y="122" font-size="8" fill="#94a3b8">GET /inbox</text>
+    </g>
+    <g>
+      <rect x="260" y="80" width="180" height="64" rx="6" fill="#0f172a"/><rect x="260" y="80" width="180" height="64" rx="6" fill="rgba(8,51,68,0.4)" stroke="#22d3ee" stroke-width="1.5"/>
+      <text x="274" y="105" font-size="11" font-weight="700" fill="#e2e8f0">maquinista-ui</text><text x="274" y="122" font-size="8" fill="#94a3b8">fetch · sem DATABASE_URL</text>
+    </g>
+    <g>
+      <rect x="480" y="80" width="180" height="64" rx="6" fill="#0f172a"/><rect x="480" y="80" width="180" height="64" rx="6" fill="rgba(6,78,59,0.4)" stroke="#34d399" stroke-width="1.5"/>
+      <text x="494" y="105" font-size="11" font-weight="700" fill="#e2e8f0">maquinista-router</text><text x="494" y="122" font-size="8" fill="#94a3b8">proxy · repassa Bearer</text>
+    </g>
+    <g>
+      <rect x="700" y="80" width="180" height="64" rx="6" fill="#0f172a"/><rect x="700" y="80" width="180" height="64" rx="6" fill="rgba(136,19,55,0.4)" stroke="#fb7185" stroke-width="1.5"/>
+      <text x="714" y="105" font-size="11" font-weight="700" fill="#e2e8f0">gateway (engine)</text><text x="714" y="122" font-size="8" fill="#94a3b8">valida mqn_ · scope · audit</text>
+    </g>
+    <g>
+      <rect x="920" y="80" width="180" height="64" rx="6" fill="#0f172a"/><rect x="920" y="80" width="180" height="64" rx="6" fill="rgba(76,29,149,0.4)" stroke="#a78bfa" stroke-width="1.5"/>
+      <text x="934" y="105" font-size="11" font-weight="700" fill="#e2e8f0">Postgres</text><text x="934" y="122" font-size="8" fill="#94a3b8">SELECT · resposta JSON</text>
+    </g>
+    <text x="40" y="172" font-size="8" fill="#64748b">GET /api/inbox · Authorization: Bearer *** · trecho router→gateway atravessa o cloudflare tunnel · só o gateway toca o Postgres — token mqn_ hasheado no DB, audit em tabela própria</text>
+
+    <!-- FLUXO B -->
+    <text x="40" y="242" font-size="12" font-weight="700" fill="#34d399">② Fluxo B — Atualização live (SSE)</text>
+    <path d="M220,312 L256,312" stroke="#a78bfa" stroke-width="1.8" fill="none" marker-end="url(#p2v)"/>
+    <text x="222" y="302" font-size="8" fill="#a78bfa">pg_notify</text>
+    <path d="M440,312 L476,312" stroke="#fb7185" stroke-width="1.8" fill="none" marker-end="url(#p2c)" opacity="0.9"/>
+    <text x="444" y="302" font-size="8" fill="#fb7185">SSE /api/stream</text>
+    <path d="M660,312 L696,312" stroke="#22d3ee" stroke-width="1.8" fill="none" marker-end="url(#p2c)"/>
+    <text x="666" y="302" font-size="8" fill="#22d3ee">proxy SSE</text>
+    <path d="M880,312 L916,312" stroke="#22d3ee" stroke-width="1.8" fill="none" marker-end="url(#p2c)"/>
+    <text x="884" y="302" font-size="8" fill="#22d3ee">EventSource</text>
+    <g><circle cx="238" cy="296" r="10" fill="#020617" stroke="#a78bfa" stroke-width="1.5"/><text x="238" y="300" font-size="10" font-weight="700" fill="#a78bfa" text-anchor="middle">1</text></g>
+    <g><circle cx="458" cy="296" r="10" fill="#020617" stroke="#fb7185" stroke-width="1.5"/><text x="458" y="300" font-size="10" font-weight="700" fill="#fb7185" text-anchor="middle">2</text></g>
+    <g><circle cx="678" cy="296" r="10" fill="#020617" stroke="#22d3ee" stroke-width="1.5"/><text x="678" y="300" font-size="10" font-weight="700" fill="#22d3ee" text-anchor="middle">3</text></g>
+    <g><circle cx="898" cy="296" r="10" fill="#020617" stroke="#22d3ee" stroke-width="1.5"/><text x="898" y="300" font-size="10" font-weight="700" fill="#22d3ee" text-anchor="middle">4</text></g>
+
+    <g>
+      <rect x="40" y="280" width="180" height="64" rx="6" fill="#0f172a"/><rect x="40" y="280" width="180" height="64" rx="6" fill="rgba(76,29,149,0.4)" stroke="#a78bfa" stroke-width="1.5"/>
+      <text x="54" y="305" font-size="11" font-weight="700" fill="#e2e8f0">Postgres</text><text x="54" y="322" font-size="8" fill="#94a3b8">evento novo (outbox…)</text>
+    </g>
+    <g>
+      <rect x="260" y="280" width="180" height="64" rx="6" fill="#0f172a"/><rect x="260" y="280" width="180" height="64" rx="6" fill="rgba(136,19,55,0.4)" stroke="#fb7185" stroke-width="1.5"/>
+      <text x="274" y="305" font-size="11" font-weight="700" fill="#e2e8f0">gateway (engine)</text><text x="274" y="322" font-size="8" fill="#94a3b8">acorda · empurra stream</text>
+    </g>
+    <g>
+      <rect x="480" y="280" width="180" height="64" rx="6" fill="#0f172a"/><rect x="480" y="280" width="180" height="64" rx="6" fill="rgba(6,78,59,0.4)" stroke="#34d399" stroke-width="1.5"/>
+      <text x="494" y="305" font-size="11" font-weight="700" fill="#e2e8f0">maquinista-router</text><text x="494" y="322" font-size="8" fill="#94a3b8">stream atravessa sem buffer</text>
+    </g>
+    <g>
+      <rect x="700" y="280" width="180" height="64" rx="6" fill="#0f172a"/><rect x="700" y="280" width="180" height="64" rx="6" fill="rgba(8,51,68,0.4)" stroke="#22d3ee" stroke-width="1.5"/>
+      <text x="714" y="305" font-size="11" font-weight="700" fill="#e2e8f0">maquinista-ui</text><text x="714" y="322" font-size="8" fill="#94a3b8">EventSource por tab</text>
+    </g>
+    <g>
+      <rect x="920" y="280" width="180" height="64" rx="6" fill="#0f172a"/><rect x="920" y="280" width="180" height="64" rx="6" fill="rgba(30,41,59,0.5)" stroke="#94a3b8" stroke-width="1.5"/>
+      <text x="934" y="305" font-size="11" font-weight="700" fill="#e2e8f0">Navegador</text><text x="934" y="322" font-size="8" fill="#94a3b8">render na hora</text>
+    </g>
+    <text x="40" y="372" font-size="8" fill="#64748b">dado é durável no outbox — pg_notify é só acordar; SSE caiu reconecta e faz catch-up lendo o DB (sem perder evento)</text>
+    <text x="40" y="388" font-size="8" fill="#64748b">sem websocket próprio: HTTP stream simples atravessa ingress + cloudflare tunnel sem upgrade · reconexão nativa do EventSource</text>
+
+    <!-- FLUXO C -->
+    <text x="40" y="428" font-size="12" font-weight="700" fill="#a78bfa">③ Fluxo C — Ação: fala do operador chega ao agente</text>
+    <path d="M220,500 L256,500" stroke="#94a3b8" stroke-width="1.8" fill="none" marker-end="url(#p2s)"/>
+    <path d="M440,500 L476,500" stroke="#94a3b8" stroke-width="1.8" fill="none" marker-end="url(#p2s)"/>
+    <path d="M660,500 L696,500" stroke="#fb7185" stroke-width="1.8" fill="none" marker-end="url(#p2s)" opacity="0"/>
+    <path d="M660,500 L696,500" stroke="#a78bfa" stroke-width="1.8" fill="none" marker-end="url(#p2v)"/>
+    <path d="M880,500 L916,500" stroke="#34d399" stroke-width="1.8" fill="none" marker-end="url(#p2e)"/>
+    <g><circle cx="238" cy="484" r="10" fill="#020617" stroke="#94a3b8" stroke-width="1.5"/><text x="238" y="488" font-size="10" font-weight="700" fill="#94a3b8" text-anchor="middle">1</text></g>
+    <g><circle cx="458" cy="484" r="10" fill="#020617" stroke="#94a3b8" stroke-width="1.5"/><text x="458" y="488" font-size="10" font-weight="700" fill="#94a3b8" text-anchor="middle">2</text></g>
+    <g><circle cx="678" cy="484" r="10" fill="#020617" stroke="#fb7185" stroke-width="1.5"/><text x="678" y="488" font-size="10" font-weight="700" fill="#fb7185" text-anchor="middle">3</text></g>
+    <g><circle cx="898" cy="484" r="10" fill="#020617" stroke="#34d399" stroke-width="1.5"/><text x="898" y="488" font-size="10" font-weight="700" fill="#34d399" text-anchor="middle">4</text></g>
+
+    <g>
+      <rect x="40" y="468" width="180" height="64" rx="6" fill="#0f172a"/><rect x="40" y="468" width="180" height="64" rx="6" fill="rgba(8,51,68,0.4)" stroke="#22d3ee" stroke-width="1.5"/>
+      <text x="54" y="493" font-size="11" font-weight="700" fill="#e2e8f0">maquinista-ui</text><text x="54" y="510" font-size="8" fill="#94a3b8">POST /inbox · JSONB</text>
+    </g>
+    <g>
+      <rect x="260" y="468" width="180" height="64" rx="6" fill="#0f172a"/><rect x="260" y="468" width="180" height="64" rx="6" fill="rgba(6,78,59,0.4)" stroke="#34d399" stroke-width="1.5"/>
+      <text x="274" y="493" font-size="11" font-weight="700" fill="#e2e8f0">maquinista-router</text><text x="274" y="510" font-size="8" fill="#94a3b8">authn mqn_ · scope inbox:write</text>
+    </g>
+    <g>
+      <rect x="480" y="468" width="180" height="64" rx="6" fill="#0f172a"/><rect x="480" y="468" width="180" height="64" rx="6" fill="rgba(136,19,55,0.4)" stroke="#fb7185" stroke-width="1.5"/>
+      <text x="494" y="493" font-size="11" font-weight="700" fill="#e2e8f0">gateway (engine)</text><text x="494" y="510" font-size="8" fill="#94a3b8">valida · audita · grava</text>
+    </g>
+    <g>
+      <rect x="700" y="468" width="180" height="64" rx="6" fill="#0f172a"/><rect x="700" y="468" width="180" height="64" rx="6" fill="rgba(76,29,149,0.4)" stroke="#a78bfa" stroke-width="1.5"/>
+      <text x="714" y="493" font-size="11" font-weight="700" fill="#e2e8f0">agent_inbox</text><text x="714" y="510" font-size="8" fill="#94a3b8">row durável · NOTIFY</text>
+    </g>
+    <g>
+      <rect x="920" y="468" width="180" height="64" rx="6" fill="#0f172a"/><rect x="920" y="468" width="180" height="64" rx="6" fill="rgba(6,78,59,0.4)" stroke="#34d399" stroke-width="1.5"/>
+      <text x="934" y="493" font-size="11" font-weight="700" fill="#e2e8f0">sidecar</text><text x="934" y="510" font-size="8" fill="#94a3b8">acorda · drive pane/VM</text>
+    </g>
+
+    <!-- row 2 (serpentina, direita→esquerda) -->
+    <path d="M1010,532 L1010,576" stroke="#34d399" stroke-width="1.8" fill="none" marker-end="url(#p2e)"/>
+    <path d="M920,610 L884,610" stroke="#a78bfa" stroke-width="1.8" fill="none" marker-end="url(#p2v)"/>
+    <path d="M700,610 L664,610" stroke="#34d399" stroke-width="1.8" fill="none" marker-end="url(#p2e)"/>
+    <path d="M480,610 L444,610" stroke="#94a3b8" stroke-width="1.8" fill="none" marker-end="url(#p2s)"/>
+    <g><circle cx="1010" cy="554" r="10" fill="#020617" stroke="#34d399" stroke-width="1.5"/><text x="1010" y="558" font-size="10" font-weight="700" fill="#34d399" text-anchor="middle">5</text></g>
+    <g><circle cx="902" cy="594" r="10" fill="#020617" stroke="#a78bfa" stroke-width="1.5"/><text x="902" y="598" font-size="10" font-weight="700" fill="#a78bfa" text-anchor="middle">6</text></g>
+    <g><circle cx="682" cy="594" r="10" fill="#020617" stroke="#34d399" stroke-width="1.5"/><text x="682" y="598" font-size="10" font-weight="700" fill="#34d399" text-anchor="middle">7</text></g>
+    <g><circle cx="462" cy="594" r="10" fill="#020617" stroke="#94a3b8" stroke-width="1.5"/><text x="462" y="598" font-size="10" font-weight="700" fill="#94a3b8" text-anchor="middle">8</text></g>
+
+    <g>
+      <rect x="920" y="580" width="180" height="60" rx="6" fill="#0f172a"/><rect x="920" y="580" width="180" height="60" rx="6" fill="rgba(6,78,59,0.4)" stroke="#34d399" stroke-width="1.5"/>
+      <text x="934" y="604" font-size="11" font-weight="700" fill="#e2e8f0">pane / microVM</text><text x="934" y="621" font-size="8" fill="#94a3b8">runner pi · claude executa</text>
+    </g>
+    <g>
+      <rect x="700" y="580" width="180" height="60" rx="6" fill="#0f172a"/><rect x="700" y="580" width="180" height="60" rx="6" fill="rgba(76,29,149,0.4)" stroke="#a78bfa" stroke-width="1.5"/>
+      <text x="714" y="604" font-size="11" font-weight="700" fill="#e2e8f0">agent_outbox</text><text x="714" y="621" font-size="8" fill="#94a3b8">resposta durável</text>
+    </g>
+    <g>
+      <rect x="480" y="580" width="180" height="60" rx="6" fill="#0f172a"/><rect x="480" y="580" width="180" height="60" rx="6" fill="rgba(6,78,59,0.4)" stroke="#34d399" stroke-width="1.5"/>
+      <text x="494" y="604" font-size="11" font-weight="700" fill="#e2e8f0">relay</text><text x="494" y="621" font-size="8" fill="#94a3b8">→ channel_deliveries</text>
+    </g>
+    <g>
+      <rect x="260" y="580" width="180" height="60" rx="6" fill="#0f172a"/><rect x="260" y="580" width="180" height="60" rx="6" fill="rgba(30,41,59,0.5)" stroke="#94a3b8" stroke-width="1.5"/>
+      <text x="274" y="604" font-size="11" font-weight="700" fill="#e2e8f0">Telegram</text><text x="274" y="621" font-size="8" fill="#94a3b8">tópico do agente</text>
+    </g>
+    <g>
+      <rect x="40" y="580" width="180" height="60" rx="6" fill="none" stroke="#22d3ee" stroke-width="1.5" stroke-dasharray="5,3"/>
+      <text x="54" y="604" font-size="11" font-weight="700" fill="#22d3ee">+ SSE (Fluxo B)</text><text x="54" y="621" font-size="8" fill="#94a3b8">UI atualiza na hora</text>
+    </g>
+    <path d="M710,576 L710,560 L130,560 L130,576" stroke="#22d3ee" stroke-width="1.3" stroke-dasharray="4,3" fill="none" opacity="0.8"/>
+    <text x="380" y="554" font-size="8" fill="#22d3ee">notificação SSE</text>
+
+    <text x="40" y="668" font-size="8" fill="#64748b">a resposta volta pelo Telegram E pela SSE — o relay escolhe o canal · UI e Telegram são só superfícies sobre o mesmo estado durável</text>
+  </svg>
+</div>
+
+<!-- ═══════════════════ PÁGINA 3 — MOBILIDADE & FASES ═══════════════════ -->
+<div class="page">
+  <div class="hdr"><span class="dot"></span><h1>mobilidade & fases</h1><span class="sub">de "tudo num host" para tiers separados · monorepo ui / router / agent · engine é a parte movível</span></div>
+  <div class="pagenum">3 / 3</div>
+  <svg viewBox="0 0 1180 450" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <pattern id="grid3" width="40" height="40" patternUnits="userSpaceOnUse"><path d="M 40 0 L 0 0 0 40" fill="none" stroke="#1e293b" stroke-width="0.5"/></pattern>
+      <marker id="p3s" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#94a3b8"/></marker>
+      <marker id="p3e" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#34d399"/></marker>
+      <marker id="p3a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#fbbf24"/></marker>
+      <marker id="p3v" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#a78bfa"/></marker>
+    </defs>
+    <rect width="1180" height="450" fill="#020617"/>
+    <rect width="1180" height="450" fill="url(#grid3)"/>
+
+    <!-- HOJE -->
+    <rect x="40" y="20" width="480" height="360" rx="12" fill="rgba(251,191,36,0.03)" stroke="#fbbf24" stroke-width="1.5" stroke-dasharray="8,4" opacity="0.75"/>
+    <text x="56" y="42" font-size="11" font-weight="700" fill="#fbbf24">HOJE — tudo no host</text>
+    <g>
+      <rect x="70" y="60" width="180" height="55" rx="6" fill="#0f172a"/><rect x="70" y="60" width="180" height="55" rx="6" fill="rgba(30,41,59,0.5)" stroke="#94a3b8" stroke-width="1.5"/>
+      <text x="84" y="82" font-size="11" font-weight="700" fill="#e2e8f0">Navegador</text><text x="84" y="98" font-size="8" fill="#94a3b8">acesso manual · ssh tunnel</text>
+    </g>
+    <g>
+      <rect x="70" y="150" width="210" height="60" rx="6" fill="#0f172a"/><rect x="70" y="150" width="210" height="60" rx="6" fill="rgba(136,19,55,0.4)" stroke="#fb7185" stroke-width="1.5"/>
+      <text x="84" y="172" font-size="11" font-weight="700" fill="#e2e8f0">dashboard (manual)</text><text x="84" y="188" font-size="8" fill="#94a3b8">--foreground · 127.0.0.1:8900</text><text x="84" y="201" font-size="8" fill="#64748b">sem unit · sem auth</text>
+    </g>
+    <g>
+      <rect x="310" y="150" width="190" height="60" rx="6" fill="#0f172a"/><rect x="310" y="150" width="190" height="60" rx="6" fill="rgba(6,78,59,0.4)" stroke="#34d399" stroke-width="1.5"/>
+      <text x="324" y="172" font-size="11" font-weight="700" fill="#e2e8f0">engine (systemd)</text><text x="324" y="188" font-size="8" fill="#94a3b8">bot · pipeline · panes · VMs</text>
+    </g>
+    <g>
+      <rect x="70" y="265" width="210" height="55" rx="6" fill="#0f172a"/><rect x="70" y="265" width="210" height="55" rx="6" fill="rgba(76,29,149,0.4)" stroke="#a78bfa" stroke-width="1.5"/>
+      <text x="84" y="287" font-size="11" font-weight="700" fill="#e2e8f0">Postgres</text><text x="84" y="304" font-size="8" fill="#94a3b8">system of record</text>
+    </g>
+    <path d="M160,115 L160,146" stroke="#94a3b8" stroke-width="1.5" fill="none" marker-end="url(#p3s)"/>
+    <path d="M175,210 L175,261" stroke="#a78bfa" stroke-width="1.5" fill="none" marker-end="url(#p3v)"/>
+    <path d="M405,210 C 400,240 300,265 284,272" stroke="#a78bfa" stroke-width="1.5" fill="none" marker-end="url(#p3v)"/>
+    <text x="70" y="355" font-size="8" fill="#64748b">acoplamento: UI, engine e DB nascem e moram juntos — mover qualquer um move tudo</text>
+
+    <!-- ALVO -->
+    <rect x="560" y="20" width="580" height="360" rx="12" fill="rgba(251,191,36,0.03)" stroke="#fbbf24" stroke-width="1.5" stroke-dasharray="8,4" opacity="0.75"/>
+    <text x="576" y="42" font-size="11" font-weight="700" fill="#fbbf24">ALVO — tiers separados</text>
+
+    <rect x="580" y="55" width="540" height="105" rx="10" fill="rgba(120,53,15,0.10)" stroke="#fbbf24" stroke-width="1" stroke-dasharray="4,3"/>
+    <text x="594" y="74" font-size="10" font-weight="700" fill="#fbbf24">k8s (brisakube) — tier fixo</text>
+    <g>
+      <rect x="600" y="85" width="170" height="55" rx="6" fill="#0f172a"/><rect x="600" y="85" width="170" height="55" rx="6" fill="rgba(8,51,68,0.4)" stroke="#22d3ee" stroke-width="1.5"/>
+      <text x="614" y="107" font-size="11" font-weight="700" fill="#e2e8f0">maquinista-ui</text><text x="614" y="123" font-size="8" fill="#94a3b8">Deployment · stateless</text>
+    </g>
+    <g>
+      <rect x="800" y="85" width="170" height="55" rx="6" fill="#0f172a"/><rect x="800" y="85" width="170" height="55" rx="6" fill="rgba(6,78,59,0.4)" stroke="#34d399" stroke-width="1.5"/>
+      <text x="814" y="107" font-size="11" font-weight="700" fill="#e2e8f0">maquinista-router</text><text x="814" y="123" font-size="8" fill="#94a3b8">Service · backend da UI</text>
+    </g>
+    <text x="990" y="100" font-size="8" fill="#64748b">HTTPS público:</text>
+    <text x="990" y="112" font-size="8" fill="#64748b">sslip.io → domínio</text>
+    <path d="M770,112 L796,112" stroke="#22d3ee" stroke-width="1.8" fill="none" marker-end="url(#p3e)" opacity="0"/>
+    <path d="M770,112 L796,112" stroke="#22d3ee" stroke-width="1.8" fill="none" marker-end="url(#p2c)" opacity="0"/>
+    <path d="M770,112 L796,112" stroke="#22d3ee" stroke-width="1.8" fill="none"/>
+
+    <rect x="580" y="195" width="540" height="105" rx="10" fill="rgba(120,53,15,0.10)" stroke="#fbbf24" stroke-width="1" stroke-dasharray="4,3"/>
+    <text x="594" y="214" font-size="10" font-weight="700" fill="#fbbf24">engine host (movível)</text>
+    <g>
+      <rect x="600" y="225" width="170" height="55" rx="6" fill="#0f172a"/><rect x="600" y="225" width="170" height="55" rx="6" fill="rgba(6,78,59,0.4)" stroke="#34d399" stroke-width="1.5"/>
+      <text x="614" y="247" font-size="11" font-weight="700" fill="#e2e8f0">engine</text><text x="614" y="263" font-size="8" fill="#94a3b8">systemd · panes · VMs</text>
+    </g>
+    <g>
+      <rect x="800" y="225" width="170" height="55" rx="6" fill="#0f172a"/><rect x="800" y="225" width="170" height="55" rx="6" fill="rgba(136,19,55,0.4)" stroke="#fb7185" stroke-width="1.5"/>
+      <text x="814" y="247" font-size="11" font-weight="700" fill="#e2e8f0">gateway</text><text x="814" y="263" font-size="8" fill="#94a3b8">mqn_ · scopes · audit</text>
+    </g>
+    <g>
+      <rect x="1010" y="225" width="95" height="55" rx="6" fill="#0f172a"/><rect x="1010" y="225" width="95" height="55" rx="6" fill="rgba(76,29,149,0.4)" stroke="#a78bfa" stroke-width="1.5"/>
+      <text x="1024" y="247" font-size="11" font-weight="700" fill="#e2e8f0">Postgres</text><text x="1024" y="263" font-size="8" fill="#94a3b8">record</text>
+    </g>
+    <path d="M770,252 L796,252" stroke="#34d399" stroke-width="1.5" fill="none"/>
+    <path d="M970,252 L1006,252" stroke="#a78bfa" stroke-width="1.5" fill="none" marker-end="url(#p3v)"/>
+    <!-- link k8s -> engine -->
+    <path d="M885,140 L885,221" stroke="#34d399" stroke-width="2" stroke-dasharray="6,4" fill="none" marker-end="url(#p3e)"/>
+    <text x="893" y="176" font-size="8" fill="#34d399">cloudflare tunnel</text>
+    <text x="893" y="188" font-size="7.5" fill="#64748b">HTTPS público · segue o engine</text>
+    <!-- mobilidade -->
+    <path d="M660,300 L660,364" stroke="#fbbf24" stroke-width="1.5" stroke-dasharray="5,4" fill="none" marker-end="url(#p3a)"/>
+    <path d="M880,300 L880,364" stroke="#fbbf24" stroke-width="1.5" stroke-dasharray="5,4" fill="none" marker-end="url(#p3a)"/>
+    <path d="M1060,300 L1060,364" stroke="#fbbf24" stroke-width="1.5" stroke-dasharray="5,4" fill="none" marker-end="url(#p3a)"/>
+    <text x="680" y="336" font-size="8" fill="#fbbf24">engine + DB movem juntos · k8s fica</text>
+    <g>
+      <rect x="600" y="368" width="140" height="48" rx="6" fill="none" stroke="#fbbf24" stroke-width="1.2" stroke-dasharray="4,3" opacity="0.8"/>
+      <text x="614" y="388" font-size="10" fill="#e2e8f0">VM cloud</text><text x="614" y="403" font-size="8" fill="#94a3b8">provider qualquer</text>
+    </g>
+    <g>
+      <rect x="820" y="368" width="140" height="48" rx="6" fill="none" stroke="#fbbf24" stroke-width="1.2" stroke-dasharray="4,3" opacity="0.8"/>
+      <text x="834" y="388" font-size="10" fill="#e2e8f0">Hetzner</text><text x="834" y="403" font-size="8" fill="#94a3b8">dedicated / cloud</text>
+    </g>
+    <g>
+      <rect x="1040" y="368" width="80" height="48" rx="6" fill="none" stroke="#fbbf24" stroke-width="1.2" stroke-dasharray="4,3" opacity="0.8"/>
+      <text x="1054" y="388" font-size="10" fill="#e2e8f0">outra box</text><text x="1054" y="403" font-size="8" fill="#94a3b8">casa</text>
+    </g>
+  </svg>
+
+  <div class="cards">
+    <div class="card">
+      <div class="card-header"><span class="card-dot cyan"></span><h3>Fase 0 — exposição (hoje, zero código)</h3></div>
+      <ul>
+        <li><b>deploy do main novo</b> na box (pega MAQ-58 UI + gateway) + <b>unit systemd</b> pro dashboard</li>
+        <li><b>cloudflared na box</b>: túnel de saída expõe o dashboard — sem porta aberta, sem tailnet</li>
+        <li><b>auth_mode=password</b> (HTTP Basic) desde o dia 1 — a URL nasce pública</li>
+        <li>hostname: primeiro sslip.io, depois <b>maquinista.brisadigital.com</b> — mesmo padrão do brisar</li>
+      </ul>
+    </div>
+    <div class="card">
+      <div class="card-header"><span class="card-dot emerald"></span><h3>Fase 1 — UI + router no k8s (brisakube)</h3></div>
+      <ul>
+        <li><b>maquinista-ui</b>: Next.js standalone vira Deployment stateless no ingress</li>
+        <li><b>maquinista-router</b>: Service que chama o gateway via cloudflare tunnel (proxy · rate-limit · SSE)</li>
+        <li>exposição: <b>maquinista.46-225-43-58.sslip.io</b> → <b>maquinista.brisadigital.com</b> (padrão brisar → app)</li>
+        <li>engine segue na box (systemd) — a URL do gateway vira o hostname do túnel</li>
+      </ul>
+    </div>
+    <div class="card">
+      <div class="card-header"><span class="card-dot amber"></span><h3>Fase 2 — desacople total (UI via gateway)</h3></div>
+      <ul>
+        <li>camada de dados da UI troca <b>DB direto → router API</b> (rotas de leitura já existem no gateway)</li>
+        <li><b>zero credencial de DB no cluster</b> — auth vira mqn_ token / Telegram widget</li>
+        <li>UI pode ir pra <b>qualquer provider/CDN</b>; engine muda de host sem a UI perceber</li>
+      </ul>
+    </div>
+    <div class="card">
+      <div class="card-header"><span class="card-dot violet"></span><h3>Mover o engine — checklist</h3></div>
+      <ul>
+        <li><b>snapshot/restore do Postgres</b> + <b>.env e segredos</b> (tokens TG, chaves de modelo)</li>
+        <li><b>assets do sandbox</b> (rootfs/kernel FC) + <b>unit systemd</b> equivalente no novo host</li>
+        <li><b>cloudflared reconecta</b> no novo host — hostname do túnel NÃO muda; UI e router intocados</li>
+      </ul>
+    </div>
+    <div class="card" style="grid-column: 1 / -1;">
+      <div class="card-header"><span class="card-dot violet"></span><h3>Monorepo — vertical slicing</h3></div>
+      <ul>
+        <li><b>3 slices, 1 repo</b>: maquinista-ui · maquinista-router · maquinista-agent — deployáveis independentes</li>
+        <li>fronteira por contrato: UI só fala <b>REST/SSE com o router</b> — código do agent nunca é importado pela UI</li>
+        <li>CI por slice: <b>ui e router</b> viram imagens k8s · <b>agent</b> vira binário Go (gateway incluso · unit systemd)</li>
+      </ul>
+    </div>
+  </div>
+</div>
+
+</body>
+</html>
