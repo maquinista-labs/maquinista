@@ -5,9 +5,10 @@
 - **Deciders:** Otavio
 - **Scope:** `internal/pipeline` (bridge intake, worktree provisioning, merge
   gate profile, merge queue), `internal/pipeline/linear.go` (provider),
-  config surface, docs (`arch/pipeline.md`) and ops conventions
-  (maquinista-ops ticket authoring). Extends ADR-0005 / ADR-0006 /
-  ADR-0013; supersedes nothing.
+  config surface, docs (`arch/pipeline.md`), the run-log state surface
+  (`internal/db/migrations`, closure ritual, dashboard/CLI read paths) and
+  ops conventions (maquinista-ops ticket authoring). Extends ADR-0005 /
+  ADR-0006 / ADR-0013; supersedes nothing.
 
 ## Context
 
@@ -39,7 +40,7 @@ and repo-agnostic:
 - Merger soul wording is repo-agnostic ("rebase onto origin/main, gate on
   `gh pr checks`, squash-merge" — `internal/db/migrations/035_seed_pipeline_souls.sql:94`).
 
-Two structural gaps remain, both exposed by the first foreign-repo ticket
+Three structural gaps remain, exposed by the first foreign-repo ticket
 (MAQ-62, targeting `otaviocarvalho/arapuka`, 06/12/2026):
 
 1. **The ticket carries no repo pointer.** `Issue` (provider seam, ADR-0006)
@@ -57,6 +58,14 @@ Two structural gaps remain, both exposed by the first foreign-repo ticket
    law: "Deliberately no config knob: a gate that could be switched off in
    the deployment would not be a gate" (`mergegate.go:26-27`). A foreign repo
    gets a vacuous green — the review round is the only real gate it sees.
+3. **Process evidence has no model for foreign repos.** The closure ritual
+   writes a run-log to `docs/run-logs/` and rides the code PR — a ritual that
+   assumes the code PR lives here. PR #68 (the MAQ-62 run-log, 06/12) had to
+   improvise a filename convention and justify a worktree that "carries no
+   code diff by definition": under today's model a foreign task costs TWO
+   PRs (deliverable in the target repo + run-log here), and the evidence doc
+   duplicates state — verdicts, review rounds, PR URLs — that the database
+   already records.
 
 Consequence in production (MAQ-62, observed 06/12/2026): the ticket is claimed,
 a maquinista worktree `maq62` is provisioned against the WRONG repo, the
@@ -121,6 +130,28 @@ untouched; this generalizes them.
 6. **Ops convention:** maquinista-ops documents the `repo:<slug>` label for
    ticket authors; tickets for the deployment repo stay label-free (the
    common case stays zero-friction).
+7. **Run-log placement: Postgres state, not a PR.** The run-log is pipeline
+   process evidence — authored and reviewed, but state nonetheless;
+   ADR-0005's own law says the DB is the system of record, and the industry
+   pattern agrees (CI keeps logs system-side and posts links; see
+   References). New `task_run_logs` table (migration, add-only): task FK,
+   repo slug, target PR URL, branch, verdict summary, markdown body,
+   `created_at`. Capture rides the guarded done-transition — exactly-once,
+   same law as EX-06 notifications. Consequences per repo class:
+   - **Foreign task: ZERO maquinista PRs.** One deliverable PR in the target
+     repo; the bridge is links (PR body references the Linear ticket; the
+     ticket carries the verdict). The run-log never becomes a repo artifact.
+   - **Native task: DB row is the source of truth; `docs/run-logs/` becomes
+     a derived export** riding the (already-existing) code PR, generated via
+     `maquinista runlog export` — the greppable archive is kept, no new PR
+     ceremony is invented, and row/file cannot drift (file is generated).
+   - **Review consumption:** dispatch includes the run-log row in the
+     reviewer's context (same channel as `task_context`); verdict
+     transitions stay DB-guarded. Evidence review survives as review input.
+   - **Read paths:** dashboard task-detail view renders the rows (the
+     browsable index — the Zuul log-server analog; hook point for MAQ-58)
+     plus `maquinista runlog list/show` for the terminal. Existing
+     `docs/run-logs/` files are a frozen archive; no backfill.
 
 Rejected options, one line each:
 
@@ -133,6 +164,11 @@ Rejected options, one line each:
   from Option A's resolver seam when P3 credentials/tenancy demand it; the
   resolver interface is built so the registry source can swap config→DB
   without touching call sites.
+- **(item 7) Run-log as a maquinista PR** (what PR #68 improvised): doubles
+  the PR ceremony for every foreign task and keeps evidence out of the
+  system of record.
+- **(item 7) Run-log as Linear-only content:** escapes the review gate and
+  the dashboard; unqueryable long-form, no per-repo rollups.
 
 ## Consequences
 
@@ -142,10 +178,15 @@ Rejected options, one line each:
   about filing is unchanged.
 - Foreign repos get an explicit gate profile instead of a vacuous green; the
   maquinista repo's own gate is byte-identical (default `go`).
+- Foreign tasks cost exactly ONE PR (the target repo's); everything on the
+  maquinista side is DB state, linkable from the ticket and the PR body.
+- The run-log moves into the system of record: queryable, TTL-able, rendered
+  by the dashboard; `docs/run-logs/` stops growing for foreign work and
+  survives only as the native-task archive export.
 - Zero-config deployments are unchanged: no `MAQUINISTA_REPOS`, no labels →
   identical behavior to today (verified by R-07's back-compat leg).
-- Cost: registry config surface + label plumbing + one new failure mode
-  (unknown-slug refusal), all loudly observable by design.
+- Cost: registry config surface + label plumbing + one state table + one new
+  failure mode (unknown-slug refusal), all loudly observable by design.
 
 ## Tasks
 
@@ -176,6 +217,12 @@ Rejected options, one line each:
 - **R-07 — dogfood pilot (~0.5 d):** file a foreign-repo ticket (arapuka
   follow-up), prove claim → foreign sibling worktree → PR → merge unattended;
   back-compat leg: existing label-free maquinista tickets behave identically.
+- **R-08 — run-log state (~1 d):** migration `NNN_task_run_logs.sql`; row
+  capture inside the guarded done-transition (exactly-once);
+  `maquinista runlog export/list/show`; dispatch feeds the row to the
+  reviewer context; maquinista-ops + `arch/pipeline.md` updated (foreign
+  task = one PR, native task = row + export). Re-verify the industry
+  pattern references here.
 
 ## Effort Estimate
 
@@ -189,7 +236,8 @@ Rejected options, one line each:
 | R-05 merge guard | 0.5 d |
 | R-06 docs/ops | 0.5 d |
 | R-07 pilot | 0.5 d |
-| **Total** | **~4 dev days** |
+| R-08 run-log state | 1 d |
+| **Total** | **~5 dev days** |
 
 **Load-bearing assumption to falsify (R-00):** the Linear intake query can
 carry labels on the same query shape without touching the claim primitive
@@ -207,6 +255,11 @@ description prefix fallback, re-scope.
   authoring becomes the friction point, revisit project-field routing.
 - **Linear labels hit their per-team cap or collision pain** → switch the
   pointer family to projects.
+- **Dashboard task-detail view slips** (MAQ-58 dependency) → run-log reads
+  stay CLI-first; no file-based fallback gets invented.
+- **Foreign evidence needs a shareable public link** (outside Linear) →
+  evaluate signed dashboard URLs or a Linear attachment export — never a
+  return to file-based run-logs.
 
 ## References
 
@@ -225,5 +278,14 @@ description prefix fallback, re-scope.
 - `arch/pipeline.md` — worktrees, merge queue, merge-gate sections
 - MAQ-62 (Linear, MAQ team) — first foreign-repo ticket, binding evidence
   (filed + claimed 06/12/2026)
+- PR #68 (maquinista-labs/maquinista, branch `maq62`) — the improvised
+  foreign-repo run-log that motivated item 7 (read 06/12/2026)
+- Industry pattern survey (06/12/2026, session log; stable product docs —
+  re-verify URLs during R-08, not silently trusted): GitHub Actions keeps
+  workflow logs system-side with ~90-day retention and the repo receives
+  only status checks; Zuul publishes job logs to a dedicated log server and
+  posts the URL on the change; agent platforms (Devin, Cursor) link the
+  session from the PR body; Google SRE (ch. 15) keeps postmortems in a
+  central ops system, never the product repo
 - ADR-0005 (Linear-PR pipeline), ADR-0006 (ticket-provider abstraction),
   ADR-0013/0014/0015 (external clients / shared deployment)
