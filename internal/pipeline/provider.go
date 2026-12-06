@@ -67,6 +67,12 @@ type Issue struct {
 	Title       string
 	Description string
 	URL         string
+	// Labels carries the issue's label names when the provider surfaces them
+	// on intake (ADR-0016 R-01: Linear rides `labels { nodes { name } }` on
+	// the existing query; the `repo:<slug>` pointer travels here). Nil for
+	// label-free issues and for providers without label intake — the seam
+	// (ADR-0006) is otherwise untouched, and claim is blind to it.
+	Labels []string
 }
 
 // TicketProvider abstracts the ticket/kanban system (ADR-0006). Adding a new

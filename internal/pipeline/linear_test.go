@@ -103,6 +103,63 @@ func TestLinearProvider_FetchTodoDocument(t *testing.T) {
 	}
 }
 
+// TestLinearProvider_FetchTodoDocument_Labels pins the ADR-0016 R-01
+// extension: the SAME TodoIssues query shape now also selects
+// `labels { nodes { name } }` (R-00 spike MAQ-63 proved it live, filter
+// untouched), and the fixture payload round-trips label names onto
+// Issue.Labels — multi-label in order, label-free stays nil.
+func TestLinearProvider_FetchTodoDocument_Labels(t *testing.T) {
+	var cap captured
+	// Fixture: one multi-label issue (the `repo:<slug>` pointer rides as a
+	// plain second label), one label-free issue (byte-identical behavior).
+	resp := `{"data": {"issues": {"nodes": [
+		{"id": "u1", "identifier": "MAQ-64", "title": "Provider gains labels",
+		 "description": "the body", "url": "https://linear.app/maq/MAQ-64",
+		 "labels": {"nodes": [{"name": "pipeline"}, {"name": "repo:maquinista"}]}},
+		{"id": "u2", "identifier": "MAQ-65", "title": "No labels here",
+		 "description": "the body", "url": "https://linear.app/maq/MAQ-65"}
+	]}}}`
+	c := stubLinear(t, http.StatusOK, resp, &cap)
+
+	nodes, err := c.TodoIssues(context.Background(), "team-maq")
+	if err != nil {
+		t.Fatalf("TodoIssues: %v", err)
+	}
+	// Pinned doc: the labels selection rides the same shape, and the intake
+	// filter is untouched (claim primitive + queue definition unchanged).
+	if !strings.Contains(cap.query, "labels { nodes { name } }") {
+		t.Errorf("query %q must select labels { nodes { name } } (ADR-0016 R-01)", cap.query)
+	}
+	for _, want := range []string{`$t: ID!`, `state:`, `"Todo"`, `labels:`, `"pipeline"`, `team:`} {
+		if !strings.Contains(cap.query, want) {
+			t.Errorf("query missing intake filter fragment %s in: %s", want, cap.query)
+		}
+	}
+	if len(nodes) != 2 {
+		t.Fatalf("got %d issues, want 2", len(nodes))
+	}
+	if got := nodes[0].labelNames(); len(got) != 2 || got[0] != "pipeline" || got[1] != "repo:maquinista" {
+		t.Errorf("labels[0] = %v, want [pipeline repo:maquinista] in board order", got)
+	}
+	if got := nodes[1].labelNames(); got != nil {
+		t.Errorf("labels[1] = %v, want nil (label-free issue unchanged)", got)
+	}
+
+	// Through the provider seam: IntakeIssues maps label names onto
+	// Issue.Labels — the slice R-02's registry matcher consumes.
+	p := &linearProvider{client: c}
+	issues, err := p.IntakeIssues(context.Background(), "team-maq")
+	if err != nil {
+		t.Fatalf("IntakeIssues: %v", err)
+	}
+	if len(issues[0].Labels) != 2 || issues[0].Labels[1] != "repo:maquinista" {
+		t.Errorf("Issue.Labels = %v, want the fixture's two label names", issues[0].Labels)
+	}
+	if issues[1].Labels != nil {
+		t.Errorf("Issue.Labels[1] = %v, want nil", issues[1].Labels)
+	}
+}
+
 func TestLinearProvider_SetIssueState(t *testing.T) {
 	var cap captured
 	c := stubLinear(t, http.StatusOK, `{"data": {"issueUpdate": {"issue": {"state": {"name": "In Review"}}}}}`, &cap)

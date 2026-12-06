@@ -15,7 +15,10 @@ provider implementation (`linear.go` for Linear).
 
 - fetches the team's issues in workflow state **Todo** carrying the
   **pipeline** label — via `TicketProvider.IntakeIssues` (provider chosen by
-  `MAQUINISTA_TICKETS_PROVIDER`, default `linear`)
+  `MAQUINISTA_TICKETS_PROVIDER`, default `linear`); since ADR-0016 R-01 the
+  same query also selects `labels { nodes { name } }`, surfaced as
+  `Issue.Labels` (the `repo:<slug>` pointer travels here; claim code is
+  blind to it)
 - `ClaimIssue` inserts, in ONE transaction:
   - a `tasks` row — status `ready`, project `MAQUINISTA_TICKETS_PROJECT`
     (fallback `MAQUINISTA_PROJECT`), title `[<Key>] <title>`, metadata

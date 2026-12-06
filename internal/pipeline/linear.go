@@ -17,17 +17,38 @@ import (
 
 const defaultLinearAPIURL = "https://api.linear.app/graphql"
 
-// linearIssue mirrors the GraphQL issue shape.
+// linearIssue mirrors the GraphQL issue shape. Labels mirrors the nested
+// `labels { nodes { name } }` selection (ADR-0016 R-01) — the intake query
+// fetches it on the same shape, filter untouched.
 type linearIssue struct {
 	ID          string `json:"id"`
 	Identifier  string `json:"identifier"`
 	Title       string `json:"title"`
 	Description string `json:"description"`
 	URL         string `json:"url"`
+	Labels      struct {
+		Nodes []struct {
+			Name string `json:"name"`
+		} `json:"nodes"`
+	} `json:"labels"`
+}
+
+// labelNames flattens the nested label nodes into plain names. Nil when the
+// issue carries none — label-free issues must be byte-identical to before
+// R-01 (no empty-slice surprises downstream).
+func (i linearIssue) labelNames() []string {
+	if len(i.Labels.Nodes) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(i.Labels.Nodes))
+	for _, n := range i.Labels.Nodes {
+		names = append(names, n.Name)
+	}
+	return names
 }
 
 func (i linearIssue) toIssue() Issue {
-	return Issue{ID: i.ID, Key: i.Identifier, Title: i.Title, Description: i.Description, URL: i.URL}
+	return Issue{ID: i.ID, Key: i.Identifier, Title: i.Title, Description: i.Description, URL: i.URL, Labels: i.labelNames()}
 }
 
 // linearColumnNames maps canonical columns to the MAQ board's Linear columns.
@@ -126,7 +147,10 @@ func (c *LinearClient) TodoIssues(ctx context.Context, teamID string) ([]linearI
 	    state:  { name: { eq: "Todo" } },
 	    labels: { name: { eq: "pipeline" } }
 	  }
-	) { nodes { id identifier title description url } } }`
+	) { nodes { id identifier title description url labels { nodes { name } } } } }`
+	// labels { nodes { name } } rides the SAME query shape (ADR-0016 R-01,
+	// R-00 spike MAQ-63/PR #73 proved it live, filter unchanged); the target-
+	// repo pointer travels as a plain label name on Issue.Labels.
 	if err := c.gql(ctx, doc, map[string]any{"t": teamID}, &out); err != nil {
 		return nil, err
 	}
