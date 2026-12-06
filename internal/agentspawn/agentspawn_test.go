@@ -1,6 +1,8 @@
 package agentspawn
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -107,5 +109,62 @@ func TestSpawnFresh_UserRoleAllowsEmptyTaskID(t *testing.T) {
 		if pipelineTaskScopedRoles[r] {
 			t.Errorf("role %q must not be task-scoped", r)
 		}
+	}
+}
+
+// MAQ-94: the completion verbs are real scripts in a repo checkout's
+// scripts/ dir. A spawned pipeline agent's cwd IS such a checkout, and the
+// pane env must carry that dir on PATH (plus MAQUINISTA_DONE as the
+// explicit absolute pointer) so the verb runs from the agent's FIRST shell
+// — the 06/12 fixer stall (task e4202261, PR #83) was the done verb
+// emitted as message text because the bare name resolved to nothing.
+func TestResolveRunnerCmd_ScriptsDirOnPath(t *testing.T) {
+	cwd := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(cwd, "scripts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cwd, "scripts", "maquinista-done"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	_, env := ResolveRunnerCmd(baseConfig(), "agent-1", cwd, true, "")
+	wantPath := filepath.Join(cwd, "scripts") + ":$PATH"
+	if env["PATH"] != wantPath {
+		t.Errorf("PATH = %q, want %q", env["PATH"], wantPath)
+	}
+	wantDone := filepath.Join(cwd, "scripts", "maquinista-done")
+	if env["MAQUINISTA_DONE"] != wantDone {
+		t.Errorf("MAQUINISTA_DONE = %q, want %q", env["MAQUINISTA_DONE"], wantDone)
+	}
+}
+
+// MAQUINISTA_SCRIPTS_DIR (cfg.ScriptsDir) is the deployment-wide fallback:
+// when the cwd carries no scripts/ dir, PATH still gets the configured dir
+// so foreign-repo worktrees keep the verbs reachable (no MAQUINISTA_DONE —
+// the pointer must only name a script that exists).
+func TestResolveRunnerCmd_ScriptsDirFallback(t *testing.T) {
+	cwd := t.TempDir() // no scripts/ subdir
+	cfg := baseConfig()
+	cfg.ScriptsDir = "/opt/maquinista/scripts"
+
+	_, env := ResolveRunnerCmd(cfg, "agent-1", cwd, true, "")
+	if env["PATH"] != "/opt/maquinista/scripts:$PATH" {
+		t.Errorf("PATH = %q, want the configured scripts dir on PATH", env["PATH"])
+	}
+	if _, ok := env["MAQUINISTA_DONE"]; ok {
+		t.Errorf("MAQUINISTA_DONE = %q, want unset (no script at <cwd>/scripts)", env["MAQUINISTA_DONE"])
+	}
+}
+
+// No scripts dir and no configured fallback: env stays exactly as before —
+// non-repo-checkout spawns must not grow a mangled PATH.
+func TestResolveRunnerCmd_NoScriptsDirUnchanged(t *testing.T) {
+	cwd := t.TempDir()
+	_, env := ResolveRunnerCmd(baseConfig(), "agent-1", cwd, true, "")
+	if _, ok := env["PATH"]; ok {
+		t.Errorf("PATH = %q, want unset when no scripts dir exists", env["PATH"])
+	}
+	if _, ok := env["MAQUINISTA_DONE"]; ok {
+		t.Errorf("MAQUINISTA_DONE = %q, want unset when no scripts dir exists", env["MAQUINISTA_DONE"])
 	}
 }

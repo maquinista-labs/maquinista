@@ -404,6 +404,34 @@ session in the SAME worktree/PR:
   (MAQ-41, above) — done-path branch → `review` → the reviewer spawn pass
   mints a fresh reviewer and bumps the round
 
+**Completion-verb reachability (MAQ-94).** The completion route is a real
+script — `scripts/maquinista-done` inside the task's repo-checkout
+worktree — and the 06/12 fixer stall (task e4202261, PR #83) was that
+script resolving to NOTHING in the agent's shell: the verb came out as
+message text twice and the round waited ~15 min for a nudge + a human.
+Two independent legs fix it, the verb protocol untouched (ADR-0008):
+
+- **Spawn-side (authoritative):** `agentspawn.ResolveRunnerCmd` puts the
+  pane cwd's `scripts/` dir on PATH (with `MAQUINISTA_SCRIPTS_DIR` as the
+  deployment-wide fallback the bot leg already injects) and exports
+  `MAQUINISTA_DONE` as the explicit absolute pointer when
+  `<cwd>/scripts/maquinista-done` exists — so every pipeline role
+  (implementor, reviewer, fixer, merger) can run the verb from its FIRST
+  shell. `$PATH` in the env value is safe: `tmux.NewWindow` expands env
+  values against the daemon environment before exporting them into the pane.
+- **Prompt-side (belt):** every prompt that names the verb — the fix
+  briefing (`fixerPromptBody`), the comment-reround briefing
+  (`commentRoundFixPromptBody`), and the shared completion nudge
+  (`pipeline.NudgePrompt`, both legs) — resolves the ABSOLUTE path from the
+  task's worktree (`pipeline.TaskDoneScript`, existence-checked) and names
+  that; when the worktree is empty or carries no script (foreign repos,
+  ADR-0016), the bare command name is the honest fallback. The reviewer
+  nudge is untouched: the VERDICT line is not a script, no path belongs
+  there.
+
+Regression tests pin both legs (`internal/agentspawn`,
+`internal/pipeline/verb_test.go`).
+
 **Orphan sweep (MAQ-41).** The dispatch tick's first pass reconciles live
 (`status <> 'dead'`) pipeline-role rows (`implementor`/`reviewer`/`fixer`/
 `merger`) whose `task_id` went NULL — the completion route releases agents

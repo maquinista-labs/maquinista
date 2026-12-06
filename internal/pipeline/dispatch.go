@@ -1145,15 +1145,18 @@ func recordFixEpisode(ctx context.Context, pool *pgxpool.Pool, agentID, taskID s
 
 // fixerPromptBody is the per-episode briefing. The fixer soul carries the
 // full method (findings top to bottom, proofs re-run, no scope growth); this
-// carries the findings and the round specifics.
-func fixerPromptBody(taskID string, round int, findings string) string {
+// carries the findings and the round specifics. The done verb is named by
+// its ABSOLUTE worktree path when resolvable (MAQ-94 — the bare command
+// name stalled the 06/12 fixer when the worktree's scripts/ dir was not on
+// the pane PATH).
+func fixerPromptBody(taskID string, round int, findings, doneVerb string) string {
 	return fmt.Sprintf(
 		"Fix round for task %s (review round %d failed). The reviewer's findings follow. "+
 			"Your cwd is the task worktree — same branch, same PR as the rounds before. "+
 			"Resolve every finding, re-run the affected proofs, and push. "+
-			"Finish with: maquinista-done %s \"<summary naming the findings resolved>\".\n\n"+
+			"Finish with: %s %s \"<summary naming the findings resolved>\".\n\n"+
 			"Reviewer findings:\n%s",
-		taskID, round, taskID, findings)
+		taskID, round, doneVerb, taskID, findings)
 }
 
 func enqueueFixPrompt(ctx context.Context, tx pgx.Tx, agentID, taskID string, round int, reviewerAgent string) error {
@@ -1161,11 +1164,12 @@ func enqueueFixPrompt(ctx context.Context, tx pgx.Tx, agentID, taskID string, ro
 	if err != nil {
 		return fmt.Errorf("load findings: %w", err)
 	}
+	verb := doneVerb(ctx, tx, taskID)
 	content, err := json.Marshal(map[string]any{
 		"type":    "fix",
 		"task_id": taskID,
 		"round":   round,
-		"prompt":  fixerPromptBody(taskID, round, findings),
+		"prompt":  fixerPromptBody(taskID, round, findings, verb),
 	})
 	if err != nil {
 		return err
