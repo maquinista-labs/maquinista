@@ -97,6 +97,10 @@ operator action instead of a black hole.
 - D3 changes initial `monitor_state` offsets for NEW sessions only; tracked
   sessions keep their offsets.
 - D5 gives operator cards a new producer and closes the P0 silent-failure class.
+- The migration backfill stamps `agent_souls.updated_at = NOW()`, so the
+  resume catch-up (`internal/memory/resume_catchup.go` `soulSince`) emits a
+  one-time spurious "## Soul updated" section per live agent after
+  `./maquinista migrate`. Accepted noise — every soul genuinely did change.
 
 ## Releases
 

@@ -178,14 +178,15 @@ export async function spawnAgentFromDashboard(
 
     // Clone the soul template into agent_souls. The SQL mirrors
     // soul.CreateFromTemplate in Go — keep in sync if that signature
-    // changes.
+    // changes. a2a_envelope is protocol (ADR-0018 D1): the clone must
+    // carry it verbatim or the spawned agent renders envelope-less.
     await client.query(
       `INSERT INTO agent_souls
          (agent_id, template_id, name, tagline, role, goal,
-          core_truths, boundaries, vibe, continuity, extras,
+          core_truths, boundaries, a2a_envelope, vibe, continuity, extras,
           allow_delegation, max_iter)
        SELECT $1, id, name, tagline, role, goal,
-              core_truths, boundaries, vibe, continuity, extras,
+              core_truths, boundaries, a2a_envelope, vibe, continuity, extras,
               allow_delegation, max_iter
        FROM soul_templates WHERE id = $2`,
       [spec.handle, spec.soulTemplateID],
