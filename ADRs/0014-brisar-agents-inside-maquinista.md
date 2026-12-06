@@ -8,6 +8,7 @@
 - **Contract (normative, not copied):** the **ten protocol decisions** live in [ADR-0013](0013-external-clients-brisar-agents-hermes-client.md) §Decisions and bind this ADR — envelope fields, turn policy, guard triggers, `tenant_id`/`turn_cost`, and the rule that tasks live in Linear are defined there, once, for both parts.
 - **Context:** [ADR-0013](0013-external-clients-brisar-agents-hermes-client.md) §Context (the chasm, the two clients) stays the shared background.
 - **Substrate closed (05/12):** the Firecracker premise this ADR leans on is proven — ADR-0010 promoted to **Accepted**; the sandbox plan's P4 closed green (a–h gates 8/8, boot ~727 ms, restart survival with adopted-VM egress re-serve, and the full daemon → `agent_outbox` → Telegram cycle green in one drive shot — run-logs `2026-12-03-sandbox-p4-7.md`, `2026-12-04-sandbox-p4-adopted-egress.md`, `2026-12-05-sandbox-p4-full-cycle-drive.md`). The **P3-gate row below** ("until the P3 sandbox worktree lands…") is satisfied. **P0 — the A2A premise walk — remains the open gate** before P1 (operator card [MAQ-60](https://linear.app/brisaai/issue/MAQ-60), filed 05/12; P1 parked as [MAQ-61](https://linear.app/brisaai/issue/MAQ-61) in Backlog until P0 exits).
+*(06/12: walked — see the P0 phase bullet below; gate exited, [evidence](../docs/run-logs/2026-12-06-p0-a2a-walk.md) on `main`.)*
 
 ## Brisar as a maquinista agent
 
@@ -100,7 +101,13 @@ rows**, not to re-implement the path. The one build always allowed inside a gate
   path already exists in the tree (`internal/relay` fanout + mention parsing, `internal/a2a`,
   `agent_inbox`/`agent_outbox`, dashboard reads `agent_outbox` directly). P0 writes **no feature**:
   it runs the rehearsal **in the live topic** and closes the six rows below; verdict + evidence go
-  to `docs/run-logs/<date>-p0-a2a-premise.md`, linked from here. Guard fires are **not** a P0
+  to `docs/run-logs/<date>-p0-a2a-premise.md`, linked from here. **Walked on prod 06/12/2026 —
+  gate exited: mechanics PASS, protocol autonomy FAIL at T2** (the relay routes inner text only
+  and the pi soul carried no envelope protocol); remediation designed and merged the same day in
+  [ADR-0018](0018-a2a-envelope-in-the-soul.md) (R-01a doctor [#78], R-01b envelope-in-soul
+  [#77]). Evidence: [run-log](../docs/run-logs/2026-12-06-p0-a2a-walk.md) — the full-scale rows
+  (≥ 6 alternating turns, latency CSV on n ≥ 6, 6-turn codename survival) complete on the
+  post-R-01b re-run, folded into P1's first live exercise. Guard fires are **not** a P0
   row: the three-trigger guard is built at P2 and does not exist yet — P0 validates only what it
   claims.
 

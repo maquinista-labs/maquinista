@@ -12,8 +12,9 @@ the final turn, self-mention dropped, chain dies on the first envelope-less
 reply — and gated Brisar-class A2A on a P0 premise walk.
 
 The P0 walk ran on prod 06/12/2026 (pair: `blazing-comet-drift` claude ↔
-`approvals` pi; run-log template `docs/run-logs/2026-12-06-p0-a2a-premise.md`,
-executed walk evidence on branch `p0-a2a-walk-runlog`, commit `f432e49`):
+`approvals` pi; executed walk evidence at
+[docs/run-logs/2026-12-06-p0-a2a-walk.md](../docs/run-logs/2026-12-06-p0-a2a-walk.md) —
+merged to `main` 06/12/2026 from branch `p0-a2a-walk-runlog` @ `f432e49`):
 
 **Mechanics PASS.** transcript → monitor/OutboxSink → `agent_outbox` → relay →
 `agent_inbox` → wake/reply → `channel_deliveries`, 4/4 `sent` with the split
