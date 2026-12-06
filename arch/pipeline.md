@@ -24,6 +24,14 @@ provider implementation (`linear.go` for Linear).
   - a `ticket_issue_map` row — `pending_state` = "In Progress"
 - the map row's primary key is the provider issue ID, so the INSERT **is**
   the claim: `ON CONFLICT DO NOTHING` + rollback makes re-claims no-ops
+- **Repo registry (ADR-0016 R-02):** `MAQUINISTA_REPOS` (`internal/pipeline/repos.go`)
+  maps a ticket's `repo:<slug>` label to the repo it targets — slug →
+  `{path, base, gate}` (inline JSON env value or `@/path/to/file`). Defaults:
+  base `origin/main`, gate `go`; `none` is the one explicit per-repo opt-out
+  (loud downstream, R-04). Validation is eager and typed (`ReposConfigError`
+  for bad JSON/gate/path; `UnknownRepoError` for a label with no entry) —
+  never guessed around. Unset env = zero-config: `ResolveOrDefault("")` → the
+  deployment repo (`WorktreeRepo`), identical to pre-ADR behavior.
 - **Sibling worktree provisioning (MAQ-13):** before claiming, the bridge
   provisions the issue's worktree (`EnsureIssueWorktree`,
   `internal/pipeline/worktree.go`) — house convention: `<repoBase>.<slug>`
@@ -632,7 +640,8 @@ error — the guarded UPDATE's rowcount is the exactly-once guard.
 | `MAQUINISTA_TICKETS_API_KEY` | ticket-system API key | required to enable |
 | `MAQUINISTA_TICKETS_TEAM_ID` | team/board id intake polls | required to enable |
 | `MAQUINISTA_TICKETS_PROJECT` | project_id stamped on claimed tasks | falls back to `MAQUINISTA_PROJECT` |
-| `MAQUINISTA_TICKETS_REPO` | repo root the bridge provisions sibling worktrees from (MAQ-13) | the orchestrator cwd's git root |
+| `MAQUINISTA_TICKETS_REPO` | repo root the bridge provisions sibling worktrees from (MAQ-13); also the deployment repo default when a ticket carries no `repo:` label | the orchestrator cwd's git root |
+| `MAQUINISTA_REPOS` | repo registry (ADR-0016): slug → `{path, base, gate}`, inline JSON or `@/path/to/file`; per-repo merge base (default `origin/main`) and gate profile (default `go`, `none` = explicit loud opt-out) | unset = deployment repo only |
 | `MAQUINISTA_WORKTREE_GRACE` | how long an unspawnable claimed task (no worktree, no live agent) sits before the scheduler parks it needs-human | `10m` |
 | `MAQUINISTA_TICKETS_APPROVERS` | ticket-system identities (email or display name, comma-separated) allowed to drive comment verbs; empty = fail-closed | (nobody) |
 | `MAQUINISTA_TICKETS_POLL` | claim-loop interval | `60s` |
