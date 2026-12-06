@@ -119,6 +119,7 @@ func RunBridge(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider, cfg
 	if cfg.Interval <= 0 {
 		cfg.Interval = 60 * time.Second
 	}
+
 	// MAQ-13: resolve the worktree repo root once. Unresolvable (no
 	// MAQUINISTA_TICKETS_REPO, cwd not a checkout) is logged once here —
 	// claims then go out without a worktree and the task scheduler parks
@@ -135,7 +136,13 @@ func RunBridge(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider, cfg
 	ticker := time.NewTicker(cfg.Interval)
 	defer ticker.Stop()
 	for {
-		if err := claimReady(ctx, pool, prov, cfg); err != nil {
+		// MAQ-93: the heartbeat makes bridge health a fact, not an inference
+		// from board lateness (the MAQ-60 "bridge stall" false positive: an
+		// operator card in Todo is the designed resting state, not an outage).
+		bridgePollStart(ctx, pool)
+		seen, claimed, err := claimReady(ctx, pool, prov, cfg)
+		recordBridgeTick(ctx, pool, cfg.Provider, cfg.Interval, seen, claimed, err)
+		if err != nil {
 			log.Printf("pipeline: claim tick: %v", err)
 		}
 		select {
@@ -146,12 +153,16 @@ func RunBridge(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider, cfg
 	}
 }
 
-// claimReady is one intake tick: fetch intake issues, claim the unmapped ones.
-func claimReady(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider, cfg TicketsConfig) error {
+// claimReady is one intake tick: fetch intake issues, claim the unmapped
+// ones. Returns (seen, claimed, err): seen is the size of the claimable
+// intake queue (the heartbeat's `issues_seen`), claimed the rows actually
+// created this tick — the heartbeat's stall diagnosis reads both.
+func claimReady(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider, cfg TicketsConfig) (int, int, error) {
 	issues, err := prov.IntakeIssues(ctx, cfg.TeamID)
 	if err != nil {
-		return fmt.Errorf("fetching intake issues: %w", err)
+		return 0, 0, fmt.Errorf("fetching intake issues: %w", err)
 	}
+	claimed := 0
 	for _, iss := range issues {
 		wt := ensureClaimWorktree(cfg, iss)
 		created, err := ClaimIssue(ctx, pool, iss, cfg.TeamID, cfg.Project, wt)
@@ -160,6 +171,7 @@ func claimReady(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider, cf
 			continue
 		}
 		if created {
+			claimed++
 			if wt != nil {
 				log.Printf("pipeline: claimed %s (%s) with worktree %s (branch %s)", iss.Key, iss.Title, *wt, SlugFromKey(iss.Key))
 			} else {
@@ -167,7 +179,7 @@ func claimReady(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider, cf
 			}
 		}
 	}
-	return nil
+	return len(issues), claimed, nil
 }
 
 // ensureClaimWorktree provisions the sibling worktree for iss (MAQ-13).

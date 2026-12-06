@@ -1,0 +1,168 @@
+package pipeline
+
+// Bridge intake heartbeat (MAQ-93, root cause D). The intake bridge used to
+// leave no queryable trace — claims went to stdout logs only — so every
+// validator had to infer bridge health from the board, and any ticket sitting
+// in Todo without a task read as a "bridge stall". MAQ-60 (an ADR-0017
+// operator card, deliberately without the `pipeline` label) sat in Todo for
+// a morning and got reported as an outage; it was the designed resting state.
+//
+// The heartbeat is the observability half of that fix: RunBridge upserts one
+// singleton row per poll (attempt + outcome), and a dispatch-tick pass turns
+// staleness into exactly one 🆘 per stall episode on the Pipeline topic.
+// A real stall (dead bridge goroutine, Linear outage, claim tx loop) and the
+// designed skip (operator card in Todo) become distinguishable in one query.
+
+import (
+	"context"
+	"errors"
+	"log"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// DefaultBridgePollInterval mirrors FromEnv's intake bound; the heartbeat
+// row carries the interval the bridge actually runs so the stall bound can
+// be derived from data even when the reader process has no env access.
+const DefaultBridgePollInterval = 60 * time.Second
+
+// BridgeHeartbeat is the read model of the singleton heartbeat row — what
+// a stall diagnosis (and a future dashboard view) needs.
+type BridgeHeartbeat struct {
+	Provider        string
+	PollInterval    time.Duration
+	LastPollAt      *time.Time
+	LastOKAt        *time.Time
+	IssuesSeen      int
+	ClaimsTotal     int64
+	LastError       *string
+	LastErrorAt     *time.Time
+	StallNotifiedAt *time.Time
+}
+
+// BridgeStallBound is the staleness bound for a bridge polling every
+// interval: three missed polls with a 10m floor. Three polls ride out a
+// transient provider blip; the floor keeps a fast-polling bridge from
+// alarming on one bad minute. Exported: the alarm pass derives it from the
+// heartbeat row's own recorded interval.
+func BridgeStallBound(interval time.Duration) time.Duration {
+	bound := 3 * interval
+	if bound < 10*time.Minute {
+		bound = 10 * time.Minute
+	}
+	return bound
+}
+
+// bridgePollStart records that a tick was ATTEMPTED. Runs before the claim,
+// so an outcome write that never lands (tick hangs, process dies) still
+// advances the attempt signal and the row's updated_at — staleness stays
+// detectable across every failure shape.
+func bridgePollStart(ctx context.Context, pool *pgxpool.Pool) {
+	_, err := pool.Exec(ctx, `
+		INSERT INTO bridge_heartbeat (id, last_poll_at, updated_at)
+		VALUES (1, NOW(), NOW())
+		ON CONFLICT (id) DO UPDATE
+		SET last_poll_at = NOW(), updated_at = NOW()`)
+	if err != nil {
+		log.Printf("pipeline: heartbeat: poll start: %v", err)
+	}
+}
+
+// recordBridgeTick writes one tick's outcome. provider/interval ride every
+// record so the row always reflects the running bridge's config; claimed
+// accumulates; a failed tick keeps the previous last_ok_at (that staleness
+// is the point) and overwrites the error diagnosis.
+func recordBridgeTick(ctx context.Context, pool *pgxpool.Pool, provider string, interval time.Duration, seen, claimed int, tickErr error) {
+	var lastErr *string
+	if tickErr != nil {
+		s := tickErr.Error()
+		if len(s) > 500 {
+			s = s[:500]
+		}
+		lastErr = &s
+	}
+	_, err := pool.Exec(ctx, `
+		INSERT INTO bridge_heartbeat
+			(id, provider, poll_interval, last_poll_at, last_ok_at, issues_seen,
+			 claims_total, last_error, last_error_at, updated_at)
+		VALUES
+			(1, $1, $2, NOW(),
+			 CASE WHEN $5::boolean THEN NOW() END,
+			 $3,
+			 $4,
+			 CASE WHEN $5::boolean THEN NULL ELSE $6 END,
+			 CASE WHEN $5::boolean THEN NULL ELSE NOW() END,
+			 NOW())
+		ON CONFLICT (id) DO UPDATE
+		SET provider      = $1,
+		    poll_interval = $2,
+		    last_ok_at    = CASE WHEN $5::boolean THEN NOW() ELSE bridge_heartbeat.last_ok_at END,
+		    issues_seen   = CASE WHEN $5::boolean THEN $3 ELSE bridge_heartbeat.issues_seen END,
+		    claims_total  = bridge_heartbeat.claims_total + $4,
+		    last_error    = CASE WHEN $5::boolean THEN NULL ELSE $6 END,
+		    last_error_at = CASE WHEN $5::boolean THEN NULL ELSE NOW() END,
+		    updated_at    = NOW()`,
+		provider, int64(interval/time.Second), seen, claimed, tickErr == nil, lastErr)
+	if err != nil {
+		log.Printf("pipeline: heartbeat: tick outcome: %v", err)
+	}
+}
+
+// readBridgeHeartbeat is intentionally absent: the alarm pass reads the
+// row through the guarded claim below (staleness decided in SQL), and the
+// future dashboard/OC-3 read can select the singleton directly.
+
+// bridgeStallClaimSQL claims the stall alarm in one guarded statement: only
+// a heartbeat stale past the bound whose anchor is NEWER than the last
+// notification returns a row (and stamps stall_notified_at) — the single
+// winner of the race posts the 🆘. Re-arm is the anchor advancing past the
+// notification: a fresh successful poll ends the episode, so a continuing
+// outage stays one note, while recover→stall-along fires fresh.
+const bridgeStallClaimSQL = `
+UPDATE bridge_heartbeat
+SET    stall_notified_at = NOW()
+WHERE  id = 1
+  AND  NOW() - COALESCE(last_ok_at, last_poll_at) > make_interval(secs => $1)
+  AND  (stall_notified_at IS NULL
+        OR stall_notified_at < COALESCE(last_ok_at, last_poll_at))
+RETURNING provider, poll_interval, last_poll_at, last_ok_at, issues_seen,
+          claims_total, last_error, last_error_at`
+
+// bridgeLivenessPass is the bridge's stall belt: one 🆘 per stall episode on
+// the Pipeline topic, exactly once (the claim UPDATE above is the guard).
+// Runs on every dispatch tick like the other belts; a disabled bridge (no
+// heartbeat row) is a no-op. Notify-only by design — restarting the
+// orchestrator is operator work, the belt exists so a dead bridge is LOUD
+// instead of a Todo column that "looks stalled".
+func bridgeLivenessPass(ctx context.Context, pool *pgxpool.Pool) error {
+	var h BridgeHeartbeat
+	var interval int64
+	err := pool.QueryRow(ctx, bridgeStallClaimSQL,
+		float64(BridgeStallBound(DefaultBridgePollInterval)/time.Second)).Scan(
+		&h.Provider, &interval, &h.LastPollAt, &h.LastOKAt, &h.IssuesSeen,
+		&h.ClaimsTotal, &h.LastError, &h.LastErrorAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil // healthy, or the bridge is disabled (no heartbeat row)
+		}
+		return err
+	}
+	h.PollInterval = time.Duration(interval) * time.Second
+	bound := BridgeStallBound(h.PollInterval)
+	log.Printf("pipeline: bridge: stall alarm: provider %s stale past %s (last ok %v, last poll %v, last error %v at %v)",
+		h.Provider, bound, h.LastOKAt, h.LastPollAt, h.LastError, h.LastErrorAt)
+	detail := ""
+	if h.LastError != nil {
+		detail = ", last error " + *h.LastError
+	}
+	lastOKs := "never"
+	if h.LastOKAt != nil {
+		lastOKs = h.LastOKAt.UTC().Format(time.RFC3339)
+	}
+	Notifyf(ctx, pool,
+		"🆘 Ticket bridge stalled: no successful intake poll in over %s (provider %s, last ok %s%s). Pipeline tickets are not being claimed — check the orchestrator logs. Note: intake claims `Todo`+`pipeline` issues only; an `operator` card sitting in Todo is the designed resting state, never a stall.",
+		DurHuman(bound), h.Provider, lastOKs, detail)
+	return nil
+}
