@@ -19,7 +19,7 @@ func envSection() string {
 Your environment is already configured:
 - ` + "`AGENT_ID`" + ` — your unique agent identifier
 - ` + "`DATABASE_URL`" + ` — the PostgreSQL connection string
-- ` + "`PATH`" + ` includes the scripts directory (maquinista-claim, maquinista-done, maquinista-observe, maquinista-handoff, maquinista-pick)
+- ` + "`PATH`" + ` includes the scripts directory when your working directory is a repo checkout (` + "`<cwd>/scripts`" + `: maquinista-claim, maquinista-done, maquinista-observe, maquinista-handoff, maquinista-pick). If a bare verb does not resolve, run it by path: ` + "`./scripts/maquinista-done`" + `
 `
 }
 
@@ -46,7 +46,7 @@ func BuildSinglePrompt(task *db.Task, ctxs []*db.TaskContext) string {
 	b.WriteString("4. Use `maquinista-handoff " + task.ID + " \"<note>\"` before long operations.\n")
 	b.WriteString("5. Commit your changes (skip if in worktree mode — `maquinista-done` auto-commits):\n")
 	b.WriteString("   `git add <files> && git commit -m \"<message>\"`\n")
-	b.WriteString("6. When done: `maquinista-done " + task.ID + " \"<summary>\"`\n")
+	b.WriteString("6. When done: `maquinista-done " + task.ID + " \"<summary>\"` (if the bare name is not found: `./scripts/maquinista-done " + task.ID + " \"<summary>\"`)\n")
 	b.WriteString("\n**CRITICAL:** You MUST commit before calling `maquinista-done` (unless in worktree mode where `$WORKTREE_DIR` is set — then `maquinista-done` auto-commits). You MUST call `maquinista-done` to mark the task complete. Without it, the task stays claimed and blocks the pipeline. Do NOT use any other mechanism to track completion.\n")
 	b.WriteString("\n**Rule:** Do NOT loop. Complete this single task and return to interactive mode.\n\n")
 

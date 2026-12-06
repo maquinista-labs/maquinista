@@ -393,7 +393,7 @@ func enqueueCommentFixPrompt(ctx context.Context, pool *pgxpool.Pool, agentID, t
 		"type":    "fix",
 		"task_id": taskID,
 		"round":   round,
-		"prompt":  commentRoundFixPromptBody(taskID, round, c.Author, c.Body, findings),
+		"prompt":  commentRoundFixPromptBody(taskID, round, c.Author, c.Body, findings, doneVerb(ctx, pool, taskID)),
 	})
 	if err != nil {
 		return err
@@ -419,8 +419,9 @@ func enqueueCommentFixPrompt(ctx context.Context, pool *pgxpool.Pool, agentID, t
 // commentRoundFixPromptBody is the comment-triggered fix briefing. The
 // fixer soul carries the method (same as fixerPromptBody); this carries the
 // work order: the triggering human comment, plus the reviewer's findings as
-// context when the task has a request_changes verdict.
-func commentRoundFixPromptBody(taskID string, round int, author, comment, findings string) string {
+// context when the task has a request_changes verdict. The done verb is
+// named by its ABSOLUTE worktree path when resolvable (MAQ-94).
+func commentRoundFixPromptBody(taskID string, round int, author, comment, findings, doneVerb string) string {
 	comment = strings.TrimSpace(comment)
 	if runes := []rune(comment); len(runes) > maxCommentBodyChars {
 		comment = string(runes[:maxCommentBodyChars]) + " …"
@@ -430,9 +431,9 @@ func commentRoundFixPromptBody(taskID string, round int, author, comment, findin
 			"Your cwd is the task worktree — same branch, same PR as the rounds before. "+
 			"Address the human comment below (plus the reviewer findings, when present), "+
 			"re-run the affected proofs, and push. "+
-			"Finish with: maquinista-done %s \"<summary naming what the comment asked for>\".\n\n"+
+			"Finish with: %s %s \"<summary naming what the comment asked for>\".\n\n"+
 			"Human comment from @%s that triggered this round:\n%s",
-		taskID, round, taskID, author, comment)
+		taskID, round, doneVerb, taskID, author, comment)
 	if strings.TrimSpace(findings) != "" {
 		b += "\n\nReviewer findings (latest round, may predate the comment):\n" + findings
 	}

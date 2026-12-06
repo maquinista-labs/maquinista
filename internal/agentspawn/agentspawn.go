@@ -8,6 +8,8 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -189,6 +191,31 @@ func ResolveRunnerCmd(cfg *config.Config, agentID, cwd string, hasSoul bool, res
 	if cfg.DatabaseURL != "" && cfg.SandboxBackend != "firecracker" {
 		env["DATABASE_URL"] = cfg.DatabaseURL
 	}
+	// MAQ-94: the completion verbs (scripts/maquinista-done, maquinista-observe,
+	// maquinista-handoff, …) are real scripts in a repo checkout's scripts/ dir.
+	// A spawned pipeline agent's cwd IS such a checkout (the task worktree), but
+	// the bare verb only resolves when that dir is on the pane's PATH — the
+	// 06/12 fixer stall (task e4202261, PR #83) was the done verb emitted as
+	// message text twice because it resolved to nothing. Put the worktree's
+	// scripts/ dir on PATH, with cfg.ScriptsDir (MAQUINISTA_SCRIPTS_DIR) as the
+	// deployment-wide fallback the bot leg already injects, and export
+	// MAQUINISTA_DONE as the explicit absolute pointer. The $PATH literal is
+	// safe: tmux.NewWindow expands env values against the daemon environment
+	// before exporting them into the pane.
+	scriptsDirs := []string{}
+	if st, serr := os.Stat(filepath.Join(cwd, "scripts")); serr == nil && st.IsDir() {
+		scriptsDirs = append(scriptsDirs, filepath.Join(cwd, "scripts"))
+	}
+	if cfg.ScriptsDir != "" && cfg.ScriptsDir != filepath.Join(cwd, "scripts") {
+		scriptsDirs = append(scriptsDirs, cfg.ScriptsDir)
+	}
+	if len(scriptsDirs) > 0 {
+		env["PATH"] = strings.Join(scriptsDirs, ":") + ":$PATH"
+	}
+	if st, serr := os.Stat(filepath.Join(cwd, "scripts", "maquinista-done")); serr == nil && !st.IsDir() {
+		env["MAQUINISTA_DONE"] = filepath.Join(cwd, "scripts", "maquinista-done")
+	}
+
 	r, rerr := runner.Get(cfg.DefaultRunner)
 	if rerr != nil {
 		cmd := cfg.ClaudeCommand

@@ -124,7 +124,7 @@ func FireNudge(ctx context.Context, pool *pgxpool.Pool, agentID, taskID, role st
 	if err := enqueueNudge(ctx, pool, agentID, taskID, role); err != nil {
 		return false, err
 	}
-	completion := "`maquinista-done`"
+	completion := "`maquinista-done`" // the absolute path rides in the prompt (MAQ-94)
 	if role == reviewerRole {
 		completion = "the `VERDICT:` line"
 	}
@@ -143,7 +143,7 @@ func enqueueNudge(ctx context.Context, pool *pgxpool.Pool, agentID, taskID, role
 		"type":    "nudge",
 		"task_id": taskID,
 		"role":    role,
-		"prompt":  nudgePromptBody(role, taskID),
+		"prompt":  nudgePromptBody(ctx, pool, role, taskID),
 	})
 	if err != nil {
 		return err
@@ -168,19 +168,26 @@ func enqueueNudge(ctx context.Context, pool *pgxpool.Pool, agentID, taskID, role
 
 // NudgePrompt is the one-shot completion nudge body (ADR-0008): the
 // agent's turn ended without the round's completion verb; the nudge names
-// the verb. It never completes on the agent's behalf.
-func NudgePrompt(role, taskID string) string {
+// the verb. It never completes on the agent's behalf. The done verb is
+// named by its ABSOLUTE worktree path when resolvable (MAQ-94 — the bare
+// command name stalled the 06/12 fixer when scripts/ was not on the pane
+// PATH); reviewer rounds keep the VERDICT-line contract, which is not a
+// script and needs no path.
+func NudgePrompt(role, taskID, doneVerb string) string {
 	if role == reviewerRole {
 		return "⚠️ Completion nudge (automated, sent once per review round): your last turn ended, but the pipeline never received a verdict — " +
 			"the state machine parses ONLY the final `VERDICT:` line of a reply; findings prose is invisible to it. " +
 			"Post your reply now, ending with exactly one line and nothing after it: " +
 			"`VERDICT: approve` or `VERDICT: request_changes` or `VERDICT: needs_human`."
 	}
+	if doneVerb == "" {
+		doneVerb = "maquinista-done"
+	}
 	return "⚠️ Completion nudge (automated, sent once per round): your last turn ended without the completion verb, " +
 		"so the pipeline has nothing to process. If the work is finished, run the proofs and finish with: " +
-		"maquinista-done " + taskID + " \"<summary>\". If it is not finished, continue where you left off."
+		doneVerb + " " + taskID + " \"<summary>\". If it is not finished, continue where you left off."
 }
 
-func nudgePromptBody(role, taskID string) string {
-	return NudgePrompt(role, taskID)
+func nudgePromptBody(ctx context.Context, q queryRow, role, taskID string) string {
+	return NudgePrompt(role, taskID, doneVerb(ctx, q, taskID))
 }
