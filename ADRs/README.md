@@ -25,4 +25,4 @@ Status lifecycle: Proposto → Aceito → Depreciado/Substituído.
 | [0015](0015-hermes-external-client.md) | Hermes as first external client — HTTP gateway + `mqn_` tokens, MCP tools, completion webhooks at P4, CLI fallback | Aceito |
 | [0016](0016-repo-generic-pipeline.md) | Repo-generic pipeline — the target repo becomes task data (repos registry, per-task worktrees, gate profiles, run-log state) | Proposto |
 | [0017](0017-operator-cards.md) | Operator cards — human-action tickets get a type (`operator` label), a channel (Operator queue topic), and a view (dashboard Operator page) | Aceito (06/12/2026) |
-| [0017](0017-operator-cards.md) | Operator cards — human-action tickets get a type (`operator` label), a channel (Operator queue topic), and a view (dashboard Operator page) | Aceito (06/12/2026) |
+| [0018](0018-a2a-envelope-in-the-soul.md) | A2A envelope lives in the soul — P0 premise-walk verdict and mailbox hygiene (relay dedupe, EOF anchor, conversation backfill, doctor) | Proposto |
