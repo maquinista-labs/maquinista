@@ -1,0 +1,125 @@
+# External-Client Gateway (ADR-0015 v1)
+
+The gateway is the external-client surface of the maquinista: HTTP in,
+conveyor out. Hermes (the first client, via the `mcp-maquinista` shim)
+and any client of that class offload work through it and track results
+by poll. The contract lives in ADR-0015 (+ADR-0013's ten decisions);
+this file describes what ships in v1.
+
+## The one law
+
+**Transport + authn/authz + audit only** (ADR-0013 decision 8). The
+gateway holds zero business logic: every endpoint is a thin wrapper over
+the existing conveyor — `agent_inbox` / `agent_outbox` / `internal/a2a`.
+No pipeline orchestration, no brain retries, no tenant rules. If an
+endpoint starts making decisions, it has stopped being a gateway.
+
+```
+Hermes (MCP client)                         any HTTP client
+      │ stdio (JSON-RPC)                          │ HTTPS + Bearer mqn_
+      ▼                                           ▼
+mcp-maquinista shim ──1:1 tool→endpoint──► internal/gateway  (authn, scopes, audit)
+                                               │
+                                               ▼
+                                    agent_inbox / agent_outbox / a2a.AskAgent
+                                               │
+                                    (sidecar → agent → monitor → outbox, unchanged)
+```
+
+## Auth: `mqn_` tokens
+
+- Per-client tokens, `mqn_<48 hex>`, minted by
+  `maquinista gateway token add <name> [--scopes …|--all]`. The
+  plaintext is shown once; `gateway_clients.token_hash` stores SHA-256
+  hex only. Lookup is by hash equality (≥192 bits of entropy — no
+  timing oracle needed).
+- `Authorization: Bearer mqn_…`; unknown/revoked ⇒ 401, missing scope ⇒
+  403, and HTTP status codes are the whole error protocol
+  (`{"error": "…"}` bodies).
+- Scopes: `inbox:write` (POST /inbox), `events:read` (conversation
+  reads), `ask:run` (POST /a2a/ask), `webhooks:manage`. The scope set is
+  re-read on every request — revoke takes effect immediately and fails
+  closed.
+- Secrets doctrine (ADR-0011): audit/resolve/policy the REQUEST, never
+  the value. `gateway_audit.subject` carries client, endpoint, ids and
+  status — never message text. The shim keeps `MAQUINISTA_TOKEN` in the
+  HTTP client only and never prints it.
+
+## Surface (v1, poll-first)
+
+| Endpoint | Scope | Talks to |
+|----------|-------|----------|
+| `POST /inbox` | `inbox:write` | `agent_inbox` (origin_channel=`gateway`, from_kind=`user`) |
+| `GET /conversations/{id}[/events]` | `events:read` | `agent_inbox` + `agent_outbox` merged read |
+| `POST /a2a/ask` | `ask:run` | `a2a.AskAgent` (synchronous, 1:1 wrapper) |
+| `POST /webhooks`, `GET /webhooks`, `DELETE /webhooks/{id}` | `webhooks:manage` | `gateway_webhooks` registration only |
+| `GET /healthz` | — | unauthenticated |
+
+- **`POST /inbox`** returns `202 {inbox_id, conversation_id, inserted}`.
+  The `conversation_id` is the client's durable handle (find-or-create
+  of an open `kind='external'` conversation with the agent as sole
+  participant, or reuse of the explicit one). Idempotency: client-supplied
+  `external_msg_id` is namespaced per client (`<client>:<id>`) into the
+  mailbox's `UNIQUE (origin_channel, external_msg_id)` — replays
+  collapse to `inserted:false`. Gateway rows flow through the ordinary
+  sidecar path, and inboxecho mirrors them to the agent's Telegram
+  topic exactly like dashboard rows.
+- **`GET events`** is the v1 tracking loop (ADR-0015: v1 is poll; the
+  signed push fires at P4 with the web channels). Pages are cursored by
+  the row-value `(at, id)` — exact under timestamp collisions, no skips
+  and no duplicates. The payload also carries the conversation's
+  `turn_end_at` (agents.last_turn_end_at, ADR-0008 contract) so the
+  client can distinguish "still typing" from "turn ended".
+- **Tasks live in Linear, not in the gateway** (decision 10): there is
+  deliberately no task-creation endpoint or MCP tool. The client's own
+  ticket skill writes the card; the intake bridge claims it (ADR-0005/0006).
+
+## Running it
+
+- `maquinista gateway serve --addr :8901` (standalone), or inside the
+  orchestrator daemon with `MAQUINISTA_GATEWAY_LISTEN=127.0.0.1:8901`
+  in `.env`. **Opt-in, off by default** — a new always-on surface is
+  started deliberately, not incidentally.
+- `maquinista gateway token add|list|revoke` manages clients.
+- TLS terminates in front (tunnel/tailscale), as for the dashboard.
+
+## mcp-maquinista (the shim)
+
+`make mcp-maquinista` builds the stdio MCP server for client hosts.
+Hand-rolled JSON-RPC 2.0 over stdin/stdout — the server-side surface it
+needs (`initialize`, `tools/list`, `tools/call`) is small and stable,
+and the shim must stay a one-purpose binary. Tools are 1:1 endpoint
+wrappers: `mq_ask_agent`, `mq_send_message`, `mq_conversation_get`,
+`mq_conversation_events`. Config: `MAQUINISTA_URL` + `MAQUINISTA_TOKEN`
+from env, never flags (nothing sensitive in process listings). Tool
+failures (gateway 4xx/5xx, network) surface as MCP `isError` results —
+the model reads and reacts, the session lives. At classe A the gateway
+may speak MCP streamable natively; the tool schemas survive that move
+unchanged (ADR-0015 Option B shape (b)) — the shim retires, not the tools.
+
+## Tables (migration 044)
+
+- `gateway_clients` — name, token_hash, scopes, revoked_at, last_used_at.
+- `gateway_audit` — one row per request decision (`client_id, action,
+  subject, ok, error, ip, ua`); denials audited like successes.
+- `gateway_webhooks` — callback registration only. Nothing consumes it
+  until the P4 signed-push receiver lands (ADR-0015 §webhooks: v1 is
+  poll, at-least-once push + idempotency keys arrive with the channels).
+
+## Non-goals
+
+No business logic; no task management; no per-conversation ACLs (scope
+granularity is the v1 authz; the first clients are house clients); no
+push receiver (P4); no dashboard changes.
+
+## Key files
+
+| File | Role |
+|------|------|
+| `internal/gateway/server.go` | Router, Bearer auth middleware, scope re-check, audit writer |
+| `internal/gateway/token.go` | Token mint/hash/verify, client CRUD for the CLI |
+| `internal/gateway/handlers.go` | /inbox, /conversations/{id}[/events], /a2a/ask, /webhooks |
+| `cmd/maquinista/cmd_gateway.go` | `gateway serve` + `gateway token` verbs, in-daemon wiring |
+| `cmd/mcp-maquinista/main.go` | Stdio MCP binary (env config) |
+| `internal/mcpshim/mcp.go` | JSON-RPC layer + tool→endpoint mapping (testable core) |
+| `internal/db/migrations/044_gateway_clients.sql` | gateway_clients / gateway_audit / gateway_webhooks |

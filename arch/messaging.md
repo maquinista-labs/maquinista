@@ -3,9 +3,10 @@
 ## One inbox and one outbox per agent
 
 Every agent has a single `agent_inbox` and a single `agent_outbox`. There
-is no per-channel inbox. Telegram, the dashboard, and agent-to-agent
-mentions all write to the same inbox table; the agent reads from one place
-and writes to one place.
+is no per-channel inbox. Telegram, the dashboard, agent-to-agent
+mentions, and the external-client gateway (ADR-0015, see
+`arch/gateway.md` — `origin_channel='gateway'`) all write to the same
+inbox table; the agent reads from one place and writes to one place.
 
 ```
 Telegram message  ──┐

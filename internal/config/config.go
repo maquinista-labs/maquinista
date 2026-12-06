@@ -119,6 +119,14 @@ type Config struct {
 	// defaults to 2.
 	MaxAgentsPerUser int
 
+	// GatewayListen is the address the ADR-0015 external-client HTTP
+	// gateway binds when running inside the orchestrator daemon (see
+	// internal/gateway). Empty (the default) means the gateway does not
+	// start — it is an explicit, opt-in surface. Configure via
+	// MAQUINISTA_GATEWAY_LISTEN (e.g. "127.0.0.1:8901"); tokens are
+	// managed with `maquinista gateway token add|list|revoke`.
+	GatewayListen string
+
 	// Dashboard is the configuration for `maquinista dashboard`. See
 	// plans/active/dashboard.md.
 	Dashboard DashboardConfig
@@ -364,6 +372,7 @@ func Load(envFile ...string) (*Config, error) {
 		MailboxInboundTopics:  parseTopicList(os.Getenv("MAILBOX_INBOUND_TOPICS")),
 		MailboxDispatcher:     parseBoolEnv(os.Getenv("MAILBOX_DISPATCHER")),
 		MaxAgentsPerUser:      maxAgentsPerUser,
+		GatewayListen:         strings.TrimSpace(os.Getenv("MAQUINISTA_GATEWAY_LISTEN")),
 		Dashboard:             loadDashboardConfig(),
 	}, nil
 }

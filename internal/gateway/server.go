@@ -1,0 +1,270 @@
+package gateway
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/maquinista-labs/maquinista/internal/a2a"
+)
+
+// Config bundles the server knobs.
+type Config struct {
+	// Addr is the listen address ("host:port"). Default ":8901" —
+	// same loopback discipline as the dashboard (8900). TLS terminates
+	// in front of the gateway (tailscale/tunnel) in the house topology.
+	Addr string
+	// MaxBody bounds every request body. Default 1 MiB.
+	MaxBody int64
+	// Now overrides the clock (tests).
+	Now func() time.Time
+}
+
+// DefaultConfig returns production defaults.
+func DefaultConfig(addr string) Config {
+	return Config{Addr: addr, MaxBody: 1 << 20, Now: time.Now}
+}
+
+// Server is the gateway HTTP handler. Stateless besides the pool —
+// per-client state (tokens, webhooks) lives in Postgres.
+type Server struct {
+	pool *pgxpool.Pool
+	cfg  Config
+	// ask is the internal/a2a.AskAgent seam (tests substitute a fake
+	// so the ask path never touches a live agent).
+	ask askFunc
+}
+
+// New constructs a Server.
+func New(pool *pgxpool.Pool, cfg Config) *Server {
+	if cfg.Addr == "" {
+		cfg.Addr = ":8901"
+	}
+	if cfg.MaxBody <= 0 {
+		cfg.MaxBody = 1 << 20
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	return &Server{pool: pool, cfg: cfg, ask: a2a.AskAgent}
+}
+
+// ServeHTTP routes the v1 surface. Everything unauthenticated except
+// /healthz 401s at the door.
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/healthz" {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok\n"))
+		return
+	}
+
+	client, action := s.authenticate(w, r)
+	if client == nil {
+		return // authenticate already wrote 401 + audited
+	}
+
+	// Conversation read paths share the events:read scope and the same
+	// underlying query; /events is the poll form, /conversations/{id}
+	// the convenience read.
+	isEvents, isConvRead := false, false
+	if rest, ok := strings.CutPrefix(r.URL.Path, "/conversations/"); ok && rest != "" {
+		id, suffix, hasSuffix := strings.Cut(rest, "/")
+		if !hasSuffix && id != "" {
+			isConvRead = true
+		} else if id != "" && suffix == "events" {
+			isEvents = true
+		}
+	}
+
+	switch {
+	case r.Method == http.MethodPost && r.URL.Path == "/inbox":
+		s.requireScope(w, r, client, action, ScopeInboxWrite, s.handleInbox)
+	case r.Method == http.MethodGet && isConvRead:
+		s.requireScope(w, r, client, action, ScopeEventsRead, s.handleConversationGet)
+	case r.Method == http.MethodGet && isEvents:
+		s.requireScope(w, r, client, action, ScopeEventsRead, s.handleEvents)
+	case r.Method == http.MethodPost && r.URL.Path == "/a2a/ask":
+		s.requireScope(w, r, client, action, ScopeAskRun, s.handleAsk)
+	case r.Method == http.MethodPost && r.URL.Path == "/webhooks":
+		s.requireScope(w, r, client, action, ScopeWebhooksManage, s.handleWebhookRegister)
+	case r.Method == http.MethodGet && r.URL.Path == "/webhooks":
+		s.requireScope(w, r, client, action, ScopeWebhooksManage, s.handleWebhookList)
+	case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/webhooks/"):
+		s.requireScope(w, r, client, action, ScopeWebhooksManage, s.handleWebhookDelete)
+	default:
+		s.audit(r, client, action, "not_found", http.StatusNotFound, nil)
+		writeError(w, http.StatusNotFound, "not found")
+	}
+}
+
+// authenticate extracts the Bearer token, resolves the client and
+// computes the audit action ("<METHOD> <path>"). On failure it writes
+// 401, audits, and returns nil.
+func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (*Client, string) {
+	action := r.Method + " " + r.URL.Path
+	token := bearerToken(r)
+	if token == "" {
+		s.audit(r, nil, action, "missing_token", http.StatusUnauthorized, nil)
+		w.Header().Set("WWW-Authenticate", `Bearer realm="maquinista-gateway"`)
+		writeError(w, http.StatusUnauthorized, "missing bearer token")
+		return nil, action
+	}
+	client, err := Authenticate(r.Context(), s.pool, token)
+	if err != nil {
+		if errors.Is(err, ErrUnknownToken) {
+			s.audit(r, nil, action, "unknown_token", http.StatusUnauthorized, nil)
+			writeError(w, http.StatusUnauthorized, "invalid token")
+			return nil, action
+		}
+		log.Printf("gateway: auth lookup: %v", err)
+		s.audit(r, nil, action, "auth_error", http.StatusInternalServerError, nil)
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return nil, action
+	}
+	return client, action
+}
+
+// bearerToken parses "Authorization: Bearer mqn_…" (case-insensitive scheme).
+func bearerToken(r *http.Request) string {
+	h := r.Header.Get("Authorization")
+	if h == "" {
+		return ""
+	}
+	scheme, rest, _ := strings.Cut(h, " ")
+	if !strings.EqualFold(scheme, "Bearer") {
+		return ""
+	}
+	return strings.TrimSpace(rest)
+}
+
+// requireScope enforces scope then runs the handler. 403s are audited.
+func (s *Server) requireScope(w http.ResponseWriter, r *http.Request, client *Client, action, scope string, h func(http.ResponseWriter, *http.Request, *Client) error) {
+	if !clientHasScope(r.Context(), s.pool, client.ID, scope) {
+		s.audit(r, client, action, "scope_denied:"+scope, http.StatusForbidden, nil)
+		writeError(w, http.StatusForbidden, "missing scope "+scope)
+		return
+	}
+	if err := h(w, r, client); err != nil {
+		// Handler already wrote the status; log server-side only.
+		log.Printf("gateway: %s %s (client=%s): %v", r.Method, r.URL.Path, client.Name, err)
+	}
+}
+
+// clientHasScope reads the client's LIVE scope set (the row is
+// re-read on every request: a revoke takes effect immediately, and a
+// deleted row fails closed → 403). A DB error also fails closed —
+// the handlers need the pool anyway, so an unreachable DB yields 403
+// before any state is touched.
+func clientHasScope(ctx context.Context, pool *pgxpool.Pool, clientID uuid.UUID, scope string) bool {
+	var ok bool
+	err := pool.QueryRow(ctx, `
+		SELECT $2 = ANY(scopes) FROM gateway_clients
+		WHERE id = $1 AND revoked_at IS NULL
+	`, clientID, scope).Scan(&ok)
+	if err != nil {
+		log.Printf("gateway: scope check (fail closed): %v", err)
+		return false
+	}
+	return ok
+}
+
+// ────────────────────────────────────────────────────────────────────
+
+// writeError writes the JSON error protocol: {"error": "…"} + status.
+func writeError(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
+}
+
+// writeJSON writes a 200 JSON body.
+func writeJSON(w http.ResponseWriter, body any) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(body)
+}
+
+// audit records one request decision. The subject carries ids and
+// shape — never payload values (ADR-0011: audit the request, not the
+// value). Audit failures are logged, never surfaced to the client.
+func (s *Server) audit(r *http.Request, client *Client, action, errText string, status int, subject map[string]any) {
+	if subject == nil {
+		subject = map[string]any{}
+	}
+	subject["status"] = status
+	subject["path"] = r.URL.Path
+	subject["method"] = r.Method
+	var clientID *string
+	if client != nil {
+		id := client.ID.String()
+		clientID = &id
+		subject["client"] = client.Name
+	}
+	ip := clientIP(r)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO gateway_audit (client_id, action, subject, ok, error, ip, ua)
+		VALUES ($1, $2, $3::jsonb, $4, NULLIF($5,''), NULLIF($6,'')::inet, NULLIF($7,''))
+	`, clientID, action, marshalSubject(subject), status < 400, errText, ip, r.UserAgent())
+	if err != nil {
+		log.Printf("gateway: audit write failed: %v", err)
+	}
+}
+
+func marshalSubject(v map[string]any) []byte {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return []byte("{}")
+	}
+	return b
+}
+
+// clientIP takes the last-hop address (X-Forwarded-For first value when
+// present — the tunnel/proxy in front of the gateway sets it).
+func clientIP(r *http.Request) string {
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		if first, _, ok := strings.Cut(xff, ","); ok {
+			return strings.TrimSpace(first)
+		}
+		return strings.TrimSpace(xff)
+	}
+	host, _, err := splitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
+func splitHostPort(addr string) (string, string, error) {
+	i := strings.LastIndexByte(addr, ':')
+	if i < 0 {
+		return "", "", fmt.Errorf("no port in %q", addr)
+	}
+	return addr[:i], addr[i+1:], nil
+}
+
+// Run binds cfg.Addr and blocks until ctx is cancelled.
+func Run(ctx context.Context, pool *pgxpool.Pool, cfg Config) error {
+	srv := newHTTPServer(pool, cfg)
+	go func() {
+		<-ctx.Done()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+	}()
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
+}
+
+func newHTTPServer(pool *pgxpool.Pool, cfg Config) *http.Server {
+	return &http.Server{Addr: cfg.Addr, Handler: New(pool, cfg), ReadHeaderTimeout: 10 * time.Second}
+}
