@@ -3,8 +3,9 @@
 ## What a soul is
 
 A soul is the persistent identity of an agent: its name, role, goal,
-core truths, boundaries, and vibe. It is rendered into the system prompt
-that bootstraps the runner on every fresh start.
+core truths, boundaries, A2A envelope discipline, and vibe. It is
+rendered into the system prompt that bootstraps the runner on every
+fresh start.
 
 The soul is DB-only. No prompt files on disk. The runner receives it via
 shell substitution at launch time:
@@ -26,6 +27,19 @@ agent_souls        — one row per agent, cloned from a template at spawn time
 `agent_souls` fields mirror `soul_templates` plus `agent_id` FK. After
 cloning, the agent's soul is independent of the template — template
 changes do not propagate to existing agents.
+
+## A2A envelope section (ADR-0018 D1)
+
+Every soul carries a fixed `a2a_envelope` section (one envelope per
+reply except the final turn, self-mention dropped, chain dies on a
+missing envelope). It is seeded by migration 046 across the template
+catalog and backfilled onto existing `agent_souls` rows — the protocol
+is born with the agent, never injected by the relay/transport (the
+relay delivers only the inner mention text). Editing the rules is a
+soul-template change re-issued to live agents (re-seed), never a relay
+change. Clones inherit it verbatim (`CreateFromTemplate`, subagent
+spawn); `soul import` preserves it when the imported markdown predates
+the section.
 
 ## Soul rendering
 

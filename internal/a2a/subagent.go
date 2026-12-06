@@ -130,10 +130,10 @@ func SpawnSubagent(ctx context.Context, pool *pgxpool.Pool, parentID, goal strin
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO agent_souls
 			(agent_id, template_id, name, tagline, role, goal,
-			 core_truths, boundaries, vibe, continuity, extras,
+			 core_truths, boundaries, a2a_envelope, vibe, continuity, extras,
 			 allow_delegation, max_iter, respect_context, version)
 		SELECT $1, template_id, name, tagline, role, $2,
-		       core_truths, boundaries, vibe, continuity, extras,
+		       core_truths, boundaries, a2a_envelope, vibe, continuity, extras,
 		       FALSE, max_iter, respect_context, 1
 		FROM agent_souls WHERE agent_id=$3
 		ON CONFLICT (agent_id) DO NOTHING

@@ -32,6 +32,7 @@ type Soul struct {
 	Goal            string
 	CoreTruths      string
 	Boundaries      string
+	A2AEnvelope     string
 	Vibe            string
 	Continuity      string
 	Extras          map[string]string
@@ -50,6 +51,7 @@ type Template struct {
 	Goal            string
 	CoreTruths      string
 	Boundaries      string
+	A2AEnvelope     string
 	Vibe            string
 	Continuity      string
 	Extras          map[string]string
@@ -89,11 +91,11 @@ func LoadTemplate(ctx context.Context, q Querier, id string) (*Template, error) 
 	var extras []byte
 	err := q.QueryRow(ctx, `
 		SELECT id, name, COALESCE(tagline,''), role, goal,
-		       core_truths, boundaries, vibe, continuity,
+		       core_truths, boundaries, a2a_envelope, vibe, continuity,
 		       extras, allow_delegation, max_iter, is_default
 		FROM soul_templates WHERE id = $1
 	`, id).Scan(&t.ID, &t.Name, &t.Tagline, &t.Role, &t.Goal,
-		&t.CoreTruths, &t.Boundaries, &t.Vibe, &t.Continuity,
+		&t.CoreTruths, &t.Boundaries, &t.A2AEnvelope, &t.Vibe, &t.Continuity,
 		&extras, &t.AllowDelegation, &t.MaxIter, &t.IsDefault)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
@@ -120,11 +122,11 @@ func loadDefaultOrByID(ctx context.Context, q Querier) (*Template, error) {
 	var extras []byte
 	err := q.QueryRow(ctx, `
 		SELECT id, name, COALESCE(tagline,''), role, goal,
-		       core_truths, boundaries, vibe, continuity,
+		       core_truths, boundaries, a2a_envelope, vibe, continuity,
 		       extras, allow_delegation, max_iter, is_default
 		FROM soul_templates WHERE is_default LIMIT 1
 	`).Scan(&t.ID, &t.Name, &t.Tagline, &t.Role, &t.Goal,
-		&t.CoreTruths, &t.Boundaries, &t.Vibe, &t.Continuity,
+		&t.CoreTruths, &t.Boundaries, &t.A2AEnvelope, &t.Vibe, &t.Continuity,
 		&extras, &t.AllowDelegation, &t.MaxIter, &t.IsDefault)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
@@ -175,6 +177,7 @@ func CreateFromTemplate(ctx context.Context, q Querier, agentID, templateID stri
 		s.Goal = tpl.Goal
 		s.CoreTruths = tpl.CoreTruths
 		s.Boundaries = tpl.Boundaries
+		s.A2AEnvelope = tpl.A2AEnvelope
 		s.Vibe = tpl.Vibe
 		s.Continuity = tpl.Continuity
 		s.Extras = tpl.Extras
@@ -198,9 +201,9 @@ func Upsert(ctx context.Context, q Querier, s Soul) error {
 	_, err = q.Exec(ctx, `
 		INSERT INTO agent_souls
 			(agent_id, template_id, name, tagline, role, goal,
-			 core_truths, boundaries, vibe, continuity, extras,
+			 core_truths, boundaries, a2a_envelope, vibe, continuity, extras,
 			 allow_delegation, max_iter, respect_context, version)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $13, $14, $15)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13, $14, $15, $16)
 		ON CONFLICT (agent_id) DO UPDATE SET
 			template_id      = EXCLUDED.template_id,
 			name             = EXCLUDED.name,
@@ -209,6 +212,7 @@ func Upsert(ctx context.Context, q Querier, s Soul) error {
 			goal             = EXCLUDED.goal,
 			core_truths      = EXCLUDED.core_truths,
 			boundaries       = EXCLUDED.boundaries,
+			a2a_envelope     = EXCLUDED.a2a_envelope,
 			vibe             = EXCLUDED.vibe,
 			continuity       = EXCLUDED.continuity,
 			extras           = EXCLUDED.extras,
@@ -218,7 +222,7 @@ func Upsert(ctx context.Context, q Querier, s Soul) error {
 			version          = agent_souls.version + 1,
 			updated_at       = NOW()
 	`, s.AgentID, templateID, s.Name, nullIfEmpty(s.Tagline), s.Role, s.Goal,
-		s.CoreTruths, s.Boundaries, s.Vibe, s.Continuity, extrasJSON,
+		s.CoreTruths, s.Boundaries, s.A2AEnvelope, s.Vibe, s.Continuity, extrasJSON,
 		s.AllowDelegation, s.MaxIter, s.RespectContext, s.Version)
 	if err != nil {
 		return fmt.Errorf("upsert agent_souls: %w", err)
@@ -234,11 +238,11 @@ func Load(ctx context.Context, q Querier, agentID string) (*Soul, error) {
 	var extras []byte
 	err := q.QueryRow(ctx, `
 		SELECT template_id, name, tagline, role, goal,
-		       core_truths, boundaries, vibe, continuity,
+		       core_truths, boundaries, a2a_envelope, vibe, continuity,
 		       extras, allow_delegation, max_iter, respect_context, version
 		FROM agent_souls WHERE agent_id = $1
 	`, agentID).Scan(&templateID, &s.Name, &tagline, &s.Role, &s.Goal,
-		&s.CoreTruths, &s.Boundaries, &s.Vibe, &s.Continuity,
+		&s.CoreTruths, &s.Boundaries, &s.A2AEnvelope, &s.Vibe, &s.Continuity,
 		&extras, &s.AllowDelegation, &s.MaxIter, &s.RespectContext, &s.Version)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
@@ -297,6 +301,10 @@ const soulTemplate = `# You are {{ .Name }}, a {{ .Role }}.
 {{ if .Boundaries }}
 ## Boundaries
 {{ .Boundaries }}
+{{ end -}}
+{{ if .A2AEnvelope }}
+## A2A envelope
+{{ .A2AEnvelope }}
 {{ end -}}
 {{ if .Vibe }}
 ## Vibe

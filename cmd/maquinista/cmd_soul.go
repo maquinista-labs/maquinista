@@ -147,6 +147,12 @@ func runSoulImport(agentID, path string) error {
 		parsed.AllowDelegation = cur.AllowDelegation
 		parsed.MaxIter = cur.MaxIter
 		parsed.RespectContext = cur.RespectContext
+		// ADR-0018 D1: the envelope section is protocol, never dropped by
+		// an import of older-format markdown; clearing it is a deliberate
+		// SQL edit, not an import side effect.
+		if parsed.A2AEnvelope == "" {
+			parsed.A2AEnvelope = cur.A2AEnvelope
+		}
 	}
 	parsed.AgentID = agentID
 	if err := soul.Upsert(ctx, pool, parsed); err != nil {
@@ -218,7 +224,8 @@ func runSoulTemplateShow(id string) error {
 	// Render via the Soul template (close enough for human viewing).
 	fmt.Print(soul.Render(soul.Soul{
 		Name: tpl.Name, Tagline: tpl.Tagline, Role: tpl.Role, Goal: tpl.Goal,
-		CoreTruths: tpl.CoreTruths, Boundaries: tpl.Boundaries, Vibe: tpl.Vibe,
+		CoreTruths: tpl.CoreTruths, Boundaries: tpl.Boundaries,
+		A2AEnvelope: tpl.A2AEnvelope, Vibe: tpl.Vibe,
 		Continuity: tpl.Continuity, Extras: tpl.Extras,
 	}, 0))
 	return nil
@@ -308,6 +315,8 @@ func parseSoulMarkdown(md string) soul.Soul {
 			s.CoreTruths = body
 		case "boundaries":
 			s.Boundaries = body
+		case "a2a envelope":
+			s.A2AEnvelope = body
 		case "vibe":
 			s.Vibe = body
 		case "continuity":
@@ -356,6 +365,9 @@ func renderSoulMarkdown(s soul.Soul) string {
 	}
 	if s.Boundaries != "" {
 		fmt.Fprintf(&b, "## Boundaries\n\n%s\n\n", s.Boundaries)
+	}
+	if s.A2AEnvelope != "" {
+		fmt.Fprintf(&b, "## A2A envelope\n\n%s\n\n", s.A2AEnvelope)
 	}
 	if s.Vibe != "" {
 		fmt.Fprintf(&b, "## Vibe\n\n%s\n\n", s.Vibe)
