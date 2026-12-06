@@ -23,11 +23,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// DefaultBridgePollInterval mirrors FromEnv's intake bound; the heartbeat
-// row carries the interval the bridge actually runs so the stall bound can
-// be derived from data even when the reader process has no env access.
-const DefaultBridgePollInterval = 60 * time.Second
-
 // BridgeHeartbeat is the read model of the singleton heartbeat row — what
 // a stall diagnosis (and a future dashboard view) needs.
 type BridgeHeartbeat struct {
@@ -45,8 +40,11 @@ type BridgeHeartbeat struct {
 // BridgeStallBound is the staleness bound for a bridge polling every
 // interval: three missed polls with a 10m floor. Three polls ride out a
 // transient provider blip; the floor keeps a fast-polling bridge from
-// alarming on one bad minute. Exported: the alarm pass derives it from the
-// heartbeat row's own recorded interval.
+// alarming on one bad minute. Exported: the alarm pass re-derives it from
+// the heartbeat row's own recorded interval (the claim SQL computes the
+// same GREATEST inline), so the bound always matches the bridge's running
+// config — a documented MAQUINISTA_TICKETS_POLL of 5m gets 15m, never the
+// 10m default floor.
 func BridgeStallBound(interval time.Duration) time.Duration {
 	bound := 3 * interval
 	if bound < 10*time.Minute {
@@ -117,14 +115,18 @@ func recordBridgeTick(ctx context.Context, pool *pgxpool.Pool, provider string, 
 // bridgeStallClaimSQL claims the stall alarm in one guarded statement: only
 // a heartbeat stale past the bound whose anchor is NEWER than the last
 // notification returns a row (and stamps stall_notified_at) — the single
-// winner of the race posts the 🆘. Re-arm is the anchor advancing past the
-// notification: a fresh successful poll ends the episode, so a continuing
-// outage stays one note, while recover→stall-along fires fresh.
+// winner of the race posts the 🆘. The bound is derived IN SQL from the row's
+// own poll_interval — GREATEST(3× interval, 600s floor), the same formula as
+// BridgeStallBound — so the alarm tracks the bridge's actual running config
+// (MAQUINISTA_TICKETS_POLL), not a compile-time default. Re-arm is the
+// anchor advancing past the notification: a fresh successful poll ends the
+// episode, so a continuing outage stays one note, while recover→stall-along
+// fires fresh.
 const bridgeStallClaimSQL = `
 UPDATE bridge_heartbeat
 SET    stall_notified_at = NOW()
 WHERE  id = 1
-  AND  NOW() - COALESCE(last_ok_at, last_poll_at) > make_interval(secs => $1)
+  AND  NOW() - COALESCE(last_ok_at, last_poll_at) > make_interval(secs => GREATEST(3 * poll_interval, 600))
   AND  (stall_notified_at IS NULL
         OR stall_notified_at < COALESCE(last_ok_at, last_poll_at))
 RETURNING provider, poll_interval, last_poll_at, last_ok_at, issues_seen,
@@ -139,8 +141,7 @@ RETURNING provider, poll_interval, last_poll_at, last_ok_at, issues_seen,
 func bridgeLivenessPass(ctx context.Context, pool *pgxpool.Pool) error {
 	var h BridgeHeartbeat
 	var interval int64
-	err := pool.QueryRow(ctx, bridgeStallClaimSQL,
-		float64(BridgeStallBound(DefaultBridgePollInterval)/time.Second)).Scan(
+	err := pool.QueryRow(ctx, bridgeStallClaimSQL).Scan(
 		&h.Provider, &interval, &h.LastPollAt, &h.LastOKAt, &h.IssuesSeen,
 		&h.ClaimsTotal, &h.LastError, &h.LastErrorAt)
 	if err != nil {

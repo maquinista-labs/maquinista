@@ -174,6 +174,39 @@ func TestBridgeStallAlarm_ExactlyOncePerEpisode(t *testing.T) {
 	}
 }
 
+// TestBridgeStallAlarm_BoundTracksRecordedInterval: the claim SQL derives
+// the bound from the row's own poll_interval (GREATEST(3× interval, 10m)),
+// not from a compile-time default — a documented MAQUINISTA_TICKETS_POLL of
+// 5m must get a 15m bound. 12m of staleness sits past the 10m default floor
+// but inside that 15m bound: the pre-fix alarm (constant 10m) fired here and
+// re-introduced exactly the premature-stall false positive MAQ-93 removes.
+func TestBridgeStallAlarm_BoundTracksRecordedInterval(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+
+	recordBridgeTick(ctx, pool, "linear", 5*time.Minute, 1, 0, nil) // poll_interval recorded = 300s
+
+	backdateHeartbeatAge(t, pool, 12*time.Minute)
+	if err := bridgeLivenessPass(ctx, pool); err != nil {
+		t.Fatalf("pass inside the recorded-interval bound: %v", err)
+	}
+	if n := len(outboxPipelineNotes(t, pool)); n != 0 {
+		t.Fatalf("12m staleness must not alarm a 5m-interval bridge (bound 15m), got %d notes", n)
+	}
+
+	backdateHeartbeatAge(t, pool, 16*time.Minute)
+	if err := bridgeLivenessPass(ctx, pool); err != nil {
+		t.Fatalf("pass past the recorded-interval bound: %v", err)
+	}
+	notes := outboxPipelineNotes(t, pool)
+	if len(notes) != 1 || !strings.Contains(notes[0], "bridge stalled") {
+		t.Fatalf("want one stall note past the 15m bound, got %v", notes)
+	}
+	if !strings.Contains(notes[0], "over 15m") {
+		t.Fatalf("note must name the bound derived from the row (15m), got %q", notes[0])
+	}
+}
+
 // TestBridgeStallAlarm_NeverOK: a bridge that polls but never succeeds is
 // stale on last_poll_at and alarms (boot-level misconfig may nag per bound).
 func TestBridgeStallAlarm_NeverOK(t *testing.T) {
