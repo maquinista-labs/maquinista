@@ -24,15 +24,11 @@ func waitUntil(t *testing.T, check func() bool) {
 	t.Fatal("condition did not hold in time")
 }
 
-// serveEgressTest starts the real forwarder on an EPHEMERAL loopback
-// address and returns it for the tests to dial. Not the production constant:
-// 127.0.0.1:3128 is not guaranteed free on a dev host (barceloneta runs a
-// Proxmox spiceproxy on *:3128), and the forwarder is address-agnostic — it
-// takes its listener. The production address itself is wired by
-// startEgressForwarder and exercised there, not here.
-//
-// Each host dial hands the test the host end of a real loopback TCP pair so
-// the test plays the host side without a VM.
+// serveEgressTest starts the real forwarder on an ephemeral loopback address
+// (the fixed 3128 belongs to production wiring and may be owned by a real
+// proxy on the dev host); each host dial hands the test the host end of a
+// real loopback TCP pair so the test plays the host side without a VM. It
+// returns the address to dial.
 //
 // TCP, not net.Pipe: the half-close contract (a client that finished sending
 // must still receive its reply) rides on CloseWrite, and net.Pipe has no
@@ -231,10 +227,8 @@ func TestEgressForwarderDialFailureClosesClient(t *testing.T) {
 }
 
 // TestEgressStartFailureNonFatal: boot wiring must tolerate a broken
-// forwarder — with the port already taken, the listen logs and returns,
-// keeping PID 1 (and the dialer, which must never fire) intact. Ephemeral
-// squat address through the listenAndServeEgress seam: on a host where
-// 3128 is externally held this path is the one production takes anyway.
+// forwarder — with the port already taken, startEgressForwarder logs and
+// returns, keeping PID 1 (and the dialer, which must never fire) intact.
 func TestEgressStartFailureNonFatal(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -242,7 +236,7 @@ func TestEgressStartFailureNonFatal(t *testing.T) {
 	}
 	defer ln.Close()
 
-	listenAndServeEgress(ln.Addr().String(), func(context.Context) (net.Conn, error) {
+	startEgressForwarderOn(ln.Addr().String(), func(context.Context) (net.Conn, error) {
 		t.Error("dialer called despite bind failure")
 		return nil, nil
 	})

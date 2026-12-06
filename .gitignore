@@ -31,3 +31,6 @@ docker/pgdata/
 
 # sandbox build artifacts (built from cmd/vsockexec, run on the box)
 /vsockexec
+
+# MCP shim binary (root-anchored like /maquinista)
+/mcp-maquinista

@@ -116,6 +116,8 @@ Dashboard reads `agent_outbox` directly (no relay needed). Telegram reads via `c
 | `internal/monitor` | Tails agent transcript JSONL, writes `agent_outbox` rows |
 | `internal/pipeline` | Ticket-system bridge (intake + board mirror) + review dispatch (`dispatch.go`: reviewer/fixer spawn, verdict parsing + round cap, fixer loop, watchdog) + gh merge mode (`merge.go`: enqueue pass, rebase + CI gate, approve-verb override). See `arch/pipeline.md` |
 | `internal/gh` | gh CLI wrapper (`GhRunner` production impl: `pr view` checks aggregation, `pr merge --squash`) |
+| `internal/gateway` | External-client HTTP gateway (ADR-0015): `mqn_` token auth + scopes + audit over the conveyor (`/inbox`, conversation reads, `/a2a/ask`, webhook registration). See `arch/gateway.md` |
+| `internal/mcpshim` + `cmd/mcp-maquinista` | Stdio MCP shim whose tools are 1:1 wrappers over the gateway (Hermes client; no task-creation tool) |
 | `internal/routing` | Four-tier routing ladder, `writeOwnerBinding` |
 | `internal/bot/topic_provisioner.go` | Creates Telegram forum topics for dashboard agents |
 | `cmd/maquinista/spawn_topic_agent.go` | Tier-3 inline agent spawn + pre-bind race guard |

@@ -444,6 +444,11 @@ func runOrchestratorSupervised(ctx context.Context) error {
 			}
 		}()
 		log.Println("inbox_echo: started")
+
+		// ADR-0015 external-client HTTP gateway: opt-in via
+		// MAQUINISTA_GATEWAY_LISTEN; off by default (a new always-on
+		// surface is started deliberately, not incidentally).
+		runGatewayInProcess(ctx, pool, cfg.GatewayListen)
 	} else {
 		log.Println("mailbox: DB pool unavailable — inbox routing will error")
 	}
