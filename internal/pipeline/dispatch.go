@@ -290,6 +290,12 @@ func RunDispatch(ctx context.Context, pool *pgxpool.Pool, cfg DispatchConfig, sp
 		if err := dispatchLivenessPass(ctx, pool, cfg.SpawnGrace); err != nil {
 			log.Printf("pipeline: dispatch: liveness pass: %v", err)
 		}
+		// MAQ-93 bridge-stall belt: a heartbeat stale past its bound is a
+		// dead or blind intake bridge — one 🆘 per stall episode. Notify-only;
+		// a disabled bridge (no heartbeat row) is a no-op.
+		if err := bridgeLivenessPass(ctx, pool); err != nil {
+			log.Printf("pipeline: dispatch: bridge liveness pass: %v", err)
+		}
 		if err := mergeEnqueuePass(ctx, pool); err != nil {
 			log.Printf("pipeline: dispatch: merge enqueue pass: %v", err)
 		}

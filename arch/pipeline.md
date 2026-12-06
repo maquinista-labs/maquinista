@@ -53,6 +53,33 @@ provider implementation (`linear.go` for Linear).
   path (wired in `orchestrator start` since EX-07, see "Task scheduler"
   below); bridge tasks carry no `metadata.role` yet (default `implementor`,
   the pipeline-worker soul from migration 035)
+- **Intake heartbeat + stall alarm (MAQ-93):** the bridge used to leave no
+  queryable trace — health had to be inferred from board lateness, and a
+  ticket sitting in Todo without a task read as a "bridge stall". MAQ-60
+  (an ADR-0017 operator card, deliberately `pipeline`-label-free, invisible
+  to intake by construction) sat in Todo for a morning and got reported as
+  an outage; it was the designed resting state. The heartbeat makes bridge
+  health a fact: migration `047` adds the singleton `bridge_heartbeat` row
+  (provider, poll interval, `last_poll_at` = tick attempted, `born_at` = the
+  row's birth — stamped once, never refreshed, `last_ok_at` =
+  last clean intake fetch, `issues_seen`, cumulative `claims_total`, the
+  last error's diagnosis, and `stall_notified_at` — the alarm's ledger);
+  every poll upserts it (attempt + outcome, the outcome write survives
+  only an ok tick's `last_ok_at`). **The premise-gate contract:** a bridge
+  stall is `COALESCE(last_ok_at, born_at)` older than the stall bound
+  (`BridgeStallBound`: 3× poll interval, floor 10m) — NEVER a Todo issue's
+  age; the never-ok fallback anchors on the immutable `born_at`, not the
+  per-tick-refreshed `last_poll_at`, so a live bridge failing every fetch
+  since boot still goes stale and alarms (a continuing outage stays one
+  note — the anchor must advance past the notification to re-arm). An
+  `operator` card queued in Todo may sit indefinitely. The alarm
+  rides the dispatch tick (`bridgeLivenessPass`, after the MAQ-54 belt): a
+  stale heartbeat fires ONE 🆘 per stall episode on the Pipeline topic
+  (exactly-once via the guarded `stall_notified_at` claim; any successful
+  poll newer than the notification re-arms), and a disabled bridge (no
+  heartbeat row) is a no-op. Notify-only — restarting the orchestrator is
+  operator work; the belt exists so a dead bridge is loud instead of a
+  Todo column that "looks stalled"
 
 ## Task scheduler (EX-07)
 
@@ -675,7 +702,7 @@ error — the guarded UPDATE's rowcount is the exactly-once guard.
 | `MAQUINISTA_REPOS` | repo registry (ADR-0016): slug → `{path, base, gate}`, inline JSON or `@/path/to/file`; per-repo merge base (default `origin/main`) and gate profile (default `go`, `none` = explicit loud opt-out) | unset = deployment repo only |
 | `MAQUINISTA_WORKTREE_GRACE` | how long an unspawnable claimed task (no worktree, no live agent) sits before the scheduler parks it needs-human | `10m` |
 | `MAQUINISTA_TICKETS_APPROVERS` | ticket-system identities (email or display name, comma-separated) allowed to drive comment verbs; empty = fail-closed | (nobody) |
-| `MAQUINISTA_TICKETS_POLL` | claim-loop interval | `60s` |
+| `MAQUINISTA_TICKETS_POLL` | claim-loop interval; also the heartbeat's stall-bound unit (bound = 3× interval, floor 10m — MAQ-93) | `60s` |
 | `MAQUINISTA_WATCHDOG_IDLE` | freeze silence bound: a live pipeline agent with no outbox row AND no transcript growth this long (past the spawn grace) is auto-retired and its work re-dispatched (MAQ-31) | `30m` |
 | `MAQUINISTA_WATCHDOG_SPAWN` | freeze newborn grace: agents younger than this are never frozen (pi cold boot); also the dispatch-liveness bound (MAQ-54) — a spawn-expecting task with no live agent past this fires its one needs-human note | `10m` |
 | `MAQUINISTA_WATCHDOG_RESPAWN_CAP` | freeze→respawn circuit breaker: after this many watchdog retires of one episode (task+round for reviewer/fixer, task for implementor) the next freeze parks needs-human instead of re-dispatching | `3` |
