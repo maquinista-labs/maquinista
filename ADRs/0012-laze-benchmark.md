@@ -8,32 +8,32 @@
 
 ## Context
 
-The owner asked (01/12, Telegram, after a LangWatch pairing session with the Laze founder —
-six screenshots shared): the founder has a new product called **Laze**, similar to maquinista.
+The owner asked (2026-12-01, Telegram, after a private talk with the Laze founder): the
+founder has a new product called **Laze**, similar to maquinista.
 Directive: **keep our web UI**, but move it closer to Laze's shape — channels, agents that
 keep their own context, agents that can interact with each other, per-agent permissions, and
 multi-human collaboration. Write an ADR about the missing features, **including interactive
 presentation capabilities** — the founder demonstrated "artifacts as HTML apps via Cloudflare"
 (share link resolved to `github.com/langwatch`, fetched 2026-12-01 via r.jina.ai).
 
-A second evidence wave landed hours later: ~18 screenshots of the founder's TechLeads.club
-live talk (*"Trabalhando com agentes em equipe: construindo um company harness"*, 30/11,
-watched 01/12) — the talk itself was presented **from a Laze artifact deck**, and the walk
-goes through Vault, Machines, agent onboarding, and gated agent actions. Receipts below;
-they deepen, not supersede, the pairing-screenshot spec.
+A second evidence wave landed hours later: the founder's private talk (2026-11-30,
+watched 2026-12-01) — presented **from a Laze artifact deck**, and the walk goes through
+Vault, Machines, agent onboarding, and gated agent actions. Receipts below; they deepen,
+not supersede, the screenshots-only spec.
 
 ### What Laze actually is (receipts)
 
 Laze is **closed-source** — the org's public repositories (fetched 01/12) contain no `laze`
-repo, so the six screenshots are the primary spec, cross-checked against two public receipts:
+repo, so the primary spec is the private talk itself (closed source; screenshots-only
+spec), cross-checked against two public receipts:
 
-- **Siesta** (`github.com/langwatch/siesta` — also in the screenshot browser tabs): *"an
+- **Siesta** (`github.com/langwatch/siesta` — surfaced during the same private talk): *"an
   append-only memory for AI agents inspired by OptMem, with naps to keep it compressed. The
   engine behind Laze memory."* TypeScript.
-- The product is live and in daily use at LangWatch (all screenshots are real production
+- The product is live and in daily use at LangWatch (the talk shows real production
   sessions, "Tue 1 Dec" 2026).
 
-Features read off the screenshots (dated 01/12):
+Features read from the screenshots-only spec (2026-12-01):
 
 - **Web-native chat UI, Slack-shaped:** dark sidebar with workspace switcher, ⌘K search,
   channels list (`laze-planning`, `daily-change-report`, `analytics-launch`…), a **Projects**
@@ -58,10 +58,10 @@ Features read off the screenshots (dated 01/12):
 - **Permissions:** the owner reports (from the founder's demo) that agents have their own
   permissions — governing what each agent may do and which members see/interact with what.
 
-### TLC talk receipts (30/11 live, watched 01/12)
+### Private-talk receipts (2026-11-30, watched 2026-12-01)
 
 - **Origin — Laze is a union, not a rewrite** ("Antes do Laze" slide): Forge (personal
-  agent setups), rush (Alex's open harness, GitHub), Gateway (models/keys/costs),
+  agent setups), rush (an open harness, GitHub), Gateway (models/keys/costs),
   LangWatch (auth/SSO/design system), Siesta (`github.com/langwatch/siesta`, memory born
   from `github.com/VictorTaelin/OptMem`). The talk's own
   frame is the **company harness** — assembled from pieces you already own. Same shape as
@@ -94,7 +94,7 @@ Features read off the screenshots (dated 01/12):
   approves in-app. Counter-mode: "New agent on Laze — runs 24/7 on Laze credits or your
   own AI subscription."
 - **Gated proactive actions** (the Chief card): a security-ack email draft held until
-  "Drew merges langwatch#9050 and checks customer code blocks in prod" — the agent
+  "a named maintainer merges langwatch#9050 and checks customer code blocks in prod" — the agent
   schedules its own DMs and returns the card for the human to send
   (Urgent/Snoozed/Security labels).
 - **Agents drive real money through chat:** a LinkedIn-Reddit-ADS channel runs a live
@@ -132,7 +132,7 @@ Features read off the screenshots (dated 01/12):
 
 ## Layer map
 
-| Concern | Laze (screenshot receipts, 01/12) | maquinista (code receipts, 01/12) | Gap |
+| Concern | Laze (private-talk receipts, 2026-12-01) | maquinista (code receipts, 2026-12-01) | Gap |
 |---|---|---|---|
 | Primary surface | Web app IS the chat surface (channels + DMs + feed) | Telegram is the chat surface; dashboard monitors agents | **Structural** |
 | Channel object | First-class channels with membership, projects, topics | Telegram topics only; no channel table | Missing |
@@ -242,7 +242,7 @@ dashboard toward Laze's shape along seven missing features, falsifier-first:
 - **S-6a (1–2 d):** memory seam design + first typed records (F-7).
 
 Order: S-1a (the falsifier) → S-1b/S-2a (cheap substrate) → S-3a (the visible product move)
-→ S-4a → S-5a → S-6a. Each item is one TLC-spec-sized slice; permissions (S-5a) deserves its
+→ S-4a → S-5a → S-6a. Each item is one talk-spec-sized slice; permissions (S-5a) deserves its
 own follow-up ADR for the grant schema before implementation.
 
 ## Effort Estimate
@@ -253,8 +253,8 @@ visible milestone; S-1a alone proves or kills the artifact capability the owner 
 
 ## Non-adoptions
 
-- **Laze the product:** closed-source; nothing to adopt. Screenshots remain the reference
-  spec for parity targets.
+- **Laze the product:** closed-source; nothing to adopt. The private talk (screenshots-only
+  spec) remains the reference for parity targets.
 - **Siesta port:** young third-party engine, license "private for now" (repo README,
   fetched 01/12; OptMem ships no LICENSE file either) — nothing legal to vendor;
   maquinista's memory seam (F-7) keeps the backend swappable instead. Revisit if Siesta
@@ -284,16 +284,13 @@ visible milestone; S-1a alone proves or kills the artifact capability the owner 
 
 ## References
 
-- Six pairing screenshots of Laze production sessions (the owner, 01/12, cached under
-  `~/.hermes/cache/images/img_*.jpg`) — sidebar/channels/agents, Baby Coach DM + Diário do
-  Noah app panel, Twin lab `lazeapps.com` preview card + 12-message loop notice,
-  `#daily-change-report` channel, models-launch channel thread, GitHub/siesta browsing.
-- ~18 screenshots of the Laze founder's TechLeads.club live talk *"Trabalhando com agentes
-  em equipe: construindo um company harness"* (30/11, watched 01/12, same cache dir) —
-  "Antes do Laze" origin slide, elephant component map, the 86-slide artifact deck with
-  Present/Export PDF, Vault page, Machines page, Connect-your-agent modal, Chief gated
-  card, LinkedIn-ADS channel + docked campaign panel, rush/Kanban Code task board.
-- `https://tlc-do-pr-as-4-horas-da-manh--langwatch-99de22.lazeapps.com` — the talk deck's
+- Private talk with the Laze founder — Laze production sessions (the owner, 2026-12-01;
+  closed source; screenshots-only spec): channels/agents surface, DM with artifact panel,
+  loop-guard notice, campaign side panel.
+- The founder's private talk (2026-11-30, watched 2026-12-01): origin/company-harness
+  frame, component map, the artifact deck (present mode + PDF export), Vault, Machines,
+  connect-your-agent modal, gated-action card, task-board daily driver.
+- `https://tlc-do-pr-as-4-horas-da-manh--langwatch-99de22.lazeapps.com` — the private talk's deck
   artifact URL (fetched 01/12: 404 `app_not_found` on Cloudflare, headers carry
   `frame-ancestors: https://laze.so https://laze.langwatch.ai` — ephemeral artifact URLs
   behind a Cloudflare hosting seam).
@@ -306,7 +303,7 @@ visible milestone; S-1a alone proves or kills the artifact capability the owner 
   01/12 via r.jina.ai).
 - `github.com/langwatch/siesta` — "The engine behind Laze memory" (org repositories page,
   fetched 01/12).
-- `github.com/VictorTaelin/OptMem` — Victor Taelin's OptMem, "Permanent memory for AI
+- `github.com/VictorTaelin/OptMem` — OptMem, "Permanent memory for AI
   agents. A 426-token prompt, a script, plug and play" — the compaction core siesta ports
   (fetched 01/12: README + `memo` script; no LICENSE file; ecosystem ports exist for
   Hermes, Pi, OpenCode).
