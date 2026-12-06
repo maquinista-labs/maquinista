@@ -250,6 +250,14 @@ func buildReviewPrompt(ctx context.Context, pool *pgxpool.Pool, g GhRunner, task
 	if salvage != "" {
 		body += "\n\n" + renderSalvagedFindings(salvageAgent, salvage)
 	}
+	// ADR-0016 R-08: the run-log row joins the reviewer's context — same
+	// channel as the task_context sections (criteria, salvage, human
+	// comments). A task re-entering review after a completed cycle ships
+	// its prior evidence as review input; no row (the common first round)
+	// ships no section.
+	if section := fetchRunLogSection(ctx, pool, taskID); section != "" {
+		body += "\n\n" + section
+	}
 	return body
 }
 

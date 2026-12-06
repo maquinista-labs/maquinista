@@ -217,6 +217,18 @@ func RevParse(dir, ref string) (string, error) {
 	return revParse(dir, ref)
 }
 
+// RemoteURL returns the fetch URL configured for the given remote
+// (git remote get-url). Used by the run-log capture to derive the
+// owner/repo slug of the task's target repo (ADR-0016 R-08).
+func RemoteURL(dir, remote string) (string, error) {
+	cmd := exec.Command("git", "-C", dir, "remote", "get-url", remote)
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("git remote get-url %s in %s: %w", remote, dir, err)
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
 // MergeBase returns the best common ancestor of two commits (git
 // merge-base). Used by the merge gate to diff a branch against the exact
 // point it forked from the base.

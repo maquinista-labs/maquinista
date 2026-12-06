@@ -51,6 +51,7 @@ All consumers use `LISTEN` + a poll fallback (10 s) so a missed `NOTIFY`
 | `ticket_issue_map` | Ticket issue ↔ task mirror; the row is the bridge claim |
 | `ticket_comment_log` | Consumed ticket-comment ids (comment-verb exactly-once) |
 | `merge_queue` | One row per merge attempt (pending → merging → merged\|conflict\|failed); terminal `conflict` rows also ledger parked tasks' merge-up budgets (MAQ-42) |
+| `task_run_logs` | Run-log as DB state (ADR-0016 R-08): one row per task, captured exactly-once at the guarded done-transition; `body` is the generated markdown `maquinista runlog export` writes for native tasks; foreign tasks get the row + links only (zero maquinista PRs) |
 | `task_context` | Per-task journal (observations, verdicts, results, fix/salvage rows); freeze observations carry `cause` — `silent_success` (no respawn budget burned) vs `true_freeze` (counts against `MAQUINISTA_WATCHDOG_RESPAWN_CAP`), NULL = unclassified (ADR-0008) |
 | `job_registry` | Scheduled jobs (cron + hooks) |
 | `soul_templates` | Reusable soul templates |

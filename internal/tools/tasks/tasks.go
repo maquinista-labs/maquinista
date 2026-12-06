@@ -170,6 +170,13 @@ func TaskByPR(ctx context.Context, pool *pgxpool.Pool, url string) (string, erro
 // MarkMerged flips pr_state='merged', status='done'. The existing
 // refresh_ready_tasks trigger (migration 001/003) fires on
 // status='done' and promotes eligible dependents to 'ready'.
+//
+// The run-log capture rides this door too (ADR-0016 R-08): this is the
+// foreign-task path — ZERO maquinista PRs, the deliverable PR lives in the
+// target repo and a human/pr-closer marks the task merged — and the
+// pr-closer webhook's path for native PRs merged outside the queue.
+// Idempotent against the pipeline's guarded done-transition capture:
+// ON CONFLICT (task_id) DO NOTHING keeps the first row.
 func MarkMerged(ctx context.Context, pool *pgxpool.Pool, taskID string) error {
 	tag, err := pool.Exec(ctx, `
 		UPDATE tasks
@@ -181,6 +188,9 @@ func MarkMerged(ctx context.Context, pool *pgxpool.Pool, taskID string) error {
 	}
 	if tag.RowsAffected() == 0 {
 		return fmt.Errorf("no task %q", taskID)
+	}
+	if err := pipeline.CaptureRunLog(ctx, pool, taskID); err != nil {
+		return fmt.Errorf("run-log capture: %w (re-run mark-merged to retry — the row is the system of record)", err)
 	}
 	return nil
 }
@@ -199,4 +209,3 @@ func MarkClosed(ctx context.Context, pool *pgxpool.Pool, taskID string) error {
 	}
 	return nil
 }
-

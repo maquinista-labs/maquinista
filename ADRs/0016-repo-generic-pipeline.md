@@ -287,5 +287,20 @@ description prefix fallback, re-scope.
   posts the URL on the change; agent platforms (Devin, Cursor) link the
   session from the PR body; Google SRE (ch. 15) keeps postmortems in a
   central ops system, never the product repo
+- **R-08 re-verification (06/12/2026, task MAQ-71):** claims re-proven;
+  two URLs moved under the docs' new IA and are pinned here — GitHub
+  Actions: logs served system-side per run
+  (docs.github.com/en/actions/monitoring-and-troubleshooting-workflows/troubleshooting-workflows);
+  the 90-day default-retention statement moved off the old URL (the
+  artifacts concept page docs.github.com/en/actions/concepts/workflows-and-actions/workflow-artifacts
+  is now a landing stub) — claim holds, pin not stable. Zuul:
+  zuul-ci.org/docs/zuul/latest/job-content.html#returning-the-log-url —
+  `zuul_return` sets `zuul.log_url`: the log lives on the log server, the
+  change carries the URL (the dedicated log-server operator page moved
+  under the latest docs tree; mechanism verified). Devin:
+  docs.devin.ai (work-with-devin/stacked-prs.md documents PR-linked
+  session workflows). Cursor: docs.cursor.com live. Google SRE ch. 15:
+  sre.google/sre-book/postmortem-culture/ (postmortems as central,
+  blameless written artifacts — never the product repo)
 - ADR-0005 (Linear-PR pipeline), ADR-0006 (ticket-provider abstraction),
   ADR-0013/0014/0015 (external clients / shared deployment)

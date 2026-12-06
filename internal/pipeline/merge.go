@@ -590,11 +590,11 @@ func finishMergeGH(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfig, fan
 	if err := db.CompleteMerge(pool, entry.ID, mergeSHA); err != nil {
 		return fmt.Errorf("pipeline: completing merge %d: %w", entry.ID, err)
 	}
-	if _, err := pool.Exec(ctx, `
-		UPDATE tasks
-		SET    status = 'done', pr_state = 'merged'
-		WHERE  id = $1 AND status = 'ready_to_merge'
-	`, taskID); err != nil {
+	// The done flip and the run-log capture commit atomically (ADR-0016
+	// R-08): the row rides the guarded transition — exactly-once, same law
+	// as EX-06. The worktree is still on disk here (cleanup is step 7), so
+	// the repo slug can still be read off its origin remote.
+	if err := completeDoneWithRunLog(ctx, pool, taskID, entry.Branch, mergeSHA, wt); err != nil {
 		return fmt.Errorf("pipeline: marking %s merged: %w", taskID, err)
 	}
 	db.AddObservation(pool, taskID, "merger",
