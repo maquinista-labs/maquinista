@@ -6,17 +6,21 @@ A runner is the interactive AI process that lives inside a tmux window.
 maquinista treats runners as interchangeable at the protocol level: it
 sends keystrokes in, reads transcript output out.
 
-Three runners are supported:
+Four runners are supported:
 
 | Name | Binary | Resume flag | Soul injection |
 |------|--------|-------------|----------------|
 | `claude` | `claude` | `--resume <session_id>` | `--system-prompt "$(maquinista soul render <id>)"` |
 | `openclaude` | `claude` | `--resume <session_id>` | same as claude |
 | `opencode` | `opencode` | `--session <session_id>` | not supported |
+| `pi` | `pi` | sessionless (pi sessions are per-turn) | `--system-prompt` flag |
+| `brisar-bridge` | `brisar-bridge` | none (sessionless) | none — persona lives in Brisar's published snapshot |
 
 The `runner_type` column on `agents` records which runner owns the window.
 `cfg.DefaultRunner` is the system-wide default; individual agents may
-override it.
+override it. `brisar-bridge` is never a default or fallback: it is a
+per-persona runner minted deliberately (one agents row per tenant
+persona, ADR-0014 §runner contract).
 
 ## Launch command
 
@@ -41,6 +45,7 @@ After `tmux.NewWindow`, `waitForRunnerReady` polls the pane for up to
 
 - Claude / OpenClaude: `❯` chevron at line start, or `"bypass permissions on"` text.
 - OpenCode: `"Build "` status bar.
+- brisar-bridge: the REPL banner `brisar-bridge ready` (not a TUI — the banner is its only marker).
 
 If the timeout elapses the spawn continues — the send-keys that delivers
 the first inbox message may need a manual Enter, but the agent is usable.
@@ -54,9 +59,48 @@ JSONL output for its runner type:
 - `ClaudeSource` — reads `.claude/projects/` JSONL files.
 - `OpenCodeSource` — reads OpenCode session files.
 - `OpenClaudeSource` — reads OpenClaude session files.
+- `PiSource` — reads `$PI_CODING_AGENT_DIR/sessions/<cwd-slug>/*.jsonl`.
+- `VMSource` — reads the firecracker provider's per-VM transcript mirror
+  (`<RunDir>/<agentID>/transcript/*.jsonl`), sniffing the guest runner's
+  own format (claude or pi).
+- `BridgeSource` — reads `BRISAR_TRANSCRIPT_DIR/<agents.id>.jsonl`
+  (default `~/.brisar-bridge/transcripts`), the brisar-bridge's
+  synthetic transcript.
 
 Transcript events with `role=assistant` and `contentType∈{text,thinking}`
 are passed to `OutboxWriter`, which appends them to `agent_outbox`.
+
+## brisar-bridge (ADR-0014 P1)
+
+The bridge is the only new moving part the Brisar integration adds:
+real tenant brains ride the existing conveyor. One `agents` row per
+tenant persona (`agent_id` maps the account ig/wa).
+
+- **Pane process** — `brisar-bridge --serve` (a REPL, not a TUI): one
+  turn per stdin line; the sidecar's send-keys drive works unchanged.
+  Banner `brisar-bridge ready` is the readiness marker in
+  `agentspawn.runnerReady`. One-shot shape: `brisar-bridge --serve
+  "prompt"` (argv prompt → reply on stdout → exit 0).
+- **Brain seam** (`internal/brisar`) — HTTP `POST <BRISAR_API_URL>/v1/turn`
+  (tenant, agent, text; Brisar resolves the published snapshot and its
+  own 20-msg window — the bridge stores NO history, ever). `echo` brain
+  for wiring tests. Text-only by contract: effects stay in Brisar.
+- **Synthetic transcript** (`internal/brisar/transcript.go`) — per turn
+  the bridge appends system/user/assistant JSONL lines so the monitor
+  and outbox extraction work unmodified. Rotated to `<agent>.prev.jsonl`
+  per pane epoch; session header backfills `agents.session_id`.
+- **Binding** — deterministic: transcript path derives from `agents.id`
+  (no mtime races; the pi lesson does not apply here).
+- **P3 gate** — `BRISAR_TENANT_KIND=external` is refused with exit 3
+  unless `BRISAR_SANDBOX_ISOLATED=1` (set by the firecracker guest
+  profile in `internal/sandbox/runner` — the guest IS the flip). On the
+  unisolated tmux path only internal tenants run.
+- **Config** — `BRISAR_API_URL`, `BRISAR_API_TOKEN` (never logged,
+  never in transcripts), `BRISAR_TENANT_ID`, `BRISAR_TENANT_KIND`,
+  `BRISAR_TRANSCRIPT_DIR`, `BRISAR_WINDOW`, `BRISAR_BRAIN_TIMEOUT`,
+  `BRISAR_BRAIN=http|echo`, `BRISAR_ECHO_DELAY_MS`.
+- **Build** — `make brisar-bridge` (static: `CGO_ENABLED=0`, the
+  candidate guest binary for the P3 microVM).
 
 ## Sidecar (future)
 
