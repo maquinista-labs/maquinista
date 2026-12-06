@@ -29,6 +29,7 @@ type BridgeHeartbeat struct {
 	Provider        string
 	PollInterval    time.Duration
 	LastPollAt      *time.Time
+	BornAt          *time.Time
 	LastOKAt        *time.Time
 	IssuesSeen      int
 	ClaimsTotal     int64
@@ -55,12 +56,17 @@ func BridgeStallBound(interval time.Duration) time.Duration {
 
 // bridgePollStart records that a tick was ATTEMPTED. Runs before the claim,
 // so an outcome write that never lands (tick hangs, process dies) still
-// advances the attempt signal and the row's updated_at — staleness stays
-// detectable across every failure shape.
+// advances the attempt signal — the row says a poller is alive even when the
+// outcome write never lands. The attempt signal is diagnostic only: the
+// stall anchor is last_ok_at / born_at, never the refreshed last_poll_at
+// (see bridgeStallClaimSQL — anchoring staleness on a value that advances
+// every attempt would keep a live, always-failing bridge forever fresh).
+// On first insert it stamps born_at, the row's birth; the ON CONFLICT arm
+// deliberately leaves born_at alone so it stays immutable.
 func bridgePollStart(ctx context.Context, pool *pgxpool.Pool) {
 	_, err := pool.Exec(ctx, `
-		INSERT INTO bridge_heartbeat (id, last_poll_at, updated_at)
-		VALUES (1, NOW(), NOW())
+		INSERT INTO bridge_heartbeat (id, born_at, last_poll_at, updated_at)
+		VALUES (1, NOW(), NOW(), NOW())
 		ON CONFLICT (id) DO UPDATE
 		SET last_poll_at = NOW(), updated_at = NOW()`)
 	if err != nil {
@@ -83,10 +89,10 @@ func recordBridgeTick(ctx context.Context, pool *pgxpool.Pool, provider string, 
 	}
 	_, err := pool.Exec(ctx, `
 		INSERT INTO bridge_heartbeat
-			(id, provider, poll_interval, last_poll_at, last_ok_at, issues_seen,
-			 claims_total, last_error, last_error_at, updated_at)
+			(id, provider, poll_interval, born_at, last_poll_at, last_ok_at, issues_seen,
+				 claims_total, last_error, last_error_at, updated_at)
 		VALUES
-			(1, $1, $2, NOW(),
+			(1, $1, $2, NOW(), NOW(),
 			 CASE WHEN $5::boolean THEN NOW() END,
 			 $3,
 			 $4,
@@ -118,18 +124,28 @@ func recordBridgeTick(ctx context.Context, pool *pgxpool.Pool, provider string, 
 // winner of the race posts the 🆘. The bound is derived IN SQL from the row's
 // own poll_interval — GREATEST(3× interval, 600s floor), the same formula as
 // BridgeStallBound — so the alarm tracks the bridge's actual running config
-// (MAQUINISTA_TICKETS_POLL), not a compile-time default. Re-arm is the
-// anchor advancing past the notification: a fresh successful poll ends the
-// episode, so a continuing outage stays one note, while recover→stall-along
-// fires fresh.
+// (MAQUINISTA_TICKETS_POLL), not a compile-time default.
+//
+// The staleness anchor is COALESCE(last_ok_at, born_at), never the refreshed
+// last_poll_at: last_poll_at advances on every attempted tick, so anchoring
+// on it would keep a live bridge that fails every fetch (bad token from
+// boot, egress blocked) perpetually fresh — up and blind, never alarming,
+// contradicting the migration's written contract. born_at is stamped once at
+// row birth, so the never-succeeded bridge goes stale per the bound measured
+// from birth (TestBridgeStallAlarm_NeverOK pins the live-failing shape); a
+// bridge with at least one success anchors on last_ok_at, which failing
+// ticks leave untouched. Re-arm is the anchor advancing past the
+// notification: a fresh successful poll ends the episode, so a continuing
+// outage — never-ok included, whose anchor is the immutable birth — stays
+// one note, while recover→stall-along fires fresh.
 const bridgeStallClaimSQL = `
 UPDATE bridge_heartbeat
 SET    stall_notified_at = NOW()
 WHERE  id = 1
-  AND  NOW() - COALESCE(last_ok_at, last_poll_at) > make_interval(secs => GREATEST(3 * poll_interval, 600))
+  AND  NOW() - COALESCE(last_ok_at, born_at) > make_interval(secs => GREATEST(3 * poll_interval, 600))
   AND  (stall_notified_at IS NULL
-        OR stall_notified_at < COALESCE(last_ok_at, last_poll_at))
-RETURNING provider, poll_interval, last_poll_at, last_ok_at, issues_seen,
+        OR stall_notified_at < COALESCE(last_ok_at, born_at))
+RETURNING provider, poll_interval, born_at, last_poll_at, last_ok_at, issues_seen,
           claims_total, last_error, last_error_at`
 
 // bridgeLivenessPass is the bridge's stall belt: one 🆘 per stall episode on
@@ -142,7 +158,7 @@ func bridgeLivenessPass(ctx context.Context, pool *pgxpool.Pool) error {
 	var h BridgeHeartbeat
 	var interval int64
 	err := pool.QueryRow(ctx, bridgeStallClaimSQL).Scan(
-		&h.Provider, &interval, &h.LastPollAt, &h.LastOKAt, &h.IssuesSeen,
+		&h.Provider, &interval, &h.BornAt, &h.LastPollAt, &h.LastOKAt, &h.IssuesSeen,
 		&h.ClaimsTotal, &h.LastError, &h.LastErrorAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -152,8 +168,8 @@ func bridgeLivenessPass(ctx context.Context, pool *pgxpool.Pool) error {
 	}
 	h.PollInterval = time.Duration(interval) * time.Second
 	bound := BridgeStallBound(h.PollInterval)
-	log.Printf("pipeline: bridge: stall alarm: provider %s stale past %s (last ok %v, last poll %v, last error %v at %v)",
-		h.Provider, bound, h.LastOKAt, h.LastPollAt, h.LastError, h.LastErrorAt)
+	log.Printf("pipeline: bridge: stall alarm: provider %s stale past %s (born %v, last ok %v, last poll %v, last error %v at %v)",
+		h.Provider, bound, h.BornAt, h.LastOKAt, h.LastPollAt, h.LastError, h.LastErrorAt)
 	detail := ""
 	if h.LastError != nil {
 		detail = ", last error " + *h.LastError

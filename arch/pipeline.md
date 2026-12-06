@@ -60,14 +60,19 @@ provider implementation (`linear.go` for Linear).
   to intake by construction) sat in Todo for a morning and got reported as
   an outage; it was the designed resting state. The heartbeat makes bridge
   health a fact: migration `047` adds the singleton `bridge_heartbeat` row
-  (provider, poll interval, `last_poll_at` = tick attempted, `last_ok_at` =
+  (provider, poll interval, `last_poll_at` = tick attempted, `born_at` = the
+  row's birth — stamped once, never refreshed, `last_ok_at` =
   last clean intake fetch, `issues_seen`, cumulative `claims_total`, the
   last error's diagnosis, and `stall_notified_at` — the alarm's ledger);
   every poll upserts it (attempt + outcome, the outcome write survives
   only an ok tick's `last_ok_at`). **The premise-gate contract:** a bridge
-  stall is `COALESCE(last_ok_at, last_poll_at)` older than the stall bound
+  stall is `COALESCE(last_ok_at, born_at)` older than the stall bound
   (`BridgeStallBound`: 3× poll interval, floor 10m) — NEVER a Todo issue's
-  age; an `operator` card queued in Todo may sit indefinitely. The alarm
+  age; the never-ok fallback anchors on the immutable `born_at`, not the
+  per-tick-refreshed `last_poll_at`, so a live bridge failing every fetch
+  since boot still goes stale and alarms (a continuing outage stays one
+  note — the anchor must advance past the notification to re-arm). An
+  `operator` card queued in Todo may sit indefinitely. The alarm
   rides the dispatch tick (`bridgeLivenessPass`, after the MAQ-54 belt): a
   stale heartbeat fires ONE 🆘 per stall episode on the Pipeline topic
   (exactly-once via the guarded `stall_notified_at` claim; any successful

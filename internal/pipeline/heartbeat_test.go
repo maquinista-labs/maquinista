@@ -2,7 +2,7 @@ package pipeline
 
 // Bridge intake heartbeat tests (MAQ-93, root cause D): the heartbeat row is
 // the bridge's queryable liveness — a stall is COALESCE(last_ok_at,
-// last_poll_at) past the stall bound, never a Todo issue's age (the MAQ-60
+// born_at) past the stall bound, never a Todo issue's age (the MAQ-60
 // operator-card false positive). These tests pin the writer's semantics, the
 // exactly-once stall alarm, and the disabled-bridge no-op.
 
@@ -95,13 +95,18 @@ func backdateHeartbeatAge(t *testing.T, pool *pgxpool.Pool, age time.Duration) {
 	}
 }
 
-func backdatePollOnly(t *testing.T, pool *pgxpool.Pool, age time.Duration) {
+// backdateBorn moves the row's birth back. born_at is stamped once by the
+// first insert and never refreshed, so this is how tests simulate bound
+// elapse for a bridge that has never succeeded — while last_poll_at stays
+// fresh (a live, failing poller), the exact shape hand-backdating
+// last_poll_at used to hide.
+func backdateBorn(t *testing.T, pool *pgxpool.Pool, age time.Duration) {
 	t.Helper()
 	if _, err := pool.Exec(context.Background(),
 		`UPDATE bridge_heartbeat
-		 SET last_poll_at = NOW() - make_interval(secs => $1)
+		 SET born_at = NOW() - make_interval(secs => $1)
 		 WHERE id = 1`, age.Seconds()); err != nil {
-		t.Fatalf("backdate poll: %v", err)
+		t.Fatalf("backdate born: %v", err)
 	}
 }
 
@@ -207,22 +212,54 @@ func TestBridgeStallAlarm_BoundTracksRecordedInterval(t *testing.T) {
 	}
 }
 
-// TestBridgeStallAlarm_NeverOK: a bridge that polls but never succeeds is
-// stale on last_poll_at and alarms (boot-level misconfig may nag per bound).
+// TestBridgeStallAlarm_NeverOK: a live bridge that polls and fails every
+// tick (bad token from boot, wrong team id, egress blocked) is still a
+// stall. The anchor is the immutable born_at, not the per-tick-refreshed
+// last_poll_at — a pre-fix claim anchored on last_poll_at would keep this
+// bridge perpetually fresh (every failed tick re-stamped the anchor) and
+// never alarm, contradicting the migration's liveness-signal contract.
+// A continuing never-ok outage stays one note: born_at never advances past
+// the notification, so only a first success re-arms.
 func TestBridgeStallAlarm_NeverOK(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
 
-	bridgePollStart(ctx, pool) // first attempt…
+	bridgePollStart(ctx, pool) // row born now
 	recordBridgeTick(ctx, pool, "linear", 60*time.Second, 0, 0, errors.New("boom"))
-	backdatePollOnly(t, pool, 15*time.Minute) // …that was its last
+
+	// Born moments ago, inside the 10m bound: no alarm yet — even though the
+	// bridge has never succeeded.
+	if err := bridgeLivenessPass(ctx, pool); err != nil {
+		t.Fatalf("fresh never-ok pass: %v", err)
+	}
+	if n := len(outboxPipelineNotes(t, pool)); n != 0 {
+		t.Fatalf("a just-born never-ok bridge must not alarm, got %d notes", n)
+	}
+
+	// The bridge keeps polling-and-failing past the bound: a live tick
+	// refreshes last_poll_at to NOW right before the pass, but birth
+	// recedes past the bound — the alarm must fire off born_at alone.
+	bridgePollStart(ctx, pool)
+	recordBridgeTick(ctx, pool, "linear", 60*time.Second, 0, 0, errors.New("boom"))
+	backdateBorn(t, pool, 15*time.Minute)
 
 	if err := bridgeLivenessPass(ctx, pool); err != nil {
 		t.Fatalf("pass: %v", err)
 	}
 	notes := outboxPipelineNotes(t, pool)
 	if len(notes) != 1 || !strings.Contains(notes[0], "last ok never") {
-		t.Fatalf("want one never-ok stall note, got %v", notes)
+		t.Fatalf("want one never-ok stall note despite a fresh last_poll_at, got %v", notes)
+	}
+
+	// Still failing, still polling: the anchor (born_at) is immutable and
+	// does not advance past the notification — the continuing outage stays
+	// exactly one note.
+	bridgePollStart(ctx, pool)
+	if err := bridgeLivenessPass(ctx, pool); err != nil {
+		t.Fatalf("second pass: %v", err)
+	}
+	if n := len(outboxPipelineNotes(t, pool)); n != 1 {
+		t.Fatalf("continuing never-ok outage must not re-fire, got %d notes", n)
 	}
 }
 
