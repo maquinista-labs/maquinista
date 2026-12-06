@@ -14,6 +14,15 @@ the existing conveyor — `agent_inbox` / `agent_outbox` / `internal/a2a`.
 No pipeline orchestration, no brain retries, no tenant rules. If an
 endpoint starts making decisions, it has stopped being a gateway.
 
+> **Target state (2026-12-06):** per
+> [ADR-0019](../ADRs/0019-monorepo-vertical-slices.md) (MAQ-87) the gateway
+> grows dashboard read/act endpoints — thin wrappers, `mqn_` scopes
+> `dashboard:read` / `dashboard:act` — and the k8s `maquinista-router`
+> ([ADR-0020](../ADRs/0020-edge-delivery-topology.md)) becomes its first
+> UI-facing client. The one law still binds: a dashboard route that needs
+> business logic goes into the agent core behind an endpoint, never into
+> the gateway.
+
 ```
 Hermes (MCP client)                         any HTTP client
       │ stdio (JSON-RPC)                          │ HTTPS + Bearer mqn_

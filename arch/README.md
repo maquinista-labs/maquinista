@@ -23,3 +23,13 @@ sections are stubs waiting to be filled in once the plan lands.
 | [dashboard.md](dashboard.md) | Next.js + Go architecture, embedding, API routes, tunnel, auth |
 | [database.md](database.md) | Postgres as single source of truth, migrations, NOTIFY channels, key tables |
 | [deploy.md](deploy.md) | `maquinista deploy` verb: preflight guards, §9 binary swap, health-checked restarts |
+
+**Target architecture (2026-12-06):** the owner-approved deck
+(`plans/reference/target-architecture-deck.html`) restructures delivery into
+three monorepo slices — `maquinista-ui` (stateless, brisakube) /
+`maquinista-router` (thin edge, k8s Service) / `maquinista-agent` (engine +
+gateway + Postgres, movable tier) — behind a public cloudflared named
+tunnel. Decisions: [ADR-0019](../ADRs/0019-monorepo-vertical-slices.md),
+[ADR-0020](../ADRs/0020-edge-delivery-topology.md). Files above keep
+describing the current state until each slice task (MAQ-84–91) lands, at
+which point the covering file is rewritten.

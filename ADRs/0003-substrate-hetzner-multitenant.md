@@ -1,6 +1,6 @@
 # ADR-0003: Substrate/AX Executor on a Dedicated Hetzner Box (Multi-Tenant)
 
-- **Status:** Proposed (pending owner approval) — hardware locus revised by [ADR-0004](0004-barceloneta-nuc-execution-box.md): owned NUC pilot first, Robot = scale-out trigger
+- **Status:** Superseded (2026-12-06) — hardware locus re-decided by [ADR-0004](0004-barceloneta-nuc-execution-box.md) (barceloneta NUC, owned silicon first), sandbox technology re-decided by [ADR-0010](0010-sandbox-provider-seam.md) (provider seam, tmux first) and the [ADR-0012](0012-laze-benchmark.md) amendment (microVM agents as first-class UI citizens); the dedicated multi-tenant Hetzner box is abandoned. Retained for the adapter/tenant analysis that carried into those ADRs. Current target architecture: [ADR-0019](0019-monorepo-vertical-slices.md) + [ADR-0020](0020-edge-delivery-topology.md)
 - **Date:** 2026-09-21
 - **Deciders:** repo owner
 - **Scope:** execution infrastructure (new box + network link), `internal/executor` second adapter, multi-tenant isolation model
