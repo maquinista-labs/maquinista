@@ -222,7 +222,7 @@ func (p *Provider) Spawn(session, id, dir, cmd string, env map[string]string) (s
 	inst, err := ptyAttach(uds, protocol.PTYRequest{
 		Cmd:  []string{"/bin/sh", "-c", cmd},
 		Cwd:  dir,
-		Env:  env,
+		Env:  redactDaemonSecrets(env),
 		Rows: 24, Cols: 80,
 	})
 	if err != nil {
@@ -245,6 +245,34 @@ func (p *Provider) Spawn(session, id, dir, cmd string, env map[string]string) (s
 	}
 	p.track(inst)
 	return inst, nil
+}
+
+// daemonSecrets are environment keys that must never reach a guest
+// (ADR-0014 D6: credentials never leave the host). The caller's env map
+// crosses the vsock as the guest child's COMPLETE environment, so the
+// boundary is enforced here — mechanically, at the one choke point every
+// VM spawn passes through. This is the OWNER of that boundary: callers
+// upstream also shape their maps per target substrate (ResolveRunnerCmd
+// withholds DATABASE_URL for a firecracker target since MAQ-289; that
+// deployment-level variant of the gate is what broke every host-pane
+// spawn in the 07/12 incident, MAQ-277), but enforcement must not depend
+// on a caller remembering to build the map right — any future spawn path
+// (the P5/P6 chain) that hands this provider a host-shaped map still
+// cannot leak through the vsock.
+var daemonSecrets = []string{"DATABASE_URL"}
+
+// redactDaemonSecrets returns a copy of env without daemon-only secrets.
+// It never mutates the caller's map (profile persistence re-reads
+// RUNNER_TYPE from it).
+func redactDaemonSecrets(env map[string]string) map[string]string {
+	out := make(map[string]string, len(env))
+	for k, v := range env {
+		out[k] = v
+	}
+	for _, k := range daemonSecrets {
+		delete(out, k)
+	}
+	return out
 }
 
 // withGuestDefaults fills the baseline guest environment caller-wins: only

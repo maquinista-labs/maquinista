@@ -23,6 +23,25 @@ Tmux sessions live on the host — if `maquinista` crashes or gets OOM-killed, p
 - **SpawnFresh is provider-aware with a default-deny host-bound pin (MAQ-289, ADR-0021).** Job-spawned and pipeline agents route through the daemon provider when the fleet backend can host the role: the firecracker branch mirrors reconcile respawn semantics (guest runner profile via `cmd=""`, cwd `sandbox.GuestWorkDir` — `/work`, no tmux readiness wait, transcript mirror on, agents row carries the guest path so respawn stays valid). `agentspawn.GuestCapableRoles` is EMPTY by decision: no role can complete inside a guest today (no credentialed push/PR through the egress proxy, no DB completion verbs, no repo proofs) — pipeline roles stay tmux-native through P7 and the flip is deliberately inert for them until the P5/P6 chain lands. Guest env is groomed (`DATABASE_URL` / host `PATH` / `MAQUINISTA_DONE` stripped, `RUNNER_TYPE` set to the resolved profile). `ResolveRunnerCmd` keys the DATABASE_URL question off the TARGET substrate, not the fleet backend — tmux-native panes under a firecracker fleet keep DB credentials.
 
 ## Pitfalls (found on the box, not by unit tests)
+- **Deployment-level config must never decide per-agent behavior (MAQ-277,
+  07/12).** Keying the spawn env policy on `cfg.SandboxBackend` — withholding
+  `DATABASE_URL` from `ResolveRunnerCmd` when the deployment was firecracker —
+  silently broke every HOST-pane spawn (SpawnFresh pipeline reviewer/fixer/
+  healer dispatch, tier-3 topic spawn, jobs): the runner hook had no DB, no
+  `agents.session_id` was ever registered, and the review loop churned
+  reviewer spawns on the 10-min watchdog for three hours (21 doctor cards in
+  one morning). The fix has two layers with a stated split of duties: the
+  env QUESTION keys on the TARGET substrate at the call site (`ResolveRunnerCmd`'s
+  backend parameter, MAQ-289 — tmux targets keep the URL under any fleet
+  backend), while the ENFORCED credential boundary (ADR-0014 D6) lives where
+  the vsock is actually crossed: `firecracker.Provider.Spawn` runs
+  `redactDaemonSecrets` on every guest PTY request, so the guest can never
+  receive the credential regardless of what the caller built (`guestEnvFrom`'s
+  own `DATABASE_URL` strip is redundant defense-in-depth, not the owner).
+  Same granularity lesson hit the sidecar side in parallel: per-agent
+  PTY driving landed via MAQ-288 (`sandbox.IsTmuxHandle` dispatch, see the
+  bullet above) — a firecracker deployment still hosts tmux panes, and
+  routing their inbox text into `prov.Attach` fails every drive.
 - **`net.FileConn` cannot wrap an accepted `AF_VSOCK` fd.** It probes the family with `getsockname` and only knows inet/inet6/unix, so it fails `EAFNOSUPPORT` before the protocol reads a byte. Accepted fds go through `guestagent/vsockConnFromFD`: set non-blocking (which registers the runtime poller and is what makes `SetDeadline` work for follow's poll loop), then a `net.Conn` over `*os.File`.
 - **The guest image needs a static agent.** Alpine has no glibc; a CGO build installs fine and dies at boot with `can't run '/sbin/guest-agent': No such file or directory`. Build with `CGO_ENABLED=0` — `scripts/mkrootfs.sh` now refuses a dynamically linked binary.
 - **The PTY channel needs `devpts`.** devtmpfs alone gives `/dev/ptmx` without the slave side, so children cannot open a pty.
