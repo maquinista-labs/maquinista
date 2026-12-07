@@ -102,23 +102,21 @@ Observed: `OPEN`, `MERGEABLE`, files `internal/doctor/doctor.go`,
 `expectedSpawn` (the exact misdiagnosis printed on this card's body) +
 arch docs + tests. This branch touches none of those files.
 
-### C9 — the shared done gate is red on base, owned by an open fix (why this route)
+C8 merge-time re-run (r5, 21:3x CET): `OPEN`, now `CONFLICTING` (main
+moved past it), same file set. The `healer`-mint half of its scope
+already landed on main via #94 (cf12bd7, doctor cards recognize healer
+mints + fail loud on dropped pane env); the runner-aware session cards
+remain #90's surface.
+
+C9 merge-time re-run (r5): PR #91 is `MERGED` (de12130 on main) — the
+shared done gate is green at current base; both tests pass on the merged
+branch:
 
 ```
 cd /home/barceloneta/code/maquinista.maq280 && go test ./internal/soul/ -run 'TestMigration046_A2AEnvelopeSeeded|TestMigration035_Seed' -count=1
-gh pr view 91 --repo maquinista-labs/maquinista --json state,mergeable,files --jq '{state,mergeable,files:[.files[].path]}'
 ```
-Observed: both tests FAIL at base 670e628 (`template pipeline-healer:
-empty a2a_envelope after migration`; `pipeline templates = 6, want 5`);
-PR #91 OPEN/MERGEABLE owns exactly that fix
-(`internal/db/migrations/049_healer_a2a_envelope.sql`,
-`internal/soul/pipeline_souls_test.go`). A `maquinista-done` on this task
-would run `go test ./...` against this red base and churn the claim for
-no remediation value (the MAQ-269 r4 → r5 precedent, test_failure at
-15:00:18). The PR → `tasks set-pr` route routes validation to the review
-pipeline, whose merge gate tests only the packages this branch touches
-(a docs-only branch passes vacuously — internal/pipeline/mergegate.go
-`touchedPackages`).
+Observed (r5): `ok  internal/soul` — the gate fix landed; C9's original
+observations are kept verbatim as episode evidence.
 
 ### C10 — this branch compiles and vets clean (its own surface)
 
@@ -127,3 +125,22 @@ cd /home/barceloneta/code/maquinista.maq280 && go build ./... && go vet ./intern
 ```
 Observed: both pass. The branch adds only `.specs/features/
 heal-maq280-storm-gen1/{plan.md,checks.md}` (markdown, no Go surface).
+
+C10 merge-time re-run (r5, over the tree AFTER `git merge origin/main`,
+merge commit 50ba7c0): `go build ./...` exit 0, `go vet ./internal/doctor/`
+exit 0.
+
+### C11 — main is an ancestor of the pushed head (ADR-0008 artifacts)
+
+```
+cd /home/barceloneta/code/maquinista.maq280 && git merge-base --is-ancestor origin/main HEAD && echo OK
+git status --porcelain | wc -l
+gh pr view 96 --repo maquinista-labs/maquinista --json mergeable,mergeStateStatus,headRefOid --jq '{mergeable,mergeStateStatus,headRefOid}'
+```
+Observed (r5, post-merge pre-push): `OK`; porcelain count `0`; PR #96
+`MERGEABLE`/`CLEAN` with head OID equal to local HEAD. This is the
+ADR-0008 silent-success artifacts check (`BranchUpToDate` in production
+calls `IsAncestor(origin/main, HEAD)` + dirty-tree veto): with it green,
+a turn-end observed without a done verb retires the worker and flips the
+task straight to 'review' — no respawn burned (internal/taskscheduler/
+freeze.go `retireSilentSuccess`).

@@ -58,6 +58,43 @@ branch deliberately does not touch them:
   `agent_inbox` delivery evidence, and `expectedSpawn` learns the
   `healer` id shape. Re-implementing any of it here would collide with an
   in-review fix for the same defect.
+
+## Update — r5 merge-time verification (07/12 ~21:30 CET)
+
+The branch merged `origin/main` (15 commits, merge commit 50ba7c0)
+before hand-off to review, which reshapes the ownership picture above
+without changing this dossier's docs-only scope:
+
+- **The gate red C9 shipped around is gone**: PR #91 merged (de12130,
+  `internal/db/migrations/049_healer_a2a_envelope.sql`) — the shared
+  done gate is green on main; the PR-route rationale (§Remediation
+  decision) stands as the recorded precedent, not an open necessity.
+- **The `expectedSpawn` healer misdiagnosis is already fixed on main**:
+  #94 (cf12bd7) teaches doctor cards the healer mint and fails loud on
+  dropped pane env. The runner-aware session cards (consult
+  `agent_inbox` delivery evidence for hookless runners) remain PR #90's
+  in-flight surface — now CONFLICTING against moved main; its rebase
+  belongs to its own review pipeline, not this dossier.
+- **The E1 root-cause class is fixed on main**: #92 (3f621cc) routes
+  sidecar drives by instance-handle shape (`^@\d+$` → tmux driver even
+  on a firecracker-wired daemon) — the exact delivery failure that
+  starved gen-1's prompt — and #97 (fcc2db4) resolves the PTY driver
+  per agent. The storm's fuel is gone at the code layer too, not just
+  the config layer (C6).
+- **The healer release wedge r4 recorded is fixed on main**: #92 makes
+  `tasks.Release` role-agnostic and extends the stuck-worker self-heal,
+  nudge and orphan sweep to `role=healer` — the end-of-turn retire this
+  heal completes under is the fixed seam.
+- **ADR-0008 silent-success artifacts are satisfied by construction**:
+  `git merge-base --is-ancestor origin/main HEAD` exits 0 on the pushed
+  head, so the end-of-turn watchdog path flips this task straight to
+  review without burning respawn budget if the turn-end beats the
+  manual transitions (checks.md C11).
+
+Smoke over the merged tree: `go build ./...` and
+`go vet ./internal/doctor/` both exit 0 (checks.md C10 re-run).
+- (2026-12-07 r5: PR #91 has since MERGED; the paragraph below is kept
+  verbatim as episode evidence — see the merge-time update above.)
 - **PR #91** (`maq287`, task a6b1e124): the PR #89 regression that reds
   the shared done gate (`go test ./...` fails on `main` since the
   `pipeline-healer` soul landed without its A2A envelope:
