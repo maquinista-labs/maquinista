@@ -81,6 +81,23 @@ var profiles = map[string]Profile{
 		Binary: "sh",
 		Args:   []string{"-i"},
 	},
+	"brisar-bridge": {
+		// ADR-0014 P1/P3: the Brisar tenant-brain bridge. The tmux path
+		// (P1) never consults this table — the host command line comes
+		// from internal/runner's BridgeRunner. The profile exists for the
+		// P3 microVM ladder: the guest IS the isolation, so the profile
+		// sets BRISAR_SANDBOX_ISOLATED=1, which is exactly the flip that
+		// unlocks external tenants (the bridge refuses them unisolated —
+		// internal/brisar.ErrExternalTenantUnisolated). The rootfs bakes
+		// the binary when P3 lands (mkrootfs.sh); until then a VM spawn of
+		// this runner fails visibly at guest boot instead of silently
+		// running an external tenant on tmux.
+		Name:           "brisar-bridge",
+		Binary:         "brisar-bridge",
+		Args:           []string{"--serve"},
+		Env:            map[string]string{"BRISAR_SANDBOX_ISOLATED": "1"},
+		TranscriptGlob: "~/.brisar-bridge/transcripts/*.jsonl",
+	},
 }
 
 // Lookup returns the profile for name, or an error for a runner without a

@@ -308,6 +308,13 @@ func runOrchestratorSupervised(ctx context.Context) error {
 	piSrc := monitor.NewPiSource(cfg, pool, b.State(), ms)
 	monitor.RegisterSource("pi", piSrc)
 
+	// P1 (ADR-0014): brisar-bridge agents stream synthetic transcripts
+	// (system/user/assistant per turn) from BRISAR_TRANSCRIPT_DIR; the
+	// source is deterministic (bound by agents.id) and additive — with no
+	// brisar agents in the registry it discovers nothing.
+	bridgeSrc := monitor.NewBridgeSource(cfg, pool, b.State(), ms)
+	monitor.RegisterSource("brisar-bridge", bridgeSrc)
+
 	// Mirror every captured response into agent_outbox so the dashboard and
 	// relay can consume them. Previously guarded by MAILBOX_OUTBOUND; now
 	// unconditional when a DB pool is available — the outbox is the primary
@@ -335,6 +342,7 @@ func runOrchestratorSupervised(ctx context.Context) error {
 	mon.AddSource(opencodeSrc)
 	mon.AddSource(openclaudeSrc)
 	mon.AddSource(piSrc)
+	mon.AddSource(bridgeSrc)
 	// P4-7: firecracker agents stream guest transcripts through the
 	// provider's per-VM mirror (<RunDir>/<agentID>/transcript) instead of
 	// host session files; the VM source parses them in the runner's own
