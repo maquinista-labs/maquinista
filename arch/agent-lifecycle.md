@@ -138,6 +138,28 @@ there is the mirror pipeline being down — re-spawning reproduces it, and
 carding it feeds the heal loop, which mints a healer whose fresh pane
 cards again (the 07/12 storm, MAQ-268…287).
 
+**Firecracker arm: the orphan run-dir sweep (MAQ-293).** The same loop
+carries the backend's complementary arm: under the firecracker backend
+(`Config.SandboxRunDir` set from the parsed config) every sweep pass
+walks `<runDir>/<agentID>/` and collects the space-heavy runtime
+artifacts (`disk.img` ≥400MB materialized rootfs, `serial.log`, the
+`api.sock`/`vmux.sock*` sockets) of dirs whose firecracker process died
+outside the provider's lifecycle — daemon SIGKILL, host crash, hand-
+killed FC: the no-orphan `Stop()` only runs on code paths that execute.
+A dir is skipped when (a) a live process binds it (one `/proc` cmdline
+scan: the `--api-sock`/`--config-file` args name the run dir — the same
+authority the dashboard's VM panel derives `running` from), (b) its
+mtime is inside the orphan grace (`MAQUINISTA_DOCTOR_ORPHAN_GRACE`,
+default 5 m — between `MkdirAll` and `cmd.Start()` the launcher copies
+the disk, so a just-booting VM owns a dir no process binds yet), or (c)
+it holds FC snapshot artifacts (`snapshot-*` = hibernated, restorable —
+their `disk.img` backs the snapshot). The durable record stays:
+`transcript/` (the monitor's VMSource), `config.json`, `profile.txt`.
+Collection is logged per dir with the bytes reclaimed (Result tally
+`Orphans`/`OrphanBytes`), never carded — removal is the fix, nothing is
+left for an operator to act on. Under tmux the arm no-ops (nothing there
+owns run dirs); the two arms are premise-exclusive by design.
+
 ## Spawn paths
 
 There are three ways an agent comes into existence:

@@ -291,6 +291,9 @@ func runOrchestratorSupervised(ctx context.Context) error {
 		// MAQ-284: the sweep's hook/env premise is tmux-specific; the parsed
 		// config (defaults applied) is the authority on the backend.
 		dcfg.SandboxBackend = cfg.SandboxBackend
+		// MAQ-293: same authority for the orphan sweep's run dir — the
+		// firecracker arm of the loop collects dead VM runDirs under it.
+		dcfg.SandboxRunDir = cfg.SandboxRunDir
 		// MAQ-273: the tier-1 deterministic heal seam — known findings are
 		// fixed in place before any card is filed (nil registry = every
 		// finding cards). Same instance serves boot + periodic sweeps.
@@ -305,8 +308,8 @@ func runOrchestratorSupervised(ctx context.Context) error {
 			log.Printf("doctor: boot sweep: %v", err)
 		}
 		go doctor.Run(ctx, pool, dcfg)
-		log.Printf("doctor: started (sweep every %s, spawn grace %s, tier-1 registry %s, budget %d)",
-			dcfg.Interval, dcfg.Grace, heal.RegistryOn(dcfg.Registry), dcfg.EffectiveMaxAutoHeals())
+		log.Printf("doctor: started (sweep every %s, spawn grace %s, orphan grace %s, tier-1 registry %s, budget %d)",
+			dcfg.Interval, dcfg.Grace, dcfg.EffectiveOrphanGrace(), heal.RegistryOn(dcfg.Registry), dcfg.EffectiveMaxAutoHeals())
 	}
 
 	claudeSrc := monitor.NewClaudeSource(cfg, pool, b.State(), ms)

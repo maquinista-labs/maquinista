@@ -14,6 +14,22 @@ Tmux sessions live on the host — if `maquinista` crashes or gets OOM-killed, p
 8. **Disk images:** btrfs reflink snapshots for per-agent writable overlays where available, falling back to sparse ext4 overlay if the filesystem doesn't support them.
 
 ## Consequences
+- **Orphan run dirs are swept by the daemon doctor (MAQ-293).** The
+  no-orphan rule (launcher `Stop()` removes the per-VM disk copy) only
+  holds on paths that run code: a daemon SIGKILL, host crash or hand-
+  killed FC process strands the per-VM run dir — `disk.img` (≥400MB
+  materialized rootfs), `serial.log`, `api.sock`/`vmux.sock*` sockets —
+  and the next spawn of the same agent materializes a fresh disk next to
+  the stale one. The doctor sweep loop's firecracker arm
+  (`internal/doctor` → `firecracker.SweepOrphans`, every sweep pass under
+  a firecracker backend) collects those artifacts from dirs no live
+  process binds (`/proc` cmdline: `--api-sock`/`--config-file` name the
+  run dir), past a just-booted grace
+  (`MAQUINISTA_DOCTOR_ORPHAN_GRACE`, default 5 m), skipping
+  `snapshot-*` dirs (hibernated/restorable). The durable record
+  (`transcript/`, `config.json`, `profile.txt`) stays; collection is
+  logged with reclaimed bytes, never carded. See
+  `arch/agent-lifecycle.md` §doctor.
 - **Boot time gate (P3):** cold boot measured from kick-off to "guest agent ready" frame must be < 3s on barceloneta.
 - **vsock does not survive snapshot.** The host reconnects after restore and replays the scrollback ring.
 - **Snapshots break the vsock connection.** Kill-and-restage is the fallback during resume — the instance becomes a new vsock handle.
