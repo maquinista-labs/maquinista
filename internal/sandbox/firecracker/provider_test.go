@@ -571,6 +571,18 @@ func TestBadInstanceIDRejected(t *testing.T) {
 	}
 }
 
+// TestTmuxWindowIDNeverAValidInstanceID pins the invariant the per-agent
+// drive dispatch leans on (MAQ-288): tmux window ids are "@"-prefixed and
+// therefore never valid firecracker instance ids — the handle shape
+// unambiguously identifies the substrate.
+func TestTmuxWindowIDNeverAValidInstanceID(t *testing.T) {
+	for _, tmuxID := range []string{"@216", "@1", "@42"} {
+		if vmIDRe.MatchString(tmuxID) {
+			t.Errorf("vmIDRe accepts %q — the tmux/VM handle-shape contract is broken", tmuxID)
+		}
+	}
+}
+
 // recordingSink captures the sink contract for assertions.
 type recordingSink struct {
 	mu    sync.Mutex

@@ -117,9 +117,13 @@ func reconcileAgentPanes(ctx context.Context, cfg *config.Config, pool *pgxpool.
 		// the provider's "instance already running" guard. Ask the
 		// provider instead: Attach answers liveness from the registry or
 		// the run-dir VM socket (and re-adopts instances that survived a
-		// daemon restart).
+		// daemon restart). MAQ-288: the probe is shape-guarded — a
+		// tmux-native agent's "@N" handle is not a VM id, and probing the
+		// provider with it only yields `bad instance id` before the
+		// respawn (which correctly mints the replacement on the global
+		// backend) — the pane shape decides, not the fleet backend.
 		live := a.TmuxWindow != "" && tmuxWindowExists(cfg.TmuxSessionName, a.TmuxWindow)
-		if !live && prov.Backend() == "firecracker" && a.TmuxWindow != "" {
+		if !live && prov.Backend() == "firecracker" && a.TmuxWindow != "" && !sandbox.IsTmuxHandle(a.TmuxWindow) {
 			if inst, aerr := prov.Attach(cfg.TmuxSessionName, a.TmuxWindow); aerr == nil && inst != nil && inst.Alive() {
 				adoptLiveAgent(ctx, cfg, pool, botState, prov, a.ID, a.TmuxWindow)
 				continue
@@ -157,7 +161,11 @@ func adoptLiveAgent(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool,
 		return
 	}
 	runnerName := cfg.DefaultRunner
-	if prov.Backend() == "firecracker" {
+	if prov.Backend() == "firecracker" && !sandbox.IsTmuxHandle(windowID) {
+		// MAQ-288: shape-guarded, not backend-guarded — a tmux-native
+		// pane adopted under a firecracker global backend must keep the
+		// agent's runner mapping, or every tmux transcript source skips
+		// the window and replies are never observed.
 		runnerName = "vm"
 	}
 	botState.SetWindowRunner(windowID, runnerName)
@@ -360,9 +368,11 @@ func respawnAgent(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, b
 
 	if botState != nil {
 		runnerName := cfg.DefaultRunner
-		if prov.Backend() == "firecracker" {
+		if prov.Backend() == "firecracker" && !sandbox.IsTmuxHandle(windowID) {
 			// VM sessions are discovered by the vm transcript source,
 			// which owns windows mapped to "vm" — not the agent runner.
+			// Shape-guarded like adoptLiveAgent (MAQ-288): a "@N" window
+			// id is always a tmux pane, whatever the fleet backend says.
 			runnerName = "vm"
 		}
 		botState.SetWindowRunner(windowID, runnerName)

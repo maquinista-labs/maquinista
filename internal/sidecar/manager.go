@@ -156,42 +156,56 @@ func (m *Manager) ActiveCount() int {
 	return len(m.running)
 }
 
-// driverFor selects the PTY driver for agentID by backend (P4): agents
-// running in Firecracker VMs drive through the provider instance's PTY;
-// tmux agents keep the send-keys driver.
+// driverFor selects the PTY driver for agentID at drive time (MAQ-288).
+// Each Drive re-reads the agents row's instance handle and dispatches on
+// its shape — sandbox.IsTmuxHandle — instead of on the fleet-global
+// backend. agentspawn mints tmux-native panes directly (internal/tmux
+// NewWindow) regardless of the configured sandbox backend, so with
+// MAQUINISTA_SANDBOX_BACKEND=firecracker a tmux-native agent's "@N" handle
+// used to be fed to the provider's VM attach: every message died in the
+// inbox with `firecracker: bad instance id "@N"` (5 attempts → dead row,
+// first message never reached the pane). Backend selection stays a
+// spawn-time concern: the global backend decides where NEW panes are
+// minted (reconcile/respawn via prov.Spawn); the drive path follows the
+// handle each agent actually carries. A tmux global provider keeps
+// driving everything tmux-side — it has no VM attach to offer.
 func (m *Manager) driverFor(agentID string) PtyDriver {
-	if m.prov.Backend() == "firecracker" {
-		return vmDriver{m: m, agentID: agentID}
-	}
-	return m.makeTmuxDriver(agentID)
+	return PtyDriverFunc(func(ctx context.Context, text string) error {
+		handle, err := m.agentHandle(ctx, agentID)
+		if err != nil {
+			return err
+		}
+		if m.prov.Backend() == "firecracker" && !sandbox.IsTmuxHandle(handle) {
+			return m.driveVM(ctx, agentID, handle, text)
+		}
+		return m.driveTmux(ctx, agentID, handle, text)
+	})
 }
 
-// vmDriver forwards inbox text into a Firecracker VM agent's PTY via the
-// sandbox provider (P4: orchestrator-driven sandbox sessions). The instance
-// id lives in the agents row's tmux_window column — the reconcile writes
-// inst.ID() there for both backends, so the same column stays the handle.
-type vmDriver struct {
-	m       *Manager
-	agentID string
+// agentHandle reads the agent's current substrate handle. The tmux_window
+// column carries the instance id for both backends — the reconcile writes
+// inst.ID() there — so one column stays the per-agent ground truth.
+func (m *Manager) agentHandle(ctx context.Context, agentID string) (string, error) {
+	var handle string
+	if err := m.pool.QueryRow(ctx,
+		`SELECT tmux_window FROM agents WHERE id=$1`, agentID,
+	).Scan(&handle); err != nil {
+		return "", fmt.Errorf("sidecar %s: lookup instance handle: %w", agentID, err)
+	}
+	if handle == "" {
+		return "", fmt.Errorf("sidecar %s: no instance handle set", agentID)
+	}
+	return handle, nil
 }
 
-// Drive attaches to the agent's VM at drive time and sends text. Attach
-// never probes liveness (ADR-0010): a gone instance surfaces on
-// SendKeysWithDelay and the inbox row fails with retry, mirroring the tmux
-// driver's vanished-window contract.
-func (d vmDriver) Drive(ctx context.Context, text string) error {
-	var vmID string
-	if err := d.m.pool.QueryRow(ctx,
-		`SELECT tmux_window FROM agents WHERE id=$1`, d.agentID,
-	).Scan(&vmID); err != nil {
-		return fmt.Errorf("sidecar %s: lookup vm id: %w", d.agentID, err)
-	}
-	if vmID == "" {
-		return fmt.Errorf("sidecar %s: no vm id set", d.agentID)
-	}
-	inst, attErr := d.m.prov.Attach(d.m.session, vmID)
+// driveVM forwards inbox text into a Firecracker VM agent's PTY via the
+// sandbox provider. Attach never probes liveness (ADR-0010): a gone
+// instance surfaces on SendKeysWithDelay and the inbox row fails with
+// retry, mirroring the tmux driver's vanished-window contract.
+func (m *Manager) driveVM(ctx context.Context, agentID, vmID, text string) error {
+	inst, attErr := m.prov.Attach(m.session, vmID)
 	if attErr != nil {
-		return fmt.Errorf("sidecar %s: attach vm %s: %w", d.agentID, vmID, attErr)
+		return fmt.Errorf("sidecar %s: attach vm %s: %w", agentID, vmID, attErr)
 	}
 	return inst.SendKeysWithDelay(text, 500)
 }
@@ -222,41 +236,27 @@ func (m *Manager) spawnLocked(agentID string) {
 	log.Printf("sidecar manager: spawned sidecar for agent %s", agentID)
 }
 
-// makeTmuxDriver returns a PtyDriver that resolves the agent's current
-// tmux_window at drive time and forwards text via SendKeysWithDelay.
+// driveTmux forwards text into a tmux-native pane via SendKeysWithDelay.
 // If the window has vanished the agent is marked stopped in the DB.
-func (m *Manager) makeTmuxDriver(agentID string) PtyDriver {
-	pool := m.pool
-	session := m.session
-	return PtyDriverFunc(func(ctx context.Context, text string) error {
-		var tmuxWindow string
-		if err := pool.QueryRow(ctx,
-			`SELECT tmux_window FROM agents WHERE id=$1`, agentID,
-		).Scan(&tmuxWindow); err != nil {
-			return fmt.Errorf("sidecar %s: lookup tmux_window: %w", agentID, err)
+func (m *Manager) driveTmux(ctx context.Context, agentID, tmuxWindow, text string) error {
+	inst, attErr := m.prov.Attach(m.session, tmuxWindow)
+	if attErr != nil {
+		return fmt.Errorf("sidecar %s: attach %s: %w", agentID, tmuxWindow, attErr)
+	}
+	driveErr := inst.SendKeysWithDelay(text, 500)
+	if driveErr != nil && isTmuxWindowMissing(driveErr) {
+		// Guarded on status <> 'dead': a watchdog-retired row (MAQ-31
+		// freeze arms kill the pane while the sidecar may still be
+		// mid-drive) must never resurrect to 'stopped' — that would
+		// re-block the re-dispatch (candidate SQL excludes only 'dead').
+		if _, err := m.pool.Exec(ctx,
+			`UPDATE agents SET status='stopped', stop_requested=TRUE,
+			 last_seen=NOW() WHERE id=$1 AND status <> 'dead'`, agentID); err != nil {
+			log.Printf("sidecar %s: mark-stopped: %v", agentID, err)
+		} else {
+			log.Printf("sidecar %s: window %s vanished — marked stopped",
+				agentID, tmuxWindow)
 		}
-		if tmuxWindow == "" {
-			return fmt.Errorf("sidecar %s: no tmux_window set", agentID)
-		}
-		inst, attErr := m.prov.Attach(session, tmuxWindow)
-		if attErr != nil {
-			return fmt.Errorf("sidecar %s: attach %s: %w", agentID, tmuxWindow, attErr)
-		}
-		driveErr := inst.SendKeysWithDelay(text, 500)
-		if driveErr != nil && isTmuxWindowMissing(driveErr) {
-			// Guarded on status <> 'dead': a watchdog-retired row (MAQ-31
-			// freeze arms kill the pane while the sidecar may still be
-			// mid-drive) must never resurrect to 'stopped' — that would
-			// re-block the re-dispatch (candidate SQL excludes only 'dead').
-			if _, err := pool.Exec(ctx,
-				`UPDATE agents SET status='stopped', stop_requested=TRUE,
-				 last_seen=NOW() WHERE id=$1 AND status <> 'dead'`, agentID); err != nil {
-				log.Printf("sidecar %s: mark-stopped: %v", agentID, err)
-			} else {
-				log.Printf("sidecar %s: window %s vanished — marked stopped",
-					agentID, tmuxWindow)
-			}
-		}
-		return driveErr
-	})
+	}
+	return driveErr
 }
