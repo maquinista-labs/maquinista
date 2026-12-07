@@ -1,6 +1,6 @@
 # MAQ-275 doctor card (empty session_id, pane maquinista:@208) — checks
 
-Run: `make vet && go build ./... && go test ./...` at this branch's HEAD
+Run: `make vet && go build ./... && go test -timeout 30m ./...` at this branch's HEAD
 (worktree `/home/barceloneta/code/maquinista.maq275`, branch `maq275`,
 private `GOCACHE`/`GOTMPDIR` under `/home/barceloneta/tmp` — the `/tmp`
 partition sat at 80% while sibling healer panes ran `go test` concurrently,
