@@ -317,10 +317,12 @@ func (s *BridgeSource) ReadNewEntries(session ActiveSession, lastOffset int64) (
 	var bytesRead int64
 	var lastLineLen int
 	var lastLineYielded bool
+	var entriesBeforeLastLine int
 	for scanner.Scan() {
 		line := scanner.Bytes()
 		lastLineLen = len(line)
 		bytesRead += int64(len(line)) + 1
+		entriesBeforeLastLine = len(entries)
 		parsed := parseBridgeLine(line)
 		if len(parsed) > 0 {
 			entries = append(entries, parsed...)
@@ -337,11 +339,15 @@ func (s *BridgeSource) ReadNewEntries(session ActiveSession, lastOffset int64) (
 	newOffset := offset + bytesRead
 	// Mid-append hold-back (pi/VM semantics): the bridge writes a line in
 	// a single Write including the newline, but a torn tail must be
-	// re-read whole rather than resumed mid-line.
+	// re-read whole rather than resumed mid-line. The last line can yield
+	// more than one entry (usage + text), so hold-back truncates to the
+	// pre-line snapshot instead of popping a single entry — otherwise the
+	// surviving entries are re-emitted on the next poll and CaptureTurn
+	// (a plain INSERT) double-counts the turn's tokens/cost.
 	if bytesRead > 0 && !endsWithNewline(f, newOffset) && lastLineLen > 0 {
 		newOffset -= int64(lastLineLen) + 1
-		if lastLineYielded && len(entries) > 0 {
-			entries = entries[:len(entries)-1]
+		if lastLineYielded {
+			entries = entries[:entriesBeforeLastLine]
 		}
 	}
 	if newOffset == lastOffset {

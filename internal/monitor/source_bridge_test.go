@@ -181,6 +181,69 @@ func TestBridgeSource_TruncationResets(t *testing.T) {
 	}
 }
 
+// Torn-tail hold-back with a multi-entry line: an assistant line carrying
+// a usage block yields TWO entries (usage + text). When its trailing
+// newline has not landed yet, hold-back must drop BOTH — the offset rolls
+// back to the line start, so any survivor is re-emitted on the next poll
+// and CaptureTurn (plain INSERT, no dedup) double-counts tokens/cost.
+func TestBridgeSource_TornTailDropsAllEntriesOfLine(t *testing.T) {
+	src, key, path := newBridgeFixture(t)
+	sess := ActiveSession{Key: key, WindowID: "@42"}
+
+	// Header + user line complete; assistant line torn (no trailing \n).
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	header, _ := json.Marshal(bridgeSessionHeader{Type: "session", SessionID: "s", Timestamp: now})
+	user, _ := json.Marshal(bridgeMessage{Type: "message", Seq: 1, Role: "user", Text: "pergunta", Timestamp: now})
+	assistant, _ := json.Marshal(bridgeMessage{
+		Type: "message", Seq: 2, Role: "assistant", Text: "resposta", Model: "brisar-x",
+		Usage: &bridgeUsage{InputTokens: 10, OutputTokens: 4}, Timestamp: now,
+	})
+	buf := append(append(append([]byte{}, header...), '\n'), user...)
+	buf = append(append(buf, '\n'), assistant...) // no trailing newline: torn tail
+	if err := os.WriteFile(path, buf, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	parsed, off, err := src.ReadNewEntries(sess, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(parsed) != 1 || parsed[0].ContentType != "text" || parsed[0].Text != "pergunta" {
+		t.Fatalf("poll 1 must hold back every entry of the torn line, got %+v", parsed)
+	}
+
+	// The newline lands (the bridge's single Write completes).
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.WriteString("\n")
+	f.Close()
+
+	parsed, off2, err := src.ReadNewEntries(sess, off)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(parsed) != 2 || parsed[0].ContentType != "usage" || parsed[1].ContentType != "text" {
+		t.Fatalf("poll 2 must re-emit the completed line exactly once as [usage, text], got %+v", parsed)
+	}
+	if parsed[0].Usage.InputTokens != 10 || parsed[0].Usage.OutputTokens != 4 {
+		t.Errorf("usage entry = %+v", parsed[0].Usage)
+	}
+	if off2 <= off {
+		t.Errorf("offset must advance past the completed line: %d -> %d", off, off2)
+	}
+
+	// Settled: no further emission (usage counted once, not twice).
+	parsed, _, err = src.ReadNewEntries(sess, off2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(parsed) != 0 {
+		t.Errorf("poll 3 must be empty, got %+v", parsed)
+	}
+}
+
 // Epoch seeding: a transcript whose header predates the pane start seeds
 // at current size (backlog must not relay); a same-epoch transcript seeds
 // at 0.
