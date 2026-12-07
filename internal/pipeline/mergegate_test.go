@@ -425,8 +425,8 @@ func TestRunTestGate_RedTestFails(t *testing.T) {
 	if passed {
 		t.Fatal("a failing test passed the gate")
 	}
-	if gateCmd != "go test ." {
-		t.Errorf("gateCmd = %q, want `go test .`", gateCmd)
+	if gateCmd != "go test -p 1 ." {
+		t.Errorf("gateCmd = %q, want `go test -p 1 .`", gateCmd)
 	}
 	for _, want := range []string{"--- FAIL: TestGateMustNotPass", "test gate rejects this branch"} {
 		if !strings.Contains(out, want) {
@@ -446,8 +446,8 @@ func TestRunTestGate_PassingTestPasses(t *testing.T) {
 	if err != nil || !passed {
 		t.Fatalf("passing test must pass: passed=%v err=%v out=%q", passed, err, out)
 	}
-	if gateCmd != "go test ." {
-		t.Errorf("gateCmd = %q, want `go test .`", gateCmd)
+	if gateCmd != "go test -p 1 ." {
+		t.Errorf("gateCmd = %q, want `go test -p 1 .`", gateCmd)
 	}
 	assertNoGateLeak(t, repo)
 }
@@ -481,7 +481,7 @@ func TestRunTestGate_PackageSelection(t *testing.T) {
 		if err != nil || !passed {
 			t.Fatalf("go.mod-only branch must pass: %v", err)
 		}
-		if gateCmd != "go test ./..." {
+		if gateCmd != "go test -p 1 ./..." {
 			t.Errorf("gateCmd = %q, want the whole module", gateCmd)
 		}
 		assertNoGateLeak(t, repo)
@@ -505,7 +505,7 @@ func TestRunTestGate_PackageSelection(t *testing.T) {
 		if err != nil || !passed {
 			t.Fatalf("deleting a package must not red-flag the branch: %v", err)
 		}
-		if gateCmd != "go test ." {
+		if gateCmd != "go test -p 1 ." {
 			t.Errorf("gateCmd = %q, want only the surviving package", gateCmd)
 		}
 		assertNoGateLeak(t, repo)
@@ -532,7 +532,7 @@ func TestRunTestGate_PackageSelection(t *testing.T) {
 		if err != nil || !passed {
 			t.Fatalf("emptying a package must not red-flag the branch: %v", err)
 		}
-		if gateCmd != "go test ." {
+		if gateCmd != "go test -p 1 ." {
 			t.Errorf("gateCmd = %q, want only the surviving package", gateCmd)
 		}
 		assertNoGateLeak(t, repo)

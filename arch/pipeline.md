@@ -814,9 +814,16 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
   1. **build** — `go build ./...` (MAQ-20: PR #21 redeclared consts across
      files and merged green; duplicate consts are invisible in a per-file
      diff read but loud in compiler output).
-  2. **test** — `go test` on the packages the branch touches (MAQ-21,
+  2. **test** — `go test -p 1` on the packages the branch touches (MAQ-21,
      decision C(b): `go build` does not compile `_test.go` files, so a red
-     test or a removed test-only dependency slips past the build leg).
+     test or a removed test-only dependency slips past the build leg;
+     `-p 1` since 2026-12-07/MAQ-277: DB-backed suites spin a disposable
+     Postgres container per test (`dbtest.PgContainer`), and the default
+     multi-package parallel churn on this co-tenanted box has signal-killed
+     the test binary mid-suite — a bare `FAIL` with no `--- FAIL` block on a
+     branch that passes serialized. Serialization keeps the verdict
+     identical and the wall time (~7 min for a six-package selection) inside
+     `testGateTimeout`).
      Package selection (`touchedPackages`): the directory of every changed
      `.go` file vs the merge-base with the base branch — base drift never
      widens the set; a package the branch DELETES drops out, as does a
