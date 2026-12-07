@@ -14,7 +14,10 @@
 // them without a second migration.
 package sandbox
 
-import "errors"
+import (
+	"errors"
+	"strings"
+)
 
 // ErrNoCapacity is returned by Provider.Spawn when the host cannot admit a
 // new instance (P6 admission control: measured free RAM / MAX_VMS). The
@@ -24,6 +27,29 @@ var ErrNoCapacity = errors.New("sandbox: no capacity for new instance")
 // ErrBackendUnknown is returned by the backend resolver (sandbox/tmux.For)
 // for a backend name that has no implementation registered.
 var ErrBackendUnknown = errors.New("sandbox: unknown backend")
+
+// IsTmuxHandle reports whether an agents-row instance handle names a
+// tmux-native pane. tmux window ids (#{window_id}) are always '@' followed
+// by a decimal index (e.g. "@216"); firecracker instance ids are the agent
+// id and are guarded by the provider's vmIDRe, which forbids '@'. The
+// handle shape — not the fleet-global backend — is the per-agent ground
+// truth for which substrate an agent lives on (MAQ-288): agentspawn mints
+// tmux-native panes directly regardless of the configured backend, so a
+// mixed fleet is a supported steady state and every drive/adopt path must
+// dispatch on this. Malformed handles (bare "@", non-numeric index) fail
+// the shape check and surface on the VM attach as a bad instance id.
+func IsTmuxHandle(handle string) bool {
+	rest, ok := strings.CutPrefix(handle, "@")
+	if !ok || rest == "" {
+		return false
+	}
+	for _, r := range rest {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
 
 // Provider abstracts the execution substrate for agent sessions.
 //

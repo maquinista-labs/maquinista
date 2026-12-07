@@ -276,6 +276,10 @@ func runnerReady(paneText string) bool {
 		return true
 	case strings.Contains(paneText, "Build "):
 		return true
+	case strings.Contains(paneText, "brisar-bridge ready"):
+		// ADR-0014 P1: the bridge REPL banner (stderr at boot). The bridge
+		// is not a TUI — this banner is its only readiness marker.
+		return true
 	}
 	return false
 }

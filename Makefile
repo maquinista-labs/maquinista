@@ -34,7 +34,7 @@ SKIP_DASHBOARD ?=
 
 .PHONY: build build-go test vet clean up down \
         dashboard-test dashboard-web-dev dashboard-web-test \
-        dashboard-e2e dashboard-e2e-install mcp-maquinista
+        dashboard-e2e dashboard-e2e-install mcp-maquinista brisar-bridge
 
 # Default target: one-shot fresh build. Re-runs npm install only when
 # package.json changed; re-packages the standalone tarball only when
@@ -56,6 +56,12 @@ build-go:
 # to client hosts (e.g. the Hermes box), not to barceloneta.
 mcp-maquinista:
 	go build $(LDFLAGS) -o mcp-maquinista ./cmd/mcp-maquinista
+
+# brisar-bridge: the ADR-0014 P1 tenant-brain runner (B1 transcript-compat
+# bridge). Built separately — install on the boxes that run brisar agents
+# (barceloneta today; the P3 microVM rootfs bakes its own static build).
+brisar-bridge:
+	CGO_ENABLED=0 go build $(LDFLAGS) -o brisar-bridge ./cmd/brisar-bridge
 
 # Tarball rule. Depends on every web source; any edit triggers a
 # rebuild + repackage on the next `make build`.

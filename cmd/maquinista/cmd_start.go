@@ -283,6 +283,9 @@ func runOrchestratorSupervised(ctx context.Context) error {
 		// ADR-0017 operator cards and announce on the Pipeline topic; never
 		// auto-repaired here (the doctor flags, a human re-spawns/binds).
 		dcfg := doctor.ConfigFromEnv()
+		// MAQ-284: the sweep's hook/env premise is tmux-specific; the parsed
+		// config (defaults applied) is the authority on the backend.
+		dcfg.SandboxBackend = cfg.SandboxBackend
 		if tcfg := pipeline.FromEnv(); tcfg.Enabled() && (tcfg.Provider == "" || tcfg.Provider == "linear") {
 			dcfg.Filer = pipeline.LinearCardFiler{
 				Client: pipeline.NewLinearClient(tcfg.APIKey),
@@ -307,6 +310,13 @@ func runOrchestratorSupervised(ctx context.Context) error {
 
 	piSrc := monitor.NewPiSource(cfg, pool, b.State(), ms)
 	monitor.RegisterSource("pi", piSrc)
+
+	// P1 (ADR-0014): brisar-bridge agents stream synthetic transcripts
+	// (system/user/assistant per turn) from BRISAR_TRANSCRIPT_DIR; the
+	// source is deterministic (bound by agents.id) and additive — with no
+	// brisar agents in the registry it discovers nothing.
+	bridgeSrc := monitor.NewBridgeSource(cfg, pool, b.State(), ms)
+	monitor.RegisterSource("brisar-bridge", bridgeSrc)
 
 	// Mirror every captured response into agent_outbox so the dashboard and
 	// relay can consume them. Previously guarded by MAILBOX_OUTBOUND; now
@@ -335,6 +345,7 @@ func runOrchestratorSupervised(ctx context.Context) error {
 	mon.AddSource(opencodeSrc)
 	mon.AddSource(openclaudeSrc)
 	mon.AddSource(piSrc)
+	mon.AddSource(bridgeSrc)
 	// P4-7: firecracker agents stream guest transcripts through the
 	// provider's per-VM mirror (<RunDir>/<agentID>/transcript) instead of
 	// host session files; the VM source parses them in the runner's own

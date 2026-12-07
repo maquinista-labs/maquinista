@@ -30,6 +30,24 @@
 // while open — the partial unique index on operator_cards IS the dedup —
 // and auto-resolve when the condition heals (session_id fills) or the row
 // leaves the live set.
+//
+// The sweep is TMUX-BACKED ONLY (MAQ-284): its whole premise — env reaches
+// the pane, so the runner CAN register a session — does not hold under the
+// firecracker backend. There AGENT_ID/DATABASE_URL are deliberately
+// withheld (P4: DB credentials never cross into a VM), so even hook
+// runners could never fire, and transcripts stay on the VM disk until the
+// guest mirror flows them out. A live row with an empty session_id is then
+// the mirror pipeline being down — infra — not a mis-spawned pane: no
+// sanctioned path could have injected env, re-spawning reproduces the same
+// state, and manual binding is banned. Carding such rows files a false
+// alarm whose prescribed fix cannot work, and every heal card mints a
+// healer task on the same backend whose fresh pane re-cards: the 07/12
+// storm (cards MAQ-268…MAQ-287 filed ~every 5 min, zero done, reviewer
+// r85→r88 churn) burned exactly this recursion while the deployment's
+// global backend flag said firecracker. Backend-aware callers therefore
+// run the sweep only for tmux-mode deployments, the same way
+// SweepStaleWindowBindings no-ops for firecracker; ConfigFromEnv carries
+// the backend so the daemon gets the gate for free.
 package doctor
 
 import (
@@ -38,6 +56,7 @@ import (
 	"log"
 	"os"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -102,11 +121,23 @@ type Config struct {
 	Interval time.Duration
 	// Filer is the optional board-side filing surface (nil = local only).
 	Filer Filer
+	// SandboxBackend is the deployment's sandbox backend
+	// (MAQUINISTA_SANDBOX_BACKEND). "firecracker" disables the sweep: the
+	// hook/env premise does not hold for VM-backed panes (P4 withholds
+	// DATABASE_URL by design and transcripts reach the host via the guest
+	// mirror, not the hook), so a card here would misdiagnose the failure
+	// and its re-spawn advice could never heal it (MAQ-284). Same no-op
+	// contract as agent.SweepStaleWindowBindings.
+	SandboxBackend string
 }
 
 // ConfigFromEnv reads the operator knobs; zero values become the defaults.
 func ConfigFromEnv() Config {
-	cfg := Config{Grace: DefaultGrace, Interval: DefaultSweepInterval}
+	cfg := Config{
+		Grace:          DefaultGrace,
+		Interval:       DefaultSweepInterval,
+		SandboxBackend: strings.TrimSpace(os.Getenv("MAQUINISTA_SANDBOX_BACKEND")),
+	}
 	if v := os.Getenv(GraceEnv); v != "" {
 		if d, err := time.ParseDuration(v); err == nil && d > 0 {
 			cfg.Grace = d
@@ -269,8 +300,18 @@ func claimCard(ctx context.Context, pool *pgxpool.Pool, a UnregisteredAgent, det
 // cards whose premise healed. Announcements ride the Pipeline topic (the
 // machine's Telegram voice) — an alert that exists only in this log is
 // exactly the failure mode ADR-0017 bans.
+//
+// Firecracker deployments return immediately (empty Result): the hook/env
+// premise the detection (and every card's prescribed fix) rests on does
+// not hold for VM-backed panes — see the package comment for the MAQ-284
+// storm this gate closes. The boot/periodic sweeps share this function,
+// so one check covers both.
 func SweepOnce(ctx context.Context, pool *pgxpool.Pool, cfg Config) (Result, error) {
 	var res Result
+	if cfg.SandboxBackend == "firecracker" {
+		log.Printf("doctor: sandbox backend firecracker — session binding is the VM mirror's job (monitor VMSource); D5 sweep disabled (a card here would misdiagnose P4 env-withholding as a lost spawn and re-spawning cannot heal it)")
+		return res, nil
+	}
 
 	rows, err := pool.Query(ctx, detectSQL, cfg.Grace)
 	if err != nil {
@@ -631,10 +672,11 @@ func cardTitle(a UnregisteredAgent, class cardClass) string {
 }
 
 // pipelineMintRe matches the pipeline worker id shape: <role>-<taskUUID>[-rN].
-// healer included: the heal queue (MAQ-221) claims doctor cards as healer
-// tasks, and taskscheduler spawns healers through the same SpawnFresh
-// chain as every other worker — omitting the role made the 07/12 cards
-// accuse sanctioned spawns of being launched outside the sanctioned paths.
+// healer is a first-class mint (MAQ-221 heal queue): taskscheduler spawns
+// healers through the same SpawnFresh chain as every other worker, so
+// leaving the role out made cards for pipeline-minted healers claim the
+// row was "launched outside" the sanctioned paths (MAQ-286 shipped that
+// misdiagnosis; the 07/12 storm carded healers with it).
 var pipelineMintRe = regexp.MustCompile(`^(?:implementor|reviewer|fixer|merger|healer)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:-r\d+)?$`)
 
 // tier3Re matches the tier-3 topic agent id shape: t-<chatID>-<threadID>.

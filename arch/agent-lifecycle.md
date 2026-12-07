@@ -40,19 +40,27 @@ with this flag set, keeping the tmux pane parked rather than respawning.
 
 - **Hook runners** (claude/openclaude): the runner hook (`hook/hook.go`)
   fires on SessionStart and upserts the column — only when `AGENT_ID` +
-  `DATABASE_URL` are present in the pane's env.
+  `DATABASE_URL` are present in the pane's env. The three spawn paths
+  above all inject that env, and the injection is **loud-fail** since
+  MAQ-286: a tmux `set-environment`/`send-keys export` that errors kills
+  the fresh window and fails the spawn, which DispatchOne reverts to a
+  clean `ready` retry (the MAQ-286 cascade was the spawn storm that
+  dropped one export and proved the mute path).
 - **Hookless runners** (pi, opencode — `runner.HasSessionHook() = false`):
-  the monitor's transcript source backfills the column by scanning the
-  runner's session store for the row's cwd. The store entry only exists
-  once the runner starts its first turn — pi creates its transcript
-  lazily, on the first prompt — so a spawned pane still waiting for its
-  prompt legitimately has an empty `session_id`.
+  no hook fires; the monitor's transcript source backfills the column
+  from the session header of the transcript it discovers for the row
+  (`source_pi.go`/`source_opencode.go`/`source_bridge.go`). The store
+  entry only exists once the runner starts its first turn — pi creates
+  its transcript lazily, on the first prompt — so a spawned pane still
+  waiting for its prompt legitimately has an empty `session_id`.
 
-The spawn paths all inject `AGENT_ID`/`DATABASE_URL`, so for hook runners
-a **live row (running/idle/working/spawning) with an empty
-`session_id`** past the grace window means the hook never fired: the
-monitor cannot pair the row with a transcript — zero outbox rows, zero
-errors, a silent black hole (P0 A2A incident 06/12/2026).
+For hook runners, a **live row (running/idle/working/spawning) with an
+empty `session_id`** past the grace window therefore means the hook
+never fired: the monitor cannot pair the row with a transcript — zero
+outbox rows, zero errors, a silent black hole (P0 A2A incident
+06/12/2026). For hookless runners the signature alone proves nothing;
+the doctor falls back to the prompt pipeline's own account — see the
+sweep rules below.
 
 The daemon doctor (`internal/doctor`, started in `cmd_start.go` after
 reconcile) sweeps at boot and every 5 min (`MAQUINISTA_DOCTOR_SWEEP`;
@@ -83,6 +91,16 @@ auto-repairs (no hand-built env injection, no state surgery). Cards
 auto-resolve when the premise heals (`session_id` registers, or the row
 leaves the live set) — `resolved_by` records `doctor:healed` /
 `doctor:agent-gone`, and the board copy closes to Done best-effort.
+
+The sweep is **tmux-backed only (MAQ-284)**: its premise — env reaches the
+pane, so the runner can register a session — does not hold under the
+firecracker backend, where `DATABASE_URL` is withheld by design (P4) and
+transcripts reach the host via the VM mirror, not a hook. Firecracker
+deployments skip the sweep entirely (`Config.SandboxBackend`, the same
+no-op contract as `SweepStaleWindowBindings`): an empty `session_id`
+there is the mirror pipeline being down — re-spawning reproduces it, and
+carding it feeds the heal loop, which mints a healer whose fresh pane
+cards again (the 07/12 storm, MAQ-268…287).
 
 ## Spawn paths
 
