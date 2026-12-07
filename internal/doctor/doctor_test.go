@@ -434,6 +434,14 @@ func TestExpectedSpawn(t *testing.T) {
 	if got := expectedSpawn(mint); !strings.Contains(got, "internal/pipeline/dispatch.go") {
 		t.Errorf("pipeline mint → %q", got)
 	}
+	healer := UnregisteredAgent{ID: "healer-fdba192d-0038-45b1-9777-dbe80882861c", Role: "healer"}
+	if got := expectedSpawn(healer); !strings.Contains(got, "internal/pipeline/dispatch.go") {
+		t.Errorf("healer mint → %q — pipeline-minted healers are sanctioned spawns (MAQ-286 shipped the misdiagnosis)", got)
+	}
+	healerRound := UnregisteredAgent{ID: "healer-2a3d7f42-4b52-4482-8fab-a2c162c2129e-r2", Role: "healer"}
+	if got := expectedSpawn(healerRound); !strings.Contains(got, "internal/pipeline/dispatch.go") {
+		t.Errorf("healer mint (-rN) → %q", got)
+	}
 	tier3 := UnregisteredAgent{ID: "t--1003896184686-11499"}
 	if got := expectedSpawn(tier3); !strings.Contains(got, "spawn_topic_agent.go") {
 		t.Errorf("tier-3 → %q", got)

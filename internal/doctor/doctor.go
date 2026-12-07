@@ -476,7 +476,11 @@ func cardTitle(handle, session, window string) string {
 }
 
 // pipelineMintRe matches the pipeline worker id shape: <role>-<taskUUID>[-rN].
-var pipelineMintRe = regexp.MustCompile(`^(?:implementor|reviewer|fixer|merger)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:-r\d+)?$`)
+// healer is a first-class mint (MAQ-221 heal queue) — leaving it out made
+// cards for pipeline-minted healers claim the row was "launched outside"
+// the sanctioned paths, which is exactly the misdiagnosis MAQ-286 shipped
+// with.
+var pipelineMintRe = regexp.MustCompile(`^(?:implementor|reviewer|fixer|merger|healer)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:-r\d+)?$`)
 
 // tier3Re matches the tier-3 topic agent id shape: t-<chatID>-<threadID>.
 var tier3Re = regexp.MustCompile(`^t--?\d+-\d+$`)
