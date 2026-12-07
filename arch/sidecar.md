@@ -43,6 +43,18 @@ The production `PtyDriver` wraps `tmux.SendKeysWithDelay`.
 The production `TranscriptTailer` wraps the monitor's transcript source
 for the agent's window.
 
+### Drive routing by handle shape (MAQ-271)
+
+`Manager.driverFor` picks the driver globally by sandbox backend
+(firecracker → `vmDriver`, otherwise host-tmux), but the handle living in
+`agents.tmux_window` is per-row: after a backend flip, tmux-native fleets
+carry `@N` window ids while the daemon is firecracker-wired. `vmDriver.Drive`
+routes each drive by the handle's shape — a tmux window id (`^@\d+$`, a
+space disjoint from firecracker instance ids) is driven through the host-tmux
+driver with a loud mismatch log instead of burning inbox attempts on
+`Attach: bad instance id` and leaving the pane silently un-prompted (the
+spawn failure the doctor's `doctor_unregistered_session` card surfaces).
+
 ## Migration path
 
 Per `plans/active/per-agent-sidecar.md`:

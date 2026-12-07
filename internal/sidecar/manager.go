@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"regexp"
 	"strings"
 	"sync"
 
@@ -156,12 +157,26 @@ func (m *Manager) ActiveCount() int {
 	return len(m.running)
 }
 
+// isTmuxWindowID reports whether handle is a tmux window id ("@220", the
+// #{window_id} format NewWindow returns). Firecracker instance ids can
+// never collide with this shape: firecracker's vmIDRe requires an
+// alphanumeric first char, so the two handle spaces are disjoint (MAQ-271).
+var tmuxWindowIDRe = regexp.MustCompile(`^@\d+$`)
+
+func isTmuxWindowID(handle string) bool {
+	return tmuxWindowIDRe.MatchString(handle)
+}
+
 // driverFor selects the PTY driver for agentID by backend (P4): agents
 // running in Firecracker VMs drive through the provider instance's PTY;
-// tmux agents keep the send-keys driver.
+// tmux agents keep the send-keys driver. The vm driver carries the tmux
+// driver as a fallback: backend wiring is global while agent handles are
+// per-row, and a backend/fleet mismatch must degrade by driving the pane
+// where it actually lives, not by burning inbox attempts against the wrong
+// provider (MAQ-271).
 func (m *Manager) driverFor(agentID string) PtyDriver {
 	if m.prov.Backend() == "firecracker" {
-		return vmDriver{m: m, agentID: agentID}
+		return vmDriver{m: m, agentID: agentID, tmuxDrive: m.makeTmuxDriver(agentID)}
 	}
 	return m.makeTmuxDriver(agentID)
 }
@@ -173,6 +188,11 @@ func (m *Manager) driverFor(agentID string) PtyDriver {
 type vmDriver struct {
 	m       *Manager
 	agentID string
+	// tmuxDrive drives host-tmux panes when the stored handle turns out to
+	// be a tmux window id: backend wiring is daemon-global, handles are
+	// per-agent-row, and the mismatch (firecracker provider + tmux fleet)
+	// must not wedge first-message delivery (MAQ-271).
+	tmuxDrive PtyDriver
 }
 
 // Drive attaches to the agent's VM at drive time and sends text. Attach
@@ -188,6 +208,16 @@ func (d vmDriver) Drive(ctx context.Context, text string) error {
 	}
 	if vmID == "" {
 		return fmt.Errorf("sidecar %s: no vm id set", d.agentID)
+	}
+	// MAQ-271: a tmux window id in the handle column means the pane lives
+	// in host tmux regardless of how this daemon is wired (e.g. the backend
+	// was flipped after the agents spawned). Driving "@N" through the
+	// firecracker Attach fails with "bad instance id" every attempt until
+	// the inbox row dies silently — route to the tmux driver instead and
+	// say so loudly.
+	if isTmuxWindowID(vmID) {
+		log.Printf("sidecar %s: firecracker backend but agent handle %q is a tmux window id — driving via host tmux (backend/fleet mismatch)", d.agentID, vmID)
+		return d.tmuxDrive.Drive(ctx, text)
 	}
 	inst, attErr := d.m.prov.Attach(d.m.session, vmID)
 	if attErr != nil {
