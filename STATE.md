@@ -44,8 +44,44 @@ binário; falta prova com 2 VMs concorrentes (e2e roda 1 por vez).
   driver POR AGENTE (ex.: tmux_window com prefixo `@` = tmux, ou coluna backend na
   agents row). PR em worktree dedicado, gate §10 verde. Não é heal card — é item
   do loop.
+- E7. (novo, tick 3) Doctor storm: cards "live agent with empty session_id"
+  (internal/doctor/doctor.go:473) são mintidos para panes JOVENS cuja sessão pi
+  ainda não começou (session_id é lazy — só existe após a 1ª mensagem criar o
+  jsonl). O sweep pega a janela spawn→1ª-mensagem e cada card novo spawna um
+  healer → pane jovem → flaggado de novo. Hoje: 18 tasks healer (MAQ-269→287+),
+  0 done, cards a ~6/8min queimando folga do Linear (~30 slots). O healer r2 SE
+  AUTODIAGNOSTICOU no outbox: "healer storm — MAQ-269 → MAQ-281 are all the
+  same doctor card". Falsificador: se em 2 ticks os cards pararem de crescer
+  (coorte zumbi finita) e algum healer completar → downgrades para observação.
+  Próximo passo: PR de código (durable) — doctor não flaggear role='healer' /
+  agents com started_at < N min (grace), ou gate de outbox-vazio por janela
+  maior; avaliar tb o churn watchdog (r1 "frozen" retireado com agente vivo).
 
 ## LOG
+- tick=3 (14:44–15:05 UTC): sanity OK (daemon active desde 14:36:01 CET, banner
+  `sandbox backend: tmux` + merge drain gh mode). Achado principal: **doctor
+  storm** → item E7 novo. Evidência:
+  - Journal pós-restart: `taskscheduler: watchdog retired frozen healer-…` em
+    14:39:20/14:39:35/14:39:50/14:40:06/14:44:37(×2)/14:45:08(×2)/14:45:39(×2) —
+    r1 retireado, `reaper requeues same wake`, r2 respawna.
+  - Tasks: 18 tarefas "Doctor: live agent with empty session_id (pane …@N)"
+    (MAQ-278..287+ etc.), TODAS status=claimed, attempt=0, 0 done hoje.
+  - Cards apontam panes de HEALERS anteriores (body MAQ-282: "agent: (none)
+    (id healer-c638ef80…, role healer, runner pi)") — auto-refência do storm.
+  - Inbox pós-fix OK: rows healer `processed attempts=1` (14:41–14:45),
+    incluindo healer-d93a51d2-…-r3 → pendência (a) do tick 2 RESOLVIDA.
+  - Healer r2 vivo e trabalhando: outbox a883d521-r2 14:44–14:45 lendo
+    doctor.go/runner registry ("HasSessionHook() already exists … exactly the
+    concept the doctor is missing"); autodiagnóstico do storm citado acima.
+  - session_id: 19/28 agents desde 14:30 têm sid → hook funciona na maioria;
+    os NULL são a coorte r1/zumbi flaggada pelo sweep.
+  - Pendências tick 2: (a) OK (acima); (d) MAQ-61 = task 02594cf5, status
+    `review`, review_rounds=88, PR #86 — reviewers r85/r86/r87 retireados
+    frozen pré/pós-restart, r88 processou 14:37:00→14:37:11 mas task segue
+    review; churn continua → E3 (variant B merge) ganha prioridade se r89+
+    também não convergir; (b/c) E6/MAQ-card ficam para próximo tick.
+  - Próximo passo tick 4: E7 PR (doctor grace para panes jovens/healers) OU
+    E3 se MAQ-61 churn piorar; checar crescimento de cards (falsificador E7).
 - tick=2 (13:33–13:45 UTC): **E1 fechado.** Daemon active em todo o tick; o loop
   de erro no journal era o PRÓPRIO bug E1 (readiness/respawn), não um loop novo.
   Evidência:
