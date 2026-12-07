@@ -42,6 +42,14 @@ func TestProfileTable(t *testing.T) {
 			wantEmptyGlob: true,
 		},
 		{
+			name:        "brisar-bridge",
+			wantBinary:  "brisar-bridge",
+			wantArgs:    []string{"--serve"},
+			wantEnv:     map[string]string{"BRISAR_SANDBOX_ISOLATED": "1"},
+			wantGlob:    "~/.brisar-bridge/transcripts/*.jsonl",
+			wantCommand: "brisar-bridge --serve",
+		},
+		{
 			name:          "generic",
 			wantBinary:    "sh",
 			wantArgs:      []string{"-i"},
@@ -98,15 +106,15 @@ func TestLookupUnknownRunner(t *testing.T) {
 
 func TestNames(t *testing.T) {
 	names := Names()
-	if len(names) != 4 {
-		t.Fatalf("Names = %v, want 4 profiles", names)
+	if len(names) != 5 {
+		t.Fatalf("Names = %v, want 5 profiles (P1 added brisar-bridge, ADR-0014)", names)
 	}
 	for i := 1; i < len(names); i++ {
 		if names[i-1] >= names[i] {
 			t.Fatalf("Names not sorted: %v", names)
 		}
 	}
-	for _, want := range []string{"claude", "generic", "opencode", "pi"} {
+	for _, want := range []string{"brisar-bridge", "claude", "generic", "opencode", "pi"} {
 		found := false
 		for _, n := range names {
 			if n == want {

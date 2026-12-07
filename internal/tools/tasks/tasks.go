@@ -137,22 +137,21 @@ func MarkReview(ctx context.Context, pool *pgxpool.Pool, taskID string) error {
 	return err
 }
 
-// Release retires the task's live implementor agent row(s) — the end-of-turn
-// cleanup for the /work-on-task flow. set-pr flips the task to 'review' but
-// touches no agents row; without a release (or a maquinista-done, which
-// pipeline implementors must not run — it would force status='done'), the
-// implementor row stays live and uq_agents_task_live blocks the reviewer
-// spawn (MAQ-14). The task row itself is untouched. Idempotent. Returns the
-// number of rows retired.
-// Release retires the task's live worker rows (implementor and healer —
-// both are scheduler-spawned roles minted by MintWorkerID) so the review
-// dispatch can spawn. The end-of-turn cleanup of /work-on-task and the
-// healer flow alike; idempotent.
+// Release retires the task's live worker agent row(s) — the end-of-turn
+// cleanup for the /work-on-task flow. Role-agnostic on purpose: heal cards
+// dispatch role=healer rows through the same flow, and a role-keyed release
+// silently retired nothing for them — the row stayed live and
+// uq_agents_task_live blocked the reviewer spawn with no retire path left
+// (MAQ-286). The uq index guarantees at most one live row per task, so the
+// worker's role is irrelevant here: the turn is over, the slot must free.
+// set-pr flips the task to 'review' but touches no agents row; without a
+// release (or a maquinista-done, which pipeline implementors must not run —
+// it would force status='done'), that slot stays blocked. The task row
+// itself is untouched. Idempotent. Returns the number of rows retired.
 func Release(ctx context.Context, pool *pgxpool.Pool, taskID string) (int64, error) {
 	tag, err := pool.Exec(ctx, `
 		UPDATE agents SET status='dead', last_seen=NOW()
 		WHERE task_id = $1 AND status <> 'dead'
-		  AND role IN (`+pipeline.CompletionRolesSQL+`)
 	`, taskID)
 	if err != nil {
 		return 0, err

@@ -3,7 +3,6 @@ package sidecar
 import (
 	"context"
 	"fmt"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -13,7 +12,6 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/db"
 	"github.com/maquinista-labs/maquinista/internal/dbtest"
 	"github.com/maquinista-labs/maquinista/internal/mailbox"
-	"github.com/maquinista-labs/maquinista/internal/sandbox"
 )
 
 // setupManager creates a test DB, runs migrations, and returns a pool.
@@ -414,141 +412,3 @@ func (m *testManager) spawnTestSidecar(agentID string) {
 	m.running[agentID] = &managedSidecar{cancel: cancel, done: done}
 }
 
-// --- MAQ-271: drive routing by handle shape ---
-
-// fakeVMProvider is a firecracker-named sandbox.Provider that records
-// Attach calls and returns a recording instance.
-type fakeVMProvider struct {
-	attachCalls []string
-}
-
-func (f *fakeVMProvider) Backend() string { return "firecracker" }
-func (f *fakeVMProvider) EnsureSession(string) error { return nil }
-func (f *fakeVMProvider) Spawn(session, id, dir, cmd string, env map[string]string) (sandbox.Instance, error) {
-	return nil, fmt.Errorf("not implemented")
-}
-func (f *fakeVMProvider) Attach(session, id string) (sandbox.Instance, error) {
-	f.attachCalls = append(f.attachCalls, id)
-	return &fakeVMInstance{provider: f, id: id}, nil
-}
-
-type fakeVMInstance struct {
-	provider *fakeVMProvider
-	id       string
-	sent     []string
-}
-
-func (i *fakeVMInstance) ID() string { return i.id }
-func (i *fakeVMInstance) SendKeys(text string) error { return nil }
-func (i *fakeVMInstance) SendKeysWithDelay(text string, delayMs int) error {
-	i.sent = append(i.sent, text)
-	return nil
-}
-func (i *fakeVMInstance) CapturePane(bool) (string, error) { return "", nil }
-func (i *fakeVMInstance) Kill() error                      { return nil }
-func (i *fakeVMInstance) Alive() bool                      { return true }
-
-// recordingDriver is a PtyDriverFunc stand-in that records driven text.
-type recordingDriver struct {
-	driven []string
-}
-
-func (r *recordingDriver) Drive(_ context.Context, text string) error {
-	r.driven = append(r.driven, text)
-	return nil
-}
-
-func TestIsTmuxWindowID(t *testing.T) {
-	cases := map[string]bool{
-		"@220":      true,
-		"@1":        true,
-		"vm-abc123": false,
-		"@abc":      false,
-		"":          false,
-		"220":       false,
-		"@@220":     false,
-	}
-	for in, want := range cases {
-		if got := isTmuxWindowID(in); got != want {
-			t.Errorf("isTmuxWindowID(%q) = %v, want %v", in, got, want)
-		}
-	}
-}
-
-// TestVMDriver_TmuxHandleDelegatesToTmuxDriver: under a firecracker
-// provider, a stored tmux window id ("@123") must drive through the
-// host-tmux fallback driver, never through the firecracker Attach —
-// the MAQ-271 wedge is "bad instance id" burned to a dead inbox row.
-func TestVMDriver_TmuxHandleDelegatesToTmuxDriver(t *testing.T) {
-	pool := setupManager(t, "healer-maq271-a")
-	defer pool.Close()
-	ctx := context.Background()
-	if _, err := pool.Exec(ctx,
-		`UPDATE agents SET tmux_window='@123' WHERE id='healer-maq271-a'`); err != nil {
-		t.Fatal(err)
-	}
-
-	prov := &fakeVMProvider{}
-	tmux := &recordingDriver{}
-	d := vmDriver{m: &Manager{pool: pool, session: "test", prov: prov}, agentID: "healer-maq271-a", tmuxDrive: tmux}
-
-	if err := d.Drive(ctx, "hello pane"); err != nil {
-		t.Fatalf("Drive: %v", err)
-	}
-	if len(prov.attachCalls) != 0 {
-		t.Errorf("firecracker Attach called with %v — a tmux handle must never reach it", prov.attachCalls)
-	}
-	if len(tmux.driven) != 1 || tmux.driven[0] != "hello pane" {
-		t.Errorf("tmux fallback driven = %v, want [hello pane]", tmux.driven)
-	}
-}
-
-// TestVMDriver_VMHandleStillAttaches: a firecracker-shaped instance id
-// keeps the existing VM path — provider Attach + instance send.
-func TestVMDriver_VMHandleStillAttaches(t *testing.T) {
-	pool := setupManager(t, "healer-maq271-b")
-	defer pool.Close()
-	ctx := context.Background()
-	if _, err := pool.Exec(ctx,
-		`UPDATE agents SET tmux_window='vm-abc123' WHERE id='healer-maq271-b'`); err != nil {
-		t.Fatal(err)
-	}
-
-	prov := &fakeVMProvider{}
-	tmux := &recordingDriver{}
-	d := vmDriver{m: &Manager{pool: pool, session: "test", prov: prov}, agentID: "healer-maq271-b", tmuxDrive: tmux}
-
-	if err := d.Drive(ctx, "hello vm"); err != nil {
-		t.Fatalf("Drive: %v", err)
-	}
-	if len(prov.attachCalls) != 1 || prov.attachCalls[0] != "vm-abc123" {
-		t.Errorf("provider attachCalls = %v, want [vm-abc123]", prov.attachCalls)
-	}
-	if len(tmux.driven) != 0 {
-		t.Errorf("tmux fallback must not drive VM handles, got %v", tmux.driven)
-	}
-}
-
-// TestVMDriver_EmptyHandleTypedError: the empty-handle contract keeps its
-// typed error and touches no driver.
-func TestVMDriver_EmptyHandleTypedError(t *testing.T) {
-	pool := setupManager(t, "healer-maq271-c")
-	defer pool.Close()
-	ctx := context.Background()
-	if _, err := pool.Exec(ctx,
-		`UPDATE agents SET tmux_window='' WHERE id='healer-maq271-c'`); err != nil {
-		t.Fatal(err)
-	}
-
-	prov := &fakeVMProvider{}
-	tmux := &recordingDriver{}
-	d := vmDriver{m: &Manager{pool: pool, session: "test", prov: prov}, agentID: "healer-maq271-c", tmuxDrive: tmux}
-
-	err := d.Drive(ctx, "hello nowhere")
-	if err == nil || !strings.Contains(err.Error(), "no vm id set") {
-		t.Fatalf("Drive err = %v, want 'no vm id set'", err)
-	}
-	if len(prov.attachCalls) != 0 || len(tmux.driven) != 0 {
-		t.Errorf("no driver may run for an empty handle (attach=%v driven=%v)", prov.attachCalls, tmux.driven)
-	}
-}

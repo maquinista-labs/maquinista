@@ -39,10 +39,14 @@ with this flag set, keeping the tmux pane parked rather than respawning.
 `agents.session_id` is written exclusively by the runner hook
 (`hook/hook.go`), which fires only when `AGENT_ID` + `DATABASE_URL` are
 present in the pane's env. The three spawn paths above all inject that
-env, so a **live row (running/idle/working/spawning) with an empty
+env — and the injection is **loud-fail** since MAQ-286: a tmux
+`set-environment`/`send-keys export` that errors kills the fresh window
+and fails the spawn, which DispatchOne reverts to a clean `ready` retry.
+So a **live row (running/idle/working/spawning) with an empty
 `session_id`** means the hook never fired: the monitor cannot pair the
 row with a transcript — zero outbox rows, zero errors, a silent black
-hole (P0 A2A incident 06/12/2026).
+hole (P0 A2A incident 06/12/2026; the MAQ-286 cascade was the spawn
+storm that dropped one export and proved the mute path).
 
 The daemon doctor (`internal/doctor`, started in `cmd_start.go` after
 reconcile) sweeps at boot and every 5 min (`MAQUINISTA_DOCTOR_SWEEP`;
@@ -59,6 +63,16 @@ injection, no state surgery). Cards auto-resolve when the premise heals
 (`session_id` registers, or the row leaves the live set) — `resolved_by`
 records `doctor:healed` / `doctor:agent-gone`, and the board copy closes
 to Done best-effort.
+
+The sweep is **tmux-backed only (MAQ-284)**: its premise — env reaches the
+pane, so the runner can register a session — does not hold under the
+firecracker backend, where `DATABASE_URL` is withheld by design (P4) and
+transcripts reach the host via the VM mirror, not a hook. Firecracker
+deployments skip the sweep entirely (`Config.SandboxBackend`, the same
+no-op contract as `SweepStaleWindowBindings`): an empty `session_id`
+there is the mirror pipeline being down — re-spawning reproduces it, and
+carding it feeds the heal loop, which mints a healer whose fresh pane
+cards again (the 07/12 storm, MAQ-268…287).
 
 ## Spawn paths
 

@@ -11,9 +11,8 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/dbtest"
 )
 
-// pipelineTemplateIDs is the exact template set the seed migrations
-// maintain: EX-02 seeded the first five (035) and the heal queue added
-// the healer (048, catalog invariant enforced by TestMigration035_Seed).
+// pipelineTemplateIDs is the exact template set EX-02 seeds, plus the
+// pipeline-healer template migration 048 added (MAQ-221 heal queue).
 var pipelineTemplateIDs = []string{
 	"pipeline-worker",
 	"pipeline-reviewer",
@@ -345,7 +344,7 @@ func TestPipelineDispatchExtras(t *testing.T) {
 		"pipeline-merger":   "standard",
 		"pipeline-reviewer": "high",
 		"pipeline-arbiter":  "high",
-		"pipeline-healer":   "standard", // 048: worker-class small-scope role
+		"pipeline-healer":   "standard",
 	}
 
 	for _, id := range pipelineTemplateIDs {

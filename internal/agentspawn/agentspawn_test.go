@@ -168,3 +168,14 @@ func TestResolveRunnerCmd_NoScriptsDirUnchanged(t *testing.T) {
 		t.Errorf("MAQUINISTA_DONE = %q, want unset when no scripts dir exists", env["MAQUINISTA_DONE"])
 	}
 }
+
+// ADR-0014 P1: the brisar-bridge REPL banner is the runner's readiness
+// marker (it is not a TUI — no ❯, no "bypass permissions", no "Build ").
+func TestRunnerReady_BridgeBanner(t *testing.T) {
+	if !runnerReady("brisar-bridge ready (tenant=t1 agent=a1 brain=echo)") {
+		t.Error("banner text must mark the bridge pane ready")
+	}
+	if runnerReady("brisar-bridge: AGENT_ID is not set") {
+		t.Error("error output must not count as ready")
+	}
+}
