@@ -55,14 +55,17 @@ func (p *stubProvider) Attach(_, id string) (sandbox.Instance, error) {
 	return p.inst, nil
 }
 
-// newDispatchManager builds a bare Manager around the stub provider and
-// the test pool.
-func newDispatchManager(pool *pgxpool.Pool, prov sandbox.Provider) *Manager {
+// newDispatchManager builds a bare Manager around the two provider seams
+// and the test pool: prov models the fleet-global backend, tmuxProv the
+// dedicated tmux drive path (MAQ-288: tmux handles must never ride the
+// fleet provider — a firecracker Attach rejects "@N" ids).
+func newDispatchManager(pool *pgxpool.Pool, prov, tmuxProv sandbox.Provider) *Manager {
 	return &Manager{
-		pool:    pool,
-		session: "maquinista",
-		prov:    prov,
-		running: make(map[string]*managedSidecar),
+		pool:     pool,
+		session:  "maquinista",
+		prov:     prov,
+		tmuxProv: tmuxProv,
+		running:  make(map[string]*managedSidecar),
 	}
 }
 
@@ -95,14 +98,19 @@ func TestDriverFor_TmuxHandleUnderFirecrackerBackend(t *testing.T) {
 
 	inst := &stubInstance{id: "@216"}
 	prov := &stubProvider{backend: "firecracker", inst: inst}
-	m := newDispatchManager(pool, prov)
+	tmuxProv := &stubProvider{backend: "tmux", inst: inst}
+	m := newDispatchManager(pool, prov, tmuxProv)
 
 	err := m.driverFor("mixed-agent").Drive(context.Background(), "hello pane")
 	if err != nil {
 		t.Fatalf("Drive: %v", err)
 	}
-	if len(prov.attached) != 1 || prov.attached[0] != "@216" {
-		t.Errorf("provider attached to %v, want [\"@216\"]", prov.attached)
+	if len(prov.attached) != 0 {
+		t.Errorf("fleet provider attached %v, want nothing — a firecracker " +
+			"Attach rejects \"@N\" ids (bad instance id)", prov.attached)
+	}
+	if len(tmuxProv.attached) != 1 || tmuxProv.attached[0] != "@216" {
+		t.Errorf("tmux provider attached to %v, want [\"@216\"]", tmuxProv.attached)
 	}
 	if len(inst.keys) != 1 || inst.keys[0] != "hello pane" {
 		t.Errorf("keys = %v, want the inbox text", inst.keys)
@@ -117,7 +125,7 @@ func TestDriverFor_VMHandleUnderFirecrackerBackend(t *testing.T) {
 
 	inst := &stubInstance{id: "vm-agent"}
 	prov := &stubProvider{backend: "firecracker", inst: inst}
-	m := newDispatchManager(pool, prov)
+	m := newDispatchManager(pool, prov, &stubProvider{backend: "tmux"})
 
 	if err := m.driverFor("vm-agent").Drive(context.Background(), "hello vm"); err != nil {
 		t.Fatalf("Drive: %v", err)
@@ -138,13 +146,20 @@ func TestDriverFor_TmuxHandleUnderTmuxBackend(t *testing.T) {
 
 	inst := &stubInstance{id: "@42"}
 	prov := &stubProvider{backend: "tmux", inst: inst}
-	m := newDispatchManager(pool, prov)
+	tmuxProv := &stubProvider{backend: "tmux", inst: inst}
+	m := newDispatchManager(pool, prov, tmuxProv)
 
 	if err := m.driverFor("tmux-agent").Drive(context.Background(), "hello"); err != nil {
 		t.Fatalf("Drive: %v", err)
 	}
 	if len(inst.keys) != 1 {
 		t.Fatalf("keys = %v, want one drive", inst.keys)
+	}
+	if len(tmuxProv.attached) != 1 || tmuxProv.attached[0] != "@42" {
+		t.Errorf("tmux provider attached to %v, want [\"@42\"]", tmuxProv.attached)
+	}
+	if len(prov.attached) != 0 {
+		t.Errorf("fleet provider attached %v, want nothing (tmux drives ride the tmux seam)", prov.attached)
 	}
 }
 
@@ -157,7 +172,8 @@ func TestDriverFor_TmuxVanishMarksStopped(t *testing.T) {
 
 	inst := &stubInstance{id: "@7", sendErr: errors.New("can't find window: @7")}
 	prov := &stubProvider{backend: "firecracker", inst: inst} // mixed fleet
-	m := newDispatchManager(pool, prov)
+	tmuxProv := &stubProvider{backend: "tmux", inst: inst}
+	m := newDispatchManager(pool, prov, tmuxProv)
 
 	if err := m.driverFor("vanish-agent").Drive(context.Background(), "x"); err == nil {
 		t.Fatal("Drive must surface the vanish error")
@@ -176,7 +192,7 @@ func TestDriverFor_VMSendErrorKeepsRunning(t *testing.T) {
 
 	inst := &stubInstance{id: "vm-dead", sendErr: errors.New("can't find window: vm-dead")}
 	prov := &stubProvider{backend: "firecracker", inst: inst}
-	m := newDispatchManager(pool, prov)
+	m := newDispatchManager(pool, prov, &stubProvider{backend: "tmux"})
 
 	if err := m.driverFor("vm-dead").Drive(context.Background(), "x"); err == nil {
 		t.Fatal("Drive must surface the send error")
@@ -193,7 +209,7 @@ func TestDriverFor_EmptyHandleFails(t *testing.T) {
 	setHandle(t, pool, "bare-agent", "")
 
 	prov := &stubProvider{backend: "firecracker", inst: &stubInstance{}}
-	m := newDispatchManager(pool, prov)
+	m := newDispatchManager(pool, prov, &stubProvider{backend: "tmux"})
 
 	err := m.driverFor("bare-agent").Drive(context.Background(), "x")
 	if err == nil {

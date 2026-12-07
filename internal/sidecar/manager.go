@@ -50,6 +50,10 @@ type Manager struct {
 	session string                        // tmux session name (e.g. "maquinista")
 	onClaim func(agentID, inboxID string) // forwarded to each sidecar's Config.OnClaim
 	prov    sandbox.Provider              // P1 seam: where agent panes live (tmux today)
+	// tmuxProv drives tmux-native panes regardless of the fleet backend
+	// (MAQ-288): a firecracker provider's Attach rejects "@N" handles
+	// (vmIDRe forbids '@'), so the tmux drive path must never ride prov.
+	tmuxProv sandbox.Provider
 
 	mu        sync.Mutex
 	running   map[string]*managedSidecar
@@ -66,11 +70,12 @@ func NewManager(pool *pgxpool.Pool, tmuxSession string, onClaim func(agentID, in
 		prov = sandboxtmux.Provider{}
 	}
 	return &Manager{
-		pool:    pool,
-		session: tmuxSession,
-		onClaim: onClaim,
-		prov:    prov,
-		running: make(map[string]*managedSidecar),
+		pool:     pool,
+		session:  tmuxSession,
+		onClaim:  onClaim,
+		prov:     prov,
+		tmuxProv: sandboxtmux.Provider{},
+		running:  make(map[string]*managedSidecar),
 	}
 }
 
@@ -167,7 +172,11 @@ func (m *Manager) ActiveCount() int {
 // first message never reached the pane). Backend selection stays a
 // spawn-time concern: the global backend decides where NEW panes are
 // minted (reconcile/respawn via prov.Spawn); the drive path follows the
-// handle each agent actually carries. A tmux global provider keeps
+// handle each agent actually carries. The tmux branch attaches through
+// the dedicated tmux provider (tmuxProv), never the fleet provider: a
+// firecracker Attach rejects "@N" ids (vmIDRe forbids '@'), so routing
+// tmux handles through prov would resurrect the very bad-instance-id
+// failure this dispatch exists to prevent. A tmux global provider keeps
 // driving everything tmux-side — it has no VM attach to offer.
 func (m *Manager) driverFor(agentID string) PtyDriver {
 	return PtyDriverFunc(func(ctx context.Context, text string) error {
@@ -239,7 +248,11 @@ func (m *Manager) spawnLocked(agentID string) {
 // driveTmux forwards text into a tmux-native pane via SendKeysWithDelay.
 // If the window has vanished the agent is marked stopped in the DB.
 func (m *Manager) driveTmux(ctx context.Context, agentID, tmuxWindow, text string) error {
-	inst, attErr := m.prov.Attach(m.session, tmuxWindow)
+	tmuxProv := m.tmuxProv
+	if tmuxProv == nil { // zero-value Managers (direct struct tests) still drive
+		tmuxProv = sandboxtmux.Provider{}
+	}
+	inst, attErr := tmuxProv.Attach(m.session, tmuxWindow)
 	if attErr != nil {
 		return fmt.Errorf("sidecar %s: attach %s: %w", agentID, tmuxWindow, attErr)
 	}
