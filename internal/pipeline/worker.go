@@ -40,6 +40,17 @@ func SoulTemplateForRole(role string) string {
 // tasks.metadata->>'role' overrides it (taskscheduler.DispatchOne).
 const WorkerRole = "implementor"
 
+// CompletionRolesSQL is the SQL IN-list of scheduler worker roles the
+// end-of-turn lifecycle applies to: `maquinista tasks release`, the
+// stuck-worker self-heal on a uq_agents_task_live reviewer-spawn failure
+// (dispatch.go), the ADR-0008 turn-end nudge, and the orphan sweep. The
+// heal queue (MAQ-221) minted healer as a peer of implementor; any
+// end-of-turn transition that retires or nudges only the implementor
+// wedges a heal task in 'review' forever — the live healer row blocks
+// every reviewer spawn on uq_agents_task_live while the self-heal reads
+// the blocker as "reviewer/fixer row — not ours" and merely retries.
+const CompletionRolesSQL = "'" + WorkerRole + "', '" + HealerRole + "'"
+
 // MintWorkerID mints <role>-<taskID>[-rN] ids for scheduler agents — same
 // shape as dispatch's reviewer mint, exported so the cmd-side EnsureAgent
 // adapter can use it without a cross-package dependency.

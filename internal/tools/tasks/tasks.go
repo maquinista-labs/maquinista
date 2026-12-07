@@ -144,10 +144,15 @@ func MarkReview(ctx context.Context, pool *pgxpool.Pool, taskID string) error {
 // implementor row stays live and uq_agents_task_live blocks the reviewer
 // spawn (MAQ-14). The task row itself is untouched. Idempotent. Returns the
 // number of rows retired.
+// Release retires the task's live worker rows (implementor and healer —
+// both are scheduler-spawned roles minted by MintWorkerID) so the review
+// dispatch can spawn. The end-of-turn cleanup of /work-on-task and the
+// healer flow alike; idempotent.
 func Release(ctx context.Context, pool *pgxpool.Pool, taskID string) (int64, error) {
 	tag, err := pool.Exec(ctx, `
 		UPDATE agents SET status='dead', last_seen=NOW()
-		WHERE task_id = $1 AND status <> 'dead' AND role = 'implementor'
+		WHERE task_id = $1 AND status <> 'dead'
+		  AND role IN (`+pipeline.CompletionRolesSQL+`)
 	`, taskID)
 	if err != nil {
 		return 0, err

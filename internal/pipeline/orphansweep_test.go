@@ -354,6 +354,8 @@ func TestTaskIDFromOrphanAgentID(t *testing.T) {
 		{"fixer-6b44dc7e-4d7b-4dd0-bcf4-82edc87dea26", "6b44dc7e-4d7b-4dd0-bcf4-82edc87dea26", true},
 		{"fixer-6b44dc7e-4d7b-4dd0-bcf4-82edc87dea26-r2", "6b44dc7e-4d7b-4dd0-bcf4-82edc87dea26", true},
 		{"implementor-f8", "f8", true},
+		{"healer-7ec93302-9e25-4059-8117-f7ba1bc6d785-r6", "7ec93302-9e25-4059-8117-f7ba1bc6d785", true},
+		{"healer-ob", "ob", true},
 		{"reviewer-ob-r12", "ob", true},
 		{"merger-m1", "m1", true},
 		{"blazing-comet-drift", "", false},

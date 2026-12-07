@@ -61,13 +61,13 @@ SELECT id, role, status
 FROM agents
 WHERE task_id IS NULL
   AND status <> 'dead'
-  AND role IN ('` + reviewerRole + `', '` + fixerRole + `', '` + mergerRole + `', '` + WorkerRole + `')`
+  AND role IN ('` + reviewerRole + `', '` + fixerRole + `', '` + mergerRole + `', '` + WorkerRole + `', '` + HealerRole + `')`
 
 // orphanTaskIDRe matches the pipeline mint shape: <role>-<taskID>[-rN]
 // (mintAgentID) with the role anchored to the pipeline set. The task id
 // segment is what the binding is restored from; non-mint ids (user topic
 // agents, named agents) are rejected so the sweep never guesses.
-var orphanTaskIDRe = regexp.MustCompile(`^(?:implementor|reviewer|fixer|merger)-(.+?)(?:-r\d+)?$`)
+var orphanTaskIDRe = regexp.MustCompile(`^(?:implementor|healer|reviewer|fixer|merger)-(.+?)(?:-r\d+)?$`)
 
 // taskIDFromOrphanAgentID extracts the task id embedded in a pipeline agent
 // id ("<role>-<taskID>[-rN]"). ok=false when the shape doesn't match.
