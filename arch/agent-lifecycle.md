@@ -64,6 +64,16 @@ injection, no state surgery). Cards auto-resolve when the premise heals
 records `doctor:healed` / `doctor:agent-gone`, and the board copy closes
 to Done best-effort.
 
+The sweep is **tmux-backed only (MAQ-284)**: its premise — env reaches the
+pane, so the runner can register a session — does not hold under the
+firecracker backend, where `DATABASE_URL` is withheld by design (P4) and
+transcripts reach the host via the VM mirror, not a hook. Firecracker
+deployments skip the sweep entirely (`Config.SandboxBackend`, the same
+no-op contract as `SweepStaleWindowBindings`): an empty `session_id`
+there is the mirror pipeline being down — re-spawning reproduces it, and
+carding it feeds the heal loop, which mints a healer whose fresh pane
+cards again (the 07/12 storm, MAQ-268…287).
+
 ## Spawn paths
 
 There are three ways an agent comes into existence:
