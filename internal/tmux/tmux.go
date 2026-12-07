@@ -248,6 +248,14 @@ func CapturePaneLines(session, window string, lines int) (string, error) {
 	return strings.TrimRight(string(out), "\n"), nil
 }
 
+// PaneCurrentCommand reports the pane's foreground command basename
+// (tmux's #{pane_current_command}) — the liveness probe behind
+// agentspawn's smart readiness (MAQ-299): a pane whose foreground process
+// IS the runner is alive even when its TUI text never matched a marker.
+func PaneCurrentCommand(session, windowID string) (string, error) {
+	return DisplayMessage(session+":"+windowID, "#{pane_current_command}")
+}
+
 // IsWindowDead checks if a tmux error indicates the target window/session no longer exists.
 func IsWindowDead(err error) bool {
 	if err == nil {
@@ -305,7 +313,7 @@ func WaitForReady(session, windowID string, timeout time.Duration) bool {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		text, err := CapturePane(session, windowID, false)
-		if err == nil && hasChromeSeparator(text) {
+		if err == nil && HasChromeSeparator(text) {
 			return true
 		}
 		time.Sleep(500 * time.Millisecond)
@@ -313,7 +321,11 @@ func WaitForReady(session, windowID string, timeout time.Duration) bool {
 	return false
 }
 
-func hasChromeSeparator(text string) bool {
+// HasChromeSeparator reports whether the pane text carries the TUI chrome
+// separator ('─'/'━' full-width lines). Exported for agentspawn's
+// runnerReady (MAQ-299) so both readiness implementations agree on the
+// same marker — pi draws the same separators as Claude (PI-00 probe).
+func HasChromeSeparator(text string) bool {
 	for _, line := range strings.Split(text, "\n") {
 		trimmed := strings.TrimSpace(line)
 		if len(trimmed) == 0 {

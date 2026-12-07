@@ -1,12 +1,15 @@
 package agentspawn
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/maquinista-labs/maquinista/internal/config"
+	"github.com/maquinista-labs/maquinista/internal/monitor"
 	"github.com/maquinista-labs/maquinista/internal/sandbox"
 )
 
@@ -321,5 +324,157 @@ func TestResolveRunnerCmd_DatabaseURLByTargetBackend(t *testing.T) {
 	cfg.SandboxBackend = "tmux"
 	if _, env := ResolveRunnerCmd(cfg, "a", "/tmp", true, "", ""); env["DATABASE_URL"] == "" {
 		t.Error("tmux fleet must keep carrying DATABASE_URL")
+	}
+}
+
+// --- MAQ-299: smart readiness (no fake deaths, no -rN churn) -------------
+
+// stubPaneCommand swaps the pane-process probe seam and restores it on
+// cleanup; it models #{pane_current_command} without a tmux server.
+func stubPaneCommand(t *testing.T, f func(session, windowID string) (string, error)) {
+	t.Helper()
+	old := probePaneCommand
+	probePaneCommand = f
+	t.Cleanup(func() { probePaneCommand = old })
+}
+
+// stubPiSession swaps the pi session-store probe seam.
+func stubPiSession(t *testing.T, f func(cwd string, since time.Time) bool) {
+	t.Helper()
+	old := probePiSession
+	probePiSession = f
+	t.Cleanup(func() { probePiSession = old })
+}
+
+// THE regression: a pi pane alive-after-15s — TUI up, footer drawn, but no
+// text marker agentspawn ever knew — must be declared READY (no
+// ErrRunnerNotReady), because the old code path is what spawned the
+// -r4/-r5/-r7/-r8 rounds. The pane process probe rescues it.
+func TestWaitForReady_AlivePaneAfter15s_NotDead(t *testing.T) {
+	// No tmux server here: capture errors, text markers unreachable — the
+	// probe must carry the verdict on its own.
+	stubPaneCommand(t, func(session, windowID string) (string, error) {
+		return "pi", nil
+	})
+	stubPiSession(t, func(cwd string, since time.Time) bool { return false })
+
+	err := WaitForReady("nosuchsession", "w1", "pi", "/tmp/x", 300*time.Millisecond)
+	if err != nil {
+		t.Fatalf("WaitForReady = %v, want ready (live pane must not be declared dead)", err)
+	}
+}
+
+// The session-store signal alone also rescues a pane: pi writes its
+// transcript ~1s after boot, before any marker the text layer knows.
+func TestWaitForReady_PiSessionStoreRescues(t *testing.T) {
+	stubPaneCommand(t, func(session, windowID string) (string, error) {
+		return "", errors.New("pane gone") // process probe unavailable
+	})
+	stubPiSession(t, func(cwd string, since time.Time) bool { return true })
+
+	err := WaitForReady("nosuchsession", "w1", "pi", "/tmp/x", 300*time.Millisecond)
+	if err != nil {
+		t.Fatalf("WaitForReady = %v, want ready (session store grew)", err)
+	}
+}
+
+// A genuinely dead pane — shell in the foreground (runner exited), no
+// session growth, no markers — times out with ErrRunnerNotReady so the
+// caller can retry-then-park instead of requeueing.
+func TestWaitForReady_DeadPane_NotReady(t *testing.T) {
+	stubPaneCommand(t, func(session, windowID string) (string, error) {
+		return "bash", nil
+	})
+	stubPiSession(t, func(cwd string, since time.Time) bool { return false })
+
+	err := WaitForReady("nosuchsession", "w1", "pi", "/tmp/x", 250*time.Millisecond)
+	if !errors.Is(err, ErrRunnerNotReady) {
+		t.Fatalf("WaitForReady = %v, want ErrRunnerNotReady", err)
+	}
+	if !strings.Contains(err.Error(), "last pane snippet") {
+		t.Errorf("error %v lost the diagnostic snippet", err)
+	}
+}
+
+// Unknown runner (empty type) must not let an arbitrary pane command pass
+// as alive: the probe is attribution-gated.
+func TestWaitForReady_UnknownRunnerNoProcessProbe(t *testing.T) {
+	stubPaneCommand(t, func(session, windowID string) (string, error) {
+		return "pi", nil // alive, but we cannot attribute it to any runner
+	})
+	stubPiSession(t, func(cwd string, since time.Time) bool { return false })
+
+	err := WaitForReady("nosuchsession", "w1", "", "/tmp/x", 250*time.Millisecond)
+	if !errors.Is(err, ErrRunnerNotReady) {
+		t.Fatalf("WaitForReady(runner=\"\") = %v, want ErrRunnerNotReady (unattributable probe must not count)", err)
+	}
+}
+
+func TestRunnerAliveCommand(t *testing.T) {
+	cases := []struct {
+		runner, cmd string
+		want        bool
+	}{
+		{"pi", "pi", true},
+		{"pi", " pi ", true},
+		{"pi", "node", true},   // pi is a node script; the exec'd identity
+		{"claude", "claude", true},
+		{"pi", "bash", false},  // runner exited, shell owns the pane
+		{"pi", "", false},
+		{"pi", "vim", false},
+		{"", "pi", false}, // conservative: unattributable
+	}
+	for _, c := range cases {
+		if got := runnerAliveCommand(c.runner, c.cmd); got != c.want {
+			t.Errorf("runnerAliveCommand(%q, %q) = %v, want %v", c.runner, c.cmd, got, c.want)
+		}
+	}
+}
+
+// pi's footer alone ("0.0%/200k (auto) ... glm-5.3-flash - medium") is NOT
+// a marker — the probe layer owns that case — but the chrome separators
+// pi draws like Claude (PI-00) do count.
+func TestRunnerReady_PiChrome(t *testing.T) {
+	footer := "0.0%/200k (auto)                              glm-5.3-flash - medium"
+	if runnerReady(footer) {
+		t.Error("bare pi footer must not be a text marker (the process probe owns it)")
+	}
+	drawn := strings.Repeat("─", 40) + "\n" + footer
+	if !runnerReady(drawn) {
+		t.Error("pi TUI chrome separators must count as ready")
+	}
+}
+
+// piSessionCreated against a fake PI_CODING_AGENT_DIR store.
+func TestPiSessionCreated(t *testing.T) {
+	cwd := "/tmp/bench-pi"
+	root := t.TempDir()
+	t.Setenv("PI_CODING_AGENT_DIR", root)
+	slug := monitor.SlugifyCWD(cwd) // e.g. --tmp-bench-pi--
+	if err := os.MkdirAll(filepath.Join(root, "sessions", slug), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	fresh := filepath.Join(root, "sessions", slug, "20261207_abc.jsonl")
+	if err := os.WriteFile(fresh, []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !piSessionCreated(cwd, time.Now().Add(-time.Minute)) {
+		t.Error("fresh session file must count as created")
+	}
+	if piSessionCreated(cwd, time.Now().Add(time.Minute)) {
+		t.Error("a file older than `since` must not count")
+	}
+	if piSessionCreated("/tmp/never-spawned", time.Now().Add(-time.Hour)) {
+		t.Error("missing cwd dir must read as no session")
+	}
+
+	// Non-jsonl noise never counts.
+	stale := filepath.Join(root, "sessions", slug, "notes.txt")
+	if err := os.WriteFile(stale, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if piSessionCreated(cwd, time.Now().Add(time.Minute)) {
+		t.Error("non-jsonl files must not count as session creation")
 	}
 }

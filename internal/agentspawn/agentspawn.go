@@ -11,6 +11,7 @@ package agentspawn
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -21,6 +22,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/maquinista-labs/maquinista/internal/config"
 	"github.com/maquinista-labs/maquinista/internal/memory"
+	"github.com/maquinista-labs/maquinista/internal/monitor"
 	"github.com/maquinista-labs/maquinista/internal/runner"
 	"github.com/maquinista-labs/maquinista/internal/sandbox"
 	"github.com/maquinista-labs/maquinista/internal/soul"
@@ -182,7 +184,10 @@ func spawnFreshVM(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config, p
 //     on); roles are host-bound by default (ADR-0021), so that branch serves
 //     the guest-capable set only — empty until the P5/P6 chain lands.
 //  4. Otherwise opens a new tmux window with the configured runner.
-//  5. Waits for the runner to be ready (warns on timeout, does not fail).
+//  5. Waits for the runner to be ready (MAQ-299 smart readiness: live
+//     panes are rescued by the process/session probe; a pane that is
+//     genuinely dead gets one in-place retry, then the row flips to
+//     'dead' and ErrRunnerNotReady is returned).
 //  6. Flips the agents row to status=running with the real instance handle.
 //  7. Calls spawner.Spawn(agentID) to start the inbox goroutine.
 //
@@ -288,9 +293,28 @@ func SpawnFresh(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config, p F
 		return "", fmt.Errorf("new tmux window: %w", err)
 	}
 
-	// 7. Wait for runner ready (warn-only).
-	if werr := WaitForReady(cfg.TmuxSessionName, windowID, 15*time.Second); werr != nil {
-		log.Printf("agentspawn: %s not ready within timeout: %v (first message may need manual Enter)", p.AgentID, werr)
+	// 7. Wait for runner ready. Smart readiness (MAQ-299): the probe rescues
+	// live-but-slow panes (pi's cold boot outdraws every text marker) before
+	// they are declared dead. A genuinely dead pane gets ONE in-place retry
+	// with backoff, then SpawnFresh gives up with ErrRunnerNotReady — the
+	// caller (taskscheduler.DispatchOne) parks needs-human instead of
+	// requeueing, which is what minted the endless -rN rounds.
+	if werr := WaitForReady(cfg.TmuxSessionName, windowID, runnerType, p.CWD, readyTimeout); werr != nil {
+		log.Printf("agentspawn: %s not ready (%v) — one retry with backoff", p.AgentID, werr)
+		time.Sleep(notReadyBackoff)
+		_ = tmux.KillWindow(cfg.TmuxSessionName, windowID)
+		windowID, err = tmux.NewWindow(cfg.TmuxSessionName, p.AgentID, p.CWD, runnerCmd, env)
+		if err != nil {
+			_, _ = pool.Exec(ctx, `UPDATE agents SET status='dead', last_seen=NOW() WHERE id=$1`, p.AgentID)
+			return "", fmt.Errorf("retry window for %s: %w", p.AgentID, err)
+		}
+		if werr2 := WaitForReady(cfg.TmuxSessionName, windowID, runnerType, p.CWD, readyTimeout); werr2 != nil {
+			log.Printf("agentspawn: %s still not ready after retry (%v) — giving up (no requeue churn)", p.AgentID, werr2)
+			if _, derr := pool.Exec(ctx, `UPDATE agents SET status='dead', last_seen=NOW() WHERE id=$1`, p.AgentID); derr != nil {
+				log.Printf("agentspawn: %s: marking dead row: %v", p.AgentID, derr)
+			}
+			return "", fmt.Errorf("agentspawn: %s: %w", p.AgentID, ErrRunnerNotReady)
+		}
 	}
 
 	// 8. Flip to running.
@@ -403,19 +427,122 @@ func ResolveRunnerCmd(cfg *config.Config, agentID, cwd string, hasSoul bool, res
 	return cmd, env
 }
 
+// ErrRunnerNotReady marks the genuine death: after the full ready-wait the
+// pane carries no text marker, no runner process, and no session-store
+// growth — and the one in-place retry reproduced it. The scheduler parks
+// needs-human on this class instead of requeueing (MAQ-299: requeueing is
+// what minted -r4/-r5/-r7/-r8 on fake pi deaths).
+var ErrRunnerNotReady = errors.New("runner did not become ready")
+
+// Spawn readiness knobs. readyTimeout covers pi's observed cold boot with
+// headroom (the 23:20:51 incident pane was functional the whole 15s);
+// notReadyBackoff spaces the single retry away from whatever just killed
+// the first pane.
+const (
+	readyTimeout    = 15 * time.Second
+	notReadyBackoff = 2 * time.Second
+)
+
+// Probe seams — package variables so tests can fake pane process and
+// session-store state without a real tmux server.
+var (
+	// probePaneCommand asks tmux for the pane's foreground command basename.
+	probePaneCommand = tmux.PaneCurrentCommand
+	// probePiSession reports whether pi's session store gained a transcript
+	// for cwd after since.
+	probePiSession = piSessionCreated
+)
+
 // WaitForReady polls the tmux pane until the runner TUI is ready or timeout.
-func WaitForReady(session, windowID string, timeout time.Duration) error {
+// Two readiness layers (MAQ-299):
+//
+//  1. Text markers (runnerReady) — prompt chrome, banners, TUI separators.
+//  2. Smart liveness — when no marker appears, probe the pane's foreground
+//     command (#{pane_current_command}: the runner or node still running)
+//     and, for pi, the session store (the transcript file appears ~1s after
+//     boot). A pane answering either probe is UP: treat as ready and let
+//     prompt delivery proceed instead of declaring the death that used to
+//     trigger the -rN respawn churn.
+//
+// runnerType/cwd may be empty — the smart probe then only trusts markers it
+// can attribute (empty runner disables the process probe; empty cwd disables
+// the pi session probe). The returned error always wraps ErrRunnerNotReady.
+func WaitForReady(session, windowID, runnerType, cwd string, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		text, err := tmux.CapturePane(session, windowID, false)
-		if err == nil && runnerReady(text) {
+		if text, err := tmux.CapturePane(session, windowID, false); err == nil && runnerReady(text) {
+			return nil
+		}
+		// The smart probe is authoritative even when the capture errored
+		// (a transient capture failure must not read as a dead pane).
+		if paneAlive(session, windowID, runnerType, cwd) {
 			return nil
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
 	text, _ := tmux.CapturePane(session, windowID, false)
-	return fmt.Errorf("runner did not become ready in %s; last pane snippet: %q",
-		timeout, lastLine(text))
+	return fmt.Errorf("runner did not become ready in %s; last pane snippet: %q: %w",
+		timeout, lastLine(text), ErrRunnerNotReady)
+}
+
+// paneAlive is the smart liveness probe: true when the pane's foreground
+// command is the runner (or its node runtime) or when pi's session store
+// grew for this cwd since the spawn — signals no dead pane can fake.
+func paneAlive(session, windowID, runnerType, cwd string) bool {
+	if runnerType != "" {
+		if cmd, err := probePaneCommand(session, windowID); err == nil && runnerAliveCommand(runnerType, cmd) {
+			return true
+		}
+	}
+	if runnerType == "pi" && cwd != "" {
+		return probePiSession(cwd, time.Now().Add(-readyTimeout))
+	}
+	return false
+}
+
+// runnerAliveCommand decides whether the pane's foreground command basename
+// means the runner is alive. The runner's own name (pi, claude, …) and
+// node — every JS runner's real process identity (pi is a node script;
+// tmux reports the exec'd interpreter, observed live as "pi" for pi panes)
+// — count. A shell (bash/sh) means the runner exited: NOT alive.
+func runnerAliveCommand(runnerType, cmd string) bool {
+	cmd = strings.TrimSpace(cmd)
+	if cmd == "" {
+		return false
+	}
+	return cmd == runnerType || cmd == "node"
+}
+
+// piSessionCreated reports whether pi's session store holds a transcript
+// for cwd modified after since (pi writes <ts>_<uuid>.jsonl under
+// <store>/<cwd-slug>/ ~1s after the TUI boots — hookless runners have no
+// SessionStart hook, so this file IS the session registration).
+func piSessionCreated(cwd string, since time.Time) bool {
+	dir := filepath.Join(piSessionsRoot(), monitor.SlugifyCWD(cwd))
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if !strings.HasSuffix(e.Name(), ".jsonl") {
+			continue
+		}
+		if info, ierr := e.Info(); ierr == nil && info.ModTime().After(since) {
+			return true
+		}
+	}
+	return false
+}
+
+// piSessionsRoot mirrors the monitor's session-store resolution
+// (PI_CODING_AGENT_DIR rebase; default ~/.pi/agent/sessions) — kept local
+// so agentspawn needs no config wiring for the probe.
+func piSessionsRoot() string {
+	if dir := os.Getenv("PI_CODING_AGENT_DIR"); dir != "" {
+		return filepath.Join(dir, "sessions")
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".pi", "agent", "sessions")
 }
 
 func runnerReady(paneText string) bool {
@@ -429,6 +556,10 @@ func runnerReady(paneText string) bool {
 	case strings.Contains(paneText, "brisar-bridge ready"):
 		// ADR-0014 P1: the bridge REPL banner (stderr at boot). The bridge
 		// is not a TUI — this banner is its only readiness marker.
+		return true
+	case tmux.HasChromeSeparator(paneText):
+		// MAQ-299: pi draws the same '─' chrome separators as Claude
+		// (PI-00 probe) — count them so a drawn TUI never reads as dead.
 		return true
 	}
 	return false
