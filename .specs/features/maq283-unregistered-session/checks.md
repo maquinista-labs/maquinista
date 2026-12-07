@@ -174,3 +174,15 @@ existing tests passing under `proof-suite-green-at-head`.
   6th template without the envelope or the count-test update). Fix owned by
   open PR #95 (MAQ-275); same finding is recorded in MAQ-287's C7. This
   docs-only card must not carry the fix.
+- **r3 finding (E8-class) — the heal queue mints test_cmd values that
+  `scripts/maquinista-done` mechanically cannot run**: the done script
+  expands `$TEST_CMD` unquoted (`TEST_OUTPUT=$($TEST_CMD 2>&1)`), so any
+  command with leading env assignments — including this task's minted
+  `metadata.test_cmd` (`GOCACHE=… TMPDIR=… go test …`) — dies at word
+  splitting with `GOCACHE=…: command not found`. r3 burned attempt 0 on
+  exactly this before wrapping the invocation in `env`. Every healer task
+  with this mint shape churns a generation per attempt until someone
+  rediscovers the workaround. Durable fix (one line, not this card): the
+  minter emits `env`-prefixed commands, or the done script runs the gate
+  via `bash -c "$TEST_CMD"`. Handoff note with the working invocation left
+  in `task_context` (kind `observation`) for the next generation.
