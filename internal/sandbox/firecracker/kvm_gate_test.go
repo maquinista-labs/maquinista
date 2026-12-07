@@ -29,6 +29,10 @@
 //	MAQUINISTA_KVM_GATE_ASSETS=dir     default ~/sandbox-assets
 //	MAQUINISTA_KVM_GATE_RUNDIR=dir     default ~/sandbox-gate-run (plan gate 8: never /tmp)
 //	MAQUINISTA_KVM_GATE_HOLDSECONDS=n  hold window for the abort run (default 0)
+//
+// The E2 gate (e2_gate_test.go, MAQUINISTA_E2_GATE=1) shares this TestMain:
+// setting either env var installs the signal handler, so `timeout -s TERM`
+// against the test binary tears down BOTH gates' tracked VMs.
 package firecracker
 
 import (
@@ -97,7 +101,7 @@ func gateKillAll() {
 // the test binary mid-session must not leave an FC process behind. Non-gate
 // runs (unit tests) keep the stock behavior — no signal handler installed.
 func TestMain(m *testing.M) {
-	if os.Getenv("MAQUINISTA_KVM_GATE") != "" {
+	if os.Getenv("MAQUINISTA_KVM_GATE") != "" || os.Getenv("MAQUINISTA_E2_GATE") != "" {
 		ch := make(chan os.Signal, 1)
 		signal.Notify(ch, syscall.SIGTERM, syscall.SIGINT)
 		done := make(chan int, 1)
@@ -806,10 +810,15 @@ func gateReadMirror(path string) []byte {
 	return b
 }
 
-// gateFCMatching lists host FC processes whose cmdline mentions dir.
-// pgrep exit 1 = no match = clean.
+// gateFCMatching lists host FC processes whose cmdline mentions dir. The
+// match requires the real FC process shape — a firecracker-v* binary invoked
+// with --api-sock/--config-file — because the bare "firecracker" substring
+// false-positives on the harness itself (P3 pitfall: the driver/test-binary
+// path may contain "firecracker"; pgrep matches any process whose cmdline
+// carries the pattern, and the E2 driver runs firecracker-e2.test from
+// inside the run dir). pgrep exit 1 = no match = clean.
 func gateFCMatching(dir string) string {
-	out, err := exec.Command("pgrep", "-fa", "firecracker").Output()
+	out, err := exec.Command("pgrep", "-fa", "firecracker-v.+(--api-sock|--config-file)").Output()
 	if err != nil {
 		return "" // none (exit 1) or pgrep missing — sockets are checked separately
 	}
