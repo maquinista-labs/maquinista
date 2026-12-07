@@ -72,3 +72,37 @@ done).
 - [ ] `internal/taskscheduler`, `internal/pipeline` tests unchanged-green —
       pinned roles keep the exact tmux spawn chain (row pre-registration,
       soul clone, memory seed, WaitForReady warn-only, status flip).
+
+## Gate-failure round 1 (2026-12-07 21:09): spurious red, root-caused and fixed
+
+- [x] Merger test gate red on `internal/pipeline` (401s). Branch blame
+      ruled out: the MAQ-289 commit does not touch `internal/pipeline`
+      (delta there is MAQ-271's, merged content); the exact 7-package gate
+      command re-ran green manually at 21:38 (exit 0, 7/7 ok).
+- [x] Live capture: while the orchestrator ran a second task's merge gate
+      (PID 626580, started 21:49:43), a pipeline suite run red-ed with 15
+      FAILs — every one the same assertion,
+      `gate worktree(s) leaked under /tmp: [/tmp/maquinista-gateclone-2259380964]`,
+      the LIVE clone of that other gate (birth time = gate-leg start
+      second; removed by its own cleanup when the gate finished).
+- [x] Root cause: `assertNoGateLeak` skipped only the host tree
+      (cwd ancestor). Two overlapping gates each saw the other's live
+      clone as a leak — deterministic red for whichever suite hit its
+      leak-sensitive tests during the overlap. Same mechanism red-ed
+      maq280's gates tonight (5 rounds, fixer diagnosis: disk-full
+      materialization + stale-base; the collision class is the same
+      shared-/tmp canary).
+- [x] Fix (test-only, `internal/pipeline/mergegate_test.go`): TestMain
+      snapshots gate-prefixed paths at binary start; `gateLeak` classifies
+      host-tree → skip (MAQ-29/30 canary intact), present-at-start → leak
+      (canary intact — leaks persist and flag on the next run),
+      born-mid-run → concurrent gate's live clone → skip.
+- [x] `TestGateLeakClassification` pins the five-way matrix (host,
+      pre-existing, mid-run foreign, mergegate-prefix variants).
+- [x] Canary not deadened: a pre-created foreign dir still fails the
+      suite naming the path (validated A/B: fail-with-dir, ok-without).
+- [x] Full `internal/pipeline` package green on the fix (see
+      /tmp/final-green.log on the box; run concurrent with another task's
+      `go test ./...` churning dockerd).
+- [x] `arch/pipeline.md` quality-gate section synced with the
+      concurrency scoping.
