@@ -20,9 +20,13 @@ binário; falta prova com 2 VMs concorrentes (e2e roda 1 por vez).
    do healer (isso vira item de fila, com evidência).
 
 ## FILA
-- E1. Diagnóstico readiness 15s (first-send do pi no agentspawn). Reproduzir 1
-  spawn + capture-pane logo após; comparar com fluxo e2e. Alvo: onde o primeiro
-  prompt é injetado. Falsificador: 3 ticks sem causa → documentar hipóteses, ir p/ E3.
+- E1. ✅ RESOLVIDO no tick 2 (causa raiz + fix aplicado). Cadeia: box `.env` tinha
+  `MAQUINISTA_SANDBOX_BACKEND=firecracker` (herança P4) → sidecar `driverFor`
+  (manager.go:162) escolhe driver pelo backend GLOBAL → vmDriver →
+  `Attach("@N")` → `firecracker: bad instance id` → 5 attempts → inbox `dead` →
+  1ª mensagem nunca chega ao pane. Fix: flip `.env`→tmux + restart 14:36 CET
+  (backup `.env.bak-20261207`). Seguinte de código (E6): `driverFor` deve resolver
+  POR AGENTE, não global — via PR com gate local verde.
 - E2. 2 VMs firecracker concorrentes (per-VM disk) — e2e ou prod. Falsificador:
   prod sem VM até tick ~12 → registrar tmux-native e adiar pro dia.
 - E3. PR #86 (MAQ-61) CONFLICTING: variant B playbook — merge origin/main na
@@ -34,7 +38,38 @@ binário; falta prova com 2 VMs concorrentes (e2e roda 1 por vez).
   PR com gate local verde. Falsificador: 3 ticks sem avanço → documentar as
   decisões pendentes no card e pausar E5 até revisão humana.
 
+- E6. (novo, do E1) Fix de código: `sidecar.Manager.driverFor` (internal/sidecar/
+  manager.go:162) escolhe vmDriver/tmuxDriver pelo backend GLOBAL do provider;
+  com fleet mista (ou flag errada) o par spawn/drive diverge. Durable fix: resolver
+  driver POR AGENTE (ex.: tmux_window com prefixo `@` = tmux, ou coluna backend na
+  agents row). PR em worktree dedicado, gate §10 verde. Não é heal card — é item
+  do loop.
+
 ## LOG
+- tick=2 (13:33–13:45 UTC): **E1 fechado.** Daemon active em todo o tick; o loop
+  de erro no journal era o PRÓPRIO bug E1 (readiness/respawn), não um loop novo.
+  Evidência:
+  - `agent_inbox` rows dos spawns 14:24–14:34 CET: todas `status=dead, attempts=5`,
+    claimed/processed NULL (probe psql -Atc). Pane @210 (reviewer r87, 9 min de
+    idade) SEM texto da task — só exports + TUI do pi (capture-pane).
+  - Erro real em `agent_inbox.last_error`: `sidecar healer-…: attach vm @216:
+    firecracker: bad instance id "@216"` — vmDriver dirigindo pane tmux.
+  - Código: `internal/sidecar/manager.go:162 driverFor` escolhe por backend
+    global; `agentspawn.go` spawn tmux-native direto (não via provider) →
+    divergência. Box `.env` linha `MAQUINISTA_SANDBOX_BACKEND=firecracker`
+    (grep) + banner de boot `sandbox backend: firecracker` (journal 11:33:13).
+  - Fix ops (reversível, sem SQL): backup `.env.bak-20261207`, flip para
+    `=tmux`, `sudo -n systemctl restart maquinista` → active + banner
+    `sandbox backend: tmux` (14:36:01 CET). Reconcile restaurou panes.
+  - Prova pós-fix: `reviewer-…-r88 processed attempts=1 (14:37:00→14:37:11)`;
+    `healer-7ec93302-…-r2 processed attempts=1`. Pre-fix seguem dead (histórico,
+    esperado — pipeline re-deriva rounds novas: r2/r3 já spawmando).
+  - Leftover: proc firecracker 1679658 de e2e (`sandbox-run-e2e/e2e-pi`) roda na
+    box — não é caminho do daemon; registrar/limpar no tick E2.
+  - Pendências tick 3: (a) confirmar row `healer-d93a51d2-…-r2 pending` foi
+    processada; (b) abrir E6 em worktree + PR; (c) card MAQ para o driverFor
+    (dogfood) se Linear ok; (d) MAQ-61 (r88 processado) deve progredir —
+    checar verdict/outbox.
 - tick=1 (00:04–00:20 UTC): prod OK (is-active=active; journal só sweeps do
   monitor + `linear api error: usage limit exceeded (retries next sweep)`).
   **E1 progresso — evidência coletada:**
