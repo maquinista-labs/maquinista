@@ -71,6 +71,41 @@ func TestSlugifyJobName(t *testing.T) {
 	}
 }
 
+// MAQ-277 regression (07/12 incident): a firecracker FLEET must never strip
+// DATABASE_URL from tmux-TARGET spawns — every host-bound pane's runner hook
+// needs the DB to register agents.session_id, and the old deployment-level
+// gate silently produced hookless panes under a firecracker config (watchdog
+// churn, 21 doctor cards). The decision now keys on the target substrate
+// (main's TestResolveRunnerCmd_DatabaseURLByTargetBackend pins the full
+// target matrix); this sweeps every fleet-backend value at a fixed tmux
+// target so no fleet setting can reintroduce the deployment-level gate, and
+// pins the no-config case: an empty cfg.DatabaseURL must leave no key at
+// all (not an empty string the hook might treat as set). Guest isolation is
+// enforced twice over: the firecracker target never receives the URL here,
+// and the provider redacts daemon secrets at the vsock crossing regardless
+// of what the caller built (sandbox/firecracker
+// TestSpawnRedactsDaemonSecretsFromGuestEnv).
+func TestResolveRunnerCmd_DatabaseURLKeysOnTargetNotFleet(t *testing.T) {
+	for _, fleet := range []string{"", "tmux", "firecracker"} {
+		cfg := baseConfig()
+		cfg.DatabaseURL = "postgres://maquinista:secret@localhost:5434/maquinistadb"
+		cfg.SandboxBackend = fleet
+		_, env := ResolveRunnerCmd(cfg, "agent-1", t.TempDir(), false, "", "tmux")
+		if env["DATABASE_URL"] != cfg.DatabaseURL {
+			t.Errorf("fleet=%q: tmux target lost DATABASE_URL: %q", fleet, env["DATABASE_URL"])
+		}
+	}
+
+	// No URL configured — no key at all, whichever target is declared.
+	cfg := baseConfig()
+	for _, backend := range []string{"", "tmux", "firecracker"} {
+		_, env := ResolveRunnerCmd(cfg, "agent-1", t.TempDir(), false, "", backend)
+		if v, ok := env["DATABASE_URL"]; ok {
+			t.Errorf("backend=%q: DATABASE_URL present with empty cfg.DatabaseURL: %q", backend, v)
+		}
+	}
+}
+
 // MAQ-41: pipeline roles are task-scoped — SpawnFresh must refuse to mint a
 // row with an empty TaskID instead of silently inserting task_id=NULL (a
 // binding no completion leg can see). The check fires before any pool/tmux

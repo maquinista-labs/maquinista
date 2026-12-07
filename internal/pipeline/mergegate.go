@@ -95,9 +95,18 @@ const (
 )
 
 // testGateCmd is the command the test leg appends the touched packages to.
+// `-p 1` serializes package execution: DB-backed suites here spin a disposable
+// Postgres container per test (dbtest.PgContainer), and when several packages
+// churn containers concurrently — the default multi-package `go test` runs
+// them in parallel — peak memory (containers + parallel compiles) on this
+// co-tenanted box has killed the test binary mid-suite: a bare `FAIL` with no
+// `--- FAIL` block on a branch whose full suite passes serialized (the
+// 2026-12-07 MAQ-277 gate red: approved twice, green in isolation, dead at
+// end-of-suite). Serialized wall time (~7 min for the six-package selection)
+// stays inside testGateTimeout; same tests, same verdicts — scheduling only.
 // A var so tests can substitute a stub; production always runs the stock Go
 // toolchain from PATH.
-var testGateCmd = []string{"go", "test"}
+var testGateCmd = []string{"go", "test", "-p", "1"}
 
 // buildGateStep / testGateStep name the two legs in payloads and logs.
 const (

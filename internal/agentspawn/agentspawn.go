@@ -120,6 +120,13 @@ func backendFor(role string, prov sandbox.Provider) sandbox.Provider {
 // set to the RESOLVED runner type (not cfg.DefaultRunner — a role-soul
 // override must reach the profile lookup). MAQUINISTA_PI_MODEL rides along:
 // the guest pi reads it from its own environment.
+//
+// Ownership of the ADR-0014 D6 credential boundary (MAQ-277): the ENFORCED
+// layer is the provider choke point — firecracker.Provider.Spawn redacts
+// daemon secrets from every guest PTY request regardless of caller. The
+// DATABASE_URL delete here is redundant defense-in-depth for this one path,
+// kept because guestEnvFrom is the guest env SHAPER: its key set documents
+// what a guest environment must never contain.
 func guestEnvFrom(env map[string]string, runnerType, modelOverride string) map[string]string {
 	out := make(map[string]string, len(env)+1)
 	for k, v := range env {
@@ -318,9 +325,19 @@ func ResolveRunnerCmd(cfg *config.Config, agentID, cwd string, hasSoul bool, res
 	if backend == "" {
 		backend = cfg.SandboxBackend
 	}
-	// P4: env crosses the vsock into the guest for firecracker — the
-	// daemon's DB credentials must never reach the VM. Guests run
-	// profile-managed runners (internal/sandbox/runner) with no DB access.
+	// MAQ-277 (07/12 incident) + P4: the DATABASE_URL question keys on the
+	// TARGET substrate the caller declares, never on the fleet config
+	// alone — since MAQ-288 a firecracker deployment legitimately mints
+	// tmux-native panes (host-bound roles), and the old deployment-level
+	// gate (cfg.SandboxBackend != "firecracker") stripped the credential
+	// from exactly those spawns: no DB in the runner hook, no
+	// agents.session_id ever registered, the review loop churning on the
+	// 10-min watchdog for three hours (21 doctor cards in one morning).
+	// This gate only shapes the env map; the ENFORCED credential boundary
+	// (ADR-0014 D6: credentials never leave the host) is the provider
+	// choke point — sandbox/firecracker.Provider.Spawn redacts daemon
+	// secrets from every guest PTY request regardless of what the caller
+	// built here.
 	if cfg.DatabaseURL != "" && backend != "firecracker" {
 		env["DATABASE_URL"] = cfg.DatabaseURL
 	}

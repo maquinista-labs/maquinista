@@ -715,6 +715,50 @@ func TestRingTrimAndANSIScrub(t *testing.T) {
 // req.Env, so a caller env without PATH left pi unable to spawn `sh`
 // (`spawn sh ENOENT` on every bash tool call). Defaults must fill in
 // caller-wins.
+// MAQ-277 regression (07/12 incident): the caller's env map crosses the
+// vsock as the guest child's COMPLETE environment (P4-8 contract), so the
+// daemon credential boundary must live HERE — the one choke point every
+// VM spawn passes through — not in ResolveRunnerCmd's deployment-level
+// gate, which stripped DATABASE_URL from host-pane spawns and left every
+// pipeline agent hookless. Guests keep everything else caller-wins.
+func TestSpawnRedactsDaemonSecretsFromGuestEnv(t *testing.T) {
+	l := &fakeLauncher{t: t, startGuest: true}
+	p, _ := testProvider(t, l)
+
+	env := map[string]string{
+		"RUNNER_TYPE":  "pi",
+		"DATABASE_URL": "postgres://maquinista:secret@localhost:5434/maquinistadb",
+		"AGENT_ID":     "a-secret",
+	}
+	if _, err := p.Spawn("maq", "a-secret", "/work", "", env); err != nil {
+		t.Fatalf("Spawn: %v", err)
+	}
+
+	_, reqs := l.guests[0].snapshot()
+	if len(reqs) != 1 {
+		t.Fatalf("want 1 pty request, got %d", len(reqs))
+	}
+	got := reqs[0].Env
+	if _, ok := got["DATABASE_URL"]; ok {
+		t.Fatalf("DATABASE_URL reached the guest PTY request: %v", got)
+	}
+	// Non-secret env still rides caller-wins.
+	if got["AGENT_ID"] != "a-secret" {
+		t.Fatalf("AGENT_ID lost in redaction: %v", got)
+	}
+	if got["RUNNER_TYPE"] != "pi" {
+		t.Fatalf("RUNNER_TYPE lost in redaction: %v", got)
+	}
+	// The caller's map is untouched (profile persistence re-reads it).
+	if env["DATABASE_URL"] == "" {
+		t.Fatalf("redaction mutated the caller's env map")
+	}
+}
+
+// P4-8 drive (05/12): the guest PTY replaces the child environment with
+// req.Env, so a caller env without PATH left pi unable to spawn `sh`
+// (`spawn sh ENOENT` on every bash tool call). Defaults must fill in
+// caller-wins.
 func TestWithGuestDefaultsCallerWins(t *testing.T) {
 	got := withGuestDefaults(map[string]string{"PATH": "/custom", "FOO": "bar"})
 	if got["PATH"] != "/custom" {
