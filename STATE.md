@@ -1,10 +1,12 @@
 # STATE.md — Ralph loop noturno (fix firecracker workers / pipeline prod)
 
-Contexto 07/12 ~00:50 UTC: prod @ fb84068 (PR #88 per-VM disk), daemon active.
-Bloqueio real: implementor/reviewer spawnam em panes tmux e falham readiness 15s
-("first message may need manual Enter") — loop r4→r5→r7. Prod é tmux-native
-(0 firecracker em produção). Bug ext4 per-VM disk corrigido no binário; falta
-prova com 2 VMs concorrentes (e2e roda 1 por vez).
+Contexto 07/12 ~14:00 UTC (re-arm): prod @ 670e628 (PR #89 heal queue: doctor
+arquiva heal cards, agente healer dedicado os reclama), daemon active. Linear
+destravado (220/250 slots, issueCreate OK; card MAQ-273 em Backlog prio 2).
+Bloqueio real (inalterado): implementor/reviewer spawnam em panes tmux e falham
+readiness 15s ("first message may need manual Enter") — loop r4→r5→r7. Prod é
+tmux-native (0 firecracker em produção). Bug ext4 per-VM disk corrigido no
+binário; falta prova com 2 VMs concorrentes (e2e roda 1 por vez).
 
 ## LEIS
 1. Ao fim do tick: daemon active + journal sem loop de erro novo.
@@ -13,6 +15,9 @@ prova com 2 VMs concorrentes (e2e roda 1 por vez).
 4. Todo achado com evidência.
 5. Tick ~4 min parede; estado parcial aqui.
 6. Sem cronjobs; sem editar skills; nunca ecoar segredos.
+7. Heal cards (label heal) são trabalho do agente healer — nunca consertar à
+   mão. Se o healer não pegar card em 3 ticks seguidos, investigar o routing
+   do healer (isso vira item de fila, com evidência).
 
 ## FILA
 - E1. Diagnóstico readiness 15s (first-send do pi no agentspawn). Reproduzir 1
@@ -24,6 +29,10 @@ prova com 2 VMs concorrentes (e2e roda 1 por vez).
   maq61 em worktree, resolver, gate §10, push, corrigir título (title case).
   Playbook: ~/.hermes/skills/software-development/maquinista-ops/references/human-gate-merge-playbook.md
 - E4. (só se E1 ok) Retomar triggering via Linear.
+- E5. MAQ-273 (Backlog, prio 2): doctor tier-1 deterministic heal — registry +
+  doctor seam + attempt counter. Spec no card; implementar em worktree dedicado,
+  PR com gate local verde. Falsificador: 3 ticks sem avanço → documentar as
+  decisões pendentes no card e pausar E5 até revisão humana.
 
 ## LOG
 - tick=1 (00:04–00:20 UTC): prod OK (is-active=active; journal só sweeps do
