@@ -84,13 +84,49 @@ real failure was prompt delivery stalled daemon-wide):
 Each cardable row files **one operator card** (ADR-0017): a row in
 `operator_cards` (dedup: `(kind, COALESCE(handle, agent_id))`, open-only
 partial unique index), a Pipeline-topic announcement, and — when the
-tickets env is configured — a Linear issue carrying the `operator`
-label in Todo (`pipeline.LinearCardFiler`). The card names the handle,
-pane/window, the expected spawn path, and the class diagnosis; it never
-auto-repairs (no hand-built env injection, no state surgery). Cards
-auto-resolve when the premise heals (`session_id` registers, or the row
-leaves the live set) — `resolved_by` records `doctor:healed` /
-`doctor:agent-gone`, and the board copy closes to Done best-effort.
+tickets env is configured — a Linear issue carrying the `heal` label in
+Todo (`pipeline.LinearCardFiler`, the MAQ-221 heal queue the dedicated
+pipeline-healer claims). The card names the handle, pane/window, the
+expected spawn path, and the class diagnosis. Cards auto-resolve when the
+premise heals (`session_id` registers, or the row leaves the live set) —
+`resolved_by` records `doctor:healed` / `doctor:agent-gone`, and the board
+copy closes to Done best-effort.
+
+**Tier-1: the deterministic heal seam (MAQ-273).** Since MAQ-273 the card
+is the ESCALATION path, not the first response. Before filing, each
+finding is matched against the deterministic heal registry
+(`internal/heal`; `Config.Registry`, wired to `heal.DefaultRegistry` in
+`cmd_start.go`):
+
+- **Known finding (registry hit)** — the doctor applies the fix in place,
+  logs the outcome as evidence in the daemon log, and files NO card (card
+  filing is a scarce resource: the 07/12 `USAGE_LIMIT_EXCEEDED` quota
+  incident retried every sweep while slots were exhausted). The shipped
+  fix is `requeue_dead_inbox` (kind `prompt_undelivered`): flip the
+  finding's own `agent_inbox` dead rows back to `pending`, attempts reset,
+  releasing them to the stock delivery machinery — the storm class is
+  usually a transient stall the rows never retry out of. Fixes are
+  idempotent and guarded by the same r1-suicide contract as the healer
+  soul (migration 048): a fix never restarts/redeploys the orchestrator
+  and never touches anything outside the finding's own rows — the heal
+  package has no process surface at all (enforced by test).
+- **Budget spent** — the per-finding-kind attempt counter
+  (`heal_attempts`, migration 050) increments on every applied attempt;
+  a finding still detected after `MAQUINISTA_DOCTOR_MAX_AUTO_HEALS`
+  (default 3) escalates to exactly ONE heal card whose
+  `operator_cards.metadata` embeds `{auto_heal: {kind, fix, attempts,
+  history[]}}` (mirrored into the card body), so the spawned healer
+  starts from history instead of blind retry 0. Post-escalation sweeps
+  apply no further fixes; the open-card dedup holds the line at one.
+- **Unknown finding** — no registry entry: cards immediately. Tier-1
+  never blocks tier-2.
+- **Episode reset** — a counter whose row stops being detected (healed,
+  or left the live set) is deleted: a later recurrence starts a fresh
+  episode instead of escalating on inherited attempts. The reset keys on
+  the ROW, not the class — a requeued row sitting `pending` classifies as
+  healthy-waiting (skip) but is still detected, so a persistent stall
+  keeps its count and walks to escalation instead of looping tier-1
+  forever.
 
 The sweep is **tmux-backed only (MAQ-284)**: its premise — env reaches the
 pane, so the runner can register a session — does not hold under the

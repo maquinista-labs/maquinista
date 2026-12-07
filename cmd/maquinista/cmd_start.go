@@ -22,6 +22,7 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/egress"
 	"github.com/maquinista-labs/maquinista/internal/gh"
 	"github.com/maquinista-labs/maquinista/internal/git"
+	"github.com/maquinista-labs/maquinista/internal/heal"
 	"github.com/maquinista-labs/maquinista/internal/inboxecho"
 	"github.com/maquinista-labs/maquinista/internal/jobreg"
 	"github.com/maquinista-labs/maquinista/internal/listener"
@@ -290,6 +291,10 @@ func runOrchestratorSupervised(ctx context.Context) error {
 		// MAQ-284: the sweep's hook/env premise is tmux-specific; the parsed
 		// config (defaults applied) is the authority on the backend.
 		dcfg.SandboxBackend = cfg.SandboxBackend
+		// MAQ-273: the tier-1 deterministic heal seam — known findings are
+		// fixed in place before any card is filed (nil registry = every
+		// finding cards). Same instance serves boot + periodic sweeps.
+		dcfg.Registry = heal.DefaultRegistry(pool)
 		if tcfg := pipeline.FromEnv(); tcfg.Enabled() && (tcfg.Provider == "" || tcfg.Provider == "linear") {
 			dcfg.Filer = pipeline.LinearCardFiler{
 				Client: pipeline.NewLinearClient(tcfg.APIKey),
@@ -300,7 +305,8 @@ func runOrchestratorSupervised(ctx context.Context) error {
 			log.Printf("doctor: boot sweep: %v", err)
 		}
 		go doctor.Run(ctx, pool, dcfg)
-		log.Printf("doctor: started (sweep every %s, spawn grace %s)", dcfg.Interval, dcfg.Grace)
+		log.Printf("doctor: started (sweep every %s, spawn grace %s, tier-1 registry %s, budget %d)",
+			dcfg.Interval, dcfg.Grace, heal.RegistryOn(dcfg.Registry), dcfg.EffectiveMaxAutoHeals())
 	}
 
 	claudeSrc := monitor.NewClaudeSource(cfg, pool, b.State(), ms)

@@ -13,6 +13,7 @@ package doctor
 
 import (
 	"context"
+	"encoding/json"
 	"strconv"
 	"strings"
 	"testing"
@@ -21,6 +22,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/maquinista-labs/maquinista/internal/db"
 	"github.com/maquinista-labs/maquinista/internal/dbtest"
+	"github.com/maquinista-labs/maquinista/internal/heal"
 	"github.com/maquinista-labs/maquinista/internal/pipeline"
 )
 
@@ -687,5 +689,212 @@ func TestClassify(t *testing.T) {
 	}
 	if got := classify(hookless, inboxEvidence{DeadRows: 1, ProcessedRows: 3}); got != classPromptUndelivered {
 		t.Errorf("hookless, dead beats processed → %v, want classPromptUndelivered", got)
+	}
+}
+
+// ---- tier-1: the deterministic heal seam (MAQ-273) --------------------------
+
+// stubHealFix is a registry fix that reports applied but clears nothing —
+// the persistent-finding arm of the tier-1 tests.
+type stubHealFix struct{ applications int }
+
+func (f *stubHealFix) ID() string { return "stub_never_clears" }
+
+func (f *stubHealFix) Apply(ctx context.Context, fd heal.Finding) (heal.Outcome, error) {
+	f.applications++
+	return heal.Outcome{Detail: "stub: applied, cleared nothing"}, nil
+}
+
+// AC 1: a known transient finding (the storm class — dead prompt rows)
+// self-heals with ZERO cards filed: tier-1 requeues in place, logs the
+// outcome, and the episode closes cleanly when the row heals.
+func TestSweep_Tier1RequeueSelfHealsWithoutCard(t *testing.T) {
+	p := testPool(t)
+	ctx := context.Background()
+	a := UnregisteredAgent{
+		ID: "healer-a1111111-1111-4111-8111-111111111111", Role: "healer", Runner: "pi",
+		Session: "maquinista", Window: "@301", WindowNm: "healer-a1111111-1111-4111-8111-111111111111",
+	}
+	seedAgent(t, p, a, "", "running")
+	seedInboxRow(t, p, a.ID, "dead", 5, "lease expired before send-keys")
+	filer := &fakeFiler{}
+	cfg := Config{Grace: DefaultGrace, Filer: filer, Registry: heal.DefaultRegistry(p)}
+
+	res, err := SweepOnce(ctx, p, cfg)
+	if err != nil {
+		t.Fatalf("SweepOnce: %v", err)
+	}
+	if res.AutoHealed != 1 {
+		t.Fatalf("auto-healed = %d, want 1", res.AutoHealed)
+	}
+	if res.Opened != 0 || countOpen(t, p) != 0 {
+		t.Fatalf("tier-1 must file no card (opened=%d, open rows=%d)", res.Opened, countOpen(t, p))
+	}
+	if len(filer.files) != 0 {
+		t.Fatalf("board filings = %d, want 0", len(filer.files))
+	}
+	if n := notifyCount(t, p); n != 0 {
+		t.Fatalf("pipeline notifies = %d, want 0 (a successful self-heal is log evidence, not an alert)", n)
+	}
+	var status string
+	var attempts int
+	if err := p.QueryRow(ctx, `SELECT status, attempts FROM agent_inbox WHERE agent_id = $1`, a.ID).
+		Scan(&status, &attempts); err != nil {
+		t.Fatalf("read inbox: %v", err)
+	}
+	if status != "pending" || attempts != 0 {
+		t.Fatalf("dead row must be requeued (status=%s attempts=%d)", status, attempts)
+	}
+	if n, _, err := heal.AttemptsFor(ctx, p, heal.FindingPromptUndelivered, a.dedupKey()); err != nil || n != 1 {
+		t.Fatalf("episode attempts = %d err=%v, want 1", n, err)
+	}
+
+	// Next sweep: the row sits pending (healthy-waiting, skip class) but is
+	// still detected — the episode must SURVIVE the skip sweep (a persistent
+	// stall dead-letters again within the minute; erasing the count there
+	// would loop tier-1 forever without escalating).
+	res, err = SweepOnce(ctx, p, cfg)
+	if err != nil {
+		t.Fatalf("SweepOnce #2: %v", err)
+	}
+	if res.Skipped != 1 {
+		t.Fatalf("pending row must be skipped as healthy-waiting, skipped=%d", res.Skipped)
+	}
+	if n, _, _ := heal.AttemptsFor(ctx, p, heal.FindingPromptUndelivered, a.dedupKey()); n != 1 {
+		t.Fatalf("episode must survive a skip sweep, attempts = %d", n)
+	}
+
+	// Delivery succeeds, the runner starts, the monitor binds the session —
+	// the episode ends with zero cards ever filed and the counter reset.
+	if _, err := p.Exec(ctx, `UPDATE agent_inbox SET status='processed', processed_at=NOW() WHERE agent_id=$1`, a.ID); err != nil {
+		t.Fatalf("deliver: %v", err)
+	}
+	if _, err := p.Exec(ctx, `UPDATE agents SET session_id='pi-session-1' WHERE id=$1`, a.ID); err != nil {
+		t.Fatalf("heal: %v", err)
+	}
+	res, err = SweepOnce(ctx, p, cfg)
+	if err != nil {
+		t.Fatalf("SweepOnce #3: %v", err)
+	}
+	if res.Detected != 0 || res.Opened != 0 || countOpen(t, p) != 0 {
+		t.Fatalf("healed row must stay cardless (detected=%d opened=%d open=%d)", res.Detected, res.Opened, countOpen(t, p))
+	}
+	if n, _, _ := heal.AttemptsFor(ctx, p, heal.FindingPromptUndelivered, a.dedupKey()); n != 0 {
+		t.Fatalf("finished episode must reset the counter, attempts = %d", n)
+	}
+}
+
+// AC 2: a persistently recurring finding produces exactly ONE heal card,
+// after the tier-1 budget, with the attempt history embedded in the card
+// metadata (and the board body) — and stops burning fix attempts once
+// escalated.
+func TestSweep_Tier1RecurringFindingEscalatesToOneCardWithHistory(t *testing.T) {
+	p := testPool(t)
+	ctx := context.Background()
+	a := UnregisteredAgent{
+		ID: "healer-b2222222-2222-4222-8222-222222222222", Role: "healer", Runner: "pi",
+		Session: "maquinista", Window: "@302", WindowNm: "healer-b2222222-2222-4222-8222-222222222222",
+	}
+	seedAgent(t, p, a, "", "running")
+	seedInboxRow(t, p, a.ID, "dead", 5, "daemon-wide delivery stall")
+	filer := &fakeFiler{}
+	fix := &stubHealFix{}
+	reg := heal.NewRegistry()
+	reg.Register(heal.FindingPromptUndelivered, fix)
+	cfg := Config{Grace: DefaultGrace, Filer: filer, Registry: reg, MaxAutoHeals: 2}
+
+	for sweep := 1; sweep <= 2; sweep++ {
+		res, err := SweepOnce(ctx, p, cfg)
+		if err != nil {
+			t.Fatalf("SweepOnce #%d: %v", sweep, err)
+		}
+		if res.Opened != 0 || res.AutoHealed != 1 {
+			t.Fatalf("sweep %d: opened=%d auto-healed=%d, want 0/1 (within budget)", sweep, res.Opened, res.AutoHealed)
+		}
+	}
+	if fix.applications != 2 {
+		t.Fatalf("fix applications = %d, want 2", fix.applications)
+	}
+
+	// Third sweep: budget spent, finding still detected — exactly one card.
+	res, err := SweepOnce(ctx, p, cfg)
+	if err != nil {
+		t.Fatalf("SweepOnce #3: %v", err)
+	}
+	if res.Opened != 1 || countOpen(t, p) != 1 {
+		t.Fatalf("escalation must file exactly one card (opened=%d open=%d)", res.Opened, countOpen(t, p))
+	}
+	if len(filer.files) != 1 {
+		t.Fatalf("board filings = %d, want 1", len(filer.files))
+	}
+	if n := notifyCount(t, p); n != 1 {
+		t.Fatalf("pipeline notifies = %d, want 1", n)
+	}
+
+	// The card embeds the attempt history in metadata AND in the filed body.
+	var stored map[string]autoHealMeta
+	var metaRaw []byte
+	if err := p.QueryRow(ctx, `SELECT metadata FROM operator_cards WHERE kind=$1 AND dedup_key=$2 AND status='open'`,
+		Kind, a.dedupKey()).Scan(&metaRaw); err != nil {
+		t.Fatalf("read card metadata: %v", err)
+	}
+	if err := json.Unmarshal(metaRaw, &stored); err != nil {
+		t.Fatalf("metadata must be the {auto_heal: ...} envelope: %v (%s)", err, metaRaw)
+	}
+	ah, ok := stored["auto_heal"]
+	if !ok {
+		t.Fatalf("metadata missing auto_heal key: %s", metaRaw)
+	}
+	if ah.Kind != heal.FindingPromptUndelivered || ah.Fix != "stub_never_clears" || ah.Attempts != 2 || len(ah.History) != 2 {
+		t.Fatalf("auto_heal metadata = %+v", ah)
+	}
+	for _, section := range []string{filer.files[0], "Tier-1 auto-heal (MAQ-273)", "stub: applied, cleared nothing"} {
+		if !strings.Contains(filer.files[0], section) {
+			t.Errorf("board body must carry the tier-1 history, missing %q in: %.200s", section, filer.files[0])
+		}
+	}
+
+	// Once escalated, the doctor stops applying fixes and the dedup holds:
+	// further sweeps neither re-fix nor re-card.
+	before := fix.applications
+	res, err = SweepOnce(ctx, p, cfg)
+	if err != nil {
+		t.Fatalf("SweepOnce #4: %v", err)
+	}
+	if res.AutoHealed != 0 || fix.applications != before {
+		t.Fatalf("post-escalation sweeps must not re-apply the fix (applications=%d)", fix.applications)
+	}
+	if res.Opened != 0 || countOpen(t, p) != 1 {
+		t.Fatalf("post-escalation sweeps must not re-card (opened=%d open=%d)", res.Opened, countOpen(t, p))
+	}
+}
+
+// An unknown finding (no registry entry for its kind) skips tier-1 and
+// cards immediately with empty metadata — the seam never blocks tier-2.
+func TestSweep_Tier1UnknownFindingCardsImmediately(t *testing.T) {
+	p := testPool(t)
+	ctx := context.Background()
+	a := p0Agent() // hook runner (claude) — env_failure has no registry fix
+	seedAgent(t, p, a, "", "running")
+	filer := &fakeFiler{}
+	cfg := Config{Grace: DefaultGrace, Filer: filer, Registry: heal.DefaultRegistry(p)}
+
+	res, err := SweepOnce(ctx, p, cfg)
+	if err != nil {
+		t.Fatalf("SweepOnce: %v", err)
+	}
+	if res.Opened != 1 || res.AutoHealed != 0 {
+		t.Fatalf("unknown finding must card immediately (opened=%d auto-healed=%d)", res.Opened, res.AutoHealed)
+	}
+	var metaRaw []byte
+	if err := p.QueryRow(ctx, `SELECT metadata FROM operator_cards WHERE kind=$1 AND dedup_key=$2 AND status='open'`,
+		Kind, a.dedupKey()).Scan(&metaRaw); err != nil {
+		t.Fatalf("read card metadata: %v", err)
+	}
+	if string(metaRaw) != "{}" {
+		t.Fatalf("card that never saw tier-1 must store empty metadata, got %s", metaRaw)
+	}
+	if strings.Contains(filer.files[0], "Tier-1 auto-heal") {
+		t.Fatalf("card without tier-1 history must not render the section: %.200s", filer.files[0])
 	}
 }

@@ -48,18 +48,33 @@
 // run the sweep only for tmux-mode deployments, the same way
 // SweepStaleWindowBindings no-ops for firecracker; ConfigFromEnv carries
 // the backend so the daemon gets the gate for free.
+//
+// Since MAQ-273 the sweep is also tier-1: before filing, each finding is
+// matched against the deterministic heal registry (internal/heal). A known
+// finding is fixed in place — requeue the undelivered prompt rows — logged
+// as evidence in the daemon log, and files NO card; the per-finding
+// attempt counter (heal_attempts, migration 050) walks persistently
+// recurring findings to exactly one escalation card whose metadata embeds
+// the attempt history, so the spawned healer starts from evidence instead
+// of blind retry 0. Unknown findings (no registry entry) skip tier-1 and
+// file immediately — the seam never blocks tier-2. The seam is on only
+// when Config.Registry is set (cmd_start wires heal.DefaultRegistry);
+// a nil registry is the pre-MAQ-273 behavior, every finding cards.
 package doctor
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/maquinista-labs/maquinista/internal/heal"
 	"github.com/maquinista-labs/maquinista/internal/pipeline"
 	"github.com/maquinista-labs/maquinista/internal/runner"
 )
@@ -87,6 +102,9 @@ const DefaultSweepInterval = 5 * time.Minute
 const (
 	GraceEnv = "MAQUINISTA_DOCTOR_GRACE"
 	SweepEnv = "MAQUINISTA_DOCTOR_SWEEP"
+	// MaxAutoHealsEnv bounds the tier-1 budget per finding kind (MAQ-273):
+	// attempts past it escalate to the heal queue.
+	MaxAutoHealsEnv = "MAQUINISTA_DOCTOR_MAX_AUTO_HEALS"
 )
 
 // resolvedHealed / resolvedGone are the resolved_by stamps: the card's
@@ -129,6 +147,23 @@ type Config struct {
 	// and its re-spawn advice could never heal it (MAQ-284). Same no-op
 	// contract as agent.SweepStaleWindowBindings.
 	SandboxBackend string
+	// Registry is the tier-1 deterministic heal surface (MAQ-273):
+	// findings it knows are fixed in place, no card filed; a finding still
+	// detected after MaxAutoHeals attempts escalates to one card carrying
+	// the attempt history. Nil = seam off (pre-MAQ-273 behavior: every
+	// cardable finding files). cmd_start wires heal.DefaultRegistry(pool).
+	Registry *heal.Registry
+	// MaxAutoHeals is the per-finding-kind tier-1 budget
+	// (MAQUINISTA_DOCTOR_MAX_AUTO_HEALS; default heal.DefaultMaxAttempts).
+	MaxAutoHeals int
+}
+
+// EffectiveMaxAutoHeals applies the tier-1 budget default.
+func (c Config) EffectiveMaxAutoHeals() int {
+	if c.MaxAutoHeals > 0 {
+		return c.MaxAutoHeals
+	}
+	return heal.DefaultMaxAttempts
 }
 
 // ConfigFromEnv reads the operator knobs; zero values become the defaults.
@@ -150,6 +185,13 @@ func ConfigFromEnv() Config {
 			cfg.Interval = d
 		} else {
 			log.Printf("doctor: invalid %s %q — using %s", SweepEnv, v, cfg.Interval)
+		}
+	}
+	if v := os.Getenv(MaxAutoHealsEnv); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			cfg.MaxAutoHeals = n
+		} else {
+			log.Printf("doctor: invalid %s %q — using %d", MaxAutoHealsEnv, v, heal.DefaultMaxAttempts)
 		}
 	}
 	return cfg
@@ -268,26 +310,29 @@ ORDER BY started_at ASC`
 
 // Result is one sweep's tally (for logs and tests).
 type Result struct {
-	Detected int // live rows with empty session past grace
-	Opened   int // cards newly filed this sweep
-	Healed   int // open cards auto-resolved (session filled)
-	Gone     int // open cards auto-resolved (row left the live set)
-	Filed    int // board issues newly created this sweep
-	Skipped  int // detected rows judged healthy-waiting (hookless, no delivery evidence)
+	Detected   int // live rows with empty session past grace
+	Opened     int // cards newly filed this sweep
+	Healed     int // open cards auto-resolved (session filled)
+	Gone       int // open cards auto-resolved (row left the live set)
+	Filed      int // board issues newly created this sweep
+	Skipped    int // detected rows judged healthy-waiting (hookless, no delivery evidence)
+	AutoHealed int // findings fixed in place by the tier-1 registry (MAQ-273) — no card filed
 }
 
 // claimCard inserts the open card; the partial unique index
 // operator_cards_open_dedup makes the INSERT the claim — the second
 // insert of the same (kind, dedup_key) loses and returns created=false.
-func claimCard(ctx context.Context, pool *pgxpool.Pool, a UnregisteredAgent, detail string) (bool, error) {
+// meta embeds the tier-1 auto-heal history into operator_cards.metadata
+// when the card escalates past the deterministic budget (MAQ-273).
+func claimCard(ctx context.Context, pool *pgxpool.Pool, a UnregisteredAgent, detail string, meta autoHealMeta) (bool, error) {
 	tag, err := pool.Exec(ctx, `
 		INSERT INTO operator_cards
 			(kind, dedup_key, agent_id, agent_handle, tmux_session, tmux_window,
-			 window_name, role, runner_type, cwd, detail)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+			 window_name, role, runner_type, cwd, detail, metadata)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
 		ON CONFLICT (kind, dedup_key) WHERE status = 'open' DO NOTHING`,
 		Kind, a.dedupKey(), a.ID, a.Handle, a.Session, a.Window,
-		a.WindowNm, a.Role, a.Runner, a.CWD, detail,
+		a.WindowNm, a.Role, a.Runner, a.CWD, detail, meta.json(),
 	)
 	if err != nil {
 		return false, fmt.Errorf("doctor: claim card: %w", err)
@@ -337,6 +382,14 @@ func SweepOnce(ctx context.Context, pool *pgxpool.Pool, cfg Config) (Result, err
 	// Hookless runners without delivery evidence are skipped — the pane is
 	// legitimately waiting for its prompt, and carding it was the storm
 	// class (see package comment).
+	//
+	// Before the card, the tier-1 seam (MAQ-273): match the finding
+	// against the deterministic heal registry. A hit applies the fix in
+	// place — outcome logged as evidence, NO card filed; the per-finding
+	// attempt counter walks a persistently recurring finding to exactly
+	// one escalation card whose metadata embeds the attempt history. A
+	// miss (unknown finding) files immediately — tier-1 never blocks
+	// tier-2. Nil registry = seam off.
 	var opened []detectedCard
 	for _, a := range detected {
 		ev, err := inboxEvidenceFor(ctx, pool, a.ID)
@@ -348,15 +401,75 @@ func SweepOnce(ctx context.Context, pool *pgxpool.Pool, cfg Config) (Result, err
 			res.Skipped++
 			continue
 		}
-		created, err := claimCard(ctx, pool, a, cardBody(a, class, ev))
+		kind := findingKind(class)
+
+		finding := heal.Finding{
+			Kind: kind, DedupKey: a.dedupKey(), AgentID: a.ID,
+			Handle: a.Handle, Role: a.Role, Runner: a.Runner,
+			Evidence: findingEvidence(ev),
+		}
+
+		var meta autoHealMeta
+		if cfg.Registry != nil {
+			if fix, ok := cfg.Registry.Match(kind); ok {
+				// The counter is read before anything else: an episode past
+				// the budget means this finding already escalated — apply
+				// no further fixes (that churn is what the budget exists to
+				// stop) and put the history on the card.
+				attempts, history, err := heal.AttemptsFor(ctx, pool, kind, finding.DedupKey)
+				if err != nil {
+					return res, err
+				}
+				if attempts >= cfg.EffectiveMaxAutoHeals() {
+					meta = autoHealMeta{Kind: kind, Fix: fix.ID(), Attempts: attempts, History: history}
+					log.Printf("doctor: finding %s/%s past tier-1 budget (%d auto-heals) — escalating to the heal queue with history", kind, finding.DedupKey, attempts)
+				} else {
+					o, applyErr := fix.Apply(ctx, finding)
+					if _, err := heal.RecordAttempt(ctx, pool, finding, fix.ID(), o, applyErr); err != nil {
+						return res, err
+					}
+					res.AutoHealed++
+					outcome := o.Detail
+					if applyErr != nil {
+						outcome = fmt.Sprintf("ERROR: %v", applyErr)
+					}
+					log.Printf("doctor: tier-1 auto-heal %s applied to finding %s/%s (attempt %d/%d): %s",
+						fix.ID(), kind, finding.DedupKey, attempts+1, cfg.EffectiveMaxAutoHeals(), outcome)
+					continue // tier-1 owns it this sweep — no card filed
+				}
+			}
+		}
+
+		created, err := claimCard(ctx, pool, a, cardBody(a, class, ev, meta), meta)
 		if err != nil {
 			return res, err
 		}
 		if created {
-			opened = append(opened, detectedCard{agent: a, class: class, ev: ev})
+			opened = append(opened, detectedCard{agent: a, class: class, ev: ev, meta: meta})
 			res.Opened++
 			log.Printf("doctor: agent %q live with empty session_id (%s) — operator card opened (pane %s:%s)",
 				a.dedupKey(), class.label(), a.Session, a.Window)
+		}
+	}
+
+	// Episode hygiene (MAQ-273): a counter whose row stopped being
+	// detected is a finished episode — delete it so a later recurrence of
+	// the same finding starts fresh instead of escalating on inherited
+	// attempts. The key is the ROW, not the class: a requeued row sitting
+	// 'pending' classifies as healthy-waiting (skip) while the delivery
+	// machinery owns the wait, and a persistent stall dead-letters it
+	// again within the minute — erasing the count on skip would loop
+	// tier-1 forever without ever escalating, the exact storm the budget
+	// exists to stop.
+	detectedKeys := map[string]bool{}
+	for _, a := range detected {
+		detectedKeys[a.dedupKey()] = true
+	}
+	for _, kind := range findingKinds {
+		if n, err := heal.ResetQuiet(ctx, pool, kind, detectedKeys); err != nil {
+			return res, err
+		} else if n > 0 {
+			log.Printf("doctor: tier-1 episodes closed for kind %s (%d counter row(s) reset — finding no longer detected)", kind, n)
 		}
 	}
 
@@ -379,6 +492,9 @@ func SweepOnce(ctx context.Context, pool *pgxpool.Pool, cfg Config) (Result, err
 	for _, c := range opened {
 		ref := filed[c.agent.dedupKey()]
 		msg := "🚑 operator card" + cardKeyPrefix(ref.key) + cardAnnounce(c.agent, c.class, c.ev)
+		if c.meta.Attempts > 0 {
+			msg += fmt.Sprintf(" Tier-1 auto-heal (%s) ran %d time(s) without clearing the finding — the card carries the attempt history.", c.meta.Fix, c.meta.Attempts)
+		}
 		if ref.key != "" {
 			msg += fmt.Sprintf(" Filed as %s: %s", ref.key, ref.url)
 		}
@@ -395,13 +511,69 @@ func SweepOnce(ctx context.Context, pool *pgxpool.Pool, cfg Config) (Result, err
 	return res, nil
 }
 
-// detectedCard pairs a freshly claimed card's agent with the class and
-// delivery evidence it was claimed under — the announce path needs all
-// three after the file pass may have stamped the board link.
+// detectedCard pairs a freshly claimed card's agent with the class,
+// delivery evidence and tier-1 metadata it was claimed under — the announce
+// path needs all of it after the file pass may have stamped the board link.
 type detectedCard struct {
 	agent UnregisteredAgent
 	class cardClass
 	ev    inboxEvidence
+	meta  autoHealMeta
+}
+
+// findingKinds are the tier-1 kinds this sweep produces (the registry's
+// routing keys and the attempt counter's partition).
+var findingKinds = []string{
+	heal.FindingEnvFailure,
+	heal.FindingPromptUndelivered,
+	heal.FindingPromptedNoSession,
+}
+
+// findingKind maps the sweep's card class to its tier-1 finding kind.
+func findingKind(c cardClass) string {
+	switch c {
+	case classPromptUndelivered:
+		return heal.FindingPromptUndelivered
+	case classPromptedNoSession:
+		return heal.FindingPromptedNoSession
+	default:
+		return heal.FindingEnvFailure
+	}
+}
+
+// findingEvidence packs the delivery evidence into the finding — a fix
+// must derive every action from the finding's own evidence, never guess.
+func findingEvidence(ev inboxEvidence) map[string]string {
+	return map[string]string{
+		"dead_rows":      strconv.Itoa(ev.DeadRows),
+		"dead_attempts":  strconv.Itoa(ev.DeadAttempts),
+		"processed_rows": strconv.Itoa(ev.ProcessedRows),
+		"last_error":     ev.LastError,
+	}
+}
+
+// autoHealMeta is the tier-1 history embedded in an escalation card's
+// operator_cards.metadata (under the "auto_heal" key) and rendered into
+// the card body — the spawned healer starts from this history instead of
+// blind retry 0 (MAQ-273).
+type autoHealMeta struct {
+	Kind     string         `json:"kind"`
+	Fix      string         `json:"fix,omitempty"`
+	Attempts int            `json:"attempts"`
+	History  []heal.Attempt `json:"history,omitempty"`
+}
+
+// json renders the metadata column value; a card that never saw tier-1
+// stores {}.
+func (m autoHealMeta) json() []byte {
+	if m.Kind == "" && m.Attempts == 0 {
+		return []byte("{}")
+	}
+	b, err := json.Marshal(map[string]autoHealMeta{"auto_heal": m})
+	if err != nil {
+		return []byte("{}")
+	}
+	return b
 }
 
 // filedRef pairs the announce loop with what the file pass wrote: per dedup
@@ -701,8 +873,10 @@ func expectedSpawn(a UnregisteredAgent) string {
 
 // cardBody renders the operator card body (stored on the row, filed to the
 // board). AC 3: handle, pane/window, expected spawn path — plus the class
-// diagnosis and fix, since the card is a human action, not an alarm.
-func cardBody(a UnregisteredAgent, class cardClass, ev inboxEvidence) string {
+// diagnosis and fix, since the card is a human action, not an alarm. An
+// escalated card (meta.Attempts > 0, MAQ-273) also carries the tier-1
+// auto-heal history: the healer starts from evidence, not blind retry 0.
+func cardBody(a UnregisteredAgent, class cardClass, ev inboxEvidence, meta autoHealMeta) string {
 	handle := a.Handle
 	if handle == "" {
 		handle = "(none)"
@@ -745,10 +919,25 @@ func cardBody(a UnregisteredAgent, class cardClass, ev inboxEvidence) string {
 
 **Action (human):** %s The card auto-resolves when session_id registers or the row leaves the live set.
 
-**Doctor must NOT auto-repair this** — binding another spawn's state by hand is exactly the one-off the state machine bans.`,
+**Doctor must NOT auto-repair this** — binding another spawn's state by hand is exactly the one-off the state machine bans.%s`,
 		class.label(), diagnosis, handle, a.ID, a.Role, a.Runner,
 		pane(a.Session, a.Window), windowNm, cwd,
-		a.StartedAt.Format(time.RFC3339), expectedSpawn(a), action)
+		a.StartedAt.Format(time.RFC3339), expectedSpawn(a), action, meta.section())
+}
+
+// section renders the tier-1 auto-heal history for an escalated card —
+// empty for cards that never went through the registry.
+func (m autoHealMeta) section() string {
+	if m.Attempts == 0 {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "\n\n**Tier-1 auto-heal (MAQ-273):** the doctor applied `%s` %d time(s) without clearing the finding:\n", m.Fix, m.Attempts)
+	for _, at := range m.History {
+		fmt.Fprintf(&b, "- %s — %s — %s\n", at.At.Format(time.RFC3339), at.Fix, at.Outcome)
+	}
+	b.WriteString("\nThe finding recurred past the tier-1 budget (MAQUINISTA_DOCTOR_MAX_AUTO_HEALS, default 3); this history is your starting point — do not blind-retry the same fix from 0.")
+	return b.String()
 }
 
 // cardAnnounce renders the Pipeline-topic sentence for a fresh card — the
