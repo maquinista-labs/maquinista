@@ -71,8 +71,20 @@ type Issue struct {
 	// on intake (ADR-0016 R-01: Linear rides `labels { nodes { name } }` on
 	// the existing query; the `repo:<slug>` pointer travels here). Nil for
 	// label-free issues and for providers without label intake — the seam
-	// (ADR-0006) is otherwise untouched, and claim is blind to it.
+	// (ADR-0006) is otherwise untouched; claim reads it for queue-class
+	// routing (MAQ-221: the heal label marks doctor findings).
 	Labels []string
+}
+
+// HasLabel reports whether the issue carries a label by name (nil-safe:
+// providers without label intake never match).
+func (i Issue) HasLabel(name string) bool {
+	for _, l := range i.Labels {
+		if l == name {
+			return true
+		}
+	}
+	return false
 }
 
 // TicketProvider abstracts the ticket/kanban system (ADR-0006). Adding a new

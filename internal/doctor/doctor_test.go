@@ -129,7 +129,7 @@ func p0Agent() UnregisteredAgent {
 // fakeFiler records filings; FileFails makes the first N file calls fail
 // (the retry-path test).
 type fakeFiler struct {
-	attempts   int // every FileOperatorCard call, failed or not
+	attempts   int // every FileCard call, failed or not
 	files      []string
 	closed     []string
 	FileFails  int
@@ -137,7 +137,7 @@ type fakeFiler struct {
 	nextIssued int
 }
 
-func (f *fakeFiler) FileOperatorCard(ctx context.Context, title, body string) (string, string, string, error) {
+func (f *fakeFiler) FileCard(ctx context.Context, title, body string) (string, string, string, error) {
 	f.attempts++
 	if f.FileFails > 0 {
 		f.FileFails--
@@ -148,7 +148,7 @@ func (f *fakeFiler) FileOperatorCard(ctx context.Context, title, body string) (s
 	return "iss-" + strconv.Itoa(f.nextIssued), "MAQ-9" + strconv.Itoa(f.nextIssued), "https://linear.app/maq/MAQ-9" + strconv.Itoa(f.nextIssued), nil
 }
 
-func (f *fakeFiler) CloseOperatorCard(ctx context.Context, issueID string) error {
+func (f *fakeFiler) CloseCard(ctx context.Context, issueID string) error {
 	f.closed = append(f.closed, issueID)
 	return nil
 }

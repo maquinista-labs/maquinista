@@ -62,18 +62,20 @@ const (
 	resolvedGone   = "doctor:agent-gone"
 )
 
-// Filer files the board-side copy of an operator card (ADR-0017: a Linear
-// issue carrying the `operator` label). Optional — without it cards live
-// in operator_cards + the Pipeline topic only. pipeline.LinearCardFiler
-// is the production implementation; tests use fakes.
+// Filer files the board-side copy of an operator card (ADR-0017; since
+// MAQ-221 the board copy is a machine-claimable heal card — `heal` label +
+// Todo + priority — claimed by the bridge into healer tasks). Optional —
+// without it cards live in operator_cards + the Pipeline topic only.
+// pipeline.LinearCardFiler is the production implementation; tests use
+// fakes.
 type Filer interface {
-	// FileOperatorCard creates the board issue and returns its reference.
+	// FileCard creates the board issue and returns its reference.
 	// Exactly-once is the CALLER's job: implementations must tolerate a
 	// re-call after a lost response.
-	FileOperatorCard(ctx context.Context, title, body string) (issueID, issueKey, issueURL string, err error)
-	// CloseOperatorCard moves a filed card to Done (best-effort by
+	FileCard(ctx context.Context, title, body string) (issueID, issueKey, issueURL string, err error)
+	// CloseCard moves a filed card to Done (best-effort by
 	// contract — callers log failures and move on).
-	CloseOperatorCard(ctx context.Context, issueID string) error
+	CloseCard(ctx context.Context, issueID string) error
 }
 
 // Config is the doctor's runtime contract.
@@ -329,7 +331,7 @@ func filePending(ctx context.Context, pool *pgxpool.Pool, filer Filer, openedThi
 
 	for _, c := range cards {
 		title := cardTitle(c.handle, c.session, c.window)
-		issueID, issueKey, issueURL, err := filer.FileOperatorCard(ctx, title, c.detail)
+		issueID, issueKey, issueURL, err := filer.FileCard(ctx, title, c.detail)
 		if err != nil {
 			// Best-effort: the card row stays issue-less and retries next
 			// sweep; the local alert already shipped at claim time.
@@ -429,7 +431,7 @@ func resolveHealed(ctx context.Context, pool *pgxpool.Pool, cfg Config, res *Res
 				pipeline.Notifyf(ctx, pool, "✅ operator card resolved: %s left the live set — the doctor card closed itself.", who)
 			}
 			if cfg.Filer != nil && c.issueID != nil && *c.issueID != "" {
-				if err := cfg.Filer.CloseOperatorCard(ctx, *c.issueID); err != nil {
+				if err := cfg.Filer.CloseCard(ctx, *c.issueID); err != nil {
 					log.Printf("doctor: close board card %s: %v (card row already resolved; board copy stays open)", *c.issueID, err)
 				} else {
 					log.Printf("doctor: board card %s closed (%s)", *c.issueID, arm.why)

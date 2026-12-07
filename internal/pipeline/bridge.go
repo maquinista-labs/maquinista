@@ -8,6 +8,7 @@ package pipeline
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"os"
@@ -72,11 +73,19 @@ func FromEnv() TicketsConfig {
 	return cfg
 }
 
+// HealTaskPriority is the tasks.priority claimed for heal-labeled intake
+// issues (MAQ-221). The schema default is 5 and DispatchOne orders by
+// priority DESC — doctor findings queue ahead of ordinary work without
+// monopolizing the scheduler.
+const HealTaskPriority = 7
+
 // ClaimIssue inserts, in one transaction, the task row (status "ready",
 // worktree_path = worktree when non-nil) and the ticket_issue_map row
 // (pending_state canonical "In Progress"). The map row's PK makes the INSERT
 // the claim: a conflict rolls the whole transaction back and reports
-// created=false.
+// created=false. Queue class travels on the claim (MAQ-221): heal-labeled
+// issues claim as healer-role tasks at HealTaskPriority; everything else
+// claims as a plain implementor task at the schema default.
 func ClaimIssue(ctx context.Context, pool *pgxpool.Pool, iss Issue, teamID, project string, worktree *string) (bool, error) {
 	tx, err := pool.Begin(ctx)
 	if err != nil {
@@ -85,12 +94,22 @@ func ClaimIssue(ctx context.Context, pool *pgxpool.Pool, iss Issue, teamID, proj
 	defer func() { _ = tx.Rollback(ctx) }() // no-op after commit
 
 	taskID := uuid.NewString()
+	priority := 5
+	meta := map[string]any{"ticket_issue_id": iss.ID, "ticket_url": iss.URL}
+	if iss.HasLabel(HealLabelName) {
+		priority = HealTaskPriority
+		meta["role"] = HealerRole
+		meta["heal"] = true
+	}
+	metaJSON, err := json.Marshal(meta)
+	if err != nil {
+		return false, fmt.Errorf("pipeline: task metadata: %w", err)
+	}
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO tasks (id, title, body, status, project_id, worktree_path, metadata)
-		VALUES ($1, $2, $3, 'ready', $4, $5, $6::jsonb)`,
+		INSERT INTO tasks (id, title, body, status, project_id, worktree_path, priority, metadata)
+		VALUES ($1, $2, $3, 'ready', $4, $5, $6, $7::jsonb)`,
 		taskID, fmt.Sprintf("[%s] %s", iss.Key, iss.Title), iss.Description, project,
-		worktree,
-		fmt.Sprintf(`{"ticket_issue_id":%q,"ticket_url":%q}`, iss.ID, iss.URL),
+		worktree, priority, string(metaJSON),
 	); err != nil {
 		return false, fmt.Errorf("pipeline: insert task: %w", err)
 	}

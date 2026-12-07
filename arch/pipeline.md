@@ -51,8 +51,13 @@ provider implementation (`linear.go` for Linear).
   needed
 - claimed tasks flow through the task-scheduler → EnsureAgent → agent_inbox
   path (wired in `orchestrator start` since EX-07, see "Task scheduler"
-  below); bridge tasks carry no `metadata.role` yet (default `implementor`,
-  the pipeline-worker soul from migration 035)
+  below); bridge tasks carry no `metadata.role` and claim as default
+  `implementor` (the pipeline-worker soul from migration 035) — except
+  heal-labeled claims (MAQ-221): doctor findings claim as
+  `metadata.role=healer` tasks at priority 7 (schema default is 5 and
+  dispatch orders priority DESC), and the cmd-side worker spawns route the
+  role to the pipeline-healer soul (migration 048) via
+  pipeline.SoulTemplateForRole
 - **Intake heartbeat + stall alarm (MAQ-93):** the bridge used to leave no
   queryable trace — health had to be inferred from board lateness, and a
   ticket sitting in Todo without a task read as a "bridge stall". MAQ-60
