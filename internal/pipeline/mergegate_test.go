@@ -55,28 +55,62 @@ func pushGoBase(t *testing.T, admin string) {
 	gitRun(t, admin, "push", "origin", "main")
 }
 
+// gateDirsAtStart snapshots the gate-prefixed paths already present when
+// the test binary started (TestMain). It is what makes the leak canary
+// concurrency-honest on this box, where several gates and suites run at
+// once against one dockerd.
+var gateDirsAtStart = map[string]bool{}
+
+func TestMain(m *testing.M) {
+	for _, prefix := range []string{mergeGateDirPrefix, gateCloneDirPrefix} {
+		leftovers, _ := filepath.Glob(filepath.Join(os.TempDir(), prefix+"*"))
+		for _, l := range leftovers {
+			gateDirsAtStart[l] = true
+		}
+	}
+	os.Exit(m.Run())
+}
+
+// gateLeak classifies a gate-prefixed path found under TempDir mid-run.
+// Three cases, each with its own canary duty:
+//
+//   - ancestor of the cwd: the HOST tree — the suite is running inside a
+//     gate's own materialized clone (every gate on a pipeline-touching
+//     branch does — see gateTree). Alive for the whole run by design, and
+//     the MAQ-29/30 regression this check exists to catch if the gate ever
+//     moves back under a prefix the suite cannot tell apart.
+//   - present at binary start: survived a PREVIOUS run — a real leak.
+//     Cleanup runs on every gate path, so a tree that outlives the process
+//     that made it is abandoned; flag it.
+//   - born during this run: a CONCURRENT gate's live clone. This box runs
+//     several gates and suites at once; a second gate's tree under TempDir
+//     is its business in progress, not this branch's crime (2026-12-07:
+//     two overlapping gates each red-ed the other's branch on this check,
+//     burning fixer rounds on a phantom). A leak created mid-run by a
+//     dying gate persists on disk and is caught by the next run's
+//     pre-existing arm, so nothing escapes — it is only flagged one run
+//     later.
+func gateLeak(cwd, p string) bool {
+	if p == cwd || strings.HasPrefix(cwd, p+string(filepath.Separator)) {
+		return false // host tree
+	}
+	return gateDirsAtStart[p]
+}
+
 // assertNoGateLeak is the acceptance leak check: no throwaway gate worktree
 // survives on disk or in the repo's worktree registry — on success AND
 // failure paths.
 func assertNoGateLeak(t *testing.T, admin string) {
 	t.Helper()
-	// The suite may be RUNNING INSIDE a gate tree (every gate on a
-	// pipeline-touching branch runs the package from the gate's own
-	// materialized clone — see gateTree). That host tree is alive for the
-	// whole run and is not a leak; anything else under a gate prefix is.
-	// Skipping only the cwd's ancestor chain keeps the check honest: a
-	// tree abandoned by an earlier failed run is never an ancestor of the
-	// current cwd.
 	cwd, err := os.Getwd()
 	if err != nil {
 		t.Fatalf("getwd: %v", err)
 	}
-	isHost := func(p string) bool { return p == cwd || strings.HasPrefix(cwd, p+string(filepath.Separator)) }
 	for _, prefix := range []string{mergeGateDirPrefix, gateCloneDirPrefix} {
 		var leaks []string
 		if leftovers, _ := filepath.Glob(filepath.Join(os.TempDir(), prefix+"*")); len(leftovers) != 0 {
 			for _, l := range leftovers {
-				if !isHost(l) {
+				if gateLeak(cwd, l) {
 					leaks = append(leaks, l)
 				}
 			}
@@ -87,6 +121,33 @@ func assertNoGateLeak(t *testing.T, admin string) {
 	}
 	if out := gitRun(t, admin, "worktree", "list", "--porcelain"); strings.Contains(out, mergeGateDirPrefix) || strings.Contains(out, gateCloneDirPrefix) {
 		t.Errorf("gate worktree still registered in the repo:\n%s", out)
+	}
+}
+
+// TestGateLeakClassification pins the canary's concurrency semantics: the
+// host tree and a concurrent gate's mid-run clone are not leaks; a tree
+// present at binary start (it survived a previous run) is.
+func TestGateLeakClassification(t *testing.T) {
+	orig := gateDirsAtStart
+	defer func() { gateDirsAtStart = orig }()
+	gateDirsAtStart = map[string]bool{
+		"/tmp/maquinista-gateclone-100": true, // pre-existing at binary start
+		"/tmp/maquinista-mergegate-400": true, // same, under the old MAQ-29/30 prefix
+	}
+	cwd := "/tmp/maquinista-gateclone-200/tree" // suite running inside a gate tree
+	for _, tc := range []struct {
+		dir  string
+		want bool
+	}{
+		{"/tmp/maquinista-gateclone-200", false}, // host tree (ancestor of cwd)
+		{"/tmp/maquinista-gateclone-100", true},  // survived a previous run
+		{"/tmp/maquinista-gateclone-300", false}, // born mid-run: a concurrent gate's live clone
+		{"/tmp/maquinista-mergegate-400", true},  // the MAQ-29/30 shape, pre-existing
+		{"/tmp/maquinista-mergegate-401", false}, // same shape, born mid-run
+	} {
+		if got := gateLeak(cwd, tc.dir); got != tc.want {
+			t.Errorf("gateLeak(cwd, %q) = %v, want %v", tc.dir, got, tc.want)
+		}
 	}
 }
 

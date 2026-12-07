@@ -11,12 +11,16 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/agentspawn"
 	"github.com/maquinista-labs/maquinista/internal/config"
 	"github.com/maquinista-labs/maquinista/internal/mailbox"
+	"github.com/maquinista-labs/maquinista/internal/sandbox"
 	"github.com/maquinista-labs/maquinista/internal/scheduler"
 )
 
 // dispatchJobSpawn handles fresh-agent spawning for scheduled_jobs rows that
 // have soul_template_id set. Called from the SpawnFunc hook in cmd_start.go.
-func dispatchJobSpawn(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config, spawner agentspawn.AgentSpawner, defaultCWD string, job scheduler.FiredJob) error {
+// prov is the daemon sandbox provider (MAQ-289): job agents are host-bound
+// by default (their prompts are host-shaped — psql, scripts, host paths;
+// ADR-0021), so a firecracker fleet pins them to the tmux-native path.
+func dispatchJobSpawn(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config, spawner agentspawn.AgentSpawner, defaultCWD string, prov sandbox.Provider, job scheduler.FiredJob) error {
 	slug := agentspawn.SlugifyJobName(job.Name)
 	agentID := fmt.Sprintf("job-%s-%s", slug, uuid.New().String()[:8])
 
@@ -30,6 +34,7 @@ func dispatchJobSpawn(ctx context.Context, pool *pgxpool.Pool, cfg *config.Confi
 		AgentID:        agentID,
 		CWD:            cwd,
 		SoulTemplateID: job.SoulTemplateID,
+		Prov:           prov,
 	}, spawner)
 	if err != nil {
 		return fmt.Errorf("spawn agent: %w", err)

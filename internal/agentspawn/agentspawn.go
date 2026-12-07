@@ -1,7 +1,12 @@
-// Package agentspawn provides primitives for spawning agent processes in tmux.
+// Package agentspawn provides primitives for spawning fresh agent sessions.
 // It extracts ResolveRunnerCmd and WaitForReady from cmd/maquinista (package
 // main) so other packages (e.g. the scheduler dispatcher) can reuse them
-// without an import cycle. It also provides SpawnFresh for job-spawned agents.
+// without an import cycle, and provides SpawnFresh for job-spawned and
+// pipeline agents (MAQ-289). SpawnFresh routes through the sandbox provider
+// when handed one: a firecracker fleet backend mirrors the reconcile
+// respawn semantics (guest runner profile, guest cwd, no tmux readiness,
+// transcript mirror), while roles that need host resources stay tmux-native
+// (ADR-0021's host-bound pin).
 package agentspawn
 
 import (
@@ -17,6 +22,7 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/config"
 	"github.com/maquinista-labs/maquinista/internal/memory"
 	"github.com/maquinista-labs/maquinista/internal/runner"
+	"github.com/maquinista-labs/maquinista/internal/sandbox"
 	"github.com/maquinista-labs/maquinista/internal/soul"
 	"github.com/maquinista-labs/maquinista/internal/tmux"
 )
@@ -61,15 +67,117 @@ type FreshParams struct {
 	// MAQUINISTA_PI_MODEL — the pi runner's per-instance resolution chain
 	// (instance > env > default) picks it up; other runners ignore it.
 	ModelOverride string
+	// Prov is the daemon's sandbox provider (cmd_start.sandboxProvider). When
+	// the fleet backend can host the role (see GuestCapableRoles), SpawnFresh
+	// boots the session through it — firecracker semantics mirror reconcile
+	// respawnAgent: guest runner profile (cmd=""), guest cwd, no tmux
+	// readiness wait, transcript mirror. Every other combination keeps the
+	// tmux-native path. Nil preserves the legacy behavior for callers that
+	// have no provider (tests, CLI one-shots).
+	Prov sandbox.Provider
+}
+
+// GuestCapableRoles names the roles that may run inside a sandbox VM.
+//
+// EMPTY by decision of ADR-0021: every role SpawnFresh mints today needs a
+// host resource the guest cannot reach — the task worktree (read-write for
+// implementor/fixer, the review surface for reviewer), credentialed git/gh
+// delivery (the PR is the deliverable; the egress proxy refuses credentialed
+// CONNECT by design, so a guest can never push or open a PR), and the
+// completion verbs (maquinista-done writes Postgres; guests hold no DB
+// credentials — the P4 contract). Spawning one of them into a VM would
+// wedge the turn into the freeze/nudge loop and park needs-human.
+//
+// The map stays as the cutover seam: when the P5/P6 chain lands (worktree
+// staging into the guest, a guest→host completion channel, credentialed
+// git delivery), add the role here and SpawnFresh's provider branch takes
+// over with no further call-site change. Default-deny, like the egress
+// allowlist: a new role is host-bound until proven otherwise.
+var GuestCapableRoles = map[string]bool{}
+
+// backendFor resolves the substrate a SpawnFresh session runs on: nil means
+// the tmux-native path (internal/tmux window), non-nil means a sandbox
+// provider spawn. The fleet backend decides only where new panes are minted
+// (MAQ-288); the role decides whether the session may leave the host at all.
+func backendFor(role string, prov sandbox.Provider) sandbox.Provider {
+	if prov == nil || prov.Backend() == "tmux" {
+		return nil
+	}
+	if !GuestCapableRoles[role] {
+		log.Printf("agentspawn: role %q is host-bound (task worktree + DB completion verbs; ADR-0021) — spawning tmux-native despite sandbox backend %q",
+			role, prov.Backend())
+		return nil
+	}
+	return prov
+}
+
+// guestEnvFrom shapes the spawn environment for a VM guest. The guest PTY
+// replaces the child environment entirely (protocol contract), so host-shaped
+// values are poison: PATH carries a "$PATH" literal only tmux expands plus
+// host paths that do not exist in the guest, MAQUINISTA_DONE points at a
+// host worktree script, DATABASE_URL is the credential guests must never
+// hold (P4). RUNNER_TYPE selects the guest's static runner profile and is
+// set to the RESOLVED runner type (not cfg.DefaultRunner — a role-soul
+// override must reach the profile lookup). MAQUINISTA_PI_MODEL rides along:
+// the guest pi reads it from its own environment.
+func guestEnvFrom(env map[string]string, runnerType, modelOverride string) map[string]string {
+	out := make(map[string]string, len(env)+1)
+	for k, v := range env {
+		out[k] = v
+	}
+	out["RUNNER_TYPE"] = runnerType
+	for _, k := range []string{"DATABASE_URL", "PATH", "MAQUINISTA_DONE"} {
+		delete(out, k)
+	}
+	if modelOverride != "" {
+		out["MAQUINISTA_PI_MODEL"] = modelOverride
+	}
+	return out
+}
+
+// spawnFreshVM boots a fresh agent inside a sandbox VM. Mirrors reconcile
+// respawnAgent's firecracker semantics (MAQ-289): EnsureSession is the host
+// preflight, cmd="" selects the guest's static runner profile from
+// RUNNER_TYPE and starts the transcript mirror, cwd is the guest work dir
+// (no task worktree crosses the boundary — ADR-0021), and readiness is only
+// observable at first drive (the sidecar's first inbox drive; a gone VM
+// fails that row with retry).
+func spawnFreshVM(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config, p FreshParams, runnerType string, prov sandbox.Provider) (string, error) {
+	if err := prov.EnsureSession(cfg.TmuxSessionName); err != nil {
+		return "", fmt.Errorf("ensure sandbox session: %w", err)
+	}
+	_, env := ResolveRunnerCmd(cfg, p.AgentID, p.CWD, true, "", "firecracker")
+	genv := guestEnvFrom(env, runnerType, p.ModelOverride)
+	inst, err := prov.Spawn(cfg.TmuxSessionName, p.AgentID, sandbox.GuestWorkDir, "", genv)
+	if err != nil {
+		return "", fmt.Errorf("sandbox spawn %s: %w", p.AgentID, err)
+	}
+	windowID := inst.ID()
+	log.Printf("agentspawn: spawned %s at %s (backend=%s, cwd=%s, runner profile %q, readiness checked at first drive)",
+		p.AgentID, windowID, prov.Backend(), sandbox.GuestWorkDir, runnerType)
+	// The row's cwd becomes the guest path: reconcile respawn feeds it back
+	// as the PTY cwd, and a host worktree path there would kill every
+	// respawn. The task worktree stays recorded on the tasks row for the
+	// host legs (merge gate, gh surface).
+	if _, err := pool.Exec(ctx, `
+		UPDATE agents SET tmux_window=$2, cwd=$3, status='running', last_seen=NOW() WHERE id=$1
+	`, p.AgentID, windowID, sandbox.GuestWorkDir); err != nil {
+		return "", fmt.Errorf("finalize agent row: %w", err)
+	}
+	return windowID, nil
 }
 
 // SpawnFresh creates a fresh agent:
 //  1. Inserts an agents row (status=stopped).
 //  2. Clones the soul template.
-//  3. Opens a new tmux window with the configured runner.
-//  4. Waits for the runner to be ready (warns on timeout, does not fail).
-//  5. Flips the agents row to status=running with the real tmux_window.
-//  6. Calls spawner.Spawn(agentID) to start the inbox goroutine.
+//  3. Routes through the sandbox provider when the fleet backend can host
+//     the role (guest runner profile, guest cwd, no tmux readiness, mirror
+//     on); roles are host-bound by default (ADR-0021), so that branch serves
+//     the guest-capable set only — empty until the P5/P6 chain lands.
+//  4. Otherwise opens a new tmux window with the configured runner.
+//  5. Waits for the runner to be ready (warns on timeout, does not fail).
+//  6. Flips the agents row to status=running with the real instance handle.
+//  7. Calls spawner.Spawn(agentID) to start the inbox goroutine.
 //
 // The caller is responsible for enqueuing the first inbox message.
 func SpawnFresh(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config, p FreshParams, spawner AgentSpawner) (windowID string, err error) {
@@ -77,12 +185,12 @@ func SpawnFresh(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config, p F
 	if runnerType == "" {
 		runnerType = cfg.DefaultRunner
 	}
-
-	// 1. Pre-register agents row.
 	role := p.Role
 	if role == "" {
 		role = "user"
 	}
+
+	// 1. Pre-register agents row.
 	// MAQ-41: fail loud before anything is minted — a pipeline-role spawn
 	// without its task binding would insert a row no completion leg can
 	// ever see.
@@ -140,36 +248,52 @@ func SpawnFresh(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config, p F
 		log.Printf("agentspawn: seed memory blocks for %s: %v (continuing)", p.AgentID, err)
 	}
 
-	// 3. Ensure tmux session.
+	// 3. Resolve the substrate (MAQ-289): the provider when the fleet
+	// backend can host this role, else the tmux-native path below.
+	prov := backendFor(role, p.Prov)
+	if prov != nil {
+		windowID, err = spawnFreshVM(ctx, pool, cfg, p, runnerType, prov)
+		if err != nil {
+			return "", err
+		}
+		if spawner != nil {
+			spawner.Spawn(p.AgentID)
+		}
+		return windowID, nil
+	}
+
+	// 4. Ensure tmux session.
 	if err := tmux.EnsureSession(cfg.TmuxSessionName); err != nil {
 		return "", fmt.Errorf("ensure tmux session: %w", err)
 	}
 
-	// 4. Build runner command.
-	runnerCmd, env := ResolveRunnerCmd(cfg, p.AgentID, p.CWD, true, "")
+	// 5. Build runner command. The TARGET substrate decides the DATABASE_URL
+	// question, not the fleet backend: a host-bound role under a firecracker
+	// fleet still runs on tmux and still needs DB credentials.
+	runnerCmd, env := ResolveRunnerCmd(cfg, p.AgentID, p.CWD, true, "", "tmux")
 	if p.ModelOverride != "" {
 		env["MAQUINISTA_PI_MODEL"] = p.ModelOverride
 	}
 
-	// 5. Open tmux window.
+	// 6. Open tmux window.
 	windowID, err = tmux.NewWindow(cfg.TmuxSessionName, p.AgentID, p.CWD, runnerCmd, env)
 	if err != nil {
 		return "", fmt.Errorf("new tmux window: %w", err)
 	}
 
-	// 6. Wait for runner ready (warn-only).
+	// 7. Wait for runner ready (warn-only).
 	if werr := WaitForReady(cfg.TmuxSessionName, windowID, 15*time.Second); werr != nil {
 		log.Printf("agentspawn: %s not ready within timeout: %v (first message may need manual Enter)", p.AgentID, werr)
 	}
 
-	// 7. Flip to running.
+	// 8. Flip to running.
 	if _, err := pool.Exec(ctx, `
 		UPDATE agents SET tmux_window=$2, status='running', last_seen=NOW() WHERE id=$1
 	`, p.AgentID, windowID); err != nil {
 		return "", fmt.Errorf("finalize agent row: %w", err)
 	}
 
-	// 8. Start inbox goroutine.
+	// 9. Start inbox goroutine.
 	if spawner != nil {
 		spawner.Spawn(p.AgentID)
 	}
@@ -180,15 +304,24 @@ func SpawnFresh(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config, p F
 // ResolveRunnerCmd picks the shell command line for the configured runner.
 //   - hasSoul=true + empty resumeID → --system-prompt injection (claude family).
 //   - resumeID set → --resume / --session flag; skips --system-prompt.
-func ResolveRunnerCmd(cfg *config.Config, agentID, cwd string, hasSoul bool, resumeID string) (string, map[string]string) {
+//   - backend is the substrate the session will run on ("tmux",
+//     "firecracker"; empty = cfg.SandboxBackend). It decides the
+//     DATABASE_URL question — a credential that must never reach a VM —
+//     per TARGET, not per fleet backend: since MAQ-288 a firecracker fleet
+//     legitimately mints tmux-native panes (host-bound roles), and those
+//     panes need the DB as much as ever.
+func ResolveRunnerCmd(cfg *config.Config, agentID, cwd string, hasSoul bool, resumeID string, backend string) (string, map[string]string) {
 	env := map[string]string{
 		"AGENT_ID":    agentID,
 		"RUNNER_TYPE": cfg.DefaultRunner,
 	}
+	if backend == "" {
+		backend = cfg.SandboxBackend
+	}
 	// P4: env crosses the vsock into the guest for firecracker — the
 	// daemon's DB credentials must never reach the VM. Guests run
 	// profile-managed runners (internal/sandbox/runner) with no DB access.
-	if cfg.DatabaseURL != "" && cfg.SandboxBackend != "firecracker" {
+	if cfg.DatabaseURL != "" && backend != "firecracker" {
 		env["DATABASE_URL"] = cfg.DatabaseURL
 	}
 	// MAQ-94: the completion verbs (scripts/maquinista-done, maquinista-observe,

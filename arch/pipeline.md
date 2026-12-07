@@ -88,6 +88,21 @@ provider implementation (`linear.go` for Linear).
 
 ## Task scheduler (EX-07)
 
+### Spawn substrate (MAQ-289 / ADR-0021)
+
+SpawnFresh is provider-aware: it receives the daemon sandbox provider and,
+under a firecracker fleet, boots guest-capable roles as real VMs
+(`cmd=""` → static runner profile, cwd `/work`, no tmux readiness wait,
+transcript mirror). **Every pipeline role is host-bound by default**: the
+guest cannot hold the task worktree (no credentialed push/PR through the
+fail-closed egress proxy), cannot run the completion verbs (no DB
+credentials in guests — ADR-0014), and cannot produce green proofs (no Go
+toolchain in the rootfs). `agentspawn.GuestCapableRoles` is the cutover
+seam — empty today; adding a role there flips its spawns to VMs with no
+call-site change. Until then a firecracker fleet logs the pin and mints
+tmux-native panes: the flip is inert for the pipeline BY DECISION, not by
+omission. Rollback stays one env line + restart.
+
 `taskscheduler.Run` runs inside `orchestrator start` (cmd_start.go), in the
 same tickets-enabled block as review dispatch. Wake triggers: LISTEN
 `task_events` + 30 s poll fallback. "Live" for task-scoped agent rows means
@@ -126,7 +141,8 @@ implementor:
   failure the spawn falls back to `cfg.DefaultRunner` (workers are cheap and
   replaceable — review dispatch treats the same failure as hard)
 - everything else is `agentspawn.SpawnFresh`: soul clone (pipeline-worker),
-  memory seed, tmux window, sidecar inbox goroutine
+  memory seed, tmux window (see **Spawn substrate**, below), sidecar inbox
+  goroutine
 - the scheduler then enqueues `/work-on-task <id>` (external_msg_id
   `task:<id>` dedup) and sets `tasks.claimed_by`; `HealMissingInbox` covers
   the crash-between-claim-and-enqueue wedge; once the spawn has an owner
@@ -783,7 +799,11 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
   worktree of a throwaway `--shared` clone under `os.TempDir()`
   (`maquinista-gateclone-*`, own refs and own worktree registry — never a
   worktree of the task repo: the suite's own leak checks run inside the
-  gate, and a gate tree they can see reds every pipeline-touching branch)
+  gate, and a gate tree they can see reds every pipeline-touching branch;
+  the checks are concurrency-scoped — the host tree and clones born during
+  the run are skipped since several gates share this box, while trees
+  already present when the suite binary starts — abandoned by an earlier
+  run — still red)
   and run there (`internal/pipeline/mergegate.go`):
   1. **build** — `go build ./...` (MAQ-20: PR #21 redeclared consts across
      files and merged green; duplicate consts are invisible in a per-file
