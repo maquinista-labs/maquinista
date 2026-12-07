@@ -222,7 +222,10 @@ func newTopicAgentSpawner(cfg *config.Config, pool *pgxpool.Pool, botState *stat
 			agentID,
 		).Scan(&resumeSessionID)
 
-		runnerCmd, env := agentspawn.ResolveRunnerCmd(cfg, agentID, cwd, hasSoul, resumeSessionID)
+		// This path mints tmux-native panes directly (MAQ-288) regardless of the
+		// fleet backend — the TARGET substrate decides the env, so the pane keeps
+		// DB credentials even under a firecracker fleet.
+		runnerCmd, env := agentspawn.ResolveRunnerCmd(cfg, agentID, cwd, hasSoul, resumeSessionID, "tmux")
 
 		windowID, err := tmux.NewWindow(cfg.TmuxSessionName, agentID, cwd, runnerCmd, env)
 		if err != nil {
@@ -284,4 +287,3 @@ func tmuxWindowExists(session, windowID string) bool {
 	}
 	return false
 }
-

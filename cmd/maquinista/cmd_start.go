@@ -219,6 +219,10 @@ func runOrchestratorSupervised(ctx context.Context) error {
 		return fmt.Errorf("sandbox backend %q unavailable: %w", cfg.SandboxBackend, provErr)
 	}
 	log.Printf("sandbox backend: %s", prov.Backend())
+	// MAQ-289: the pipeline/job spawn legs need the sandbox provider too, but
+	// the ticket-bridge block below shadows `prov` with the ticket provider —
+	// capture the sandbox one under its own name before any of that.
+	sandboxProv := prov
 
 	liveBindings := b.ReconcileState()
 	log.Printf("Startup: %d live bindings recovered", liveBindings)
@@ -427,7 +431,7 @@ func runOrchestratorSupervised(ctx context.Context) error {
 				finalCWD := cwd
 				var finalSidecar agentspawn.AgentSpawner = sidecarMgr
 				schedCfg.SpawnFunc = func(ctx context.Context, job scheduler.FiredJob) error {
-					return dispatchJobSpawn(ctx, pool, cfg, finalSidecar, finalCWD, job)
+					return dispatchJobSpawn(ctx, pool, cfg, finalSidecar, finalCWD, sandboxProv, job)
 				}
 			}
 			if err := scheduler.Run(ctx, pool, schedCfg); err != nil && ctx.Err() == nil {
@@ -634,7 +638,7 @@ func runOrchestratorSupervised(ctx context.Context) error {
 		// provider — runs even if NewProvider failed above (the MAQ-34
 		// park fan-out degrades to the PR surface only).
 		go func() {
-			spawner := pipelineReviewerSpawner{pool: pool, cfg: cfg, sidecars: sidecarMgr}
+			spawner := pipelineReviewerSpawner{pool: pool, cfg: cfg, sidecars: sidecarMgr, prov: sandboxProv}
 			dcfg := pipeline.DispatchConfigFromEnv(cfg.TmuxSessionName)
 			dcfg.Gh = gh.New() // MAQ-16: verdict comments + human-comment reads on PRs
 			dcfg.Prov = prov   // MAQ-34: park fan-out comments the mapped issue
@@ -646,7 +650,7 @@ func runOrchestratorSupervised(ctx context.Context) error {
 		// ensureTaskWorker. Same liveness scope as the bridge/dispatch.
 		go func() {
 			if err := taskscheduler.Run(ctx, pool, taskscheduler.Config{
-				EnsureAgent: ensureTaskWorker(pool, cfg, sidecarMgr),
+				EnsureAgent: ensureTaskWorker(pool, cfg, sidecarMgr, sandboxProv),
 				// MAQ-31 freeze arms: pane cleanup on auto-retires.
 				SessionName: cfg.TmuxSessionName,
 				KillWindow:  tmux.KillWindow,
@@ -729,7 +733,7 @@ func runOrchestratorSupervised(ctx context.Context) error {
 				Merge:  mCfg,
 				Prov:   prov,
 				TeamID: tCfg.TeamID,
-				Spawn:  pipelineReviewerSpawner{pool: pool, cfg: cfg, sidecars: sidecarMgr},
+				Spawn:  pipelineReviewerSpawner{pool: pool, cfg: cfg, sidecars: sidecarMgr, prov: sandboxProv},
 			})
 			log.Println("pipeline: merge drain + GitHub comment commands started (gh mode)")
 		}

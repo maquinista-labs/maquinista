@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/maquinista-labs/maquinista/internal/config"
+	"github.com/maquinista-labs/maquinista/internal/sandbox"
 )
 
 func baseConfig() *config.Config {
@@ -21,7 +22,7 @@ func baseConfig() *config.Config {
 // --system-prompt flag.
 func TestResolveRunnerCmd_NilSoul(t *testing.T) {
 	cfg := baseConfig()
-	cmd, _ := ResolveRunnerCmd(cfg, "agent-1", "/tmp", false, "")
+	cmd, _ := ResolveRunnerCmd(cfg, "agent-1", "/tmp", false, "", "")
 	if strings.Contains(cmd, "--system-prompt") {
 		t.Errorf("expected no --system-prompt, got %q", cmd)
 	}
@@ -31,7 +32,7 @@ func TestResolveRunnerCmd_NilSoul(t *testing.T) {
 // injects --system-prompt.
 func TestResolveRunnerCmd_WithSoul(t *testing.T) {
 	cfg := baseConfig()
-	cmd, _ := ResolveRunnerCmd(cfg, "agent-1", "/tmp", true, "")
+	cmd, _ := ResolveRunnerCmd(cfg, "agent-1", "/tmp", true, "", "")
 	if !strings.Contains(cmd, "--system-prompt") {
 		t.Errorf("expected --system-prompt, got %q", cmd)
 	}
@@ -41,7 +42,7 @@ func TestResolveRunnerCmd_WithSoul(t *testing.T) {
 // --resume flag and no --system-prompt.
 func TestResolveRunnerCmd_Resume(t *testing.T) {
 	cfg := baseConfig()
-	cmd, _ := ResolveRunnerCmd(cfg, "agent-1", "/tmp", true, "sess-abc123")
+	cmd, _ := ResolveRunnerCmd(cfg, "agent-1", "/tmp", true, "sess-abc123", "")
 	if !strings.Contains(cmd, "--resume") {
 		t.Errorf("expected --resume, got %q", cmd)
 	}
@@ -127,7 +128,7 @@ func TestResolveRunnerCmd_ScriptsDirOnPath(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, env := ResolveRunnerCmd(baseConfig(), "agent-1", cwd, true, "")
+	_, env := ResolveRunnerCmd(baseConfig(), "agent-1", cwd, true, "", "")
 	wantPath := filepath.Join(cwd, "scripts") + ":$PATH"
 	if env["PATH"] != wantPath {
 		t.Errorf("PATH = %q, want %q", env["PATH"], wantPath)
@@ -147,7 +148,7 @@ func TestResolveRunnerCmd_ScriptsDirFallback(t *testing.T) {
 	cfg := baseConfig()
 	cfg.ScriptsDir = "/opt/maquinista/scripts"
 
-	_, env := ResolveRunnerCmd(cfg, "agent-1", cwd, true, "")
+	_, env := ResolveRunnerCmd(cfg, "agent-1", cwd, true, "", "")
 	if env["PATH"] != "/opt/maquinista/scripts:$PATH" {
 		t.Errorf("PATH = %q, want the configured scripts dir on PATH", env["PATH"])
 	}
@@ -160,7 +161,7 @@ func TestResolveRunnerCmd_ScriptsDirFallback(t *testing.T) {
 // non-repo-checkout spawns must not grow a mangled PATH.
 func TestResolveRunnerCmd_NoScriptsDirUnchanged(t *testing.T) {
 	cwd := t.TempDir()
-	_, env := ResolveRunnerCmd(baseConfig(), "agent-1", cwd, true, "")
+	_, env := ResolveRunnerCmd(baseConfig(), "agent-1", cwd, true, "", "")
 	if _, ok := env["PATH"]; ok {
 		t.Errorf("PATH = %q, want unset when no scripts dir exists", env["PATH"])
 	}
@@ -177,5 +178,113 @@ func TestRunnerReady_BridgeBanner(t *testing.T) {
 	}
 	if runnerReady("brisar-bridge: AGENT_ID is not set") {
 		t.Error("error output must not count as ready")
+	}
+}
+
+// --- MAQ-289: provider-aware SpawnFresh (ADR-0021) -----------------------
+
+// fakeBackend is a minimal sandbox.Provider recording which shape SpawnFresh
+// would route through. Only Backend/Spawn matter for the seam tests; the
+// rest answer the interface shape.
+type fakeBackend struct{ name string }
+
+func (f *fakeBackend) Backend() string            { return f.name }
+func (f *fakeBackend) EnsureSession(string) error { return nil }
+func (f *fakeBackend) Spawn(session, id, dir, cmd string, env map[string]string) (sandbox.Instance, error) {
+	return nil, nil
+}
+func (f *fakeBackend) Attach(session, id string) (sandbox.Instance, error) { return nil, nil }
+
+// Roles are host-bound by default: a firecracker fleet backend pins every
+// non-guest-capable role to the tmux-native path (nil provider), and nil or
+// tmux providers never route. The empty GuestCapableRoles map IS the
+// ADR-0021 decision — flip it here if a role ever earns guest capability.
+func TestBackendFor_HostBoundPin(t *testing.T) {
+	fc := &fakeBackend{name: "firecracker"}
+	tmuxProv := &fakeBackend{name: "tmux"}
+	for _, role := range []string{"implementor", "reviewer", "fixer", "merger", "healer", "user", ""} {
+		if got := backendFor(role, fc); got != nil {
+			t.Errorf("backendFor(%q, firecracker) routed to a provider — role must stay host-bound (ADR-0021)", role)
+		}
+	}
+	if got := backendFor("reviewer", tmuxProv); got != nil {
+		t.Error("a tmux provider must resolve to the tmux-native path (nil)")
+	}
+	if got := backendFor("reviewer", nil); got != nil {
+		t.Error("a nil provider must resolve to the tmux-native path (nil)")
+	}
+}
+
+// A guest-capable role rides the provider — the cutover is a map entry, not
+// a call-site change.
+func TestBackendFor_GuestCapableRoleRoutes(t *testing.T) {
+	fc := &fakeBackend{name: "firecracker"}
+	GuestCapableRoles["future-guest-role"] = true
+	defer delete(GuestCapableRoles, "future-guest-role")
+	got := backendFor("future-guest-role", fc)
+	if got == nil {
+		t.Fatal("guest-capable role under a firecracker backend must route to the provider")
+	}
+	if got.Backend() != "firecracker" {
+		t.Errorf("routed backend = %q, want firecracker", got.Backend())
+	}
+}
+
+// Guest env grooming: host-shaped fields are poison inside a VM (the guest
+// PTY replaces the child environment entirely) — PATH carries a tmux-only
+// $PATH literal, MAQUINISTA_DONE points at a host script, DATABASE_URL is
+// the credential guests must never hold. RUNNER_TYPE must carry the RESOLVED
+// runner (role-soul override), and the model override rides along.
+func TestGuestEnvFrom(t *testing.T) {
+	env := map[string]string{
+		"AGENT_ID":            "impl-1",
+		"RUNNER_TYPE":         "claude",
+		"DATABASE_URL":        "postgres://secret",
+		"PATH":                "/repo/scripts:$PATH",
+		"MAQUINISTA_DONE":     "/repo/scripts/maquinista-done",
+		"MAQUINISTA_PI_MODEL": "",
+	}
+	genv := guestEnvFrom(env, "pi", "glm-5.3-flash")
+	for _, k := range []string{"DATABASE_URL", "PATH", "MAQUINISTA_DONE"} {
+		if _, ok := genv[k]; ok {
+			t.Errorf("guest env carries %q — host-shaped values must never enter the VM", k)
+		}
+	}
+	if genv["RUNNER_TYPE"] != "pi" {
+		t.Errorf("RUNNER_TYPE = %q, want the resolved profile name", genv["RUNNER_TYPE"])
+	}
+	if genv["AGENT_ID"] != "impl-1" {
+		t.Error("AGENT_ID must survive grooming")
+	}
+	if genv["MAQUINISTA_PI_MODEL"] != "glm-5.3-flash" {
+		t.Errorf("MAQUINISTA_PI_MODEL = %q, want the override", genv["MAQUINISTA_PI_MODEL"])
+	}
+	// The caller's map is never mutated.
+	if env["DATABASE_URL"] != "postgres://secret" {
+		t.Error("guestEnvFrom must not mutate its input")
+	}
+}
+
+// The DATABASE_URL question keys off the TARGET substrate, not the fleet
+// backend: host-bound roles minted as tmux panes under a firecracker fleet
+// still need the DB (the mixed fleet is a supported steady state, MAQ-288).
+func TestResolveRunnerCmd_DatabaseURLByTargetBackend(t *testing.T) {
+	cfg := baseConfig()
+	cfg.DatabaseURL = "postgres://secret"
+	cfg.SandboxBackend = "firecracker"
+
+	if _, env := ResolveRunnerCmd(cfg, "a", "/tmp", true, "", "tmux"); env["DATABASE_URL"] == "" {
+		t.Error("tmux target under a firecracker fleet lost DATABASE_URL")
+	}
+	if _, env := ResolveRunnerCmd(cfg, "a", "/tmp", true, "", "firecracker"); env["DATABASE_URL"] != "" {
+		t.Error("firecracker target must never receive DATABASE_URL")
+	}
+	// Legacy behavior: empty backend falls back to the fleet setting.
+	if _, env := ResolveRunnerCmd(cfg, "a", "/tmp", true, "", ""); env["DATABASE_URL"] != "" {
+		t.Error("empty backend must keep the legacy fleet-backend decision")
+	}
+	cfg.SandboxBackend = "tmux"
+	if _, env := ResolveRunnerCmd(cfg, "a", "/tmp", true, "", ""); env["DATABASE_URL"] == "" {
+		t.Error("tmux fleet must keep carrying DATABASE_URL")
 	}
 }

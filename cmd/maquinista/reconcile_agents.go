@@ -293,7 +293,7 @@ func respawnAgent(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, b
 		log.Printf("reconcile: soul check for %s: %v (continuing)", agentID, err)
 	}
 
-	runnerCmd, env := agentspawn.ResolveRunnerCmd(cfg, agentID, cwd, hasSoul, sessionID)
+	runnerCmd, env := agentspawn.ResolveRunnerCmd(cfg, agentID, cwd, hasSoul, sessionID, prov.Backend())
 	if prov.Backend() == "firecracker" {
 		// P4 orchestrator-driven VMs: the guest runs the static runner
 		// profile (internal/sandbox/runner) resolved from env["RUNNER_TYPE"]

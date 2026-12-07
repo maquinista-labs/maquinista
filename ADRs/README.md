@@ -28,3 +28,4 @@ Status lifecycle: Proposed → Accepted → Deprecated/Superseded.
 | [0018](0018-a2a-envelope-in-the-soul.md) | A2A envelope lives in the soul — P0 premise-walk verdict and mailbox hygiene (relay dedupe, EOF anchor, conversation backfill, doctor) | Accepted |
 | [0019](0019-monorepo-vertical-slices.md) | Monorepo vertical slices — `maquinista-ui` / `maquinista-router` / `maquinista-agent`; dashboard splits out of the binary, zero DB cred in the UI tier | Proposed |
 | [0020](0020-edge-delivery-topology.md) | Edge & delivery topology — public HTTPS via cloudflared named tunnel, fixed k8s UI tier, movable engine tier | Proposed |
+| [0021](0021-task-worktree-guest-boundary.md) | The task worktree does not cross the guest boundary — pipeline roles stay host-bound through P7; SpawnFresh provider-aware with a default-deny pin | Accepted (2026-12-07) |
