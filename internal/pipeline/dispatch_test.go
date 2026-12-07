@@ -68,11 +68,18 @@ func seedReviewer(t *testing.T, pool *pgxpool.Pool, agentID, taskID string) {
 // startedAt is a raw SQL timestamptz expression (e.g. "NOW() - interval '1 hour'").
 func seedImplementor(t *testing.T, pool *pgxpool.Pool, agentID, taskID, startedAt string) {
 	t.Helper()
+	seedWorker(t, pool, agentID, taskID, startedAt, "implementor")
+}
+
+// seedWorker inserts a live scheduler worker row with the given role
+// (implementor or healer — the CompletionRolesSQL set).
+func seedWorker(t *testing.T, pool *pgxpool.Pool, agentID, taskID, startedAt, role string) {
+	t.Helper()
 	execOK(t, pool, `
 		INSERT INTO agents (id, tmux_session, tmux_window, role, task_id, status,
 		                    runner_type, cwd, window_name, started_at, last_seen, stop_requested)
-		VALUES ($1, 'sess', $1, 'implementor', $2, 'running', 'pi', '/tmp/wt', $1, `+startedAt+`, NOW(), FALSE)
-	`, agentID, taskID)
+		VALUES ($1, 'sess', $1, $3, $2, 'running', 'pi', '/tmp/wt', $1, `+startedAt+`, NOW(), FALSE)
+	`, agentID, taskID, role)
 }
 
 // seedOutboxRow gives the agent an assistant outbox row aged by the raw SQL
@@ -882,6 +889,50 @@ func TestDispatch_StuckImplementor_AutoRetireThenReviewerSpawns(t *testing.T) {
 		t.Fatalf("spawns = %+v, want one reviewer-ts", sp2.spawns)
 	}
 	if n := pipelineNotifications(t, pool, "ts"); n != 1 {
+		t.Fatalf("notifications after recovery = %d, want still 1", n)
+	}
+}
+
+// A live HEALER row (the heal queue's scheduler-spawned worker, MAQ-221)
+// wedged review before the stuck-worker self-heal covered the healer role:
+// the blocker read as "reviewer/fixer row — not ours" and every reviewer
+// spawn retried forever on uq_agents_task_live. Regression proof for the
+// CompletionRolesSQL extension: same contract as the implementor case.
+func TestDispatch_StuckHealer_AutoRetireThenReviewerSpawns(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	seedReviewTask(t, pool, "th", "uuid-h", "/tmp/wt-th")
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, agent_id, kind, content)
+		VALUES ('th', 'healer-th', 'result', 'opened the PR')
+	`)
+	seedWorker(t, pool, "healer-th", "th", `NOW() - interval '1 hour'`, "healer")
+	seedOutboxRow(t, pool, "healer-th", "30 minutes")
+
+	// Tick 1: spawn dies on the unique-live index → self-heal retires.
+	sp := &fakeSpawner{t: t, pool: pool, failUniqueLive: true}
+	if err := dispatchPass(ctx, pool, nil, sp, 10*time.Minute); err != nil {
+		t.Fatalf("dispatchPass: %v", err)
+	}
+	if len(sp.spawns) != 0 {
+		t.Fatalf("spawns = %d, want 0 (blocked tick)", len(sp.spawns))
+	}
+	if got := agentStatus(t, pool, "healer-th"); got != "dead" {
+		t.Fatalf("stuck healer status = %q, want dead", got)
+	}
+	if n := pipelineNotifications(t, pool, "th"); n != 1 {
+		t.Fatalf("auto-retire notifications = %d, want exactly 1", n)
+	}
+
+	// Tick 2: blocker gone → reviewer spawns; no second notification.
+	sp2 := &fakeSpawner{t: t, pool: pool, insertRow: true}
+	if err := dispatchPass(ctx, pool, nil, sp2, 10*time.Minute); err != nil {
+		t.Fatalf("dispatchPass 2: %v", err)
+	}
+	if len(sp2.spawns) != 1 || sp2.spawns[0].AgentID != "reviewer-th" {
+		t.Fatalf("spawns = %+v, want one reviewer-th", sp2.spawns)
+	}
+	if n := pipelineNotifications(t, pool, "th"); n != 1 {
 		t.Fatalf("notifications after recovery = %d, want still 1", n)
 	}
 }

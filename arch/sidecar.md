@@ -59,6 +59,19 @@ failures with retry.
 The production `TranscriptTailer` wraps the monitor's transcript source
 for the agent's window.
 
+### Handle-shape invariant (MAQ-271 → MAQ-288)
+
+The routing above was specified twice in parallel (MAQ-271 and MAQ-288
+landed the same dispatch — one as a `vmDriver` fallback, one as the
+per-drive `IsTmuxHandle` dispatch that survives here). The invariant both
+carried: the handle spaces are disjoint — tmux window ids are `@` +
+decimal index, firecracker instance ids are agent ids guarded by
+`vmIDRe`, which forbids `@` — so shape is a total discriminator. A drive
+that misroutes burns inbox attempts on `Attach: bad instance id` and
+leaves the pane silently un-prompted, the spawn failure the doctor's
+`doctor_unregistered_session` card surfaces; the dispatch above is what
+keeps that card from firing on mixed fleets.
+
 ## Migration path
 
 Per `plans/active/per-agent-sidecar.md`:

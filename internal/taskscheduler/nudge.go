@@ -31,7 +31,8 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/pipeline"
 )
 
-// nudgeClaimsSQL: live implementor rows on claimed tasks whose turn ended
+// nudgeClaimsSQL: live worker rows (implementor or healer — heal tasks ride
+// the same ADR-0008 turn-end contract) on claimed tasks whose turn ended
 // without the done verb and whose one-shot nudge is unconsumed. $1/$2 are
 // the shared freeze bounds (idle secs, spawn secs); the freeze predicate is
 // excluded so frozen agents flow to the retire arm (which classifies cause)
@@ -41,7 +42,7 @@ SELECT a.id, a.task_id
 FROM agents a
 JOIN tasks t ON t.id = a.task_id
 WHERE t.status = 'claimed'
-  AND a.role = 'implementor'
+  AND a.role IN (` + pipeline.CompletionRolesSQL + `)
   AND a.status IN (` + liveAgentStatusSQL + `)
   AND a.last_turn_end_at IS NOT NULL
   AND NOT a.turn_end_nudged

@@ -267,13 +267,15 @@ live reviewer agent:
   enqueues the prompt in its own tx (`external_msg_id =
   review:<task>:<round>` dedups). A crash between bump and enqueue heals
   via the prompt pass
-- on a `uq_agents_task_live` spawn failure, runs the **stuck-implementor
-  self-heal (MAQ-14)**: if the blocking live row is the task's implementor
+- on a `uq_agents_task_live` spawn failure, runs the **stuck-worker
+  self-heal (MAQ-14)**: if the blocking live row is the task's worker —
+  implementor or healer, the `CompletionRolesSQL` set (the heal queue's
+  rows wedged review forever until MAQ-271's round added the role) —
   whose last outbox activity is older than
   `MAQUINISTA_IMPLEMENTOR_IDLE_AFTER` (default 10m), it is auto-retired
   (`status='dead'`, guarded UPDATE — fires once, which is also the
   exactly-once Pipeline-topic notification dedup) and the reviewer spawns
-  next tick. Fresh implementors are left alone (silent retry); the same
+  next tick. Fresh workers are left alone (silent retry); the same
   heal guards the fixer pass.
 
 **Prompt heal.** A crash between spawn and enqueue leaves a live reviewer
@@ -465,8 +467,8 @@ Regression tests pin both legs (`internal/agentspawn`,
 `internal/pipeline/verb_test.go`).
 
 **Orphan sweep (MAQ-41).** The dispatch tick's first pass reconciles live
-(`status <> 'dead'`) pipeline-role rows (`implementor`/`reviewer`/`fixer`/
-`merger`) whose `task_id` went NULL — the completion route releases agents
+(`status <> 'dead'`) pipeline-role rows (`implementor`/`healer`/`reviewer`/
+`fixer`/`merger`) whose `task_id` went NULL — the completion route releases agents
 worker-pool style (`task_id=NULL, status='idle'`), and a NULL binding makes
 the row invisible to every completion leg (they all JOIN
 `tasks ON agents.task_id`), so the turn's end can never be processed (the
@@ -711,7 +713,7 @@ error — the guarded UPDATE's rowcount is the exactly-once guard.
 | `MAQUINISTA_WATCHDOG_IDLE` | freeze silence bound: a live pipeline agent with no outbox row AND no transcript growth this long (past the spawn grace) is auto-retired and its work re-dispatched (MAQ-31) | `30m` |
 | `MAQUINISTA_WATCHDOG_SPAWN` | freeze newborn grace: agents younger than this are never frozen (pi cold boot); also the dispatch-liveness bound (MAQ-54) — a spawn-expecting task with no live agent past this fires its one needs-human note | `10m` |
 | `MAQUINISTA_WATCHDOG_RESPAWN_CAP` | freeze→respawn circuit breaker: after this many watchdog retires of one episode (task+round for reviewer/fixer, task for implementor) the next freeze parks needs-human instead of re-dispatching | `3` |
-| `MAQUINISTA_IMPLEMENTOR_IDLE_AFTER` | stuck-implementor self-heal bound: outbox idleness past this retires a `uq_agents_task_live`-blocking implementor row | `10m` |
+| `MAQUINISTA_IMPLEMENTOR_IDLE_AFTER` | stuck-worker self-heal bound: outbox idleness past this retires a `uq_agents_task_live`-blocking worker row (implementor or healer) | `10m` |
 | `MAQUINISTA_REVIEW_ROUNDS_MAX` | fixer-loop cap: the request_changes landing at/after this review round parks the task | `3` |
 | `MAQUINISTA_PI_MODEL_HIGH` | model for `reasoning_class: high` reviewers | falls back to `MAQUINISTA_PI_MODEL` |
 | `PIPELINE_MERGE_MODE` | merge driver: `local` (MergeNoFF in repo) or `gh` (remote PR flow) | `local` |

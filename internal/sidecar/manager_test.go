@@ -411,3 +411,4 @@ func (m *testManager) spawnTestSidecar(agentID string) {
 
 	m.running[agentID] = &managedSidecar{cancel: cancel, done: done}
 }
+

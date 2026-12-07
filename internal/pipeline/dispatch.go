@@ -397,11 +397,13 @@ func dispatchPass(ctx context.Context, pool *pgxpool.Pool, g GhRunner, spawn Rev
 // 'running' forever. The uq_agents_task_live index then blocks every
 // reviewer/fixer spawn for the task until a human retires the row by hand.
 // The self-heal: on a unique-live spawn failure, if the blocking live row IS
-// the task's implementor and its last outbox activity is older than
+// the task's worker (implementor or healer — both are scheduler-spawned
+// roles; the heal queue's rows wedged review before MAQ-271's round added
+// them to this transition) and its last outbox activity is older than
 // idleAfter, the turn is over for good — retire it (the guarded UPDATE fires
 // at most once, which is also the exactly-once notification dedup) and let
-// the next tick spawn the reviewer. Fresh, still-streaming implementors are
-// left alone; non-implementor blockers (reviewer/fixer rows) keep the
+// the next tick spawn the reviewer. Fresh, still-streaming workers are
+// left alone; non-worker blockers (reviewer/fixer rows) keep the
 // generic retry path.
 
 // isUniqueLiveErr reports the one-live-agent-per-task violation
@@ -411,26 +413,27 @@ func isUniqueLiveErr(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "uq_agents_task_live")
 }
 
-// implementorLiveSQL: the live implementor row bound to a task (uq index
-// guarantees at most one), with its outbox idleness in seconds — last
-// agent_outbox write, falling back to started_at for agents that never
-// streamed.
-const implementorLiveSQL = `
+// workerLiveSQL: the live worker row (implementor or healer —
+// CompletionRolesSQL; uq index guarantees at most one per task) bound to a
+// task, with its outbox idleness in seconds — last agent_outbox write,
+// falling back to started_at for agents that never streamed.
+const workerLiveSQL = `
 SELECT a.id,
        EXTRACT(EPOCH FROM NOW() - COALESCE(
              (SELECT MAX(o.created_at) FROM agent_outbox o WHERE o.agent_id = a.id),
              a.started_at))
 FROM agents a
-WHERE a.task_id = $1 AND a.status <> 'dead' AND a.role = 'implementor'`
+WHERE a.task_id = $1 AND a.status <> 'dead' AND a.role IN (` + CompletionRolesSQL + `)`
 
-// retireStuckImplementor retires the task's implementor row when it has been
-// outbox-idle past idleAfter (see the package comment above). Returns
-// retired=true when THIS call performed the retire (notification included);
-// live=true when a live implementor row exists but is not stale enough yet.
-func retireStuckImplementor(ctx context.Context, pool *pgxpool.Pool, taskID string, idleAfter time.Duration) (retired, live bool, err error) {
+// retireStuckWorker retires the task's live worker row (implementor or
+// healer) when it has been outbox-idle past idleAfter (see the package
+// comment above). Returns retired=true when THIS call performed the retire
+// (notification included); live=true when a live worker row exists but is
+// not stale enough yet.
+func retireStuckWorker(ctx context.Context, pool *pgxpool.Pool, taskID string, idleAfter time.Duration) (retired, live bool, err error) {
 	var agentID string
 	var idleSecs float64
-	err = pool.QueryRow(ctx, implementorLiveSQL, taskID).Scan(&agentID, &idleSecs)
+	err = pool.QueryRow(ctx, workerLiveSQL, taskID).Scan(&agentID, &idleSecs)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, false, nil // blocker is a reviewer/fixer row — not ours
 	}
@@ -442,7 +445,7 @@ func retireStuckImplementor(ctx context.Context, pool *pgxpool.Pool, taskID stri
 	}
 	tag, err := pool.Exec(ctx, `
 		UPDATE agents SET status='dead', last_seen=NOW()
-		WHERE id=$1 AND status <> 'dead' AND role='implementor'
+		WHERE id=$1 AND status <> 'dead' AND role IN (`+CompletionRolesSQL+`)
 	`, agentID)
 	if err != nil {
 		return false, true, err
@@ -458,14 +461,14 @@ func retireStuckImplementor(ctx context.Context, pool *pgxpool.Pool, taskID stri
 }
 
 // handleUniqueLiveBlocker classifies a spawn failure. When it is the
-// unique-live violation it runs the stuck-implementor self-heal and reports
-// whether the caller should stay silent (retired, or implementor still
-// fresh); false means "not our case, log the error generically".
+// unique-live violation it runs the stuck-worker self-heal and reports
+// whether the caller should stay silent (retired, or worker still fresh);
+// false means "not our case, log the error generically".
 func handleUniqueLiveBlocker(ctx context.Context, pool *pgxpool.Pool, taskID string, err error, idleAfter time.Duration, arm string) bool {
 	if !isUniqueLiveErr(err) {
 		return false
 	}
-	retired, _, herr := retireStuckImplementor(ctx, pool, taskID, idleAfter)
+	retired, _, herr := retireStuckWorker(ctx, pool, taskID, idleAfter)
 	if herr != nil {
 		log.Printf("pipeline: dispatch: stuck-implementor check %s: %v", taskID, herr)
 		return true
