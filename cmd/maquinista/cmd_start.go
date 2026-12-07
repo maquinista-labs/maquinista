@@ -283,6 +283,9 @@ func runOrchestratorSupervised(ctx context.Context) error {
 		// ADR-0017 operator cards and announce on the Pipeline topic; never
 		// auto-repaired here (the doctor flags, a human re-spawns/binds).
 		dcfg := doctor.ConfigFromEnv()
+		// MAQ-284: the sweep's hook/env premise is tmux-specific; the parsed
+		// config (defaults applied) is the authority on the backend.
+		dcfg.SandboxBackend = cfg.SandboxBackend
 		if tcfg := pipeline.FromEnv(); tcfg.Enabled() && (tcfg.Provider == "" || tcfg.Provider == "linear") {
 			dcfg.Filer = pipeline.LinearCardFiler{
 				Client: pipeline.NewLinearClient(tcfg.APIKey),

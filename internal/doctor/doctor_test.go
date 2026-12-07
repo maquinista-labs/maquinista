@@ -199,6 +199,34 @@ func TestSweep_EmptySessionOpensCardAndDedups(t *testing.T) {
 	}
 }
 
+// MAQ-284: under the firecracker backend the sweep must not run at all.
+// The hook/env premise does not hold for VM-backed panes (P4 withholds
+// DATABASE_URL by design; transcripts ride the guest mirror), so a live
+// row with an empty session_id is infra, not a lost spawn — and carding
+// it breeds the storm (each heal card spawns a healer on the same
+// backend, reproducing the condition). Empty Result, no cards, no
+// announcements — even with a textbook broken agent past grace.
+func TestSweep_FirecrackerBackendDisablesDetection(t *testing.T) {
+	p := testPool(t)
+	ctx := context.Background()
+	a := p0Agent()
+	seedAgent(t, p, a, "", "running")
+
+	res, err := SweepOnce(ctx, p, Config{Grace: DefaultGrace, SandboxBackend: "firecracker"})
+	if err != nil {
+		t.Fatalf("SweepOnce: %v", err)
+	}
+	if res.Detected != 0 || res.Opened != 0 || res.Healed != 0 || res.Gone != 0 {
+		t.Fatalf("result = %+v, want empty (sweep must be a no-op under firecracker)", res)
+	}
+	if n := countOpen(t, p); n != 0 {
+		t.Errorf("open cards = %d, want 0", n)
+	}
+	if n := notifyCount(t, p); n != 0 {
+		t.Errorf("pipeline outbox rows = %d, want 0", n)
+	}
+}
+
 // AC 2: filled session → nothing.
 func TestSweep_FilledSessionOpensNothing(t *testing.T) {
 	p := testPool(t)
