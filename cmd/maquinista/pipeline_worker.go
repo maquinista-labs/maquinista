@@ -48,7 +48,7 @@ func ensureTaskWorker(pool *pgxpool.Pool, cfg *config.Config, sidecars *sidecar.
 			return "", fmt.Errorf("mint agent id: %w", err)
 		}
 
-		runner, model, err := pipeline.ResolveWorkerExec(ctx, pool)
+		runner, model, err := pipeline.ResolveSoulExec(ctx, pool, role)
 		if err != nil {
 			// Frozen exec contract unreadable — spawn on config defaults
 			// rather than wedging the task (unlike reviewers, workers are
@@ -60,7 +60,7 @@ func ensureTaskWorker(pool *pgxpool.Pool, cfg *config.Config, sidecars *sidecar.
 		if _, err := agentspawn.SpawnFresh(ctx, pool, cfg, agentspawn.FreshParams{
 			AgentID:        agentID,
 			CWD:            *wt,
-			SoulTemplateID: pipeline.WorkerSoulTemplate,
+			SoulTemplateID: pipeline.SoulTemplateForRole(role),
 			RunnerType:     runner,
 			Role:           role,
 			TaskID:         taskID,

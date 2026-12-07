@@ -145,7 +145,7 @@ func (c *LinearClient) TodoIssues(ctx context.Context, teamID string) ([]linearI
 	  filter: {
 	    team:   { id: { eq: $t } },
 	    state:  { name: { eq: "Todo" } },
-	    labels: { name: { eq: "pipeline" } }
+	    labels: { some: { name: { in: ["pipeline", "heal"] } } }
 	  }
 	) { nodes { id identifier title description url labels { nodes { name } } } } }`
 	// labels { nodes { name } } rides the SAME query shape (ADR-0016 R-01,
@@ -322,31 +322,44 @@ func (p *linearProvider) CommentOnIssue(ctx context.Context, issueID, body strin
 	return p.client.CommentOnIssue(ctx, issueID, body)
 }
 
-// ---- operator cards (ADR-0017, ADR-0018 D5) -------------------------------
+// ---- doctor cards (ADR-0017, ADR-0018 D5; heal queue MAQ-221) --------------
 //
-// Cards that need human action carry the `operator` label — the queue-class
-// label mutually exclusive with `pipeline` (ADR-0017 §1). Filing is used by
-// the daemon doctor (ADR-0018 D5: live agents with an empty session_id) and
-// later by the ADR-0017 watcher legs; the dedup lives with the card's system
-// of record (operator_cards table), never here — this surface is fire-and-
+// Doctor findings file as machine-claimable cards: `heal` label + Todo +
+// a card priority, so the bridge intake claims them exactly like pipeline
+// tickets (Otavio, 07/12/2026: doctor findings are picked up and fixed by
+// maquinista agents themselves, not read off a board by a human). The
+// legacy `operator` label stays human-actioned and mutually exclusive with
+// `pipeline` (ADR-0017 §1); the dedup still lives with the card's system of
+// record (operator_cards table), never here — this surface is fire-and-
 // report, exactly-once is the caller's job, same stance as AddIssueLink.
 
 // OperatorLabelName is ADR-0017's human-action label. First-class queue
 // marker: a card is either machine-claimable (pipeline) or human-actioned
-// (operator), never both.
+// (operator), never both. Kept for the legacy cards; the doctor files with
+// HealLabelName since MAQ-221.
 const OperatorLabelName = "operator"
 
-// IssueRef identifies a filed operator card on the board.
+// HealLabelName is the doctor's machine-claimable queue label (MAQ-221):
+// heal cards ride the intake into healer-role tasks instead of the
+// human-actioned operator queue.
+const HealLabelName = "heal"
+
+// HealCardPriority is the Linear priority filed on heal cards (High). The
+// board shows the queue class as a number; the claim-time task priority
+// (queue-jumping) lives in ClaimIssue.
+const HealCardPriority = 2
+
+// IssueRef identifies a filed doctor card on the board.
 type IssueRef struct {
 	ID  string // provider's stable id (update/close handle)
 	Key string // human key ("MAQ-77")
 	URL string
 }
 
-// resolveOperatorLabelID returns the id of the team's (or workspace-wide)
-// `operator` label, creating the team label when missing. A label scoped to
-// a different team is ignored — this team must own its marker.
-func (c *LinearClient) resolveOperatorLabelID(ctx context.Context, teamID string) (string, error) {
+// resolveLabelID returns the id of the team's (or workspace-wide) label
+// `name`, creating the team label when missing. A label scoped to a
+// different team is ignored — this team must own its marker.
+func (c *LinearClient) resolveLabelID(ctx context.Context, teamID, name string) (string, error) {
 	var out struct {
 		IssueLabels struct {
 			Nodes []struct {
@@ -358,7 +371,7 @@ func (c *LinearClient) resolveOperatorLabelID(ctx context.Context, teamID string
 		} `json:"issueLabels"`
 	}
 	doc := `query($n: String!) { issueLabels(filter: { name: { eq: $n } }) { nodes { id team { id } } } }`
-	if err := c.gql(ctx, doc, map[string]any{"n": OperatorLabelName}, &out); err != nil {
+	if err := c.gql(ctx, doc, map[string]any{"n": name}, &out); err != nil {
 		return "", err
 	}
 	for _, n := range out.IssueLabels.Nodes {
@@ -367,7 +380,7 @@ func (c *LinearClient) resolveOperatorLabelID(ctx context.Context, teamID string
 		}
 	}
 	// Missing on this team → create it (ADR-0017: the label must exist; an
-	// unlabeled operator card is by construction invisible to the machine).
+	// unlabeled doctor card is by construction invisible to the machine).
 	var created struct {
 		IssueLabelCreate struct {
 			IssueLabel struct {
@@ -378,20 +391,21 @@ func (c *LinearClient) resolveOperatorLabelID(ctx context.Context, teamID string
 	create := `mutation($n: String!, $t: String!) {
 	  issueLabelCreate(input: { name: $n, teamId: $t }) { issueLabel { id } }
 	}`
-	if err := c.gql(ctx, create, map[string]any{"n": OperatorLabelName, "t": teamID}, &created); err != nil {
-		return "", fmt.Errorf("pipeline: creating %s label: %w", OperatorLabelName, err)
+	if err := c.gql(ctx, create, map[string]any{"n": name, "t": teamID}, &created); err != nil {
+		return "", fmt.Errorf("pipeline: creating %s label: %w", name, err)
 	}
 	return created.IssueLabelCreate.IssueLabel.ID, nil
 }
 
-// FileOperatorCard creates the board-side operator card: an issue in teamID
-// carrying the `operator` label, placed in "Todo" when that state exists
-// (ADR-0017's watcher reads active states; a card parked in Backlog would
-// re-create MAQ-60's silent morning). Returns the issue reference.
-func (c *LinearClient) FileOperatorCard(ctx context.Context, teamID, title, description string) (IssueRef, error) {
-	labelID, err := c.resolveOperatorLabelID(ctx, teamID)
+// FileHealCard creates the board-side doctor card (MAQ-221): an issue in
+// teamID carrying the `heal` label + a card priority, placed in "Todo" when
+// that state exists (ADR-0017's watcher reads active states; a card parked
+// in Backlog would re-create MAQ-60's silent morning). The bridge intake
+// claims it like a pipeline ticket. Returns the issue reference.
+func (c *LinearClient) FileHealCard(ctx context.Context, teamID, title, description string) (IssueRef, error) {
+	labelID, err := c.resolveLabelID(ctx, teamID, HealLabelName)
 	if err != nil {
-		return IssueRef{}, fmt.Errorf("pipeline: resolve %s label: %w", OperatorLabelName, err)
+		return IssueRef{}, fmt.Errorf("pipeline: resolve %s label: %w", HealLabelName, err)
 	}
 	// Todo placement is best-effort: teams may rename the column; the card
 	// still files, only in the team's default state.
@@ -410,13 +424,13 @@ func (c *LinearClient) FileOperatorCard(ctx context.Context, teamID, title, desc
 			Success bool `json:"success"`
 		} `json:"issueCreate"`
 	}
-	doc := `mutation($t: String!, $title: String!, $d: String!, $l: [String!], $s: String) {
-	  issueCreate(input: { teamId: $t, title: $title, description: $d, labelIds: $l, stateId: $s }) {
+	doc := `mutation($t: String!, $title: String!, $d: String!, $l: [String!], $s: String, $p: Int) {
+	  issueCreate(input: { teamId: $t, title: $title, description: $d, labelIds: $l, stateId: $s, priority: $p }) {
 	    issue { id identifier url }
 	    success
 	  }
 	}`
-	vars := map[string]any{"t": teamID, "title": title, "d": description, "l": []string{labelID}}
+	vars := map[string]any{"t": teamID, "title": title, "d": description, "l": []string{labelID}, "p": HealCardPriority}
 	if stateID != "" {
 		vars["s"] = stateID
 	}
@@ -430,11 +444,10 @@ func (c *LinearClient) FileOperatorCard(ctx context.Context, teamID, title, desc
 	return IssueRef{ID: iss.ID, Key: iss.Identifier, URL: iss.URL}, nil
 }
 
-// CloseOperatorCard moves a filed card to Done (ADR-0017: closure lines —
-// the queue reads as a ledger of human debts; a healed card must not linger
-// as open debt). Best-effort by contract: callers log failures and retry on
-// their next pass.
-func (c *LinearClient) CloseOperatorCard(ctx context.Context, teamID, issueID string) error {
+// CloseCard moves a filed card to Done (ADR-0017: closure lines — a healed
+// card must not linger as open debt). Best-effort by contract: callers log
+// failures and retry on their next pass.
+func (c *LinearClient) CloseCard(ctx context.Context, teamID, issueID string) error {
 	states, err := c.WorkflowStates(ctx, teamID)
 	if err != nil {
 		return err
@@ -455,18 +468,18 @@ type LinearCardFiler struct {
 	TeamID string
 }
 
-// FileOperatorCard implements doctor.Filer.
-func (f LinearCardFiler) FileOperatorCard(ctx context.Context, title, body string) (id, key, url string, err error) {
-	ref, err := f.Client.FileOperatorCard(ctx, f.TeamID, title, body)
+// FileCard implements doctor.Filer.
+func (f LinearCardFiler) FileCard(ctx context.Context, title, body string) (id, key, url string, err error) {
+	ref, err := f.Client.FileHealCard(ctx, f.TeamID, title, body)
 	if err != nil {
 		return "", "", "", err
 	}
 	return ref.ID, ref.Key, ref.URL, nil
 }
 
-// CloseOperatorCard implements doctor.Filer.
-func (f LinearCardFiler) CloseOperatorCard(ctx context.Context, issueID string) error {
-	return f.Client.CloseOperatorCard(ctx, f.TeamID, issueID)
+// CloseCard implements doctor.Filer.
+func (f LinearCardFiler) CloseCard(ctx context.Context, issueID string) error {
+	return f.Client.CloseCard(ctx, f.TeamID, issueID)
 }
 
 // RecentComments implements CommentFetcher (MAQ-11). Author is the email

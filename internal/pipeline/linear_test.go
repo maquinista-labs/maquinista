@@ -85,7 +85,7 @@ func TestLinearProvider_FetchTodoDocument(t *testing.T) {
 	if err != nil {
 		t.Fatalf("TodoIssues: %v", err)
 	}
-	for _, want := range []string{`$t: ID!`, `state:`, `"Todo"`, `labels:`, `"pipeline"`, `team:`} {
+	for _, want := range []string{`$t: ID!`, `state:`, `"Todo"`, `labels:`, `"pipeline"`, `"heal"`, `team:`} {
 		if !strings.Contains(cap.query, want) {
 			t.Errorf("query missing %s in: %s", want, cap.query)
 		}
@@ -130,7 +130,7 @@ func TestLinearProvider_FetchTodoDocument_Labels(t *testing.T) {
 	if !strings.Contains(cap.query, "labels { nodes { name } }") {
 		t.Errorf("query %q must select labels { nodes { name } } (ADR-0016 R-01)", cap.query)
 	}
-	for _, want := range []string{`$t: ID!`, `state:`, `"Todo"`, `labels:`, `"pipeline"`, `team:`} {
+	for _, want := range []string{`$t: ID!`, `state:`, `"Todo"`, `labels:`, `"pipeline"`, `"heal"`, `team:`} {
 		if !strings.Contains(cap.query, want) {
 			t.Errorf("query missing intake filter fragment %s in: %s", want, cap.query)
 		}

@@ -118,3 +118,18 @@ or operator"). This turns MAQ-60's silent morning into an impossible state.
 - **Dashboard-only** — a view is pull; the gap WAS silence, so push
   (Telegram) is the load-bearing half, the view is the glanceable half.
   Both ship, neither substitutes the other.
+
+## Amendment — the heal queue (MAQ-221, 2026-12-07)
+
+Otavio's rule after MAQ-219: doctor findings are picked up and fixed by
+maquinista agents themselves — "I will not do it manually". Doctor filings
+migrated from the human-actioned `operator` queue to a machine-claimable
+`heal` queue: same filing shape (Todo placement + label + Done closure on
+heal), plus a board priority (High), and the bridge intake claims `heal`
+cards like `pipeline` tickets — as healer-role tasks at priority 7,
+routed to the dedicated pipeline-healer soul (migration 048).
+`operator` remains the queue class for legacy human-actioned cards
+(MAQ-219 stays open until the deterministic heal lands); label
+mutual-exclusion and the R-00/R-01 plumbing are unchanged. The
+deterministic tier — doctor attempts sanctioned respawn before filing,
+with an attempts counter on operator_cards — is a follow-up.
