@@ -35,7 +35,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -58,6 +60,17 @@ const (
 	// to trip that check while the suite ran inside it (MAQ-29/30: five
 	// consecutive reds, every manual run green).
 	gateCloneDirPrefix = "maquinista-gateclone-"
+	// gateOwnerMarker names the file gateTree drops inside every clone root,
+	// holding the creating process's pid. The suite leak-check
+	// (assertNoGateLeak) globs the SHARED TempDir, and on this deployment
+	// dozens of healer panes run the pipeline suite (and the daemon runs
+	// real gates) on the same box at the same time — a sibling run's LIVE
+	// clone would otherwise read as this run's leak (MAQ-275: red seen while
+	// ~10 sibling PgContainer suites ran concurrently). A tree whose marker
+	// names a live foreign process is a concurrent neighbor, not a leak; a
+	// tree with no marker or a dead owner is abandoned and still trips the
+	// check.
+	gateOwnerMarker = "owner.pid"
 	// buildGateTimeout caps a single gate build. The box compiles this repo
 	// in ~60-90s warm (the added-latency budget); 10m is runaway insurance,
 	// not a latency target. A timed-out build is infrastructure trouble
@@ -65,11 +78,15 @@ const (
 	// it also never blames the branch.
 	buildGateTimeout = 10 * time.Minute
 	// testGateTimeout caps the test leg the same way. Typical cost is the
-	// touched packages only (most are seconds); this repo's heaviest
-	// package (DB-backed integration tests) needs ~4min warm, so 10m is
-	// insurance, not the expected spend. A timed-out run is infrastructure
-	// trouble — never a deterministic rejection of the branch.
-	testGateTimeout = 10 * time.Minute
+	// touched packages only (most are seconds); the heaviest package
+	// (internal/pipeline — container per test) needs ~4min warm and
+	// longer than go test's stock 10m package alarm whenever the healer
+	// fleet runs on this box (MAQ-275 heal round: the alarm fired mid-test
+	// while the suite was still progressing normally — four consecutive
+	// reds, every test that got to run passing). 30m is insurance, not the
+	// expected spend. A timed-out run is infrastructure trouble — never a
+	// deterministic rejection of the branch.
+	testGateTimeout = 30 * time.Minute
 	// maxBuildErrLines bounds the compiler/test output carried by the
 	// needs-human notification and the task observation (MAQ-20: "first ~20
 	// lines" — duplicate consts across files are invisible in a diff read
@@ -96,8 +113,12 @@ const (
 
 // testGateCmd is the command the test leg appends the touched packages to.
 // A var so tests can substitute a stub; production always runs the stock Go
-// toolchain from PATH.
-var testGateCmd = []string{"go", "test"}
+// toolchain from PATH. -timeout 25m sets the go-test package alarm BELOW the
+// gate's own testGateTimeout (30m): a genuinely hung test produces the
+// go-test panic report (with stacks — see maxBuildErrLines keeping the LAST
+// lines for the test leg) instead of the gate silently killing the
+// subprocess at its own deadline.
+var testGateCmd = []string{"go", "test", "-timeout", "25m"}
 
 // buildGateStep / testGateStep name the two legs in payloads and logs.
 const (
@@ -134,6 +155,12 @@ func gateTree(worktreeDir, ref string) (dir string, cleanup func(), err error) {
 	if err != nil {
 		return "", nil, fmt.Errorf("gate tree: temp dir: %w", err)
 	}
+	// Stamp ownership so a concurrent suite (or the daemon's own gate)
+	// running on the same box can tell this LIVE clone apart from an
+	// abandoned one (see gateOwnerMarker). Best-effort: a clone that fails
+	// to stamp is indistinguishable from a legacy/abandoned tree, which is
+	// the conservative reading.
+	_ = os.WriteFile(filepath.Join(root, gateOwnerMarker), []byte(strconv.Itoa(os.Getpid())), 0o644)
 	repo := filepath.Join(root, "repo")
 	done := false
 	cleanup = func() {
@@ -157,6 +184,50 @@ func gateTree(worktreeDir, ref string) (dir string, cleanup func(), err error) {
 		return "", nil, fmt.Errorf("gate tree: materialize %s: %w", ref, err)
 	}
 	return dir, cleanup, nil
+}
+
+// gateLeaks reports gate-tree leftovers under root for the given prefixes,
+// excluding the host tree the suite itself runs inside (cwd ancestry) and
+// clones whose owner marker names a live foreign process — those belong to
+// a concurrent run on this shared box, not to us. Everything else (no
+// marker, dead owner, our own still-alive tree) is a leak. skipped carries
+// the neighbor trees, for log visibility.
+func gateLeaks(root, cwd string, prefixes ...string) (leaks, skipped []string) {
+	isHost := func(p string) bool { return p == cwd || strings.HasPrefix(cwd, p+string(filepath.Separator)) }
+	alive := func(pid int) bool {
+		proc, err := os.FindProcess(pid)
+		if err != nil {
+			return false
+		}
+		if err := proc.Signal(syscall.Signal(0)); err != nil {
+			return errors.Is(err, os.ErrPermission) // EPERM: exists, not ours
+		}
+		return true
+	}
+	for _, prefix := range prefixes {
+		leftovers, _ := filepath.Glob(filepath.Join(root, prefix+"*"))
+		for _, l := range leftovers {
+			if isHost(l) {
+				continue
+			}
+			raw, err := os.ReadFile(filepath.Join(l, gateOwnerMarker))
+			if err != nil {
+				leaks = append(leaks, l) // legacy or stamped tree abandoned mid-write
+				continue
+			}
+			pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+			if err != nil {
+				leaks = append(leaks, l)
+				continue
+			}
+			if pid != os.Getpid() && alive(pid) {
+				skipped = append(skipped, fmt.Sprintf("%s (live owner pid %d)", l, pid))
+				continue
+			}
+			leaks = append(leaks, l)
+		}
+	}
+	return leaks, skipped
 }
 
 // runMergeGate runs both legs in order — compile, then tests on the touched

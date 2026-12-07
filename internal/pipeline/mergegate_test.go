@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -63,30 +64,96 @@ func assertNoGateLeak(t *testing.T, admin string) {
 	// The suite may be RUNNING INSIDE a gate tree (every gate on a
 	// pipeline-touching branch runs the package from the gate's own
 	// materialized clone — see gateTree). That host tree is alive for the
-	// whole run and is not a leak; anything else under a gate prefix is.
-	// Skipping only the cwd's ancestor chain keeps the check honest: a
-	// tree abandoned by an earlier failed run is never an ancestor of the
-	// current cwd.
+	// whole run and is not a leak; a clone stamped with a LIVE foreign
+	// owner pid is a concurrent run on this shared box (healer fleet,
+	// daemon gate — see gateOwnerMarker), also not a leak. Everything else
+	// under a gate prefix is: a tree abandoned by an earlier failed run is
+	// never an ancestor of the current cwd and never carries a live owner.
+	leaks, skipped := gateLeaks(os.TempDir(), cwdForLeakCheck(t), mergeGateDirPrefix, gateCloneDirPrefix)
+	for _, s := range skipped {
+		t.Logf("gate worktree owned by a live concurrent run, not counted: %s", s)
+	}
+	if len(leaks) != 0 {
+		t.Errorf("gate worktree(s) leaked under %s: %v", os.TempDir(), leaks)
+	}
+	if out := gitRun(t, admin, "worktree", "list", "--porcelain"); strings.Contains(out, mergeGateDirPrefix) || strings.Contains(out, gateCloneDirPrefix) {
+		t.Errorf("gate worktree still registered in the repo:\n%s", out)
+	}
+}
+
+// cwdForLeakCheck returns the test binary's working directory (the host
+// tree the suite may be running inside). Split out so the hermetic
+// TestGateLeaksConcurrentOwner exercises gateLeaks against a private root
+// without touching the shared TempDir other suites on this box are
+// globbing at the same moment.
+func cwdForLeakCheck(t *testing.T) string {
+	t.Helper()
 	cwd, err := os.Getwd()
 	if err != nil {
 		t.Fatalf("getwd: %v", err)
 	}
-	isHost := func(p string) bool { return p == cwd || strings.HasPrefix(cwd, p+string(filepath.Separator)) }
-	for _, prefix := range []string{mergeGateDirPrefix, gateCloneDirPrefix} {
-		var leaks []string
-		if leftovers, _ := filepath.Glob(filepath.Join(os.TempDir(), prefix+"*")); len(leftovers) != 0 {
-			for _, l := range leftovers {
-				if !isHost(l) {
-					leaks = append(leaks, l)
-				}
+	return cwd
+}
+
+// TestGateLeaksConcurrentOwner (MAQ-275 regression): the leak check globs
+// the SHARED TempDir, and dozens of healer panes run this suite on the same
+// box at the same time — a sibling run's live clone used to read as this
+// run's leak (red seen while ~10 sibling PgContainer suites ran
+// concurrently). gateLeaks must skip trees stamped with a live foreign
+// owner, and still flag unmarked trees (legacy/abandoned) and trees whose
+// owner is dead. Runs against a private root; no /tmp pollution that could
+// red a concurrently-running sibling suite.
+func TestGateLeaksConcurrentOwner(t *testing.T) {
+	root := t.TempDir()
+	cwd := cwdForLeakCheck(t)
+
+	// A live foreign process: a long sleep whose pid we hold.
+	neighbor := exec.Command("sleep", "60")
+	if err := neighbor.Start(); err != nil {
+		t.Skipf("no sleep(1) on this box: %v", err)
+	}
+	defer func() { _ = neighbor.Process.Kill(); _, _ = neighbor.Process.Wait() }()
+
+	stamp := func(name, pid string) string {
+		t.Helper()
+		dir := filepath.Join(root, gateCloneDirPrefix+name)
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if pid != "" {
+			if err := os.WriteFile(filepath.Join(dir, gateOwnerMarker), []byte(pid), 0o644); err != nil {
+				t.Fatal(err)
 			}
 		}
-		if len(leaks) != 0 {
-			t.Errorf("gate worktree(s) leaked under %s: %v", os.TempDir(), leaks)
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+		return dir
+	}
+
+	// An exited process's pid: start sleep, reap it, reuse the pid.
+	gone := exec.Command("sleep", "0.05")
+	if err := gone.Start(); err != nil {
+		t.Skipf("no sleep(1) on this box: %v", err)
+	}
+	_, _ = gone.Process.Wait()
+	deadPID := strconv.Itoa(gone.Process.Pid)
+
+	liveDir := stamp("live", strconv.Itoa(neighbor.Process.Pid))
+	deadDir := stamp("dead", deadPID)
+	ghostDir := stamp("ghost", "") // no marker: legacy or abandoned mid-write
+	selfDir := stamp("self", strconv.Itoa(os.Getpid()))
+
+	leaks, skipped := gateLeaks(root, cwd, gateCloneDirPrefix)
+	wantLeaks := map[string]bool{deadDir: true, ghostDir: true, selfDir: true}
+	if len(leaks) != len(wantLeaks) {
+		t.Fatalf("leaks = %v, want exactly the dead/ghost/self trees", leaks)
+	}
+	for _, l := range leaks {
+		if !wantLeaks[l] {
+			t.Errorf("unexpected leak %q", l)
 		}
 	}
-	if out := gitRun(t, admin, "worktree", "list", "--porcelain"); strings.Contains(out, mergeGateDirPrefix) || strings.Contains(out, gateCloneDirPrefix) {
-		t.Errorf("gate worktree still registered in the repo:\n%s", out)
+	if len(skipped) != 1 || skipped[0] != liveDir+fmt.Sprintf(" (live owner pid %d)", neighbor.Process.Pid) {
+		t.Errorf("skipped = %v, want only the live neighbor %q", skipped, liveDir)
 	}
 }
 
@@ -364,8 +431,8 @@ func TestRunTestGate_RedTestFails(t *testing.T) {
 	if passed {
 		t.Fatal("a failing test passed the gate")
 	}
-	if gateCmd != "go test ." {
-		t.Errorf("gateCmd = %q, want `go test .`", gateCmd)
+	if got, want := gateCmd, "go test -timeout 25m ."; got != want {
+		t.Errorf("gateCmd = %q, want %q", got, want)
 	}
 	for _, want := range []string{"--- FAIL: TestGateMustNotPass", "test gate rejects this branch"} {
 		if !strings.Contains(out, want) {
@@ -385,8 +452,8 @@ func TestRunTestGate_PassingTestPasses(t *testing.T) {
 	if err != nil || !passed {
 		t.Fatalf("passing test must pass: passed=%v err=%v out=%q", passed, err, out)
 	}
-	if gateCmd != "go test ." {
-		t.Errorf("gateCmd = %q, want `go test .`", gateCmd)
+	if got, want := gateCmd, "go test -timeout 25m ."; got != want {
+		t.Errorf("gateCmd = %q, want %q", got, want)
 	}
 	assertNoGateLeak(t, repo)
 }
@@ -420,8 +487,8 @@ func TestRunTestGate_PackageSelection(t *testing.T) {
 		if err != nil || !passed {
 			t.Fatalf("go.mod-only branch must pass: %v", err)
 		}
-		if gateCmd != "go test ./..." {
-			t.Errorf("gateCmd = %q, want the whole module", gateCmd)
+		if got, want := gateCmd, "go test -timeout 25m ./..."; got != want {
+			t.Errorf("gateCmd = %q, want the whole module", got)
 		}
 		assertNoGateLeak(t, repo)
 	})
@@ -444,8 +511,8 @@ func TestRunTestGate_PackageSelection(t *testing.T) {
 		if err != nil || !passed {
 			t.Fatalf("deleting a package must not red-flag the branch: %v", err)
 		}
-		if gateCmd != "go test ." {
-			t.Errorf("gateCmd = %q, want only the surviving package", gateCmd)
+		if got, want := gateCmd, "go test -timeout 25m ."; got != want {
+			t.Errorf("gateCmd = %q, want only the surviving package", got)
 		}
 		assertNoGateLeak(t, repo)
 	})
@@ -471,8 +538,8 @@ func TestRunTestGate_PackageSelection(t *testing.T) {
 		if err != nil || !passed {
 			t.Fatalf("emptying a package must not red-flag the branch: %v", err)
 		}
-		if gateCmd != "go test ." {
-			t.Errorf("gateCmd = %q, want only the surviving package", gateCmd)
+		if got, want := gateCmd, "go test -timeout 25m ."; got != want {
+			t.Errorf("gateCmd = %q, want only the surviving package", got)
 		}
 		assertNoGateLeak(t, repo)
 	})
