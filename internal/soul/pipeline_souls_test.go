@@ -22,6 +22,12 @@ var pipelineTemplateIDs = []string{
 	"pipeline-healer",
 }
 
+// seededOutside035 are pipeline-% templates later migrations add on top of
+// the EX-02 set (048: the MAQ-221 heal-queue healer). The catalog-count
+// assertion must account for them or every template addition re-litigates
+// this test.
+var seededOutside035 = []string{"pipeline-healer"}
+
 // legacyTemplateIDs are the pre-existing templates EX-02 must not touch.
 var legacyTemplateIDs = []string{"coder", "coordinator", "default", "planner"}
 
@@ -78,14 +84,25 @@ func TestMigration035_Seed(t *testing.T) {
 		}
 	}
 
+	for _, id := range seededOutside035 {
+		tpl := mustLoadTemplate(t, ctx, pool, id)
+		if tpl.IsDefault {
+			t.Errorf("%s: is_default = true, want false", id)
+		}
+		if tpl.Role == "" || tpl.Goal == "" || tpl.CoreTruths == "" || tpl.Boundaries == "" {
+			t.Errorf("%s: empty contract fields (role/goal/core_truths/boundaries)", id)
+		}
+	}
+
 	var n int
 	if err := pool.QueryRow(ctx,
 		`SELECT count(*) FROM soul_templates WHERE id LIKE 'pipeline-%'`,
 	).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
-	if n != len(pipelineTemplateIDs) {
-		t.Errorf("pipeline templates = %d, want %d", n, len(pipelineTemplateIDs))
+	want := len(pipelineTemplateIDs) + len(seededOutside035)
+	if n != want {
+		t.Errorf("pipeline templates = %d, want %d", n, want)
 	}
 }
 
