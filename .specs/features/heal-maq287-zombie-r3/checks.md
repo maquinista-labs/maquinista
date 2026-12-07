@@ -80,8 +80,23 @@ its reasoning_class `standard` asserted).
 ```
 go test ./...
 ```
-Expected: exit 0. This is the exact command `scripts/maquinista-done` runs;
-it was red on main for every healer in this cohort until C5/C6 shipped.
+Expected: exit 0. This is the exact command `scripts/maquinista-done` runs.
+Two hazards documented live while proving this check:
+
+1. Real failures fixed by this branch: `TestMigration035_Seed` (catalog
+   count) and `TestMigration046_A2AEnvelopeSeeded` (healer envelope) —
+   red on main since PR #89, reproduced at origin/main 216a5af before the
+   fix.
+2. Environmental, not code: /tmp (2.7G) exhausts when the storm cohort's
+   healers run full suites concurrently ("no space left on device" in
+   t.TempDir + testlog writes, seen 15:19–15:25), and a concurrent
+   `go clean -cache` on the shared `~/.cache/go-build` deleted entries
+   mid-compile ("could not import … no such file or directory", killed
+   MAQ-269 r4's done at 15:00:18 and this task's first done ~15:30).
+   The proof run therefore redirects go temp/cache to /home (752G free):
+   `GOCACHE=$HOME/gotmp/gocache-maq287 TMPDIR=$HOME/gotmp
+   GOTMPDIR=$HOME/gotmp go test ./...` — same gates, no skipped tests;
+   only the scratch disk moves.
 
 ### C8 — no manual state writes in the heal
 
