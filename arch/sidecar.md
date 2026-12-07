@@ -39,7 +39,23 @@ type TranscriptTailer interface {
 }
 ```
 
-The production `PtyDriver` wraps `tmux.SendKeysWithDelay`.
+The production `PtyDriver` dispatches per agent at drive time (MAQ-288):
+the sidecar manager re-reads the agents row's instance handle
+(`tmux_window` column — carries the substrate id for both backends) and
+chooses by shape, not by the fleet-global backend. `sandbox.IsTmuxHandle`
+("@" + decimal index, tmux `#{window_id}` format) ⇒ tmux send-keys path;
+any other shape under a firecracker provider ⇒ VM PTY attach. This keeps
+mixed fleets — agentspawn mints tmux-native panes directly even when
+`MAQUINISTA_SANDBOX_BACKEND=firecracker` — drivable: the global backend
+only decides where NEW panes are minted (spawn-time concern); the drive
+path follows the handle the agent actually carries. The tmux branch
+attaches through a dedicated tmux provider seam on the Manager
+(`sandboxtmux.Provider`), never the fleet provider — a firecracker
+Attach rejects `@N` ids (`vmIDRe` forbids `@`), so riding the fleet
+provider would resurrect the bad-instance-id failure. The tmux path keeps
+the vanished-window contract (missing window marks the agent stopped,
+guarded on status <> 'dead'); the VM path surfaces send errors as inbox
+failures with retry.
 The production `TranscriptTailer` wraps the monitor's transcript source
 for the agent's window.
 
