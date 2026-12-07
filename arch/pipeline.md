@@ -57,7 +57,13 @@ provider implementation (`linear.go` for Linear).
   `metadata.role=healer` tasks at priority 7 (schema default is 5 and
   dispatch orders priority DESC), and the cmd-side worker spawns route the
   role to the pipeline-healer soul (migration 048) via
-  pipeline.SoulTemplateForRole
+  pipeline.SoulTemplateForRole. Since MAQ-273 the card itself is the
+  escalation tier: the doctor's deterministic heal registry
+  (`internal/heal`) fixes known findings in place first — card filing is
+  a scarce resource (07/12 quota exhaustion) — and only unknown or
+  persistently recurring findings file, carrying their tier-1 attempt
+  history in `operator_cards.metadata` (see arch/agent-lifecycle.md,
+  ADR-0017 tier-1 amendment)
 - **Intake heartbeat + stall alarm (MAQ-93):** the bridge used to leave no
   queryable trace — health had to be inferred from board lateness, and a
   ticket sitting in Todo without a task read as a "bridge stall". MAQ-60
