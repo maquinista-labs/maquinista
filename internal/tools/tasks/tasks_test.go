@@ -220,7 +220,7 @@ func TestMarkClosed_FailsTask(t *testing.T) {
 	}
 }
 
-func TestRelease_RetiresImplementorOnly(t *testing.T) {
+func TestRelease_RetiresImplementorRow(t *testing.T) {
 	pool := setup(t)
 	ctx := context.Background()
 	if err := CreateTask(ctx, pool, Task{ID: "R", Title: "R"}); err != nil {
@@ -265,6 +265,43 @@ func TestRelease_RetiresImplementorOnly(t *testing.T) {
 
 	// Idempotent: second release retires nothing.
 	if n, err := Release(ctx, pool, "R"); err != nil || n != 0 {
+		t.Fatalf("second Release = (%d,%v), want (0,nil)", n, err)
+	}
+}
+
+// TestRelease_RetiresHealerRow (MAQ-286): heal cards dispatch role=healer
+// rows through the same /work-on-task flow; the role-keyed release retired
+// nothing for them, so the healer row stayed live and uq_agents_task_live
+// blocked the reviewer spawn forever. Release is role-agnostic now — the
+// turn is over, the slot must free regardless of role.
+func TestRelease_RetiresHealerRow(t *testing.T) {
+	pool := setup(t)
+	ctx := context.Background()
+	if err := CreateTask(ctx, pool, Task{ID: "H", Title: "H"}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := pool.Exec(ctx, `
+		INSERT INTO agents (id, tmux_session, tmux_window, role, task_id, status,
+		                    runner_type, cwd, window_name, started_at, last_seen, stop_requested)
+		VALUES ('healer-H', 'sess', 'healer-H', 'healer', 'H', 'running',
+		        'pi', '/tmp/wt', 'healer-H', NOW(), NOW(), FALSE)
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	n, err := Release(ctx, pool, "H")
+	if err != nil || n != 1 {
+		t.Fatalf("Release = (%d,%v), want (1,nil)", n, err)
+	}
+	var healerStatus string
+	pool.QueryRow(ctx, `SELECT status FROM agents WHERE id='healer-H'`).Scan(&healerStatus)
+	if healerStatus != "dead" {
+		t.Errorf("healer status = %q, want dead", healerStatus)
+	}
+
+	// Idempotent: second release retires nothing.
+	if n, err := Release(ctx, pool, "H"); err != nil || n != 0 {
 		t.Fatalf("second Release = (%d,%v), want (0,nil)", n, err)
 	}
 }
