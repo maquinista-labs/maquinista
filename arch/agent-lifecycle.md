@@ -36,29 +36,53 @@ with this flag set, keeping the tmux pane parked rather than respawning.
 
 ### Session registration + the doctor (ADR-0018 D5)
 
-`agents.session_id` is written exclusively by the runner hook
-(`hook/hook.go`), which fires only when `AGENT_ID` + `DATABASE_URL` are
-present in the pane's env. The three spawn paths above all inject that
-env, so a **live row (running/idle/working/spawning) with an empty
-`session_id`** means the hook never fired: the monitor cannot pair the
-row with a transcript — zero outbox rows, zero errors, a silent black
-hole (P0 A2A incident 06/12/2026).
+`agents.session_id` is registered per runner family:
+
+- **Hook runners** (claude/openclaude): the runner hook (`hook/hook.go`)
+  fires on SessionStart and upserts the column — only when `AGENT_ID` +
+  `DATABASE_URL` are present in the pane's env.
+- **Hookless runners** (pi, opencode — `runner.HasSessionHook() = false`):
+  the monitor's transcript source backfills the column by scanning the
+  runner's session store for the row's cwd. The store entry only exists
+  once the runner starts its first turn — pi creates its transcript
+  lazily, on the first prompt — so a spawned pane still waiting for its
+  prompt legitimately has an empty `session_id`.
+
+The spawn paths all inject `AGENT_ID`/`DATABASE_URL`, so for hook runners
+a **live row (running/idle/working/spawning) with an empty
+`session_id`** past the grace window means the hook never fired: the
+monitor cannot pair the row with a transcript — zero outbox rows, zero
+errors, a silent black hole (P0 A2A incident 06/12/2026).
 
 The daemon doctor (`internal/doctor`, started in `cmd_start.go` after
 reconcile) sweeps at boot and every 5 min (`MAQUINISTA_DOCTOR_SWEEP`;
 spawn grace `MAQUINISTA_DOCTOR_GRACE`, default 3 m — a fresh pane's hook
 needs its startup seconds, and reconciled rows refresh `started_at`).
-Each live row past grace with an empty session_id files **one operator
-card** (ADR-0017): a row in `operator_cards` (dedup:
-`(kind, COALESCE(handle, agent_id))`, open-only partial unique index),
-a Pipeline-topic announcement, and — when the tickets env is configured —
-a Linear issue carrying the `operator` label in Todo
-(`pipeline.LinearCardFiler`). The card names the handle, pane/window and
-the expected spawn path; it never auto-repairs (no hand-built env
-injection, no state surgery). Cards auto-resolve when the premise heals
-(`session_id` registers, or the row leaves the live set) — `resolved_by`
-records `doctor:healed` / `doctor:agent-gone`, and the board copy closes
-to Done best-effort.
+The sweep is runner-aware (MAQ-274, after the 07/12 healer storm —
+thirteen identically-diagnosed cards MAQ-269…MAQ-281, one per healer
+respawn, each claiming the sanctioned spawn was unsanctioned while the
+real failure was prompt delivery stalled daemon-wide):
+
+- **Hook runners**: empty session past grace files the env-injection
+  operator card (the hook should have fired at startup).
+- **Hookless runners**: the sweep consults the agent's `agent_inbox`
+  rows for delivery evidence — a `dead` row (delivery attempts
+  exhausted) files an **undelivered-prompt** card naming the
+  sidecar/daemon stall (re-spawning reproduces it); a `processed` row
+  with no transcript files a **runner-never-started** card (bad model /
+  missing API key / crash); pending or no rows are healthy-waiting and
+  are skipped — the inbox machinery owns the wait.
+
+Each cardable row files **one operator card** (ADR-0017): a row in
+`operator_cards` (dedup: `(kind, COALESCE(handle, agent_id))`, open-only
+partial unique index), a Pipeline-topic announcement, and — when the
+tickets env is configured — a Linear issue carrying the `operator`
+label in Todo (`pipeline.LinearCardFiler`). The card names the handle,
+pane/window, the expected spawn path, and the class diagnosis; it never
+auto-repairs (no hand-built env injection, no state surgery). Cards
+auto-resolve when the premise heals (`session_id` registers, or the row
+leaves the live set) — `resolved_by` records `doctor:healed` /
+`doctor:agent-gone`, and the board copy closes to Done best-effort.
 
 ## Spawn paths
 

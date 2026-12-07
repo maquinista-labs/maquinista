@@ -8,6 +8,21 @@
 // zero outbox rows, zero errors anywhere (P0 A2A incident 06/12/2026 —
 // hours of stall, discovered only by manual SQL).
 //
+// The empty-session signature is judged per runner family. Hook runners
+// (claude/openclaude — runner.HasSessionHook) register session_id in a
+// SessionStart hook that fires at pane startup regardless of prompts, so
+// empty past grace still means env injection dropped. Hookless runners
+// (pi, opencode) bind via transcript scan and create their transcript
+// lazily — pi only on its first prompt — so a pane waiting for its prompt
+// is HEALTHY and the signature alone proves nothing: carding it was the
+// false-positive class behind the 07/12 healer storm (MAQ-269…MAQ-281 —
+// every card claimed as a healer task, every healer pane re-carded three
+// minutes later). Hookless rows are therefore carded only with delivery
+// evidence from agent_inbox: a row whose delivery attempts exhausted
+// (status='dead') means the prompt never arrived — a sidecar/daemon
+// stall that re-spawning reproduces; a processed row with no transcript
+// means the runner took the keys and never started a session.
+//
 // The doctor never repairs spawns (that is state surgery on someone
 // else's leg); it makes the failure visible: boot sweep + periodic sweep
 // file one ADR-0017 operator card per affected agent and announce it on
@@ -27,6 +42,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/maquinista-labs/maquinista/internal/pipeline"
+	"github.com/maquinista-labs/maquinista/internal/runner"
 )
 
 // Kind marks cards this doctor files. The operator_cards table carries
@@ -133,6 +149,81 @@ func (a UnregisteredAgent) dedupKey() string {
 	return a.ID
 }
 
+// cardClass is what the sweep concluded a live row with an empty
+// session_id means. The premise differs per runner family — see the
+// package comment for the storm this split closes.
+type cardClass int
+
+const (
+	// classEnvFailure: hook runner, SessionStart hook never fired — the
+	// spawn env (AGENT_ID/DATABASE_URL) never reached the pane.
+	classEnvFailure cardClass = iota
+	// classPromptUndelivered: hookless runner whose agent_inbox rows show
+	// delivery attempts exhausted (status='dead') — the prompt never
+	// reached the pane; a sidecar/daemon stall that re-spawning reproduces.
+	classPromptUndelivered
+	// classPromptedNoSession: hookless runner whose agent_inbox rows show
+	// a delivered prompt (status='processed') but no transcript ever
+	// appeared — the runner started and produced nothing (bad model,
+	// missing API key, crash at first turn).
+	classPromptedNoSession
+	// classSkip: hookless runner with no delivery evidence — pending,
+	// mid-retry, or nothing enqueued yet. The delivery machinery owns the
+	// wait; carding here is the false-positive class that stormed the
+	// heal queue on 07/12.
+	classSkip
+)
+
+// classify decides what an empty-session row means for its runner.
+// Unknown runner names fall back to the hook premise: the spawn path
+// itself falls back to the claude command line when the registry lookup
+// fails (agentspawn.ResolveRunnerCmd), so the env-injection card stays
+// the honest default.
+func classify(a UnregisteredAgent, ev inboxEvidence) cardClass {
+	r, err := runner.Get(a.Runner)
+	if err != nil || r.HasSessionHook() {
+		return classEnvFailure
+	}
+	switch {
+	case ev.DeadRows > 0:
+		return classPromptUndelivered
+	case ev.ProcessedRows > 0:
+		return classPromptedNoSession
+	default:
+		return classSkip
+	}
+}
+
+// inboxEvidence is the agent_inbox record a hookless empty-session row is
+// judged against: the prompt pipeline's own account of what happened to
+// everything enqueued for this agent.
+type inboxEvidence struct {
+	DeadRows      int    // rows whose delivery attempts were exhausted
+	ProcessedRows int    // rows delivered into the pane
+	DeadAttempts  int    // attempts the worst dead row burned
+	LastError     string // newest dead row's last_error ('' when none)
+}
+
+const evidenceSQL = `
+	SELECT count(*) FILTER (WHERE status = 'dead'),
+	       count(*) FILTER (WHERE status = 'processed'),
+	       COALESCE(max(attempts) FILTER (WHERE status = 'dead'), 0),
+	       COALESCE((SELECT last_error FROM agent_inbox
+	                 WHERE agent_id = $1 AND status = 'dead'
+	                   AND last_error IS NOT NULL
+	                 ORDER BY enqueued_at DESC LIMIT 1), '')
+	FROM agent_inbox WHERE agent_id = $1`
+
+// inboxEvidenceFor reads one agent's delivery evidence.
+func inboxEvidenceFor(ctx context.Context, pool *pgxpool.Pool, agentID string) (inboxEvidence, error) {
+	var ev inboxEvidence
+	if err := pool.QueryRow(ctx, evidenceSQL, agentID).Scan(
+		&ev.DeadRows, &ev.ProcessedRows, &ev.DeadAttempts, &ev.LastError); err != nil {
+		return ev, fmt.Errorf("doctor: inbox evidence %s: %w", agentID, err)
+	}
+	return ev, nil
+}
+
 // detectSQL: live rows past the grace window whose hook never fired.
 const detectSQL = `
 SELECT id, COALESCE(handle,''), role, runner_type,
@@ -151,6 +242,7 @@ type Result struct {
 	Healed   int // open cards auto-resolved (session filled)
 	Gone     int // open cards auto-resolved (row left the live set)
 	Filed    int // board issues newly created this sweep
+	Skipped  int // detected rows judged healthy-waiting (hookless, no delivery evidence)
 }
 
 // claimCard inserts the open card; the partial unique index
@@ -201,17 +293,29 @@ func SweepOnce(ctx context.Context, pool *pgxpool.Pool, cfg Config) (Result, err
 	res.Detected = len(detected)
 
 	// Claim: one open card per agent (dedup until the card resolves).
-	var opened []UnregisteredAgent
+	// Hookless runners without delivery evidence are skipped — the pane is
+	// legitimately waiting for its prompt, and carding it was the storm
+	// class (see package comment).
+	var opened []detectedCard
 	for _, a := range detected {
-		created, err := claimCard(ctx, pool, a, cardBody(a))
+		ev, err := inboxEvidenceFor(ctx, pool, a.ID)
+		if err != nil {
+			return res, err
+		}
+		class := classify(a, ev)
+		if class == classSkip {
+			res.Skipped++
+			continue
+		}
+		created, err := claimCard(ctx, pool, a, cardBody(a, class, ev))
 		if err != nil {
 			return res, err
 		}
 		if created {
-			opened = append(opened, a)
+			opened = append(opened, detectedCard{agent: a, class: class, ev: ev})
 			res.Opened++
-			log.Printf("doctor: agent %q live with empty session_id — operator card opened (pane %s:%s)",
-				a.dedupKey(), a.Session, a.Window)
+			log.Printf("doctor: agent %q live with empty session_id (%s) — operator card opened (pane %s:%s)",
+				a.dedupKey(), class.label(), a.Session, a.Window)
 		}
 	}
 
@@ -231,15 +335,13 @@ func SweepOnce(ctx context.Context, pool *pgxpool.Pool, cfg Config) (Result, err
 	if err != nil {
 		return res, err
 	}
-	for _, a := range opened {
-		ref := filed[a.dedupKey()]
-		tail := ""
+	for _, c := range opened {
+		ref := filed[c.agent.dedupKey()]
+		msg := "🚑 operator card" + cardKeyPrefix(ref.key) + cardAnnounce(c.agent, c.class, c.ev)
 		if ref.key != "" {
-			tail = fmt.Sprintf(" Filed as %s: %s", ref.key, ref.url)
+			msg += fmt.Sprintf(" Filed as %s: %s", ref.key, ref.url)
 		}
-		pipeline.Notifyf(ctx, pool,
-			"🚑 operator card%s: agent %q is live in pane %s:%s with an empty session_id — the runner hook never fired (no AGENT_ID/DATABASE_URL in that pane), so the monitor cannot find its transcript: zero outbox, zero errors. Fix: re-spawn via a sanctioned path or bind the session manually.%s",
-			cardKeyPrefix(ref.key), a.dedupKey(), a.Session, a.Window, tail)
+		pipeline.Notify(ctx, pool, msg)
 	}
 
 	// Heal: premise gone — session registered (hook fired late, or the
@@ -252,6 +354,15 @@ func SweepOnce(ctx context.Context, pool *pgxpool.Pool, cfg Config) (Result, err
 	return res, nil
 }
 
+// detectedCard pairs a freshly claimed card's agent with the class and
+// delivery evidence it was claimed under — the announce path needs all
+// three after the file pass may have stamped the board link.
+type detectedCard struct {
+	agent UnregisteredAgent
+	class cardClass
+	ev    inboxEvidence
+}
+
 // filedRef pairs the announce loop with what the file pass wrote: per dedup
 // key, the board issue key/url of cards opened AND filed this sweep.
 type filedRef struct {
@@ -259,21 +370,21 @@ type filedRef struct {
 	url string
 }
 
-func filedCardRefs(ctx context.Context, pool *pgxpool.Pool, opened []UnregisteredAgent) (map[string]filedRef, error) {
+func filedCardRefs(ctx context.Context, pool *pgxpool.Pool, opened []detectedCard) (map[string]filedRef, error) {
 	out := map[string]filedRef{}
 	if len(opened) == 0 {
 		return out, nil
 	}
-	for _, a := range opened {
+	for _, c := range opened {
 		var key, url *string
 		if err := pool.QueryRow(ctx, `
 			SELECT issue_key, issue_url FROM operator_cards
 			WHERE kind = $1 AND dedup_key = $2 AND status = 'open'`,
-			Kind, a.dedupKey()).Scan(&key, &url); err != nil {
+			Kind, c.agent.dedupKey()).Scan(&key, &url); err != nil {
 			return nil, fmt.Errorf("doctor: re-read card: %w", err)
 		}
 		if key != nil {
-			out[a.dedupKey()] = filedRef{key: *key, url: deref(url)}
+			out[c.agent.dedupKey()] = filedRef{key: *key, url: deref(url)}
 		}
 	}
 	return out, nil
@@ -291,9 +402,9 @@ func deref(s *string) string {
 // (with the link when the file pass landed it); a card from an EARLIER
 // sweep that only now got filed announces the link alone — the retry path
 // must not stay silent either.
-func filePending(ctx context.Context, pool *pgxpool.Pool, filer Filer, openedThisSweep []UnregisteredAgent, res *Result) error {
+func filePending(ctx context.Context, pool *pgxpool.Pool, filer Filer, openedThisSweep []detectedCard, res *Result) error {
 	rows, err := pool.Query(ctx, `
-		SELECT id, dedup_key, agent_handle, tmux_session, tmux_window, window_name, detail
+		SELECT id, dedup_key, agent_id, agent_handle, tmux_session, tmux_window, window_name, runner_type, detail
 		FROM operator_cards
 		WHERE kind = $1 AND status = 'open' AND issue_id IS NULL
 		ORDER BY created_at ASC`, Kind)
@@ -303,17 +414,19 @@ func filePending(ctx context.Context, pool *pgxpool.Pool, filer Filer, openedThi
 	type pending struct {
 		id            int64
 		dedupKey      string
+		agentID       string
 		handle        string
 		session       string
 		window        string
 		windowName    string
+		runner        string
 		detail        string
 		openedThisRun bool
 	}
 	var cards []pending
 	for rows.Next() {
 		var c pending
-		if err := rows.Scan(&c.id, &c.dedupKey, &c.handle, &c.session, &c.window, &c.windowName, &c.detail); err != nil {
+		if err := rows.Scan(&c.id, &c.dedupKey, &c.agentID, &c.handle, &c.session, &c.window, &c.windowName, &c.runner, &c.detail); err != nil {
 			rows.Close()
 			return fmt.Errorf("doctor: scan pending: %w", err)
 		}
@@ -325,12 +438,24 @@ func filePending(ctx context.Context, pool *pgxpool.Pool, filer Filer, openedThi
 	}
 
 	thisRun := map[string]bool{}
-	for _, a := range openedThisSweep {
-		thisRun[a.dedupKey()] = true
+	for _, c := range openedThisSweep {
+		thisRun[c.agent.dedupKey()] = true
 	}
 
 	for _, c := range cards {
-		title := cardTitle(c.handle, c.session, c.window)
+		// The filing title re-derives the class from CURRENT evidence (the
+		// card row stores the claim-time snapshot, not the class): a card
+		// opened while delivery was failing and re-titled at filing when the
+		// evidence says otherwise beats a stale headline on the board.
+		a := UnregisteredAgent{
+			ID: c.agentID, Handle: c.handle, Runner: c.runner,
+			Session: c.session, Window: c.window, WindowNm: c.windowName,
+		}
+		ev, err := inboxEvidenceFor(ctx, pool, c.agentID)
+		if err != nil {
+			return err
+		}
+		title := cardTitle(a, classify(a, ev))
 		issueID, issueKey, issueURL, err := filer.FileCard(ctx, title, c.detail)
 		if err != nil {
 			// Best-effort: the card row stays issue-less and retries next
@@ -465,18 +590,52 @@ func Run(ctx context.Context, pool *pgxpool.Pool, cfg Config) {
 
 // ---- card rendering --------------------------------------------------------
 
-// cardTitle renders the board headline. AC 3: the card names the agent and
-// its pane.
-func cardTitle(handle, session, window string) string {
-	who := handle
-	if who == "" {
-		return fmt.Sprintf("Doctor: live agent with empty session_id (pane %s:%s)", session, window)
+// label is the short human tag for the class, used in sweep logs.
+func (c cardClass) label() string {
+	switch c {
+	case classPromptUndelivered:
+		return "undelivered prompt"
+	case classPromptedNoSession:
+		return "no session after prompt"
+	default:
+		return "empty session_id"
 	}
-	return fmt.Sprintf("Doctor: agent %q live with empty session_id (pane %s:%s)", who, session, window)
+}
+
+// pane renders the session:window pair, with a fallback for an unbound
+// window (a live row can legitimately carry ” while the window opens).
+func pane(session, window string) string {
+	if window == "" {
+		window = "(unbound)"
+	}
+	return session + ":" + window
+}
+
+// cardTitle renders the board headline. AC 3: the card names the agent and
+// its pane. Hookless classes name the runner and the ACTUAL failure — the
+// 07/12 storm shipped thirteen identically-titled env-injection cards
+// whose diagnosis contradicted what happened (a stalled prompt pipeline).
+func cardTitle(a UnregisteredAgent, class cardClass) string {
+	p := pane(a.Session, a.Window)
+	switch class {
+	case classPromptUndelivered:
+		return fmt.Sprintf("Doctor: %s agent live with undelivered prompt (pane %s)", a.Runner, p)
+	case classPromptedNoSession:
+		return fmt.Sprintf("Doctor: %s agent never started a session after its prompt (pane %s)", a.Runner, p)
+	default:
+		if a.Handle != "" {
+			return fmt.Sprintf("Doctor: agent %q live with empty session_id (pane %s:%s)", a.Handle, a.Session, a.Window)
+		}
+		return fmt.Sprintf("Doctor: live agent with empty session_id (pane %s:%s)", a.Session, a.Window)
+	}
 }
 
 // pipelineMintRe matches the pipeline worker id shape: <role>-<taskUUID>[-rN].
-var pipelineMintRe = regexp.MustCompile(`^(?:implementor|reviewer|fixer|merger)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:-r\d+)?$`)
+// healer included: the heal queue (MAQ-221) claims doctor cards as healer
+// tasks, and taskscheduler spawns healers through the same SpawnFresh
+// chain as every other worker — omitting the role made the 07/12 cards
+// accuse sanctioned spawns of being launched outside the sanctioned paths.
+var pipelineMintRe = regexp.MustCompile(`^(?:implementor|reviewer|fixer|merger|healer)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:-r\d+)?$`)
 
 // tier3Re matches the tier-3 topic agent id shape: t-<chatID>-<threadID>.
 var tier3Re = regexp.MustCompile(`^t--?\d+-\d+$`)
@@ -488,7 +647,7 @@ var tier3Re = regexp.MustCompile(`^t--?\d+-\d+$`)
 func expectedSpawn(a UnregisteredAgent) string {
 	switch {
 	case pipelineMintRe.MatchString(a.ID):
-		return "pipeline review dispatch (internal/pipeline/dispatch.go → agentspawn — AGENT_ID/DATABASE_URL injected)"
+		return "pipeline worker spawn (internal/pipeline dispatch/heal queue → taskscheduler → agentspawn.SpawnFresh — AGENT_ID/DATABASE_URL injected)"
 	case tier3Re.MatchString(a.ID):
 		return "tier-3 topic spawn (cmd/maquinista/spawn_topic_agent.go — AGENT_ID/DATABASE_URL injected)"
 	case a.Role == "user":
@@ -499,16 +658,12 @@ func expectedSpawn(a UnregisteredAgent) string {
 }
 
 // cardBody renders the operator card body (stored on the row, filed to the
-// board). AC 3: handle, pane/window, expected spawn path — plus the fix,
-// since the card is a human action, not an alarm.
-func cardBody(a UnregisteredAgent) string {
+// board). AC 3: handle, pane/window, expected spawn path — plus the class
+// diagnosis and fix, since the card is a human action, not an alarm.
+func cardBody(a UnregisteredAgent, class cardClass, ev inboxEvidence) string {
 	handle := a.Handle
 	if handle == "" {
 		handle = "(none)"
-	}
-	window := a.Window
-	if window == "" {
-		window = "(unbound)"
 	}
 	windowNm := a.WindowNm
 	if windowNm == "" {
@@ -518,21 +673,61 @@ func cardBody(a UnregisteredAgent) string {
 	if cwd == "" {
 		cwd = "(unknown)"
 	}
-	return fmt.Sprintf(`**ADR-0017 operator card — filed automatically by the daemon doctor (ADR-0018 D5).**
 
-A live agents row exists, but `+"`agents.session_id`"+` is empty: the runner hook (`+"`hook/hook.go`"+`) never fired because AGENT_ID/DATABASE_URL never reached this pane's env. The monitor cannot locate a transcript for this agent — zero outbox rows, zero errors anywhere. Silent spawn failure (ADR-0018 §Context 2; P0 A2A incident 06/12/2026).
+	var diagnosis, action string
+	switch class {
+	case classPromptUndelivered:
+		last := ev.LastError
+		if last == "" {
+			last = "(no error recorded)"
+		}
+		diagnosis = fmt.Sprintf("A live agents row exists, but its prompt never arrived: the agent's `agent_inbox` rows record %d row(s) with delivery attempts exhausted (`status='dead'`, worst %d attempts, last error: %s). For a hookless runner like %s there is no SessionStart hook to fail — the monitor binds `agents.session_id` by scanning the runner's transcript store, and the transcript only exists once the first prompt reaches the pane. This is a stalled prompt pipeline (sidecar/daemon delivery failure), not env injection — and re-spawning the agent reproduces the stall (07/12: every re-spawn during the stall produced a fresh identical card, MAQ-269…MAQ-281).", ev.DeadRows, ev.DeadAttempts, last, a.Runner)
+		action = "repair the daemon's prompt delivery (check the sidecar/daemon; a daemon restart restored delivery in the 07/12 incident) and let the prompt re-deliver. Re-spawning the agent alone is NOT the fix."
+	case classPromptedNoSession:
+		diagnosis = fmt.Sprintf("A live agents row exists whose prompt was delivered (`agent_inbox` shows %d processed row(s) — the sidecar typed it into the pane), but no transcript ever appeared in the runner's session store, so the monitor cannot bind `agents.session_id`. The runner started and produced nothing: bad model id, missing API key, or a crash at first turn.", ev.ProcessedRows)
+		action = "inspect the pane content and the runner's session store (cwd-slug dir under the session root) for the startup error, and fix the runner config. Re-spawning without fixing the config reproduces the failure."
+	default:
+		diagnosis = "A live agents row exists, but `agents.session_id` is empty: the runner hook (`hook/hook.go`) never fired because AGENT_ID/DATABASE_URL never reached this pane's env. The monitor cannot locate a transcript for this agent — zero outbox rows, zero errors anywhere. Silent spawn failure (ADR-0018 §Context 2; P0 A2A incident 06/12/2026)."
+		action = "re-spawn the agent through the sanctioned path (env injected), or bind the session manually."
+	}
+
+	return fmt.Sprintf(`**ADR-0017 operator card — filed automatically by the daemon doctor (ADR-0018 D5, %s).**
+
+%s
 
 - **agent**: %s (id %s, role %s, runner %s)
-- **pane/window**: %s:%s (window_name %s)
+- **pane/window**: %s (window_name %s)
 - **cwd**: %s
 - **started_at**: %s
 - **expected spawn path**: %s
 
-**Action (human):** re-spawn the agent through the sanctioned path (env injected), or bind the session manually. The card auto-resolves when session_id registers or the row leaves the live set.
+**Action (human):** %s The card auto-resolves when session_id registers or the row leaves the live set.
 
 **Doctor must NOT auto-repair this** — binding another spawn's state by hand is exactly the one-off the state machine bans.`,
-		handle, a.ID, a.Role, a.Runner, a.Session, window, windowNm, cwd,
-		a.StartedAt.Format(time.RFC3339), expectedSpawn(a))
+		class.label(), diagnosis, handle, a.ID, a.Role, a.Runner,
+		pane(a.Session, a.Window), windowNm, cwd,
+		a.StartedAt.Format(time.RFC3339), expectedSpawn(a), action)
+}
+
+// cardAnnounce renders the Pipeline-topic sentence for a fresh card — the
+// part after the "🚑 operator card[ KEY]" prefix.
+func cardAnnounce(a UnregisteredAgent, class cardClass, ev inboxEvidence) string {
+	p := pane(a.Session, a.Window)
+	switch class {
+	case classPromptUndelivered:
+		last := ev.LastError
+		if last == "" {
+			last = "(no error recorded)"
+		}
+		return fmt.Sprintf(": %s agent %q is live in pane %s but its prompt never arrived — the inbox row exhausted %d delivery attempts (last error %s). The daemon's prompt delivery stalled (sidecar), not the spawn env; re-spawning reproduces the stall. Fix delivery (daemon restart), the prompt re-runs, the card auto-resolves.",
+			a.Runner, a.dedupKey(), p, ev.DeadAttempts, last)
+	case classPromptedNoSession:
+		return fmt.Sprintf(": %s agent %q is live in pane %s and received its prompt, but never started a session (no transcript in its session store) — runner startup failure (bad model / missing API key / crash). Inspect the pane; the card auto-resolves when a session registers.",
+			a.Runner, a.dedupKey(), p)
+	default:
+		return fmt.Sprintf(": agent %q is live in pane %s with an empty session_id — the runner hook never fired (no AGENT_ID/DATABASE_URL in that pane), so the monitor cannot find its transcript: zero outbox, zero errors. Fix: re-spawn via a sanctioned path or bind the session manually.",
+			a.dedupKey(), p)
+	}
 }
 
 // cardKeyPrefix renders "🚑 operator card" vs "🚑 operator card MAQ-77"

@@ -60,6 +60,23 @@ func nilIfEmpty(s string) *string {
 	return &s
 }
 
+// seedInboxRow inserts one agent_inbox row in the given delivery state —
+// the evidence a hookless empty-session row is judged against.
+func seedInboxRow(t *testing.T, p *pgxpool.Pool, agentID, status string, attempts int, lastErr string) {
+	t.Helper()
+	if _, err := p.Exec(context.Background(), `
+		INSERT INTO agent_inbox
+			(agent_id, from_kind, origin_channel, external_msg_id, content,
+			 status, attempts, max_attempts, last_error, processed_at)
+		VALUES ($1, 'system', 'task', 'task:test-' || $2, '{"type":"task"}'::jsonb,
+			$3, $4, 5,
+			NULLIF($5, ''),
+			CASE WHEN $3 = 'processed' THEN NOW() ELSE NULL END)
+	`, agentID, agentID+"-"+status, status, attempts, lastErr); err != nil {
+		t.Fatalf("seed inbox row %s/%s: %v", agentID, status, err)
+	}
+}
+
 // allCards returns every doctor-kind card with its dedup/status shape.
 func allCards(t *testing.T, p *pgxpool.Pool) []map[string]any {
 	t.Helper()
@@ -221,13 +238,16 @@ func TestSweep_FilledSessionOpensNothing(t *testing.T) {
 	}
 }
 
-// Grace: a freshly spawned row is inside the hook's startup window — never
-// a card; past grace it is.
+// Grace + runner premise: a freshly spawned row is inside the hook's
+// startup window — never a card; past grace a HOOK row is. A hookless row
+// (pi) past grace with no delivery evidence is a pane legitimately waiting
+// for its prompt (pi creates its transcript on the first prompt) —
+// skipped, not carded; carding it was the 07/12 storm class.
 func TestSweep_GraceWindow(t *testing.T) {
 	p := testPool(t)
 	ctx := context.Background()
-	a := UnregisteredAgent{
-		ID: "t--1003896184686-11499", Role: "user", Runner: "pi",
+	hook := UnregisteredAgent{
+		ID: "t--1003896184686-11499", Role: "user", Runner: "claude",
 		Session: "maquinista", Window: "@29", WindowNm: "approvals",
 	}
 	if _, err := p.Exec(ctx, `
@@ -236,8 +256,8 @@ func TestSweep_GraceWindow(t *testing.T) {
 			 session_id, cwd, window_name, started_at, last_seen, stop_requested)
 		VALUES ($1, $2, $3, 'user', 'running', $4, NULL, '', $5, NOW(), NOW(), FALSE)
 		ON CONFLICT (id) DO NOTHING`,
-		a.ID, a.Session, a.Window, a.Runner, a.WindowNm); err != nil {
-		t.Fatalf("seed fresh agent: %v", err)
+		hook.ID, hook.Session, hook.Window, hook.Runner, hook.WindowNm); err != nil {
+		t.Fatalf("seed fresh hook agent: %v", err)
 	}
 
 	res, err := SweepOnce(ctx, p, Config{Grace: DefaultGrace})
@@ -249,7 +269,7 @@ func TestSweep_GraceWindow(t *testing.T) {
 	}
 
 	if _, err := p.Exec(ctx,
-		`UPDATE agents SET started_at = NOW() - interval '10 minutes' WHERE id = $1`, a.ID); err != nil {
+		`UPDATE agents SET started_at = NOW() - interval '10 minutes' WHERE id = $1`, hook.ID); err != nil {
 		t.Fatalf("backdate: %v", err)
 	}
 	res, err = SweepOnce(ctx, p, Config{Grace: DefaultGrace})
@@ -257,7 +277,163 @@ func TestSweep_GraceWindow(t *testing.T) {
 		t.Fatalf("SweepOnce #2: %v", err)
 	}
 	if res.Opened != 1 {
-		t.Fatalf("past-grace row not flagged: %+v", res)
+		t.Fatalf("past-grace hook row not flagged: %+v", res)
+	}
+}
+
+// Hookless premise: a live pi row past grace with an empty session and NO
+// delivery evidence is healthy-waiting — detected, skipped, never carded.
+// A pending row (delivery mid-retry or not yet attempted) is the same:
+// the inbox machinery owns the wait.
+func TestSweep_HooklessWaitingIsSkipped(t *testing.T) {
+	p := testPool(t)
+	ctx := context.Background()
+	a := UnregisteredAgent{
+		ID: "healer-1b52cc4e-1111-4e0f-9037-6a3f05345611", Role: "healer", Runner: "pi",
+		Session: "maquinista", Window: "@91",
+		WindowNm: "healer-1b52cc4e-1111-4e0f-9037-6a3f05345611",
+		CWD:      "/home/u/code/maquinista.maq272",
+	}
+	seedAgent(t, p, a, "", "running")
+
+	res, err := SweepOnce(ctx, p, Config{Grace: DefaultGrace})
+	if err != nil {
+		t.Fatalf("SweepOnce: %v", err)
+	}
+	if res.Detected != 1 || res.Skipped != 1 || res.Opened != 0 {
+		t.Fatalf("result = %+v, want detected=1 skipped=1 opened=0", res)
+	}
+	if n := countOpen(t, p); n != 0 {
+		t.Errorf("open cards = %d, want 0 (waiting pane must not card)", n)
+	}
+	if n := notifyCount(t, p); n != 0 {
+		t.Errorf("pipeline outbox rows = %d, want 0", n)
+	}
+
+	// A pending row (claimed once, retrying) is still no evidence.
+	seedInboxRow(t, p, a.ID, "pending", 1, "")
+	res, err = SweepOnce(ctx, p, Config{Grace: DefaultGrace})
+	if err != nil {
+		t.Fatalf("SweepOnce #2: %v", err)
+	}
+	if res.Skipped != 1 || res.Opened != 0 {
+		t.Fatalf("result = %+v, want pending row still skipped", res)
+	}
+}
+
+// Hookless + dead inbox row: the prompt never arrived — the honest card.
+// Body, board title and Pipeline announce all name the delivery stall;
+// the card resolves healed when the prompt finally delivers.
+func TestSweep_HooklessDeadInboxCardsUndeliveredPrompt(t *testing.T) {
+	p := testPool(t)
+	ctx := context.Background()
+	a := UnregisteredAgent{
+		ID: "healer-d93a51d2-5c09-476e-ae1c-a7ed7bad396d", Role: "healer", Runner: "pi",
+		Session: "maquinista", Window: "@207",
+		WindowNm: "healer-d93a51d2-5c09-476e-ae1c-a7ed7bad396d",
+		CWD:      "/home/u/code/maquinista.maq272",
+	}
+	seedAgent(t, p, a, "", "running")
+	seedInboxRow(t, p, a.ID, "dead", 5, "lease expired before send-keys")
+	filer := &fakeFiler{}
+
+	res, err := SweepOnce(ctx, p, Config{Grace: DefaultGrace, Filer: filer})
+	if err != nil {
+		t.Fatalf("SweepOnce: %v", err)
+	}
+	if res.Opened != 1 {
+		t.Fatalf("opened = %d, want 1", res.Opened)
+	}
+	if len(filer.files) != 1 {
+		t.Fatalf("board filings = %d, want 1", len(filer.files))
+	}
+	if !strings.Contains(filer.files[0], "undelivered prompt") {
+		t.Errorf("board title = %q, want delivery-stall headline", filer.files[0])
+	}
+	if !strings.Contains(filer.files[0], "delivery attempts exhausted") || !strings.Contains(filer.files[0], "lease expired") {
+		t.Errorf("board body missing diagnosis/evidence: %q", filer.files[0])
+	}
+	if !strings.Contains(filer.files[0], "spawned outside") && !strings.Contains(filer.files[0], "SpawnFresh") {
+		t.Errorf("expected spawn path must name the sanctioned chain for healer ids: %q", filer.files[0])
+	}
+	if n := notifyCount(t, p); n != 1 {
+		t.Fatalf("pipeline outbox rows = %d, want 1", n)
+	}
+
+	// The delivery recovers (daemon restart), prompt re-runs, session
+	// registers — the card auto-resolves healed.
+	if _, err := p.Exec(ctx, `UPDATE agents SET session_id = 'pi-session-1' WHERE id = $1`, a.ID); err != nil {
+		t.Fatalf("heal: %v", err)
+	}
+	res, err = SweepOnce(ctx, p, Config{Grace: DefaultGrace, Filer: filer})
+	if err != nil {
+		t.Fatalf("SweepOnce #2: %v", err)
+	}
+	if res.Healed != 1 {
+		t.Fatalf("healed = %d, want 1", res.Healed)
+	}
+	if len(filer.closed) != 1 {
+		t.Errorf("board closures = %v, want the card closed", filer.closed)
+	}
+}
+
+// Hookless + processed inbox row (prompt delivered, no transcript ever):
+// the runner took the keys and produced nothing — carded as runner-start
+// failure, not env injection.
+func TestSweep_HooklessProcessedInboxCardsNoSession(t *testing.T) {
+	p := testPool(t)
+	ctx := context.Background()
+	a := UnregisteredAgent{
+		ID: "healer-5f69c9f4-ddec-436f-8c0d-b46fd0258553", Role: "healer", Runner: "pi",
+		Session: "maquinista", Window: "@92",
+		WindowNm: "healer-5f69c9f4-ddec-436f-8c0d-b46fd0258553",
+	}
+	seedAgent(t, p, a, "", "running")
+	seedInboxRow(t, p, a.ID, "processed", 1, "")
+	filer := &fakeFiler{}
+
+	res, err := SweepOnce(ctx, p, Config{Grace: DefaultGrace, Filer: filer})
+	if err != nil {
+		t.Fatalf("SweepOnce: %v", err)
+	}
+	if res.Opened != 1 {
+		t.Fatalf("opened = %d, want 1", res.Opened)
+	}
+	if !strings.Contains(filer.files[0], "never started a session") {
+		t.Errorf("board title = %q, want runner-start headline", filer.files[0])
+	}
+	if !strings.Contains(filer.files[0], "delivered") {
+		t.Errorf("board body missing delivered-prompt evidence: %q", filer.files[0])
+	}
+}
+
+// Hook premise wins over inbox evidence: a claude row's hook fires at
+// startup regardless of prompts, so a dead inbox row cannot excuse an
+// empty session — still the env-injection card.
+func TestSweep_HookRunnerPremiseWinsOverInboxEvidence(t *testing.T) {
+	p := testPool(t)
+	ctx := context.Background()
+	a := p0Agent() // runner claude
+	seedAgent(t, p, a, "", "running")
+	seedInboxRow(t, p, a.ID, "dead", 5, "stalled")
+
+	res, err := SweepOnce(ctx, p, Config{Grace: DefaultGrace})
+	if err != nil {
+		t.Fatalf("SweepOnce: %v", err)
+	}
+	if res.Opened != 1 || res.Skipped != 0 {
+		t.Fatalf("result = %+v, want one env-class card", res)
+	}
+	cards := allCards(t, p)
+	if len(cards) != 1 {
+		t.Fatalf("cards = %d, want 1", len(cards))
+	}
+	var detail string
+	if err := p.QueryRow(ctx, `SELECT detail FROM operator_cards WHERE kind = $1`, Kind).Scan(&detail); err != nil {
+		t.Fatalf("read detail: %v", err)
+	}
+	if !strings.Contains(detail, "runner hook") || !strings.Contains(detail, "AGENT_ID/DATABASE_URL") {
+		t.Errorf("card body = %q, want the env-injection diagnosis", detail)
 	}
 }
 
@@ -279,7 +455,8 @@ func TestSweep_DeadRowsIgnored(t *testing.T) {
 }
 
 // Dedup key falls back to the raw id when the row carries no handle
-// (pipeline workers never do).
+// (pipeline workers never do). Hookless runner with dead-inbox evidence:
+// the cardable hookless path also dedups by agent id.
 func TestSweep_NoHandle_DedupByAgentID(t *testing.T) {
 	p := testPool(t)
 	ctx := context.Background()
@@ -289,6 +466,7 @@ func TestSweep_NoHandle_DedupByAgentID(t *testing.T) {
 		WindowNm: "implementor-700dcfd2-e6fa-4638-9b60-cfbfdfe867f6",
 	}
 	seedAgent(t, p, a, "", "running")
+	seedInboxRow(t, p, a.ID, "dead", 5, "stalled sidecar")
 
 	if _, err := SweepOnce(ctx, p, Config{Grace: DefaultGrace}); err != nil {
 		t.Fatalf("SweepOnce: %v", err)
@@ -428,11 +606,17 @@ func TestSweep_NoFiler_StillCardsAndAnnounces(t *testing.T) {
 	}
 }
 
-// expectedSpawn inference (AC 3).
+// expectedSpawn inference (AC 3) — healers included (the heal queue
+// spawns them through the sanctioned chain; omitting the role made the
+// 07/12 cards accuse sanctioned spawns of being unsanctioned).
 func TestExpectedSpawn(t *testing.T) {
 	mint := UnregisteredAgent{ID: "reviewer-32f232c7-c727-47b6-8653-901d0938a6f0"}
-	if got := expectedSpawn(mint); !strings.Contains(got, "internal/pipeline/dispatch.go") {
+	if got := expectedSpawn(mint); !strings.Contains(got, "agentspawn.SpawnFresh") {
 		t.Errorf("pipeline mint → %q", got)
+	}
+	healer := UnregisteredAgent{ID: "healer-d93a51d2-5c09-476e-ae1c-a7ed7bad396d-r2"}
+	if got := expectedSpawn(healer); !strings.Contains(got, "agentspawn.SpawnFresh") {
+		t.Errorf("healer must match the pipeline mint shape → %q", got)
 	}
 	tier3 := UnregisteredAgent{ID: "t--1003896184686-11499"}
 	if got := expectedSpawn(tier3); !strings.Contains(got, "spawn_topic_agent.go") {
@@ -445,5 +629,31 @@ func TestExpectedSpawn(t *testing.T) {
 	manual := UnregisteredAgent{ID: "random-pane", Role: "hook"}
 	if got := expectedSpawn(manual); !strings.Contains(got, "sanctioned spawn paths") {
 		t.Errorf("unknown → %q", got)
+	}
+}
+
+// The classify split itself: hook runners and unknown names take the env
+// premise; hookless runners need delivery evidence, else skip.
+func TestClassify(t *testing.T) {
+	hook := UnregisteredAgent{ID: "x", Runner: "claude"}
+	if got := classify(hook, inboxEvidence{}); got != classEnvFailure {
+		t.Errorf("hook runner with no evidence → %v, want classEnvFailure", got)
+	}
+	unknown := UnregisteredAgent{ID: "x", Runner: "no-such-runner"}
+	if got := classify(unknown, inboxEvidence{}); got != classEnvFailure {
+		t.Errorf("unknown runner → %v, want classEnvFailure (spawn fallback is claude)", got)
+	}
+	hookless := UnregisteredAgent{ID: "x", Runner: "pi"}
+	if got := classify(hookless, inboxEvidence{}); got != classSkip {
+		t.Errorf("hookless, no evidence → %v, want classSkip", got)
+	}
+	if got := classify(hookless, inboxEvidence{DeadRows: 1, DeadAttempts: 5, LastError: "boom"}); got != classPromptUndelivered {
+		t.Errorf("hookless, dead row → %v, want classPromptUndelivered", got)
+	}
+	if got := classify(hookless, inboxEvidence{ProcessedRows: 2}); got != classPromptedNoSession {
+		t.Errorf("hookless, processed row → %v, want classPromptedNoSession", got)
+	}
+	if got := classify(hookless, inboxEvidence{DeadRows: 1, ProcessedRows: 3}); got != classPromptUndelivered {
+		t.Errorf("hookless, dead beats processed → %v, want classPromptUndelivered", got)
 	}
 }
