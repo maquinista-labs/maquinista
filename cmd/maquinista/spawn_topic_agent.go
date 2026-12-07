@@ -234,8 +234,10 @@ func newTopicAgentSpawner(cfg *config.Config, pool *pgxpool.Pool, botState *stat
 		log.Printf("spawn_topic_agent: spawned %s at %s:%s (cwd=%s, runner=%s, soul=%v)",
 			agentID, cfg.TmuxSessionName, windowID, cwd, runnerCmd, hasSoul)
 
-		// Block until the runner's TUI is ready to accept keystrokes.
-		if err := agentspawn.WaitForReady(cfg.TmuxSessionName, windowID, 15*time.Second); err != nil {
+		// Block until the runner's TUI is ready to accept keystrokes. MAQ-299:
+		// pass the runner + cwd so the smart probe (pane process, pi session
+		// store) rescues live-but-slow panes instead of logging a fake death.
+		if err := agentspawn.WaitForReady(cfg.TmuxSessionName, windowID, cfg.DefaultRunner, cwd, 15*time.Second); err != nil {
 			log.Printf("spawn_topic_agent: %s not ready within timeout: %v (first message may need manual Enter)",
 				agentID, err)
 		}

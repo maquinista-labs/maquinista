@@ -40,15 +40,33 @@ SessionStart hook can identify the agent.
 
 ## Readiness detection
 
-After `tmux.NewWindow`, `waitForRunnerReady` polls the pane for up to
-15 s. Detection markers:
+After `tmux.NewWindow`, `agentspawn.WaitForReady` polls the pane for up to
+15 s with two layers (MAQ-299):
 
-- Claude / OpenClaude: `❯` chevron at line start, or `"bypass permissions on"` text.
-- OpenCode: `"Build "` status bar.
-- brisar-bridge: the REPL banner `brisar-bridge ready` (not a TUI — the banner is its only marker).
+1. **Text markers** (`runnerReady`):
+   - Claude / OpenClaude: `❯` chevron at line start, or `"bypass permissions on"` text.
+   - OpenCode: `"Build "` status bar.
+   - brisar-bridge: the REPL banner `brisar-bridge ready` (not a TUI — the banner is its only marker).
+   - Any runner: `─`/`━` chrome separators (pi draws them like Claude).
+2. **Smart liveness probe** — when no marker appears: `#{pane_current_command}`
+   (the runner or `node` still owning the pane's foreground) and, for pi,
+   session-store growth (the transcript file appears ~1s after boot under
+   `$PI_CODING_AGENT_DIR/sessions/<cwd-slug>/`). A pane answering either
+   probe is UP → treated as ready, prompt delivery proceeds.
 
-If the timeout elapses the spawn continues — the send-keys that delivers
-the first inbox message may need a manual Enter, but the agent is usable.
+This exists because pi's slow cold boot outdraws the text markers: panes
+that were up and functional were declared dead at 15 s, and the
+watchdog/self-heal then requeued the silent rows as fresh `-rN` agents
+(the 23:20 07/12 `-r4/-r5/-r7/-r8` churn).
+
+If the smart probe still finds nothing after 15 s, the pane is genuinely
+dead: `SpawnFresh` retries ONCE in place (kill + re-open + wait, 2 s
+backoff), then flips the agents row to `dead` and returns
+`ErrRunnerNotReady`. `taskscheduler.DispatchOne` parks the task
+`pending_approval` on that class instead of reverting to ready — a dead
+runner never requeues into another `-rN` round. Topic-agent spawns
+(tier-3) and reconcile keep the legacy warn-only behavior on timeout (no
+`-rN` minting exists there).
 
 ## Transcript tailing
 

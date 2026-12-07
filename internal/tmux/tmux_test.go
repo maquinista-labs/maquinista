@@ -26,7 +26,7 @@ func TestIsWindowDead(t *testing.T) {
 
 func TestHasChromeSeparator(t *testing.T) {
 	noSep := "hello\nworld\n"
-	if hasChromeSeparator(noSep) {
+	if HasChromeSeparator(noSep) {
 		t.Error("should not detect separator in plain text")
 	}
 
@@ -37,7 +37,7 @@ func TestHasChromeSeparator(t *testing.T) {
 		sepLine += "─"
 	}
 	withSep = "some output\n" + sepLine + "\n"
-	if !hasChromeSeparator(withSep) {
+	if !HasChromeSeparator(withSep) {
 		t.Error("should detect separator")
 	}
 }

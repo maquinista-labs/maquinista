@@ -139,6 +139,14 @@ implementor:
   `MAQUINISTA_WORKTREE_GRACE` (default 10m) — legacy wedged rows and tasks
   that lost the race between claim and ensure. Exactly once by guarded
   transition (`claimed` → `pending_approval` + note in one tx)
+- **runner-not-ready park (MAQ-299):** when `SpawnFresh` gives up — the
+  smart readiness probe (pane process, pi session store) found nothing
+  through the 15 s wait AND the one in-place retry (`ErrRunnerNotReady`) —
+  DispatchOne parks the task `pending_approval` (guarded
+  `claimed` → `pending_approval`, verdict note, Pipeline ping, park
+  fanout) instead of reverting to `ready`. The old revert loop is what
+  minted `-r4/-r5/-r7/-r8` on fake pi deaths; a dead runner now costs
+  exactly two panes and one human ping, never another round
 - id mint: `<role>-<taskID>[-rN]` via `pipeline.MintWorkerID` (same shape as
   the reviewer mint; role default `implementor`, overridable via
   `tasks.metadata->>'role'`)

@@ -3,6 +3,7 @@ package taskscheduler
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"log"
 	"os"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/maquinista-labs/maquinista/internal/agentspawn"
 	"github.com/maquinista-labs/maquinista/internal/db"
 	"github.com/maquinista-labs/maquinista/internal/dbtest"
 )
@@ -657,5 +659,43 @@ func TestParkUnspawnable_GraceAndOnce(t *testing.T) {
 	// Exactly once: second pass finds nothing to park.
 	if parked, _ := ParkUnspawnable(ctx, pool, 10*time.Minute, nil); parked != 0 {
 		t.Errorf("second pass parked=%d, want 0", parked)
+	}
+}
+
+// MAQ-299: a genuinely dead runner spawn (ErrRunnerNotReady — two full
+// ready-waits after one in-place retry) must PARK needs-human, not take
+// the revert-to-ready path: requeueing is what minted the -r4/-r5/-r7/-r8
+// fake-death rounds.
+func TestDispatchOne_RunnerNotReadyParks(t *testing.T) {
+	pool := setup(t)
+	ctx := context.Background()
+
+	dir := t.TempDir()
+	pool.Exec(ctx, `INSERT INTO tasks (id, title, status, worktree_path) VALUES ('NR', 'not ready', 'ready', $1)`, dir)
+
+	cfg := Config{EnsureAgent: func(_ context.Context, role, taskID string) (string, error) {
+		// Mirror SpawnFresh's give-up: the just-minted row flips to dead
+		// (frees the unique-live slot) and the typed error crosses over.
+		_, _ = pool.Exec(ctx, `
+			INSERT INTO agents (id, tmux_session, tmux_window, task_id, status, role)
+			VALUES ($1, 'maquinista', $1, $2, 'dead', $3)
+		`, "impl-"+taskID, taskID, role)
+		return "", fmt.Errorf("agentspawn: %s: %w", "impl-"+taskID, agentspawn.ErrRunnerNotReady)
+	}}
+
+	ok, err := DispatchOne(ctx, pool, cfg)
+	if err != nil || !ok {
+		t.Fatalf("ok=%v err=%v", ok, err)
+	}
+
+	var status string
+	pool.QueryRow(ctx, `SELECT status FROM tasks WHERE id='NR'`).Scan(&status)
+	if status != "pending_approval" {
+		t.Fatalf("status = %q, want pending_approval (a dead runner must never requeue into the -rN loop)", status)
+	}
+	var notes int
+	pool.QueryRow(ctx, `SELECT COUNT(*) FROM task_context WHERE task_id='NR' AND kind='verdict'`).Scan(&notes)
+	if notes != 1 {
+		t.Errorf("verdict notes = %d, want 1 (park reason recorded)", notes)
 	}
 }

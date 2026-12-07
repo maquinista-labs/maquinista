@@ -16,6 +16,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/maquinista-labs/maquinista/internal/agentspawn"
 	"github.com/maquinista-labs/maquinista/internal/mailbox"
 	"github.com/maquinista-labs/maquinista/internal/orchestrator"
 	"github.com/maquinista-labs/maquinista/internal/pipeline"
@@ -30,6 +31,11 @@ type EnsureAgentFn func(ctx context.Context, role, taskID string) (agentID strin
 // parked for having no worktree_path (DispatchOne claim-time park and the
 // ParkUnspawnable backstop share it).
 const parkNoWorktreeNote = "no worktree_path — implementor can never spawn (EnsureAgent refuses worktree-less tasks by design); parked needs-human"
+
+// parkRunnerNotReadyNote is the task_context verdict row recorded when a
+// spawn died genuinely (MAQ-299): two full ready-waits, no runner process,
+// no session — requeueing would only mint the next -rN round.
+const parkRunnerNotReadyNote = "runner never became ready after spawn + one in-place retry (no pane process, no session store growth) — parked needs-human instead of requeueing into the -rN churn loop (MAQ-299)"
 
 // Config bundles scheduler knobs.
 type Config struct {
@@ -413,6 +419,17 @@ func DispatchOne(ctx context.Context, pool *pgxpool.Pool, cfg Config) (bool, err
 
 	agentID, err := cfg.EnsureAgent(ctx, role, taskID)
 	if err != nil && !errors.Is(err, orchestrator.ErrAgentAlreadyLive) {
+		// MAQ-299: a genuinely dead runner (ErrRunnerNotReady — two full
+		// ready-waits after one retry, no pane process, no session) must NOT
+		// take the revert-to-ready path: that loop is exactly what minted
+		// -r4/-r5/-r7/-r8 on fake pi deaths. Park needs-human instead; a
+		// human (or an operator fixing the runner config) requeues.
+		if errors.Is(err, agentspawn.ErrRunnerNotReady) {
+			if perr := parkSpawnNotReady(ctx, pool, cfg, taskID, err); perr != nil {
+				return true, fmt.Errorf("park spawn-not-ready %s: %v (underlying: %v)", taskID, perr, err)
+			}
+			return true, nil
+		}
 		// Attempt to revert the task so it can be retried.
 		_, _ = pool.Exec(ctx, `UPDATE tasks SET status='ready' WHERE id=$1 AND status='claimed'`, taskID)
 		return true, fmt.Errorf("ensure_agent %s: %w", taskID, err)
@@ -441,6 +458,33 @@ func DispatchOne(ctx context.Context, pool *pgxpool.Pool, cfg Config) (bool, err
 		return true, fmt.Errorf("set claimed_by: %w", err)
 	}
 	return true, nil
+}
+
+// parkSpawnNotReady parks a claimed task needs-human after its implementor
+// spawn died genuinely (MAQ-299): two full ready-waits, no pane process, no
+// session store growth. Mirrors the no-worktree park: guarded
+// claimed→pending_approval flip, verdict note, Pipeline ping, park fanout.
+// The user requeues via `maquinista requeue` once the runner env is fixed.
+func parkSpawnNotReady(ctx context.Context, pool *pgxpool.Pool, cfg Config, taskID string, cause error) error {
+	tag, err := pool.Exec(ctx, `UPDATE tasks SET status='pending_approval' WHERE id=$1 AND status='claimed'`, taskID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		// Raced (requeued/parked elsewhere) — the note would be an orphan.
+		return nil
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO task_context (task_id, kind, content) VALUES ($1, 'verdict', $2)`,
+		taskID, parkRunnerNotReadyNote); err != nil {
+		return err
+	}
+	log.Printf("taskscheduler: task %s parked needs-human: %v", taskID, cause)
+	pipeline.NotifyTaskf(ctx, pool, taskID, "🆘 %s: implementor spawn failed — the runner never became ready (pane died twice, smart readiness MAQ-299). Parked needs-human instead of requeueing into the -rN churn. Check the runner env/model for this worktree, then `maquinista requeue`.",
+		pipeline.TaskTitle(ctx, pool, taskID))
+	if cfg.ParkFanout != nil {
+		cfg.ParkFanout(ctx, taskID, "Implementor spawn failed — runner never became ready after one retry. Parked needs-human; fix the runner env, then requeue.")
+	}
+	return nil
 }
 
 // HealMissingInbox is the heal path from the 1.4-style "crash mid-dispatch"
