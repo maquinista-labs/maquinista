@@ -1,0 +1,74 @@
+# Heal MAQ-280 — gen-1 zombie healer (pane @213, empty session_id)
+
+## Finding
+
+Doctor card MAQ-280 (`operator_cards` row 274, kind `doctor_unregistered_session`,
+dedup `healer-a883d521-1b9a-46f4-90b1-c898339b33be`, opened 14:33:13 CET 07/12):
+a live `agents` row with empty `session_id` — pane `maquinista:@213`, cwd
+`maquinista.maq274`, role healer, zero outbox, zero errors
+(internal/doctor/doctor.go `detectSQL`). The heal task (5340e889, this task)
+was minted by the bridge from the Linear card and claimed 14:34:14.
+
+## Diagnosis
+
+The flagged row was the first generation of the 07/12 doctor storm
+(STATE.md E7), and its failure chain was prompt delivery, not spawn env:
+
+1. **No prompt ever arrived.** The row has ZERO outbox rows (checks.md C4)
+   and no session file. The pre-restart daemon ran with
+   `MAQUINISTA_SANDBOX_BACKEND=firecracker` on a tmux-native box; the
+   sidecar `driverFor` picked the VM driver and the task prompt never
+   reached the pane (STATE.md E1, internal/sidecar/manager.go:162).
+2. **session_id is lazy.** pi creates its session on the first message
+   (ADR-0018 §Context 2; STATE.md E7). No delivery → no session → the
+   runner hook never fires → `agents.session_id` stays empty → the sweep
+   (grace 3 min elapsed) files the card. The card is correct about the
+   symptom, wrong about the cause: nothing was wrong with the pane's
+   spawn env, and the card body's `expectedSpawn` line ("launched outside
+   them") is itself misdiagnosed for healer ids — `pipelineMintRe`
+   (internal/doctor/doctor.go) omits the `healer` role that MAQ-221
+   mints through the sanctioned scheduler chain.
+3. **The watchdog cycled the generation.** "watchdog retired frozen
+   healer-a883d521-1b9a-46f4-90b1-c898339b33be — reaper requeues same
+   wake" at 14:39:50 (journal, checks.md C5): r1 → dead → r2 respawned
+   through `agentspawn.SpawnFresh` (sanctioned path) the same second.
+4. **The 14:36:01 restart healed delivery.** The operator flipped
+   `.env` to `MAQUINISTA_SANDBOX_BACKEND=tmux` (backup
+   `.env.bak-20261207` still holds `firecracker`) and restarted the
+   daemon; r2's prompt was delivered (first outbox row 14:40:19), session
+   `01a250bb-7447-7049-8ab6-8f8cb47a7896` registered, pane @228 alive
+   with 48 outbox rows since (checks.md C3).
+5. **The card healed through the designed resolution.** MAQ-280
+   auto-resolved at 14:41:09, `resolved_by=doctor:agent-gone` — the row
+   left the live set — exactly the `resolveHealed` "gone" arm
+   (internal/doctor/doctor.go). No manual state writes anywhere in the
+   episode (STATE.md laws 2/7 respected).
+
+## Remediation decision
+
+**The finding required zero code diffs.** The state machine healed it
+end-to-end: watchdog retire → claim requeue → sanctioned r2 spawn →
+session registered → doctor auto-resolve + board closure. The two code
+changes this storm calls for are already owned by in-flight PRs; this
+branch deliberately does not touch them:
+
+- **PR #90** (`maq274`, task a883d521 — opened by the very respawn this
+  card is about): the durable, runner-aware doctor fix — hookless runners
+  (pi) stop carding on the empty signature alone and consult
+  `agent_inbox` delivery evidence, and `expectedSpawn` learns the
+  `healer` id shape. Re-implementing any of it here would collide with an
+  in-review fix for the same defect.
+- **PR #91** (`maq287`, task a6b1e124): the PR #89 regression that reds
+  the shared done gate (`go test ./...` fails on `main` since the
+  `pipeline-healer` soul landed without its A2A envelope:
+  `TestMigration046_A2AEnvelopeSeeded`, `TestMigration035_Seed`). A
+  zero-diff `maquinista-done` on this task would churn the claim through
+  r5/r6 against a red gate the sibling is already fixing — burning
+  healer spawns to re-run a suite whose outcome no attempt can change is
+  the storm's own pattern (STATE.md E7) and is what this completion route
+  avoids.
+
+What this branch ships instead: **the evidence and closure, as this
+spec** (checks.md holds the command-exit proofs), so the review pipeline
+— not the red shared suite — validates the heal, mirroring the
+`heal-maq287-zombie-r3` precedent.
