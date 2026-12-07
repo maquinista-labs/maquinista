@@ -89,14 +89,20 @@ Two hazards documented live while proving this check:
    fix.
 2. Environmental, not code: /tmp (2.7G) exhausts when the storm cohort's
    healers run full suites concurrently ("no space left on device" in
-   t.TempDir + testlog writes, seen 15:19–15:25), and a concurrent
+   t.TempDir + testlog writes, seen 15:19–15:25); a concurrent
    `go clean -cache` on the shared `~/.cache/go-build` deleted entries
    mid-compile ("could not import … no such file or directory", killed
-   MAQ-269 r4's done at 15:00:18 and this task's first done ~15:30).
-   The proof run therefore redirects go temp/cache to /home (752G free):
-   `GOCACHE=$HOME/gotmp/gocache-maq287 TMPDIR=$HOME/gotmp
-   GOTMPDIR=$HOME/gotmp go test ./...` — same gates, no skipped tests;
-   only the scratch disk moves.
+   MAQ-269 r4's done at 15:00:18 and this task's first done ~15:30); and
+   the merge-gate tests scan the SHARED /tmp for leaked
+   `maquinista-gateclone-*` dirs, so one pane's orphaned dir (from a
+   disk-full cleanup failure) fails the gate tests in every concurrent
+   pane (seen 16:21, dir gone on its own by 16:30 — transient).
+   Proof run therefore: shared cache warmed first (`go build ./...`),
+   go temp redirected to /home (`TMPDIR=$HOME/gotmp GOTMPDIR=$HOME/gotmp`),
+   `go test -timeout 30m ./...` → 42 pkgs ok + the 5 gate-test fails on
+   the foreign leaked dir, which then passes solo:
+   `go test -timeout 30m ./internal/pipeline/` → ok. Same gates, no
+   skipped tests; only scratch disk + timeout headroom move.
 
 ### C8 — no manual state writes in the heal
 
