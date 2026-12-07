@@ -65,7 +65,11 @@ func ListWindows(session string) ([]Window, error) {
 }
 
 // NewWindow creates a new window, sets env vars, and starts the Claude command.
-// Returns the window ID.
+// Returns the window ID. Env injection is load-bearing and loud: a dropped
+// export means the runner starts without AGENT_ID/DATABASE_URL, the hook
+// never fires, and the row becomes a live black hole the doctor can only
+// mourn (MAQ-286) — so a failed export kills the fresh window and fails
+// the spawn, which DispatchOne reverts to a clean task retry.
 func NewWindow(session, name, dir, claudeCmd string, env map[string]string) (string, error) {
 	args := []string{"new-window", "-t", session, "-n", name, "-c", dir, "-P", "-F", "#{window_id}"}
 	cmd := exec.Command("tmux", args...)
@@ -81,15 +85,25 @@ func NewWindow(session, name, dir, claudeCmd string, env map[string]string) (str
 	}
 	windowID := strings.TrimSpace(string(out))
 
-	// Set environment variables inside the tmux window.
+	// Set environment variables inside the tmux window. Errors are fatal:
+	// the runner launched below depends on these exports, and a silently
+	// skipped one produced the MAQ-286 unregistered-session incident
+	// (live row, empty session_id, zero outbox — visible only to the
+	// doctor). Fail the spawn instead; the caller requeues the task.
 	target := session + ":" + windowID
 	for k, v := range env {
 		expanded := os.ExpandEnv(v)
 		setEnvCmd := exec.Command("tmux", "set-environment", "-t", target, k, expanded)
-		_ = setEnvCmd.Run()
+		if out, err := setEnvCmd.CombinedOutput(); err != nil {
+			killWindowQuietly(target)
+			return "", fmt.Errorf("set-environment %s in %s: %s: %w", k, target, strings.TrimSpace(string(out)), err)
+		}
 		setCmd := exec.Command("tmux", "send-keys", "-t", target,
 			fmt.Sprintf("export %s=%q", k, expanded), "Enter")
-		_ = setCmd.Run()
+		if err := setCmd.Run(); err != nil {
+			killWindowQuietly(target)
+			return "", fmt.Errorf("send export %s to %s: %w", k, target, err)
+		}
 	}
 
 	// Start Claude (or other agent command)
@@ -102,6 +116,14 @@ func NewWindow(session, name, dir, claudeCmd string, env map[string]string) (str
 	}
 
 	return windowID, nil
+}
+
+// killWindowQuietly removes a half-provisioned window during spawn failure
+// cleanup: a bare shell pane without its env must not linger — the doctor
+// would read it as an unregistered black hole. Best effort by design; the
+// original injection error is the one that matters.
+func killWindowQuietly(target string) {
+	_ = exec.Command("tmux", "kill-window", "-t", target).Run()
 }
 
 // NewWindowWithDir creates a new window starting in the given directory.

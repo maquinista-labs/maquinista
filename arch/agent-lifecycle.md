@@ -39,10 +39,14 @@ with this flag set, keeping the tmux pane parked rather than respawning.
 `agents.session_id` is written exclusively by the runner hook
 (`hook/hook.go`), which fires only when `AGENT_ID` + `DATABASE_URL` are
 present in the pane's env. The three spawn paths above all inject that
-env, so a **live row (running/idle/working/spawning) with an empty
+env — and the injection is **loud-fail** since MAQ-286: a tmux
+`set-environment`/`send-keys export` that errors kills the fresh window
+and fails the spawn, which DispatchOne reverts to a clean `ready` retry.
+So a **live row (running/idle/working/spawning) with an empty
 `session_id`** means the hook never fired: the monitor cannot pair the
 row with a transcript — zero outbox rows, zero errors, a silent black
-hole (P0 A2A incident 06/12/2026).
+hole (P0 A2A incident 06/12/2026; the MAQ-286 cascade was the spawn
+storm that dropped one export and proved the mute path).
 
 The daemon doctor (`internal/doctor`, started in `cmd_start.go` after
 reconcile) sweeps at boot and every 5 min (`MAQUINISTA_DOCTOR_SWEEP`;
