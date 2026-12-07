@@ -144,3 +144,64 @@ calls `IsAncestor(origin/main, HEAD)` + dirty-tree veto): with it green,
 a turn-end observed without a done verb retires the worker and flips the
 task straight to 'review' — no respawn burned (internal/taskscheduler/
 freeze.go `retireSilentSuccess`).
+
+### C12 — fix round (r5 fixer): the 5 gate failures were environmental + a stale-local-`main` gate-selection bug, both healed (no code change)
+
+The parked episode (human comment 21:2x CET): "test gate failed on branch
+maq280 after 5 gate failure(s)". Queue evidence (`merge_queue`, task
+5340e889): entries 244/246/247 are re-open markers, not failures; **245**
+= build gate could not run — `git worktree add` died with `No space left
+on device` materializing the gate tree (environmental; `/tmp` now 1.5G
+free, no litter); **248** = `test gate failed: \`go test ./internal/pipeline
+./internal/sidecar ./internal/soul ./internal/taskscheduler\` fails`. A
+docs-only branch must never have received that command at all — the gate
+should have passed vacuously (`touchedPackages` → zero packages).
+
+**Root cause (248).** `runMergeGate` passes `baseRef = "origin/main"` into
+`gateTree`, which `git clone --shared`s the task repo. A clone maps the
+SOURCE's *local branches* to its `origin/*` refs — and the shared repo's
+local `main` was stale (`fcc2db4`, 3 commits behind real origin/main
+`3f621cc`, the #91/#102/#92 merges). The gate's ancestor/up-to-date
+checks read the worktree's *fresh* `origin/main`, but package selection
+diffed against the clone's *stale* alias — sweeping main's own Go changes
+into the branch's diff. Evidence (clone probe, pre-heal):
+
+```
+git clone --shared --no-checkout /home/barceloneta/code/maquinista.maq280 /tmp/probe && \
+  git -C /tmp/probe rev-parse origin/main
+```
+Observed (pre-heal): `fcc2db4…`; merge-base `fcc2db4…`; diff vs
+`origin/maq280` included `internal/**/*.go` from #92/#97/#91 — exactly the
+four over-selected packages. The red itself was load-shaped: the identical
+tree ran the same quad-suite red once under concurrent load (21:24, a
+sibling box-loop was re-running the full pipeline suite in parallel) and
+green twice after (332 s / ok). Under a 10-minute gate timeout
+(`mergegate.go testGateTimeout`), contention alone can park a PR.
+
+**Remediation (this round, no code change).** The primary checkout's
+`main` was clean, strictly behind, on its tracked branch:
+
+```
+cd /home/barceloneta/code/maquinista && git pull --ff-only
+```
+Observed: fast-forward `fcc2db4 → 3f621cc` (= `origin/main`); status
+still only the pre-existing untracked probe file. Post-heal probe: clone's
+`origin/main` = `3f621cc`, merge-base = `3f621cc`, diff vs
+`origin/maq280` = **only the two `.specs` files** → `touchedPackages`
+selects zero → the next gate's test leg passes vacuously and the build
+leg compiles (C10). The retry is deterministic, not a re-roll.
+
+**Owned elsewhere (residual class, not this PR).** The aliasing itself —
+a gate resolving `origin/<base>` inside a throwaway clone whose origin is
+the *local* task repo — stays a hazard for any branch whose base-side
+local ref drifts; the durable fix belongs on main's surface
+(`internal/pipeline/mergegate.go` `gateTree`/base resolution: pass the
+SHA resolved post-fetch in the worktree, or fetch inside the clone).
+Deliberately not patched here: docs-only scope (reviewer-round 3–5
+findings), zero overlap with #90's in-flight files.
+
+**Re-run proofs on HEAD 748692e (unchanged):** `go build ./...` exit 0;
+`go vet ./internal/doctor/` exit 0; `go test ./internal/soul/ -run
+'TestMigration046_A2AEnvelopeSeeded|TestMigration035_Seed' -count=1` →
+`ok internal/soul`; `git merge-base --is-ancestor origin/main HEAD` → OK;
+porcelain 0; PR #96 `MERGEABLE`/`CLEAN`, head OID = local HEAD.
