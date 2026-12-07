@@ -11,13 +11,15 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/dbtest"
 )
 
-// pipelineTemplateIDs is the exact template set EX-02 seeds.
+// pipelineTemplateIDs is the exact template set EX-02 seeds, plus the
+// pipeline-healer template migration 048 added (MAQ-221 heal queue).
 var pipelineTemplateIDs = []string{
 	"pipeline-worker",
 	"pipeline-reviewer",
 	"pipeline-arbiter",
 	"pipeline-fixer",
 	"pipeline-merger",
+	"pipeline-healer",
 }
 
 // legacyTemplateIDs are the pre-existing templates EX-02 must not touch.
@@ -342,6 +344,7 @@ func TestPipelineDispatchExtras(t *testing.T) {
 		"pipeline-merger":   "standard",
 		"pipeline-reviewer": "high",
 		"pipeline-arbiter":  "high",
+		"pipeline-healer":   "standard",
 	}
 
 	for _, id := range pipelineTemplateIDs {
