@@ -73,20 +73,26 @@ func fixerPickupNeedle(round int) string {
 }
 
 // pickupMarkers identifies the pipeline's own PR comments for the
-// human-comment feed: emoji + structural fragment pairs from the bodies
-// above. The gh CLI may be authenticated as a human account, so the marker
-// — not the author — is what identifies our comments (same stance as
+// human-comment feed and the MAQ-30 reround guard: emoji + structural
+// fragment pairs from the bodies above, plus the merge-up failure note
+// (mergeUpCommentBody). The gh CLI may be authenticated as a human account
+// (MAQ-319: the daemon's token is a human identity, never IsBot), so the
+// marker — not the author — is what identifies our comments (same stance as
 // MAQ-16's reviewMarkerPrefix).
 var pickupMarkers = []struct{ emoji, head, tail string }{
 	{"🔁", "review round ", " started"},
 	{"🔧", "fixer round ", " picked this up"},
 	{"🚀", mergePickupNeedle, ""},
+	{"🤖", "Auto merge-up failed", ""},
 }
 
 // isOwnPRComment reports whether body was posted by the pipeline itself:
 // the MAQ-16 verdict comments by their [review round N] marker, the MAQ-25
-// pickup markers by emoji + fragment. Used to keep them out of the next
-// round's human-comment feed.
+// pickup markers by emoji + fragment, and the merge-up failure note by its
+// own fragment. Used to keep them out of the next round's human-comment
+// feed and out of the reround trigger (MAQ-319: a needle-carrying body is
+// machine output whatever account posted it — a parked conflict must never
+// spawn a comment-fix episode any more than a verdict may re-open review).
 func isOwnPRComment(body string) bool {
 	if strings.Contains(body, reviewMarkerPrefix) {
 		return true

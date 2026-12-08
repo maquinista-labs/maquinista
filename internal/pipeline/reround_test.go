@@ -19,11 +19,19 @@ import (
 // trigger tests. Empty worktree seeds no worktree (the guard's no-op case).
 func seedReroundTask(t *testing.T, pool *pgxpool.Pool, taskID, status, worktree string, rounds int) {
 	t.Helper()
+	seedReroundTaskPR(t, pool, taskID, status, worktree, rounds, 77)
+}
+
+// seedReroundTaskPR is seedReroundTask with an explicit PR number — the
+// id-less task resolution is LIMIT-1-arbitrary over pr_url, so tests that
+// seed several flip-exercising tasks in one container must use distinct PRs.
+func seedReroundTaskPR(t *testing.T, pool *pgxpool.Pool, taskID, status, worktree string, rounds, pr int) {
+	t.Helper()
 	execOK(t, pool, `
 		INSERT INTO tasks (id, title, status, worktree_path, pr_url, pr_state, metadata, review_rounds)
-		VALUES ($1, $2, $3, NULLIF($4, ''), 'https://github.com/o/r/pull/77', 'open',
-		        '{"ticket_issue_id":"iss-77"}'::jsonb, $5)
-	`, taskID, "task "+taskID, status, worktree, rounds)
+		VALUES ($1, $2, $3, NULLIF($4, ''), $5, 'open',
+		        '{"ticket_issue_id":"iss-77"}'::jsonb, $6)
+	`, taskID, "task "+taskID, status, worktree, fmt.Sprintf("https://github.com/o/r/pull/%d", pr), rounds)
 }
 
 func reroundDeps(t *testing.T, pool *pgxpool.Pool, gh *fakeGh, sp *fakeSpawner, logins ...string) CommentDeps {
@@ -415,4 +423,105 @@ func TestCommentPickupReason(t *testing.T) {
 	if got := commentPickupReason("   \n  "); got != commentTriggerFallbackReason {
 		t.Errorf("commentPickupReason blank = %q, want fallback", got)
 	}
+}
+
+// TestCommentRound_MachineOutputNeverTriggers (MAQ-319): the daemon's gh
+// token is a human identity, so the pipeline's own PR comments arrive as an
+// allowed human login — IsBot can never recognize them. Bodies carrying
+// pipeline needles are machine output whatever account posted them, and
+// must claim as a no-op without touching task state: a verdict comment must
+// not re-open a ready_to_merge task (nor kill the pending merge entry — the
+// exact way merge entries 260/261 died on PR #107), and pickup/merge-up
+// bodies must not mint a fixer on a parked task.
+func TestCommentRound_MachineOutputNeverTriggers(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	sp := &fakeSpawner{t: t, pool: pool}
+
+	daemon := "otaviocarvalho" // the daemon's gh token identity — an allowed human login
+	bodies := []string{
+		"[review round 4] VERDICT: approve\n\n(no findings)",                               // MAQ-16 verdict comment
+		"🚀 [MAQ-300] merge gate running",                                                   // merge-leg pickup
+		"🔁 [MAQ-300] review round 4 started",                                               // reviewer pickup
+		"🔧 [MAQ-300] fixer round 2 picked this up - 1) flaky",                              // fixer pickup
+		"🤖 Auto merge-up failed (attempt 1/2): `br` cannot be merged into `main` cleanly.", // merge-up failure
+	}
+	for i, body := range bodies {
+		t.Run(fmt.Sprintf("needle %d reopens nothing", i), func(t *testing.T) {
+			taskID := fmt.Sprintf("t-%d", nextTaskNum())
+			// Distinct PR per subtest: the flip-exercising control below
+			// must resolve ITS OWN task (id-less resolution is arbitrary
+			// over pr_url).
+			seedReroundTaskPR(t, pool, taskID, "ready_to_merge", "/tmp/wt-rr8", 4, 770+i)
+			execOK(t, pool, `
+				INSERT INTO merge_queue (task_id, agent_id, branch, worktree_dir, base_branch)
+				VALUES ($1, 'merger', 't-rr8/feature', '/tmp/wt-rr8', 'main')
+			`, taskID)
+			d := reroundDeps(t, pool, &fakeGh{}, sp, daemon)
+			disp, err := DispatchCommentCommand(ctx, d, nil, 770+i,
+				PRComment{ID: int64(930 + i), Author: daemon, Body: body})
+			if err != nil || disp != DispNoOp {
+				t.Fatalf("disp=%q err=%v, want no-op", disp, err)
+			}
+			if got := taskCol(t, pool, taskID, "status"); got != "ready_to_merge" {
+				t.Fatalf("status = %q, want untouched ready_to_merge", got)
+			}
+			// The regression: the pending entry must survive (in prod the
+			// reround flip failed it ~40s after enqueue).
+			if n := count(t, pool, `SELECT count(*) FROM merge_queue
+				WHERE task_id = $1 AND status = 'pending'`, taskID); n != 1 {
+				t.Fatalf("pending merge entries = %d, want the entry alive", n)
+			}
+			if len(sp.spawns) != 0 {
+				t.Fatalf("spawns = %d, want 0", len(sp.spawns))
+			}
+			var row string
+			if err := pool.QueryRow(ctx,
+				`SELECT disposition FROM gh_comment_commands WHERE comment_id = $1`, 930+i).Scan(&row); err != nil || row != DispNoOp {
+				t.Fatalf("claim row=%q err=%v, want claimed no_op", row, err)
+			}
+		})
+	}
+
+	t.Run("parked arm stays parked", func(t *testing.T) {
+		taskID := fmt.Sprintf("t-%d", nextTaskNum())
+		seedReroundTaskPR(t, pool, taskID, "pending_approval", "/tmp/wt-rr9", 2, 776)
+		d := reroundDeps(t, pool, &fakeGh{}, sp, daemon)
+		disp, err := DispatchCommentCommand(ctx, d, nil, 776,
+			PRComment{ID: 940, Author: daemon, Body: bodies[4]})
+		if err != nil || disp != DispNoOp {
+			t.Fatalf("disp=%q err=%v, want no-op", disp, err)
+		}
+		if got := taskCol(t, pool, taskID, "status"); got != "pending_approval" {
+			t.Fatalf("status = %q, want untouched pending_approval", got)
+		}
+		if len(sp.spawns) != 0 {
+			t.Fatalf("spawns = %d, want 0", len(sp.spawns))
+		}
+	})
+
+	// Control: the SAME daemon login, a needle-free body — a genuine human
+	// objection re-opens review and fails the pending entry exactly as
+	// MAQ-30 intends. The needle-skip removes the race, not the feature.
+	t.Run("human-voiced comment from the same login still triggers", func(t *testing.T) {
+		taskID := fmt.Sprintf("t-%d", nextTaskNum())
+		seedReroundTaskPR(t, pool, taskID, "ready_to_merge", "/tmp/wt-rrA", 4, 777)
+		execOK(t, pool, `
+			INSERT INTO merge_queue (task_id, agent_id, branch, worktree_dir, base_branch)
+			VALUES ($1, 'merger', 't-rrA/feature', '/tmp/wt-rrA', 'main')
+		`, taskID)
+		d := reroundDeps(t, pool, &fakeGh{}, sp, daemon)
+		disp, err := DispatchCommentCommand(ctx, d, nil, 777,
+			PRComment{ID: 941, Author: daemon, Body: "hold on — this misses the ticket case"})
+		if err != nil || disp != DispOK {
+			t.Fatalf("disp=%q err=%v, want ok", disp, err)
+		}
+		if got := taskCol(t, pool, taskID, "status"); got != "review" {
+			t.Fatalf("status = %q, want review", got)
+		}
+		if n := count(t, pool, `SELECT count(*) FROM merge_queue
+			WHERE task_id = $1 AND status = 'failed'`, taskID); n != 1 {
+			t.Fatalf("failed merge entries = %d, want 1", n)
+		}
+	})
 }

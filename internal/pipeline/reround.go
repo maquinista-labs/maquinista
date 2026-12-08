@@ -38,10 +38,14 @@ package pipeline
 //
 // Exactly-once rides the shared gh_comment_commands claim (PK = the GitHub
 // comment id, ON CONFLICT DO NOTHING): a duplicate comment never
-// double-spawns. Bot authors and non-allowed logins never trigger (both are
+// double-spawns. Bot authors, needle-carrying bodies (the pipeline's own
+// output — MAQ-319: the daemon posts through a human gh token, so IsBot
+// alone cannot recognize it) and non-allowed logins never trigger (all are
 // claimed, so the silence is remembered); a verb comment (maquinista
 // approve) never reaches this path — the verb dispatcher claims it under
-// the verb's own audit row first. The fixer legs additionally respect the
+// the verb's own audit row first. A Telegram reply relayed as a PR comment
+// (MAQ-24) is user-authored verbatim text carrying no needle — it keeps
+// triggering, by design. The fixer legs additionally respect the
 // worktree_path guard (a fixer without a worktree cannot exist), the
 // merger-episode guard (a rebase resolution in flight must not be
 // corrupted — same check ProcessMergeGH makes), and the episode dedup (one
@@ -71,12 +75,22 @@ const reroundVerb = "reround"
 // claims nothing so the next pass retries the comment; everything after the
 // claim is recorded once and never retried (the claim is the memory).
 func dispatchCommentRound(ctx context.Context, d CommentDeps, authz *commentAuthorizer, pr int, c PRComment) (string, error) {
-	// Bot authors never trigger and never even cost a collaborator check.
-	if c.IsBot {
+	// Machine output never triggers and never even costs a collaborator
+	// check: bot authors, and — since MAQ-319 — any body carrying a
+	// pipeline needle (the MAQ-16 verdict marker, the MAQ-25 pickups, the
+	// merge-up failure note). The daemon's gh token is a human identity, so
+	// its own posted comments can never pass IsBot; the needles, not the
+	// author, are what identifies our output (same stance as the MAQ-16
+	// feed filter). Without the needle-skip, a verdict comment the daemon
+	// itself posted would re-open review and kill the pending merge entry
+	// — a pure race against the 10 s merge-drain claim that the entry
+	// always loses while the single merge executor is busy (MAQ-319: two
+	// entries died exactly this way on PR #107).
+	if c.IsBot || isOwnPRComment(c.Body) {
 		if _, err := claimCommentCommand(ctx, d.Pool, c, reroundVerb, ""); err != nil {
 			return "", err
 		}
-		if err := setCommentDisposition(ctx, d.Pool, c.ID, DispNoOp, "bot author never triggers a round"); err != nil {
+		if err := setCommentDisposition(ctx, d.Pool, c.ID, DispNoOp, "machine output never triggers a round"); err != nil {
 			log.Printf("pipeline: comment %d disposition: %v", c.ID, err)
 		}
 		return DispNoOp, nil

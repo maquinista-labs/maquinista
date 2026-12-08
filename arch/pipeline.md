@@ -403,7 +403,10 @@ The `[MAQ-n]` tag is the task's Linear issue key (`ticket_issue_map
 one comment per spawn: a round-scoped needle scan of the PR's existing
 comments (`reviewPickupNeedle` / `fixerPickupNeedle` / `mergePickupNeedle`)
 dedups reposts; every failure — no PR, gh outage — only logs and never
-blocks or fails the spawn/record path.
+blocks or fails the spawn/record path. The same emoji+fragment markers
+(`pickupMarkers`, via `isOwnPRComment`) identify the pipeline's own
+comments for the MAQ-16 human-comment feed and the MAQ-30 reround guard —
+the author cannot (MAQ-319).
 
 **Verdict pass.** Scans each live reviewer's newest outbox rows for the
 contract verdict line (`ParseVerdict`, line-anchored, exact three-value
@@ -1110,7 +1113,12 @@ human feedback and a human objection gates the merge.
     that drain).
   - `review` → no-op (a round is in flight; the next prompt build reads the
     comment). `done`, non-pipeline tasks, unknown statuses → no-op.
-- **Guards, in order** — bot authors (claimed no-op, no gh calls), the
+- **Guards, in order** — machine output (MAQ-319: bot authors, and any body
+  carrying a pipeline needle — the MAQ-16 `[review round N]` verdict marker,
+  the MAQ-25 pickups, the merge-up failure note — claimed no-op, no gh
+  calls; the daemon's gh token is a human identity, so IsBot alone can
+  never recognize its own posts, and a verdict comment that re-opened
+  review killed pending merge entries ~40 s after enqueue on PR #107), the
   shared auth (`PIPELINE_GH_ALLOWED_LOGINS` / collaborator fallback;
   non-allowed claimed `unauthorized`), id-less task resolution, then per
   leg: `worktree_path` non-empty (never bypassed — a round without a
@@ -1119,7 +1127,9 @@ human feedback and a human objection gates the merge.
   flight must not be corrupted) plus the episode dedup shared with
   `fixerCandidatesSQL` (live fixer pane, or a fix row for the current
   episode → the comment rides the next reviewer prompt instead — one fixer
-  per review episode, never two rounds for one comment).
+  per review episode, never two rounds for one comment). A Telegram reply
+  relayed as a PR comment (MAQ-24) is user-authored verbatim text carrying
+  no needle — it keeps triggering, by design.
 - **Exactly-once** — the same `gh_comment_commands` claim (PK = GitHub
   comment id), audited with verb `reround`; a verb comment is claimed
   under the verb's own row first, so `maquinista approve` never ALSO
