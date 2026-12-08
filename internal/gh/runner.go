@@ -72,6 +72,51 @@ func parseChecks(out []byte) (string, error) {
 	}
 }
 
+// PRCreate opens a PR head→base (gh pr create) and returns the PR URL.
+// Runs inside dir (the task worktree) so gh resolves the repo from that
+// checkout's origin remote — the merger leg's materialization step
+// (MAQ-320).
+func (Runner) PRCreate(ctx context.Context, dir, branch, base, title, body string) (string, error) {
+	cmd := exec.CommandContext(ctx, "gh", "pr", "create",
+		"--base", base, "--head", branch, "--title", title, "--body", body)
+	cmd.Dir = dir
+	var stderr bytes.Buffer
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("gh pr create %s→%s: %s: %w", branch, base, strings.TrimSpace(stderr.String()), err)
+	}
+	url := strings.TrimSpace(string(out))
+	if !strings.Contains(url, "/pull/") {
+		return "", fmt.Errorf("gh pr create: unexpected output %q — no pull URL", url)
+	}
+	return url, nil
+}
+
+// PROpenForBranch returns the URL of the PR already open for branch, or
+// "" when none exists. The merger leg probes it before creating (an
+// implementor who opened a PR by hand but never ran set-pr must not get a
+// duplicate) and again after a failed create (crash between create and
+// the pr_url write must not wedge the leg).
+func (Runner) PROpenForBranch(ctx context.Context, dir, branch string) (string, error) {
+	cmd := exec.CommandContext(ctx, "gh", "pr", "view", branch, "--json", "url", "--jq", ".url")
+	cmd.Dir = dir
+	var stderr bytes.Buffer
+	out, err := cmd.Output()
+	if err != nil {
+		// gh exits non-zero with "No pull requests found" when the branch
+		// has no PR — that is the expected empty answer, not an error.
+		if strings.Contains(stderr.String(), "No pull request") {
+			return "", nil
+		}
+		return "", fmt.Errorf("gh pr view %s: %s: %w", branch, strings.TrimSpace(stderr.String()), err)
+	}
+	url := strings.TrimSpace(string(out))
+	if url == "" {
+		return "", nil
+	}
+	return url, nil
+}
+
 // PRMergeSquash squash-merges the PR. Branch deletion is handled by the
 // merge flow itself, so it is not requested here.
 func (Runner) PRMergeSquash(ctx context.Context, pr int) error {

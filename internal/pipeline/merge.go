@@ -73,6 +73,23 @@ type GhRunner interface {
 	PRUpdateBranch(ctx context.Context, pr int, expectedHeadSHA string) error
 }
 
+// PRCreator is the optional GhRunner extension behind the merger leg
+// (MAQ-320): a task can reach ready_to_merge with no PR on record (the
+// implementor never ran set-pr — the MAQ-319/293/300 morning's recurring
+// manual rescue), and the leg needs GitHub to materialize one. gh.Runner
+// implements it; a runner without it makes no-PR entries fail with an
+// explicit message instead of sitting silently.
+type PRCreator interface {
+	// PRCreate opens a PR head→base and returns its URL. dir is the task
+	// worktree — gh resolves the repo from that checkout's origin remote.
+	PRCreate(ctx context.Context, dir, branch, base, title, body string) (string, error)
+	// PROpenForBranch returns the URL of the PR already open for branch,
+	// or "" when none exists — the leg's dedup probe (an implementor who
+	// opened the PR by hand must not get a duplicate) and its crash
+	// recovery (a create that landed but whose pr_url write did not).
+	PROpenForBranch(ctx context.Context, dir, branch string) (string, error)
+}
+
 // MergeConfig carries the merge-mode knobs plus the GhRunner. Gh is nil in
 // local mode; the wiring layer injects the real runner (gh binary).
 type MergeConfig struct {
@@ -178,9 +195,14 @@ func loadTaskMergeInfo(pool *pgxpool.Pool, taskID string) (*taskMergeInfo, error
 }
 
 // RunMergeEnqueuePass enqueues merge_queue entries for pipeline tasks that
-// landed in ready_to_merge with a PR URL and a worktree, but have no live
-// queue entry yet. Returns the number of entries created. No-op in local
-// mode (the legacy engine owns local merges).
+// landed in ready_to_merge with a worktree, but have no live queue entry
+// yet. A missing pr_url is NOT a disqualifier (MAQ-320): the merge
+// processor's merger leg materializes the PR for exactly those tasks —
+// enqueuing them here is the approve→merge transition the state machine
+// was missing. Worktrees git cannot read park needs-human (safety net:
+// without it the task would now be enqueued nowhere AND merged nowhere —
+// the silent sit this leg exists to kill). Returns the number of entries
+// created. No-op in local mode (the legacy engine owns local merges).
 func RunMergeEnqueuePass(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfig) (int, error) {
 	if cfg.Mode != MergeModeGH {
 		return 0, nil
@@ -189,7 +211,6 @@ func RunMergeEnqueuePass(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfi
 		SELECT t.id, COALESCE(t.worktree_path, '')
 		FROM   tasks t
 		WHERE  t.status = 'ready_to_merge'
-		  AND  t.pr_url IS NOT NULL
 		  AND  t.worktree_path IS NOT NULL
 		  AND  NOT EXISTS (
 		       SELECT 1 FROM merge_queue q
@@ -215,10 +236,16 @@ func RunMergeEnqueuePass(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfi
 	}
 
 	enqueued := 0
+	fan := parkFanout{gh: ghPoster(cfg.Gh), prov: nil} // no provider here — PR-surface fan-out only
 	for _, c := range candidates {
 		branch, err := git.CurrentBranch(c.worktree)
 		if err != nil {
-			log.Printf("pipeline: merge enqueue %s: worktree %s unreadable: %v", c.id, c.worktree, err)
+			// MAQ-320 safety net: an unreadable worktree can never be
+			// enqueued nor materialized — park it needs-human instead of
+			// skipping (a skip here is the exact silent-sit MAQ-320 closes).
+			if perr := parkUnreadableWorktree(ctx, pool, fan, c.id, c.worktree, err); perr != nil {
+				return enqueued, perr
+			}
 			continue
 		}
 		base, err := defaultBranch(c.worktree)
@@ -231,6 +258,33 @@ func RunMergeEnqueuePass(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfi
 		enqueued++
 	}
 	return enqueued, nil
+}
+
+// parkUnreadableWorktree is the guarded ready_to_merge → pending_approval
+// transition for tasks whose worktree git cannot read at enqueue time. The
+// guarded UPDATE is the exactly-once guard: only its single winner notifies
+// and fans out. Returns whether the park landed (false = the task raced to
+// another status; nothing fires).
+func parkUnreadableWorktree(ctx context.Context, pool *pgxpool.Pool, fan parkFanout, taskID, worktree string, cause error) error {
+	tag, err := pool.Exec(ctx, `
+		UPDATE tasks
+		SET    status = 'pending_approval'
+		WHERE  id = $1 AND status = 'ready_to_merge'
+	`, taskID)
+	if err != nil {
+		return fmt.Errorf("pipeline: parking %s (unreadable worktree): %w", taskID, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return nil // raced to another status — not this pass's task anymore
+	}
+	msg := fmt.Sprintf("worktree %s unreadable: %v", worktree, cause)
+	db.AddObservation(pool, taskID, "merger",
+		fmt.Sprintf("Merger leg parked the merge: %s. The approved branch can neither enqueue nor materialize a PR."+" Human: restore the worktree (requeue re-enters at ready with a fresh checkout) or close the task.", msg))
+	notifyTaskf(ctx, pool, taskID, "🆘 %s: the approved task's worktree is unreadable (%v) — parked for you. `maquinista requeue %s` re-enters it at ready with a fresh checkout.",
+		taskTitle(ctx, pool, taskID), cause, shortTaskID(taskID))
+	fan.notify(ctx, pool, taskID, fmt.Sprintf("Merge parked — worktree unreadable: %v", cause))
+	log.Printf("pipeline: merge enqueue %s: parked needs-human (worktree unreadable): %v", taskID, cause)
+	return nil
 }
 
 // defaultBranch resolves the remote default branch (origin/HEAD).
@@ -406,17 +460,38 @@ func ProcessMergeGH(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfig, pr
 			return nil
 		}
 	}
-	pr, err := prFromPullURL(info.PRURL)
-	if err != nil {
-		// Bad/unset PR URL: the work is done but the merge machinery
-		// cannot run — record failed so the queue shows it instead of
-		// wedging the entry in 'merging'.
-		return failMerge(ctx, pool, fan, entry.ID, taskID, fmt.Sprintf("cannot resolve PR: %v", err))
-	}
 	if info.WorktreePath == "" {
 		return failMerge(ctx, pool, fan, entry.ID, taskID, "task has no worktree to merge from")
 	}
 	wt := info.WorktreePath
+
+	// Resolve the PR the merge machinery drives — or materialize one (MAQ-320
+	// merger leg): an approval that landed with pr_url NULL (dirty worktree,
+	// unpushed commits, PR never opened) still carries the reviewer-approved
+	// diff, so the leg sweeps it into a branch, pushes, opens the PR and
+	// records it — the transition between approve and merge the state machine
+	// was missing. Only a genuinely empty approval (nothing dirty, nothing
+	// ahead of base) parks here, with a doctor card.
+	var pr int
+	if info.PRURL != "" {
+		pr, err = prFromPullURL(info.PRURL)
+		if err != nil {
+			// Malformed (not unset — the leg above handles unset) PR URL: the
+			// work is done but the merge machinery cannot run — record failed
+			// so the queue shows it instead of wedging the entry in 'merging'.
+			return failMerge(ctx, pool, fan, entry.ID, taskID, fmt.Sprintf("cannot resolve PR: %v", err))
+		}
+	} else {
+		if pr, err = materializePR(ctx, pool, cfg, fan, entry, info); err != nil {
+			return err // infrastructure trouble — the pass releases the entry
+		}
+		if pr == 0 {
+			// A terminal arm recorded inside the leg (empty-approval park or
+			// failMerge): the entry and task state are final — stop here. The
+			// zero PR number can never reach the gates below.
+			return nil
+		}
+	}
 
 	// MAQ-25: the merge leg's pickup marker on the PR — the gate is about
 	// to run for real (human gate, status guard and merger-episode guard
@@ -475,6 +550,152 @@ func ProcessMergeGH(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfig, pr
 
 	// 3–7. Gates, squash, bookkeeping, cleanup.
 	return finishMergeGH(ctx, pool, cfg, fan, prov, teamID, entry, info, wt, base, pr)
+}
+
+// ---- merger leg (MAQ-320) ------------------------------------------------
+//
+// The approve verdict is the release authority for the DIFF, but nothing
+// used to guarantee the artifact the merge machinery needs: a pushed branch
+// with an open PR. Three real mornings (MAQ-319, MAQ-293, MAQ-300 — plus
+// MAQ-46's NOPR poison) ended with an operator hand-running commit + push +
+// gh pr create + tasks set-pr for work a reviewer had already approved.
+// materializePR is that rescue as a state transition: it runs inside the
+// claimed queue entry, so the queue's claim, attempts budget, failure arms
+// and notifications all bound it — no second executor, no operator SQL.
+
+// materializePR turns an approved-but-artifact-less ready_to_merge task into
+// a pushed branch with an open PR, records the URL, and returns the PR
+// number. Idempotent: an already-open PR for the branch is adopted, not
+// duplicated. Every deterministic dead end parks needs-human with a doctor
+// card (parkEmptyApprove); every infra failure fails the entry the standard
+// failMerge way (re-approve retries).
+func materializePR(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfig, fan parkFanout, entry *db.MergeQueueEntry, info *taskMergeInfo) (int, error) {
+	taskID, wt := entry.TaskID, info.WorktreePath
+	creator, ok := cfg.Gh.(PRCreator)
+	if !ok {
+		return 0, failMerge(ctx, pool, fan, entry.ID, taskID,
+			"task has no PR and the wired gh runner cannot create one (PRCreator missing)")
+	}
+	base, err := defaultBranch(wt)
+	if err != nil {
+		base = entry.BaseBranch
+	}
+	title := taskTitle(ctx, pool, taskID)
+
+	// 1. Sweep the working tree the reviewer approved into a commit — dirty
+	// at done is the NORMAL arrival shape now, not an anomaly to gate on
+	// (the uncommitted diff IS the approved work; committing it must not
+	// wait for a human). Pinned committer: no ambient-config dependence.
+	swept, err := git.CommitAll(wt, fmt.Sprintf("maquinista: %s — %s", taskID, title))
+	if err != nil {
+		return 0, failMerge(ctx, pool, fan, entry.ID, taskID, fmt.Sprintf("merger leg commit failed: %v", err))
+	}
+
+	// 2. Content check against a fresh origin: clean worktree AND nothing
+	// ahead of base means the approval materialized nothing — no branch
+	// can be pushed, no PR can be opened, and pushing/sitting silent would
+	// both be lies. Park needs-human with a doctor card.
+	if err := git.Fetch(wt, "origin"); err != nil {
+		return 0, failMerge(ctx, pool, fan, entry.ID, taskID, fmt.Sprintf("merger leg fetch failed: %v", err))
+	}
+	ahead, err := git.HasUnmergedChanges(wt, "HEAD", "origin/"+base)
+	if err != nil {
+		return 0, failMerge(ctx, pool, fan, entry.ID, taskID, fmt.Sprintf("merger leg mergeability check failed: %v", err))
+	}
+	if swept == "" && !ahead {
+		return 0, parkEmptyApprove(ctx, pool, fan, entry, base)
+	}
+
+	// 3. Publish the branch (strict fast-forward: a remote branch ahead of
+	// the local tip is a divergence no leg may force over).
+	if err := git.PushHEAD(wt, "origin", entry.Branch); err != nil {
+		return 0, failMerge(ctx, pool, fan, entry.ID, taskID, fmt.Sprintf("merger leg push failed: %v", err))
+	}
+
+	// 4. Adopt an already-open PR (implementor opened one by hand and never
+	// ran set-pr) or open one. The probe doubles as crash recovery: a
+	// create whose pr_url write died re-attaches instead of erroring.
+	url, err := creator.PROpenForBranch(ctx, wt, entry.Branch)
+	if err != nil {
+		return 0, failMerge(ctx, pool, fan, entry.ID, taskID, fmt.Sprintf("merger leg PR probe failed: %v", err))
+	}
+	if url == "" {
+		body := fmt.Sprintf("Merger leg: the review approved this branch with no PR on record — "+
+			"the working tree was committed (%s), the branch pushed, and this PR opened against `%s`.\n\nTask: %s",
+			map[bool]string{true: "one sweep commit", false: "already clean"}[swept != ""], base, taskID)
+		url, err = creator.PRCreate(ctx, wt, entry.Branch, base, title, body)
+		if err != nil {
+			return 0, failMerge(ctx, pool, fan, entry.ID, taskID, fmt.Sprintf("merger leg gh pr create failed: %v", err))
+		}
+	}
+	pr, err := prFromPullURL(url)
+	if err != nil {
+		return 0, failMerge(ctx, pool, fan, entry.ID, taskID, fmt.Sprintf("merger leg produced a non-PR url: %v", err))
+	}
+
+	// 5. Record the URL — guarded to keep the task in ready_to_merge (the
+	// approve verdict stands; flipping to review would mint a duplicate
+	// reviewer round over the same diff). Single winner announces.
+	if err := recordMaterializedPR(ctx, pool, entry, pr, url); err != nil {
+		return 0, err
+	}
+	return pr, nil
+}
+
+// parkEmptyApprove records the one approval shape the merger leg cannot
+// heal: a reviewer approved a diff that materialized nothing — clean
+// worktree, zero commits ahead of base. Queue entry → failed (terminal),
+// task → pending_approval, doctor-card observation + 🆘 with the exact
+// numbers, MAQ-34 fan-out. The human escapes are requeue (work is missing)
+// or reject (false done).
+func parkEmptyApprove(ctx context.Context, pool *pgxpool.Pool, fan parkFanout, entry *db.MergeQueueEntry, base string) error {
+	taskID := entry.TaskID
+	if err := db.FailMerge(pool, entry.ID, fmt.Sprintf("nothing to merge: branch %s has no commits ahead of %s and the worktree is clean", entry.Branch, base)); err != nil {
+		return fmt.Errorf("pipeline: failing merge %d: %w", entry.ID, err)
+	}
+	tag, err := pool.Exec(ctx, `
+		UPDATE tasks
+		SET    status = 'pending_approval'
+		WHERE  id = $1 AND status = 'ready_to_merge'
+	`, taskID)
+	if err != nil {
+		return fmt.Errorf("pipeline: parking %s after empty approval: %w", taskID, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return nil // raced to another status — the entry's failure stands
+	}
+	db.AddObservation(pool, taskID, "merger",
+		fmt.Sprintf("Merger leg parked the merge (doctor card): approved branch %s carries no artifact — working tree clean, 0 commits ahead of origin/%s. Either the deliverable never landed in the worktree (requeue %s to re-run the implementor) or the done was false (reject).", entry.Branch, base, shortTaskID(taskID)))
+	notifyTaskf(ctx, pool, taskID, "🆘 %s: approved but there is nothing to merge — branch %s has no commits ahead of %s and the worktree is clean. Parked for you: `maquinista requeue %s` re-runs the work, or reject if the done was false.",
+		taskTitle(ctx, pool, taskID), entry.Branch, base, shortTaskID(taskID))
+	fan.notify(ctx, pool, taskID, fmt.Sprintf("Approved but nothing to merge: branch %s has no commits ahead of %s and the worktree is clean.", entry.Branch, base))
+	log.Printf("pipeline: merge %s parked needs-human — empty approval (branch %s vs %s)", taskID, entry.Branch, base)
+	return nil
+}
+
+// recordMaterializedPR links the freshly opened PR without disturbing the
+// approved status. The guarded UPDATE (ready_to_merge + pr_url NULL) is the
+// exactly-once guard: only its single winner writes the observation and the
+// 📤 note — a pass that raced a concurrent recorder just proceeds to merge.
+func recordMaterializedPR(ctx context.Context, pool *pgxpool.Pool, entry *db.MergeQueueEntry, pr int, url string) error {
+	taskID := entry.TaskID
+	tag, err := pool.Exec(ctx, `
+		UPDATE tasks
+		SET    pr_url = $2, pr_state = 'open'
+		WHERE  id = $1 AND status = 'ready_to_merge' AND pr_url IS NULL
+	`, taskID, url)
+	if err != nil {
+		return fmt.Errorf("pipeline: recording materialized PR for %s: %w", taskID, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return nil // someone else recorded it — proceed with the merge
+	}
+	db.AddObservation(pool, taskID, "merger",
+		fmt.Sprintf("Merger leg: branch %s reached ready_to_merge with no PR — pushed and opened PR #%d; task stays ready_to_merge.", entry.Branch, pr))
+	notifyTaskf(ctx, pool, taskID, "🔀 %s: no PR existed — the merger leg pushed `%s` and opened PR #%d; the approved merge proceeds.",
+		taskTitle(ctx, pool, taskID), entry.Branch, pr)
+	log.Printf("pipeline: merger leg %s: opened PR #%d for branch %s", taskID, pr, entry.Branch)
+	return nil
 }
 
 // finishMergeGH runs steps 3–7 of the gh merge flow (CI gate → build gate →

@@ -40,6 +40,13 @@ type fakeGh struct {
 	commentsErr  error
 	postedBodies []string // bodies passed to PRPostComment, in order
 	postErr      error
+
+	// MAQ-320 merger leg: PRCreate/PROpenForBranch (PRCreator seam).
+	createCalls int
+	probeCalls  int
+	createErr   error
+	probeErr    error
+	openPRURL   string // non-empty: a PR already exists for the branch
 }
 
 func (f *fakeGh) PRChecks(ctx context.Context, pr int) (string, error) {
@@ -70,6 +77,22 @@ func (f *fakeGh) PRUpdateBranch(ctx context.Context, pr int, expectedHeadSHA str
 		f.updateBranchFn()
 	}
 	return nil
+}
+
+func (f *fakeGh) PRCreate(ctx context.Context, dir, branch, base, title, body string) (string, error) {
+	f.createCalls++
+	if f.createErr != nil {
+		return "", f.createErr
+	}
+	return fmt.Sprintf("https://github.com/maquinista-labs/maquinista/pull/%d", 500+f.createCalls), nil
+}
+
+func (f *fakeGh) PROpenForBranch(ctx context.Context, dir, branch string) (string, error) {
+	f.probeCalls++
+	if f.probeErr != nil {
+		return "", f.probeErr
+	}
+	return f.openPRURL, nil
 }
 
 type fakeProvider struct {

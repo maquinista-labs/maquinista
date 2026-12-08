@@ -101,6 +101,35 @@ func AddAndCommit(dir, message string) (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
+// CommitAll stages every change (modified AND untracked, gitignore still
+// honored) and commits with the pinned merger identity. The merger leg's
+// sweep of an approved-but-dirty worktree must not depend on ambient repo
+// config — the same law as MergeRefs' auto merge-up commits. Returns the
+// commit SHA, or "" when there was nothing to commit.
+func CommitAll(dir, message string) (string, error) {
+	addCmd := exec.Command("git", "-C", dir, "add", "-A")
+	if out, err := addCmd.CombinedOutput(); err != nil {
+		return "", fmt.Errorf("git add in %s: %s: %w", dir, strings.TrimSpace(string(out)), err)
+	}
+
+	if err := exec.Command("git", "-C", dir, "diff", "--cached", "--quiet").Run(); err == nil {
+		return "", nil
+	}
+
+	commitCmd := exec.Command("git", "-C", dir,
+		"-c", "user.name=maquinista-merger", "-c", "user.email=merger@maquinista.local",
+		"commit", "-m", message)
+	if out, err := commitCmd.CombinedOutput(); err != nil {
+		return "", fmt.Errorf("git commit in %s: %s: %w", dir, strings.TrimSpace(string(out)), err)
+	}
+
+	sha, err := revParse(dir, "HEAD")
+	if err != nil {
+		return "", err
+	}
+	return sha, nil
+}
+
 // WorktreeAdd creates a new worktree with a new branch.
 func WorktreeAdd(repoRoot, worktreeDir, branch string) error {
 	cmd := exec.Command("git", "-C", repoRoot, "worktree", "add", "-b", branch, worktreeDir)

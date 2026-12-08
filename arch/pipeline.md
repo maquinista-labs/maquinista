@@ -770,8 +770,55 @@ driver is still the merge_queue entry — one row per merge attempt, same
 statuses (`pending → merging → merged|conflict|failed`) as the local flow:
 
 - **Enqueue pass** — each dispatch tick, tasks landing in `ready_to_merge`
-  with a PR URL and a worktree get an entry (branch derived from the
-  worktree's HEAD, base from `origin/HEAD`).
+  with a worktree get an entry (branch derived from the worktree's HEAD,
+  base from `origin/HEAD`). A missing `pr_url` is NOT a disqualifier
+  (MAQ-320): the merge processor's merger leg materializes the PR for
+  exactly those tasks, so the enqueue pass is the approve→merge transition
+  even when the implementor never ran set-pr. A worktree git cannot read
+  parks needs-human right here (guarded `ready_to_merge →
+  pending_approval`, observation + 🆘 + MAQ-34 fan-out on the PR surface):
+  such a task can neither enqueue nor materialize, so skipping it would
+  recreate the silent sit MAQ-320 closes.
+- **Merger leg (MAQ-320)** — the missing "merger phase" between approve and
+  merge, now in code. An approval that landed with `pr_url NULL` (dirty
+  worktree at done — the uncommitted diff IS the approved work; local
+  commits never pushed; PR never opened) still carries the reviewer-approved
+  diff. When `ProcessMergeGH` resolves the task's PR and finds none, the leg
+  runs inside the claimed queue entry (so the queue's claim, failure arms
+  and notifications bound it — no second executor, no operator SQL):
+  1. **Sweep** — `git.CommitAll` stages modified AND untracked files into
+     one commit with the pinned merger identity (`maquinista-merger`),
+     named `maquinista: <taskID> — <title>`. Committing at done-dirty is
+     the normal arrival shape, not an anomaly to gate on.
+  2. **Content check** — fetch origin; a clean worktree with zero commits
+     ahead of base materialized nothing (the reviewer approved an empty
+     diff). `parkEmptyApprove`: entry `failed` (terminal), task →
+     `pending_approval`, doctor-card observation + 🆘 with the exact
+     numbers (branch, base, 0 commits) and the escapes (`requeue` to
+     re-run the implementor, reject if the done was false). This is the
+     one approval shape no leg can heal — everything else proceeds.
+  3. **Push** — `git.PushHEAD` (strict fast-forward: a remote branch ahead
+     of the local tip is a divergence no leg may force over).
+  4. **Adopt or open the PR** — `GhRunner.PRCreator` (optional extension:
+     `PRCreate` + `PROpenForBranch`); an already-open PR for the branch is
+     ADOPTED (an implementor who opened one by hand never gets a
+     duplicate), the probe doubles as crash recovery (a create whose
+     pr_url write died re-attaches on the next pass). The new PR's title
+     is the task's MAQ-n headline; the body names the sweep, the branch
+     and the base.
+  5. **Record** — `pr_url` + `pr_state='open'` land via a guarded UPDATE
+     that KEEPS `status='ready_to_merge'` (deliberately not
+     `tasks.SetPRUrl`: its flip to `review` would mint a duplicate reviewer
+     round over the same diff the reviewer just approved). Single winner
+     announces (observation + 🔀 note). The flow then proceeds through the
+     normal rebase → CI gate → quality gate → squash path on the
+     materialized PR, zero operator intervention (the MAQ-319/293/300
+     morning's manual commit+push+`gh pr create`+set-pr rescues, as a
+     transition).
+  Infra failures (fetch, push, gh create) fail the entry the standard
+  `failMerge` way — task stays `ready_to_merge`, re-approve retries. A
+  runner without `PRCreator` fails no-PR entries with an explicit message
+  instead of sitting silently.
 - **Drain — daemon-native executor (MAQ-21)** — the orchestrator runs the
   merge executor itself: `pipeline.RunMergeDrain` (started next to the
   dispatch loop, gh mode + auto-merge only) claims the OLDEST `pending`
@@ -793,7 +840,9 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
   the approve verb). `maquinista merge` remains as a manual one-shot on the
   same code path.
 - **Processing** — `maquinista merge` (or the approve verb, below, or the
-  drain above) claims an entry and drives the remote: `fetch` → up-to-date
+  drain above) claims an entry and drives the remote: PR resolution (no PR
+  on record → the MAQ-320 merger leg materializes one first, above) →
+  `fetch` → up-to-date
   fast path (MAQ-26: if `origin/<base>` is already an ancestor of
   `origin/<branch>`, skip the rewrite) → `rebase origin/<base>` →
   `push --force-with-lease` → CI gate
