@@ -81,6 +81,7 @@ func (Runner) PRCreate(ctx context.Context, dir, branch, base, title, body strin
 		"--base", base, "--head", branch, "--title", title, "--body", body)
 	cmd.Dir = dir
 	var stderr bytes.Buffer
+	cmd.Stderr = &stderr // with Output(), stderr arrives here only if wired
 	out, err := cmd.Output()
 	if err != nil {
 		return "", fmt.Errorf("gh pr create %s→%s: %s: %w", branch, base, strings.TrimSpace(stderr.String()), err)
@@ -101,11 +102,15 @@ func (Runner) PROpenForBranch(ctx context.Context, dir, branch string) (string, 
 	cmd := exec.CommandContext(ctx, "gh", "pr", "view", branch, "--json", "url", "--jq", ".url")
 	cmd.Dir = dir
 	var stderr bytes.Buffer
+	cmd.Stderr = &stderr // with Output(), stderr arrives here only if wired
 	out, err := cmd.Output()
 	if err != nil {
-		// gh exits non-zero with "No pull requests found" when the branch
-		// has no PR — that is the expected empty answer, not an error.
-		if strings.Contains(stderr.String(), "No pull request") {
+		// gh exits non-zero when the branch has no PR — that is the expected
+		// empty answer, not an error. Matched case-insensitively against the
+		// real message (gh 2.87.2: `no pull requests found for branch "…"`;
+		// older releases capitalized it) — an exact-case needle here would
+		// turn every no-PR branch, the leg's primary shape, into a failure.
+		if strings.Contains(strings.ToLower(stderr.String()), "no pull request") {
 			return "", nil
 		}
 		return "", fmt.Errorf("gh pr view %s: %s: %w", branch, strings.TrimSpace(stderr.String()), err)

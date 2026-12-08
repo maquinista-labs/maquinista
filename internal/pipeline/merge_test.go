@@ -47,6 +47,10 @@ type fakeGh struct {
 	createErr   error
 	probeErr    error
 	openPRURL   string // non-empty: a PR already exists for the branch
+
+	// What the leg minted: titles/bodies passed to PRCreate, in order.
+	createdTitles []string
+	createdBodies []string
 }
 
 func (f *fakeGh) PRChecks(ctx context.Context, pr int) (string, error) {
@@ -81,6 +85,8 @@ func (f *fakeGh) PRUpdateBranch(ctx context.Context, pr int, expectedHeadSHA str
 
 func (f *fakeGh) PRCreate(ctx context.Context, dir, branch, base, title, body string) (string, error) {
 	f.createCalls++
+	f.createdTitles = append(f.createdTitles, title)
+	f.createdBodies = append(f.createdBodies, body)
 	if f.createErr != nil {
 		return "", f.createErr
 	}

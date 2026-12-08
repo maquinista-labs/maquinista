@@ -19,6 +19,13 @@ import (
 // issue-comments payload. With failWith non-empty it instead writes that
 // text to stderr and exits 1, simulating a gh api failure.
 func stubGh(t *testing.T, failWith string) (recorded string) {
+	return stubGhIO(t, "[]", failWith)
+}
+
+// stubGhIO is stubGh with a configurable stdout payload (what the real gh
+// would print on success — a pull URL for pr view/create, a JSON payload
+// for api).
+func stubGhIO(t *testing.T, stdout, failWith string) (recorded string) {
 	t.Helper()
 	dir := t.TempDir()
 	recorded = filepath.Join(t.TempDir(), "argv")
@@ -28,8 +35,8 @@ if [ -n %q ]; then
   printf '%%s\n' %q >&2
   exit 1
 fi
-echo '[]'
-`, recorded, failWith, failWith)
+printf '%%s\n' %q
+`, recorded, failWith, failWith, stdout)
 	if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -98,6 +105,81 @@ func TestPRComments_ErrorCarriesStderr(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "(HTTP 422)") {
 		t.Errorf("error = %v — want the captured stderr text in it", err)
+	}
+}
+
+// MAQ-320: gh exits non-zero on a branch with no PR — that is the
+// merger leg's expected EMPTY answer, not an error. Golden test against the
+// real gh 2.87.2 stderr text (lowercase); an unwired stderr buffer or an
+// exact-case needle would turn this shape into a probe failure and the
+// leg's primary path would never reach gh pr create.
+func TestPROpenForBranch_NoPRStderrIsEmptyAnswer(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		stderr string
+	}{
+		{"current gh (lowercase)", `no pull requests found for branch "maq320"`},
+		{"legacy gh (capitalized)", `No pull requests found for branch "maq320" in remote "origin".`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stubGhIO(t, "", tc.stderr)
+			url, err := New().PROpenForBranch(context.Background(), ".", "maq320")
+			if err != nil {
+				t.Fatalf("PROpenForBranch: %v — the no-PR answer must not be an error", err)
+			}
+			if url != "" {
+				t.Errorf("url = %q, want empty", url)
+			}
+		})
+	}
+}
+
+// A PR open for the branch is the probe's adopt case: its URL comes back.
+func TestPROpenForBranch_OpenPRReturnsURL(t *testing.T) {
+	stubGhIO(t, "https://github.com/o/r/pull/9", "")
+	url, err := New().PROpenForBranch(context.Background(), ".", "maq320")
+	if err != nil {
+		t.Fatalf("PROpenForBranch: %v", err)
+	}
+	if url != "https://github.com/o/r/pull/9" {
+		t.Errorf("url = %q, want the pull URL", url)
+	}
+}
+
+// Any other probe failure is infrastructure and must surface gh's captured
+// stderr (wired via cmd.Stderr — ExitError.Stderr alone does not fill a
+// declared buffer) so the failMerge message is diagnosable.
+func TestPROpenForBranch_OtherFailureCarriesStderr(t *testing.T) {
+	stubGhIO(t, "", "gh: Could not resolve to a Repository (HTTP 404)")
+	_, err := New().PROpenForBranch(context.Background(), ".", "maq320")
+	if err == nil {
+		t.Fatal("PROpenForBranch must fail when gh exits non-zero without the no-PR message")
+	}
+	if !strings.Contains(err.Error(), "(HTTP 404)") {
+		t.Errorf("error = %v — want the captured stderr text in it", err)
+	}
+}
+
+// MAQ-320 finding: PRCreate's stderr buffer must be wired too, or real
+// create failures (422s, auth) render an empty segment in the error.
+func TestPRCreate_ErrorCarriesStderr(t *testing.T) {
+	rec := stubGhIO(t, "", "gh: No commits between main and maq320")
+	_, err := New().PRCreate(context.Background(), ".", "maq320", "main", "t", "b")
+	if err == nil {
+		t.Fatal("PRCreate must fail when gh pr create exits non-zero")
+	}
+	if !strings.Contains(err.Error(), "No commits between") {
+		t.Errorf("error = %v — want the captured stderr text in it", err)
+	}
+	args := readStubbedArgs(t, rec)
+	want := []string{"pr", "create", "--base", "main", "--head", "maq320", "--title", "t", "--body", "b"}
+	if len(args) != len(want) {
+		t.Fatalf("stub argv = %q, want %q", args, want)
+	}
+	for i := range want {
+		if args[i] != want[i] {
+			t.Errorf("argv[%d] = %q, want %q", i, args[i], want[i])
+		}
 	}
 }
 

@@ -803,9 +803,11 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
      `PRCreate` + `PROpenForBranch`); an already-open PR for the branch is
      ADOPTED (an implementor who opened one by hand never gets a
      duplicate), the probe doubles as crash recovery (a create whose
-     pr_url write died re-attaches on the next pass). The new PR's title
-     is the task's MAQ-n headline; the body names the sweep, the branch
-     and the base.
+     pr_url write died re-attaches on the next pass). The minted PR obeys
+     the repo's own PR contract (AGENTS.md): the title is the task's MAQ-n
+     headline (the key appended when the title lacks it) and the body is
+     the `## What?` / `## Why?` two-section skeleton — What names the
+     sweep, the branch and the base; Why cites the Linear issue.
   5. **Record** — `pr_url` + `pr_state='open'` land via a guarded UPDATE
      that KEEPS `status='ready_to_merge'` (deliberately not
      `tasks.SetPRUrl`: its flip to `review` would mint a duplicate reviewer

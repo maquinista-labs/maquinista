@@ -620,10 +620,19 @@ func materializePR(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfig, fan
 		return 0, failMerge(ctx, pool, fan, entry.ID, taskID, fmt.Sprintf("merger leg PR probe failed: %v", err))
 	}
 	if url == "" {
-		body := fmt.Sprintf("Merger leg: the review approved this branch with no PR on record — "+
-			"the working tree was committed (%s), the branch pushed, and this PR opened against `%s`.\n\nTask: %s",
-			map[bool]string{true: "one sweep commit", false: "already clean"}[swept != ""], base, taskID)
-		url, err = creator.PRCreate(ctx, wt, entry.Branch, base, title, body)
+		// The minted PR must obey the repo's own PR contract (AGENTS.md binds
+		// every PR opened in this repo, pipeline or human, to a title carrying
+		// the ticket issue key and a `## What?` / `## Why?` body): the
+		// pipeline's own review would otherwise request_changes on the leg's
+		// output — including on this task's own PR.
+		key := taskIssueKey(ctx, pool, taskID)
+		body := fmt.Sprintf("## What?\n"+
+			"Branch `%s` committed and pushed to origin (%s), then opened as this PR against `%s`; the merge gate resumes over it.\n\n"+
+			"## Why?\n"+
+			"%s\n",
+			entry.Branch, map[bool]string{true: "one sweep commit", false: "worktree already clean"}[swept != ""],
+			base, prWhyLine(key, taskID))
+		url, err = creator.PRCreate(ctx, wt, entry.Branch, base, prTitle(title, key), body)
 		if err != nil {
 			return 0, failMerge(ctx, pool, fan, entry.ID, taskID, fmt.Sprintf("merger leg gh pr create failed: %v", err))
 		}
@@ -640,6 +649,26 @@ func materializePR(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfig, fan
 		return 0, err
 	}
 	return pr, nil
+}
+
+// prTitle makes the minted PR title carry its ticket issue key, as
+// AGENTS.md requires of every PR opened in this repo: the task title
+// usually carries the [MAQ-n] prefix already; when it lacks one, the key
+// is appended.
+func prTitle(title, key string) string {
+	if key == "" || strings.Contains(title, key) {
+		return title
+	}
+	return title + " (" + key + ")"
+}
+
+// prWhyLine renders the minted PR body's `## Why?` anchor: the ticket
+// issue key when the task carries one, the raw task id otherwise.
+func prWhyLine(key, taskID string) string {
+	if key == "" {
+		return fmt.Sprintf("Implements task %s.", taskID)
+	}
+	return fmt.Sprintf("Implements %s (task %s).", key, taskID)
 }
 
 // parkEmptyApprove records the one approval shape the merger leg cannot

@@ -328,6 +328,61 @@ func TestMergerLeg_CreateFailureFailsEntry(t *testing.T) {
 	}
 }
 
+// ---- the minted PR obeys the repo's own PR contract ----
+
+// AGENTS.md binds every PR opened in this repo — pipeline or human — to a
+// title carrying the ticket issue key and a `## What?` / `## Why?` body.
+// The merger leg mints the pipeline's first PRs, so its output is asserted
+// against that contract directly (the fake's recorded title/body).
+func TestMergerLeg_MintedPRFulfillsPRContract(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		title  string
+		mapKey string
+	}{
+		// Key from the title's [MAQ-n] prefix fallback (no bridge row).
+		{"title already carries the key", "[MAQ-320] Merger leg materializes the missing PR", ""},
+		// Key from ticket_issue_map (keyless title, bridge wrote the row).
+		{"title lacks the key", "Merger leg materializes the missing PR", "MAQ-320"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := testPool(t)
+			_, worktree := initRemoteTrio(t, "contract")
+			taskID := fmt.Sprintf("t-%d", nextTaskNum())
+			execOK(t, pool, `
+				INSERT INTO tasks (id, title, status, worktree_path, metadata)
+				VALUES ($1, $2, 'ready_to_merge', $3, '{"ticket_issue_id":"issue-1"}'::jsonb)
+			`, taskID, tc.title, worktree)
+			if tc.mapKey != "" { // canonical source: the bridge's claim-time row
+				execOK(t, pool, `
+					INSERT INTO ticket_issue_map (issue_id, issue_key, team_id, task_id)
+					VALUES ('issue-1', $1, 'team-1', $2)
+				`, tc.mapKey, taskID)
+			}
+			gitCommitFile(t, worktree, "contract.txt", "work with no PR")
+
+			gh := &fakeGh{checks: ChecksGreen}
+			if err := RunMergeOnApprove(context.Background(), pool,
+				MergeConfig{Mode: MergeModeGH, Gh: gh}, &fakeProvider{}, "team-1", taskID); err != nil {
+				t.Fatalf("RunMergeOnApprove: %v", err)
+			}
+			if gh.createCalls != 1 {
+				t.Fatalf("gh create calls = %d, want 1", gh.createCalls)
+			}
+			if !strings.Contains(gh.createdTitles[0], "MAQ-320") {
+				t.Errorf("minted title %q carries no ticket issue key", gh.createdTitles[0])
+			}
+			body := gh.createdBodies[0]
+			if !strings.Contains(body, "## What?") || !strings.Contains(body, "## Why?") {
+				t.Errorf("minted body lacks the two contract sections:\n%s", body)
+			}
+			if !strings.Contains(body, "MAQ-320") {
+				t.Errorf("minted body's Why cites no ticket issue:\n%s", body)
+			}
+		})
+	}
+}
+
 // ---- the leg stays inert outside gh mode ----
 
 func TestMergerLeg_InertInLocalMode(t *testing.T) {
