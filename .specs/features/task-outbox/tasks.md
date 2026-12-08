@@ -71,7 +71,7 @@ T5 -> T6
 
 ## Gate Check Commands
 
-- `cd /home/otavio/code/maquinista.outbox && docker compose -f docker/docker-compose.yml up -d >/dev/null 2>&1; pg_isready -h localhost -p 5432; echo exit=$?`
+- `cd /home/otavio/code/maquinista.outbox && docker compose -f docker/docker-compose.yml up -d >/dev/null 2>&1; pg_isready -h localhost -p 5434; echo exit=$?`
 - `cd /home/otavio/code/maquinista.outbox && go vet ./... >/tmp/ob_vet.log 2>&1; echo exit=$?`
 - `cd /home/otavio/code/maquinista.outbox && go test -count=1 ./... >/tmp/ob_test.log 2>&1; echo exit=$?`
 - Baseline exceptions: pre-existing failures at HEAD (ed634c9) recorded before Task 1 are out of scope — do not fix them in this feature.

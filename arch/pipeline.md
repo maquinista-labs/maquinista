@@ -1292,6 +1292,21 @@ unchanged).
   refused here: posting them would arm the MAQ-12 GitHub comment-command
   surface from chat text. approve/reject/resolve behavior is unchanged.
 
+## Pre-PR intent layer (MAQ-320)
+
+Between `applyVerdict` and `merge_queue` there is now an outbox layer:
+when a verdict lands a task in `ready_to_merge`, the same tx inserts one
+pending `open_pr` intent into `task_outbox` (the ghost-card fix —
+previously the PR was owed to a separate leg that could die between the
+two writes, leaving `ready_to_merge` with `pr_url NULL` and approvals
+consumed against a card nobody would ever merge). `RunOutboxDrain`
+claims those intents (`FOR UPDATE SKIP LOCKED`, per-task single-flight)
+and opens or adopts the PR on the task's branch — adopt-first, so a
+retried intent never double-opens — then records `pr_url` with
+`SetPRUrl`'s guarded semantics. `merge_queue` still owns everything
+post-PR: the merge itself, the rebase/conflict legs, and the merge-mode
+gate are unchanged. Full pattern + extension rules: [outbox.md](outbox.md).
+
 ## TODO
 
 - fixer re-claim loop: **shipped (EX-04)** — see "Fixer pass" above; round

@@ -1,0 +1,119 @@
+# Outbox
+
+Durable obligations: state transitions whose side effect must survive the
+transaction that created them. A transition writes its row AND its owed
+intent in one tx; a drainer executes the intents at-least-once and
+idempotently. This is the house answer to "the write landed but the
+consequence didn't" — crash-safe by construction, not by retry luck.
+
+## The family
+
+Three outbox-shaped tables, one pattern, three planes:
+
+| Table | Plane | Producer | Drainer | Side effect |
+|-------|-------|----------|---------|-------------|
+| `agent_outbox` | message | agents (assistant turns) | relay (`internal/relay`) | fan-out to `channel_deliveries` + `[@mention]` inbox rows |
+| `channel_deliveries` | message | relay fan-out | dispatcher (`internal/dispatcher`) | Telegram API send |
+| `task_outbox` | work | `applyVerdict` (pipeline), same tx as the status transition | outbox drainer (`internal/pipeline` `RunOutboxDrain`) | open/adopt the task's PR (`open_pr` kind) |
+
+`agent_outbox`/`channel_deliveries` carry messages between planes;
+`task_outbox` carries an *obligation* the work plane owes the outside
+world. Same mechanics, different payload.
+
+## House pattern (checklist)
+
+Every outbox in the family has all seven:
+
+1. **Table** — `id`, producer key (`task_id`), `kind`, `status`
+   (`pending`/`running`/`done`), `attempts`, `payload` JSONB,
+   `created_at`/`claimed_at`/`done_at`. FK to the owning row with
+   `ON DELETE CASCADE` — the obligation dies with its subject.
+2. **INSERT trigger NOTIFY** — `pg_notify('<table>_new', <key>)` after
+   insert (migration 004 style), so the drainer wakes on the fast path.
+3. **Drainer with poll fallback** — `LISTEN` + `WaitForNotification`
+   with a `PollInterval` timeout; a missed NOTIFY (reconnect, restart)
+   is caught on the next tick, and the poll is also the post-restart
+   catch-up.
+4. **`FOR UPDATE SKIP LOCKED` claim** — `SELECT DISTINCT ON (task_id) ...
+   ORDER BY task_id, created_at FOR UPDATE SKIP LOCKED` inside
+   `UPDATE ... SET status='running', claimed_at=now()`: oldest-first,
+   per-key single-flight, concurrent drainers skip locked rows.
+5. **`attempts` column** — every failure increments and re-parks
+   (`status='pending'`); the cap is the escape hatch, not a crash loop.
+6. **Idempotency key** — a deterministic value the side effect can be
+   checked against before it fires (`task_outbox`: the task's git branch,
+   resolved via `git.CurrentBranch`; adopt an existing PR by head before
+   creating one). A retried intent must never double-execute.
+7. **Stale-guard before the side effect** — re-read the subject row at
+   claim-execution time; if the obligation is gone (subject deleted,
+   state moved on, effect already recorded), complete the intent
+   terminally and touch nothing.
+
+Plus the **escape**: once `attempts` exceeds `MaxAttempts`, park the
+subject (`pending_approval` + reason in `task_context`) and terminalise
+the intent. A permanently failing effect degrades to a human-visible
+card, never an infinite retry.
+
+## MAQ-320: the ghost-card fix
+
+`applyVerdict` landing a task in `ready_to_merge` used to owe its PR to a
+separate leg (spawn + `gh pr create`). A spawn failure or a daemon restart
+between the two left a **ghost card**: `ready_to_merge` with `pr_url
+NULL`, approvals consumed against a card the merge leg never sees. The
+fix is layering, not retry:
+
+- `applyVerdict` inserts the `open_pr` intent **in the same tx** as the
+  status flip (`uq_task_outbox_live` partial unique index on
+  `(task_id, kind) WHERE status IN ('pending','running')` makes the
+  enqueue idempotent; `applied=false` raced rows never reach it).
+- `RunOutboxDrain` claims and executes: stale-guard → resolve branch →
+  adopt-first (`gh pr list --head`) → else create (`gh pr create --head`)
+  → record `pr_url`/`pr_state`/`review` with `SetPRUrl`'s exact guarded
+  semantics (replicated inline — `internal/tools/tasks` imports
+  `internal/pipeline`; importing back would be a cycle) → complete.
+- `ReadyToMergeWithoutIntent` is the invariant probe: any
+  `ready_to_merge` task without a live `open_pr` intent is a ghost.
+
+## When to extend
+
+Add an outbox when **a state transition's side effect must outlive its
+tx** — i.e. the consequence can be lost to a crash between the write and
+the effect, and replay must be safe.
+
+Do NOT add one when:
+
+- the fanout is already covered — message-plane delivery is
+  `agent_outbox`/`channel_deliveries`; don't reinvent it per-producer;
+- it's a one-shot CRUD write with no consequence that can be lost —
+  an outbox row for a write that has no owed effect is ceremony.
+
+## How to extend
+
+1. **New kind on `task_outbox`** (same producer/consumer domain): reuse
+   the claim/complete/fail legs in `internal/db/outbox.go` and add a
+   branch in `runIntent` (`internal/pipeline/outbox.go`). The stale-guard,
+   attempts cap, escape, and single-flight come for free.
+2. **New table + trigger + drainer** only when the producer or consumer
+   domain differs (e.g. a second work-plane obligation family). Copy the
+   seven-point checklist above; mirror `internal/relay` for the loop and
+   migration 004 for the trigger.
+3. Architecture-zero rules — never violate these when extending:
+   - **per-task single-flight** — one live intent per (task, kind);
+     claims are `DISTINCT ON (task_id)` + `SKIP LOCKED`;
+   - **deterministic idempotency key** — the side effect is checked
+     against a value derivable from the subject, never a random token;
+   - **stale-guard before side effect** — the subject row is re-read at
+     execution time; moved-on subjects complete the intent untouched;
+   - **terminal after max attempts** — the escape parks the subject and
+     done's the intent; no infinite retry;
+   - **never edit existing migrations** — new schema is a new numbered
+     file (`051_task_outbox.sql` was the last at write time).
+4. **Update `arch/` in the same PR** — this file, plus rows in
+   `arch/database.md` (NOTIFY channels + key tables) for any new channel
+   or table.
+
+## TODO
+
+- [ ] `merge_queue` re-drive after a parked escape (currently the task
+  waits for a human; a re-approve re-enqueues via `uq_task_outbox_live`)
+- [ ] metrics: intent age at claim, attempts distribution, escape rate
