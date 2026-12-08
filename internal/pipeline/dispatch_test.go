@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/maquinista-labs/maquinista/internal/db"
 )
 
 // ---- fakes -------------------------------------------------------------
@@ -1176,5 +1177,69 @@ func TestWatchdog_NoFindings_NoSalvage(t *testing.T) {
 	}
 	if prompt := inboxPrompts(t, pool, "reviewer-tnf-r2")[0]; strings.Contains(prompt, "Salvaged review") {
 		t.Fatalf("fallback prompt leaked a salvage section:\n%s", prompt)
+	}
+}
+
+// ---- work-plane outbox (MAQ-320) ----------------------------------------
+
+// TestApplyVerdict_ReadyToMerge_EnqueuesOpenPrIntent: an approve landing a
+// task in ready_to_merge enqueues EXACTLY one pending open_pr intent in the
+// same tx — transition + obligation atomic (the ghost-card fix).
+func TestApplyVerdict_ReadyToMerge_EnqueuesOpenPrIntent(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	seedReviewTask(t, pool, "ob-approve", "uuid-ob", t.TempDir())
+	seedReviewer(t, pool, "reviewer-ob", "ob-approve")
+
+	landed, applied, err := applyVerdict(ctx, pool, "reviewer-ob", "ob-approve",
+		VerdictApprove, "ready_to_merge", 3)
+	if err != nil {
+		t.Fatalf("applyVerdict: %v", err)
+	}
+	if !applied || landed != "ready_to_merge" {
+		t.Fatalf("applyVerdict = (%q, %v), want (ready_to_merge, true)", landed, applied)
+	}
+
+	var status string
+	if err := pool.QueryRow(ctx, `SELECT status FROM tasks WHERE id='ob-approve'`).Scan(&status); err != nil {
+		t.Fatalf("task: %v", err)
+	}
+	if status != "ready_to_merge" {
+		t.Fatalf("task status = %s, want ready_to_merge", status)
+	}
+	if n := count(t, pool, `SELECT count(*) FROM task_outbox
+		WHERE task_id='ob-approve' AND kind='open_pr' AND status='pending'`); n != 1 {
+		t.Fatalf("pending open_pr intents = %d, want exactly 1", n)
+	}
+	// The invariant probe must come back empty: every ready_to_merge task
+	// carries its obligation.
+	orphan, err := db.ReadyToMergeWithoutIntent(ctx, pool)
+	if err != nil {
+		t.Fatalf("ReadyToMergeWithoutIntent: %v", err)
+	}
+	if len(orphan) != 0 {
+		t.Fatalf("orphans = %v, want none", orphan)
+	}
+}
+
+// TestApplyVerdict_RaceNoIntent: applied=false (the task row raced out of
+// 'review') must NOT enqueue an intent.
+func TestApplyVerdict_RaceNoIntent(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	// Task NOT in 'review' — the guarded UPDATE matches nothing.
+	execOK(t, pool, `INSERT INTO tasks (id, title, status) VALUES ('ob-race', 'raced', 'done')`)
+	seedReviewer(t, pool, "reviewer-race", "ob-race")
+
+	landed, applied, err := applyVerdict(ctx, pool, "reviewer-race", "ob-race",
+		VerdictApprove, "ready_to_merge", 3)
+	if err != nil {
+		t.Fatalf("applyVerdict: %v", err)
+	}
+	if applied || landed != "" {
+		t.Fatalf("applyVerdict = (%q, %v), want ('', false) on the raced row", landed, applied)
+	}
+	if n := count(t, pool, `SELECT count(*) FROM task_outbox WHERE task_id='ob-race'`); n != 0 {
+		t.Fatalf("intents on raced row = %d, want 0", n)
 	}
 }

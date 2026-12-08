@@ -35,6 +35,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/maquinista-labs/maquinista/internal/db"
 	"github.com/maquinista-labs/maquinista/internal/mailbox"
 )
 
@@ -879,6 +880,17 @@ func applyVerdict(ctx context.Context, pool *pgxpool.Pool, agentID, taskID, verd
 	}
 	if _, err := tx.Exec(ctx, `UPDATE agents SET status='dead', last_seen=NOW() WHERE id=$1`, agentID); err != nil {
 		return "", false, err
+	}
+	// MAQ-320: a task landing in ready_to_merge owes an open_pr side effect.
+	// Enqueue the intent in the SAME tx — transition + obligation atomic, so
+	// a crash between the two legs can never leave a ghost card (a
+	// ready_to_merge task with pr_url NULL that the merge leg never sees).
+	// Duplicate live intents are rejected by uq_task_outbox_live, making the
+	// enqueue idempotent; applied=false (raced row) never reaches here.
+	if landed == "ready_to_merge" {
+		if err := db.EnqueueOutboxIntent(ctx, tx, taskID, "open_pr"); err != nil {
+			return "", false, err
+		}
 	}
 	return landed, true, tx.Commit(ctx)
 }
