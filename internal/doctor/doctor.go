@@ -60,6 +60,18 @@
 // file immediately — the seam never blocks tier-2. The seam is on only
 // when Config.Registry is set (cmd_start wires heal.DefaultRegistry);
 // a nil registry is the pre-MAQ-273 behavior, every finding cards.
+//
+// Since MAQ-293 the loop also carries the backend's OTHER arm: under the
+// firecracker backend it sweeps the provider's run dir for orphans —
+// per-VM dirs whose firecracker process died outside the provider's
+// lifecycle (daemon SIGKILL, host crash, hand-killed FC), each stranding
+// a ≥400MB disk.img the no-orphan Stop() path never got to remove. The
+// two arms are premise-exclusive by design: the empty-session premise is
+// tmux-only (above), the orphan premise is firecracker-only, so each arm
+// runs where its premise holds — the session sweep no-ops under
+// firecracker, the orphan sweep no-ops under tmux (nothing there owns
+// runDirs). Collection is logged, never carded: removing the artifacts
+// IS the fix, and there is nothing left for an operator to act on.
 package doctor
 
 import (
@@ -77,7 +89,13 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/heal"
 	"github.com/maquinista-labs/maquinista/internal/pipeline"
 	"github.com/maquinista-labs/maquinista/internal/runner"
+	"github.com/maquinista-labs/maquinista/internal/sandbox/firecracker"
 )
+
+// sweepOrphans is the MAQ-293 seam: the firecracker run-dir collector the
+// firecracker arm delegates to. A package var so tests swap it without
+// /proc or filesystem staging; production uses firecracker.SweepOrphans.
+var sweepOrphans = firecracker.SweepOrphans
 
 // Kind marks cards this doctor files. The operator_cards table carries
 // cards from several producers (ADR-0017 watcher legs land later); every
@@ -95,6 +113,13 @@ const liveStatusSQL = `'running','idle','working','spawning'`
 // file false cards on every healthy spawn.
 const DefaultGrace = 3 * time.Minute
 
+// DefaultOrphanGrace covers the firecracker launcher's boot window
+// (MAQ-293): between MkdirAll and cmd.Start() it copies the per-VM disk
+// (hundreds of MB), so a just-booting VM owns a runDir no process is
+// bound to yet. The dir mtime must be older than this before the orphan
+// sweep may collect it.
+const DefaultOrphanGrace = 5 * time.Minute
+
 // DefaultSweepInterval — the incident class this closes was measured in
 // hours of silence; five minutes bounds the blind window comfortably.
 const DefaultSweepInterval = 5 * time.Minute
@@ -105,6 +130,8 @@ const (
 	// MaxAutoHealsEnv bounds the tier-1 budget per finding kind (MAQ-273):
 	// attempts past it escalate to the heal queue.
 	MaxAutoHealsEnv = "MAQUINISTA_DOCTOR_MAX_AUTO_HEALS"
+	// OrphanGraceEnv overrides the firecracker orphan grace (MAQ-293).
+	OrphanGraceEnv = "MAQUINISTA_DOCTOR_ORPHAN_GRACE"
 )
 
 // resolvedHealed / resolvedGone are the resolved_by stamps: the card's
@@ -156,6 +183,16 @@ type Config struct {
 	// MaxAutoHeals is the per-finding-kind tier-1 budget
 	// (MAQUINISTA_DOCTOR_MAX_AUTO_HEALS; default heal.DefaultMaxAttempts).
 	MaxAutoHeals int
+	// SandboxRunDir is the firecracker provider's run dir — the parent of
+	// the per-VM dirs the orphan sweep collects (MAQ-293). cmd_start fills
+	// it from the parsed config (the same authority as SandboxBackend);
+	// empty disables the orphan sweep. Only read when SandboxBackend is
+	// "firecracker" — under tmux nothing owns runDirs.
+	SandboxRunDir string
+	// OrphanGrace is how old a run dir's mtime must be before the orphan
+	// sweep may collect it (MAQUINISTA_DOCTOR_ORPHAN_GRACE; default
+	// DefaultOrphanGrace) — the just-booted-VM race guard.
+	OrphanGrace time.Duration
 }
 
 // EffectiveMaxAutoHeals applies the tier-1 budget default.
@@ -164,6 +201,14 @@ func (c Config) EffectiveMaxAutoHeals() int {
 		return c.MaxAutoHeals
 	}
 	return heal.DefaultMaxAttempts
+}
+
+// EffectiveOrphanGrace applies the orphan-grace default (MAQ-293).
+func (c Config) EffectiveOrphanGrace() time.Duration {
+	if c.OrphanGrace > 0 {
+		return c.OrphanGrace
+	}
+	return DefaultOrphanGrace
 }
 
 // ConfigFromEnv reads the operator knobs; zero values become the defaults.
@@ -192,6 +237,13 @@ func ConfigFromEnv() Config {
 			cfg.MaxAutoHeals = n
 		} else {
 			log.Printf("doctor: invalid %s %q — using %d", MaxAutoHealsEnv, v, heal.DefaultMaxAttempts)
+		}
+	}
+	if v := os.Getenv(OrphanGraceEnv); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			cfg.OrphanGrace = d
+		} else {
+			log.Printf("doctor: invalid %s %q — using %s", OrphanGraceEnv, v, cfg.EffectiveOrphanGrace())
 		}
 	}
 	return cfg
@@ -310,13 +362,15 @@ ORDER BY started_at ASC`
 
 // Result is one sweep's tally (for logs and tests).
 type Result struct {
-	Detected   int // live rows with empty session past grace
-	Opened     int // cards newly filed this sweep
-	Healed     int // open cards auto-resolved (session filled)
-	Gone       int // open cards auto-resolved (row left the live set)
-	Filed      int // board issues newly created this sweep
-	Skipped    int // detected rows judged healthy-waiting (hookless, no delivery evidence)
-	AutoHealed int // findings fixed in place by the tier-1 registry (MAQ-273) — no card filed
+	Detected    int   // live rows with empty session past grace
+	Opened      int   // cards newly filed this sweep
+	Healed      int   // open cards auto-resolved (session filled)
+	Gone        int   // open cards auto-resolved (row left the live set)
+	Filed       int   // board issues newly created this sweep
+	Skipped     int   // detected rows judged healthy-waiting (hookless, no delivery evidence)
+	AutoHealed  int   // findings fixed in place by the tier-1 registry (MAQ-273) — no card filed
+	Orphans     int   // firecracker orphan run dirs collected this sweep (MAQ-293)
+	OrphanBytes int64 // apparent bytes the orphan sweep reclaimed
 }
 
 // claimCard inserts the open card; the partial unique index
@@ -354,6 +408,25 @@ func claimCard(ctx context.Context, pool *pgxpool.Pool, a UnregisteredAgent, det
 func SweepOnce(ctx context.Context, pool *pgxpool.Pool, cfg Config) (Result, error) {
 	var res Result
 	if cfg.SandboxBackend == "firecracker" {
+		// MAQ-293 firecracker arm: collect orphan run dirs, then return —
+		// the session sweep below has no premise here (MAQ-284).
+		if cfg.SandboxRunDir == "" {
+			log.Printf("doctor: orphan sweep disabled — sandbox run dir unknown (Config.SandboxRunDir unset)")
+		} else {
+			collected, err := sweepOrphans(cfg.SandboxRunDir, cfg.EffectiveOrphanGrace())
+			if err != nil {
+				return res, err
+			}
+			for _, c := range collected {
+				log.Printf("doctor: orphan sweep: collected %s from %s (%s reclaimed)",
+					strings.Join(c.Files, ", "), c.Dir, humanBytes(c.Bytes))
+				res.Orphans++
+				res.OrphanBytes += c.Bytes
+			}
+			if res.Orphans > 0 {
+				log.Printf("doctor: orphan sweep: %d orphan run dir(s) cleaned, %s reclaimed in total", res.Orphans, humanBytes(res.OrphanBytes))
+			}
+		}
 		log.Printf("doctor: sandbox backend firecracker — session binding is the VM mirror's job (monitor VMSource); D5 sweep disabled (a card here would misdiagnose P4 env-withholding as a lost spawn and re-spawning cannot heal it)")
 		return res, nil
 	}
@@ -968,4 +1041,24 @@ func cardKeyPrefix(key string) string {
 		return ""
 	}
 	return " " + key
+}
+
+// humanBytes renders a byte count for sweep logs: the largest unit that
+// keeps the number >= 1, one decimal (integer below 10, matching the
+// disk-space register operators read: df -h).
+func humanBytes(n int64) string {
+	const unit = 1024
+	if n < unit {
+		return fmt.Sprintf("%dB", n)
+	}
+	denom, exp := int64(unit), 0
+	for m := n / unit; m >= unit && exp < 3; m /= unit {
+		denom *= unit
+		exp++
+	}
+	units := []string{"KiB", "MiB", "GiB", "TiB"}
+	if n/denom < 10 {
+		return fmt.Sprintf("%.1f%s", float64(n)/float64(denom), units[exp])
+	}
+	return fmt.Sprintf("%d%s", n/denom, units[exp])
 }
