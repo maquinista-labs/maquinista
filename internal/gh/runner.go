@@ -253,3 +253,32 @@ func (Runner) PRHeadBranch(ctx context.Context, pr int) (string, error) {
 	}
 	return strings.TrimSpace(string(out)), nil
 }
+
+// PRExistsForHead returns the URL of the open PR whose head is the given
+// branch, or "" when none exists (MAQ-320: the work-plane outbox drainer
+// adopts an already-opened PR instead of creating a duplicate on retry).
+func (Runner) PRExistsForHead(ctx context.Context, branch string) (string, error) {
+	out, err := exec.CommandContext(ctx, "gh", "pr", "list", "--head", branch,
+		"--json", "url", "--jq", ".[0].url").Output()
+	if err != nil {
+		return "", fmt.Errorf("gh pr list --head %s: %w", branch, err)
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+// PRCreate opens a PR from head with the given title and body, returning
+// the new PR's URL (gh prints it on success). MAQ-320: the outbox
+// drainer's create fallback when no PR exists for the head branch.
+func (Runner) PRCreate(ctx context.Context, head, title, body string) (string, error) {
+	cmd := exec.CommandContext(ctx, "gh", "pr", "create", "--head", head,
+		"--title", title, "--body", body)
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("gh pr create --head %s: %w", head, err)
+	}
+	url := strings.TrimSpace(string(out))
+	if url == "" {
+		return "", fmt.Errorf("gh pr create --head %s: empty output — no PR url", head)
+	}
+	return url, nil
+}
