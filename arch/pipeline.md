@@ -776,7 +776,14 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
 
 - **Enqueue pass** — each dispatch tick, tasks landing in `ready_to_merge`
   with a PR URL and a worktree get an entry (branch derived from the
-  worktree's HEAD, base from `origin/HEAD`).
+  worktree's HEAD, base from `origin/HEAD`). A `ready_to_merge` task
+  WITHOUT a PR URL is passed over silently — it can never be enqueued —
+  and is the doctor's mirrored alarm instead: the state-vs-artifact sweep
+  (`internal/doctor`, MAQ-321) files a NOPR operator card past its grace;
+  likewise pipeline `review`/`pending_approval` stalls with no PR and no
+  live agent (the dispatch pass only spawns reviewers for `review` tasks
+  WITH a worktree; `pending_approval` is watched by no leg). Card/notify
+  only — the fix leg is the merger-phase transition ticket (P-01).
 - **Drain — daemon-native executor (MAQ-21)** — the orchestrator runs the
   merge executor itself: `pipeline.RunMergeDrain` (started next to the
   dispatch loop, gh mode + auto-merge only) claims the OLDEST `pending`

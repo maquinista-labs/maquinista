@@ -132,6 +132,12 @@ const (
 	MaxAutoHealsEnv = "MAQUINISTA_DOCTOR_MAX_AUTO_HEALS"
 	// OrphanGraceEnv overrides the firecracker orphan grace (MAQ-293).
 	OrphanGraceEnv = "MAQUINISTA_DOCTOR_ORPHAN_GRACE"
+	// NoPRGraceEnv overrides the state-vs-artifact NOPR grace (MAQ-321):
+	// how long a ready_to_merge task may sit without a pr_url before the
+	// card.
+	NoPRGraceEnv = "MAQUINISTA_DOCTOR_NOPR_GRACE"
+	// StallGraceEnv overrides the stalled-without-artifact grace (MAQ-321).
+	StallGraceEnv = "MAQUINISTA_DOCTOR_STALL_GRACE"
 )
 
 // resolvedHealed / resolvedGone are the resolved_by stamps: the card's
@@ -193,6 +199,17 @@ type Config struct {
 	// sweep may collect it (MAQUINISTA_DOCTOR_ORPHAN_GRACE; default
 	// DefaultOrphanGrace) — the just-booted-VM race guard.
 	OrphanGrace time.Duration
+	// ReadyNoPRGrace is how long a ready_to_merge task may sit without a
+	// pr_url before the NOPR card (MAQUINISTA_DOCTOR_NOPR_GRACE; default
+	// DefaultReadyNoPRGrace). The merge enqueue pass skips such tasks
+	// silently — this is the mirrored alarm (MAQ-321).
+	ReadyNoPRGrace time.Duration
+	// StallGrace is how long a pipeline task may sit in review /
+	// pending_approval with no pr_url and no live agent before the
+	// stalled-without-artifact card (MAQUINISTA_DOCTOR_STALL_GRACE; default
+	// DefaultStallGrace) — deliberately wider than the freeze watchdog's
+	// spawn bound so the sweep never races a leg still working the task.
+	StallGrace time.Duration
 }
 
 // EffectiveMaxAutoHeals applies the tier-1 budget default.
@@ -244,6 +261,20 @@ func ConfigFromEnv() Config {
 			cfg.OrphanGrace = d
 		} else {
 			log.Printf("doctor: invalid %s %q — using %s", OrphanGraceEnv, v, cfg.EffectiveOrphanGrace())
+		}
+	}
+	if v := os.Getenv(NoPRGraceEnv); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			cfg.ReadyNoPRGrace = d
+		} else {
+			log.Printf("doctor: invalid %s %q — using %s", NoPRGraceEnv, v, cfg.EffectiveReadyNoPRGrace())
+		}
+	}
+	if v := os.Getenv(StallGraceEnv); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			cfg.StallGrace = d
+		} else {
+			log.Printf("doctor: invalid %s %q — using %s", StallGraceEnv, v, cfg.EffectiveStallGrace())
 		}
 	}
 	return cfg
@@ -371,6 +402,12 @@ type Result struct {
 	AutoHealed  int   // findings fixed in place by the tier-1 registry (MAQ-273) — no card filed
 	Orphans     int   // firecracker orphan run dirs collected this sweep (MAQ-293)
 	OrphanBytes int64 // apparent bytes the orphan sweep reclaimed
+	// MAQ-321 state-vs-artifact arms (tasksweep.go) — run for every
+	// backend, before the firecracker gate.
+	TaskDetected int // inviable task states past their grace this sweep
+	TaskOpened   int // task cards newly claimed this sweep
+	TaskHealed   int // open task cards resolved (premise healed)
+	TaskGone     int // open task cards resolved (task row deleted)
 }
 
 // claimCard inserts the open card; the partial unique index
@@ -407,6 +444,14 @@ func claimCard(ctx context.Context, pool *pgxpool.Pool, a UnregisteredAgent, det
 // so one check covers both.
 func SweepOnce(ctx context.Context, pool *pgxpool.Pool, cfg Config) (Result, error) {
 	var res Result
+	// MAQ-321 state-vs-artifact sweep — runs for EVERY backend, before the
+	// firecracker gate: tasks and their PR artifacts are host-side state
+	// (set-pr, the merge enqueue pass, the review dispatch all run on the
+	// host), so the tmux-only premise that disables the session sweep
+	// below has no bearing on task cards.
+	if err := sweepTasks(ctx, pool, cfg, &res); err != nil {
+		return res, err
+	}
 	if cfg.SandboxBackend == "firecracker" {
 		// MAQ-293 firecracker arm: collect orphan run dirs, then return —
 		// the session sweep below has no premise here (MAQ-284).
