@@ -1,5 +1,7 @@
 # Tasks: Task Outbox
 
+> **Rev 2 — retificações de premissa (discovery do worker 1):** (D1) não existe convenção de branch `maq/<task_id>` — chave de idempotência = branch resolvido via `git.CurrentBranch(task.worktree_path)`, adopt-first por head branch. (D2) `GhRunner` (internal/pipeline/merge.go:57-74) não tem lookup/create de PR — adicionar métodos finos `PRExistsForHead(ctx, branch) (string, error)` e `PRCreate(ctx, head, title, body) (string, error)` à interface + impl em internal/gh/runner.go + stubs aditivos no fakeGh (merge_test.go:26). (D3) `internal/tools/tasks` importa `internal/pipeline` — pipeline NÃO pode chamar `tasks.SetPRUrl`: replicar inline em outbox.go o UPDATE guardado idêntico (pr_url=$2, pr_state='open', status='review' ... DISTINCT FROM, idempotente) + notify. (D4) escape pós-cap = transição guardada estilo `ParkEpisodeTx(ctx, tx, taskID, fromStatus, why)` (freeze.go:202) com reason `outbox: open_pr failed after N attempts: <err>`.
+
 ## Task Breakdown
 
 ### Phase 1 — mechanism
