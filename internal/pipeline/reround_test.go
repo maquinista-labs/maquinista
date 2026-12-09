@@ -525,3 +525,48 @@ func TestCommentRound_MachineOutputNeverTriggers(t *testing.T) {
 		}
 	})
 }
+
+// TestCommentRound_BotAuthorGuardNeedsNoNeedle (MAQ-323 AC 2): the pipeline
+// posts every machine comment through the bot identity, so the author TYPE
+// alone must suppress the reround trigger — even with zero needle match in
+// the body. This is the case needles cannot cover: a future comment family
+// the daemon posts that carries no known marker. Mirrors the regression the
+// needle test guards (verdict re-opening review, killing the pending entry)
+// but keyed on the author, not the body.
+func TestCommentRound_BotAuthorGuardNeedsNoNeedle(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	sp := &fakeSpawner{t: t, pool: pool}
+
+	bot := "maquinista-pipeline" // PIPELINE_GH_BOT_LOGIN — the posting identity
+	noNeedleBodies := []string{
+		"Automated verification: all gates green on head abc123.", // a future machine family — no known marker
+		"Merged (squash) as abc123.",                              // a merge completion note
+	}
+	for i, body := range noNeedleBodies {
+		t.Run(fmt.Sprintf("bot author %d reopens nothing", i), func(t *testing.T) {
+			taskID := fmt.Sprintf("t-%d", nextTaskNum())
+			seedReroundTaskPR(t, pool, taskID, "ready_to_merge", "/tmp/wt-rrB", 4, 780+i)
+			execOK(t, pool, `
+				INSERT INTO merge_queue (task_id, agent_id, branch, worktree_dir, base_branch)
+				VALUES ($1, 'merger', 't-rrB/feature', '/tmp/wt-rrB', 'main')
+			`, taskID)
+			d := reroundDeps(t, pool, &fakeGh{}, sp, bot)
+			disp, err := DispatchCommentCommand(ctx, d, nil, 780+i,
+				PRComment{ID: int64(950 + i), Author: bot, IsBot: true, Body: body})
+			if err != nil || disp != DispNoOp {
+				t.Fatalf("disp=%q err=%v, want no-op on author alone", disp, err)
+			}
+			if got := taskCol(t, pool, taskID, "status"); got != "ready_to_merge" {
+				t.Fatalf("status = %q, want untouched ready_to_merge", got)
+			}
+			if n := count(t, pool, `SELECT count(*) FROM merge_queue
+				WHERE task_id = $1 AND status = 'pending'`, taskID); n != 1 {
+				t.Fatalf("pending merge entries = %d, want the entry alive", n)
+			}
+			if len(sp.spawns) != 0 {
+				t.Fatalf("spawns = %d, want 0", len(sp.spawns))
+			}
+		})
+	}
+}

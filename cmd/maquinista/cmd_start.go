@@ -637,10 +637,14 @@ func runOrchestratorSupervised(ctx context.Context) error {
 
 		// MAQ-24 reply comments: a plain reply to a pipeline notification in
 		// the Pipeline topic lands as a PR comment on the task's open PR.
-		// gh is the poster (the gh CLI account authors the comment, which is
-		// what makes MAQ-16's reviewer weigh it as human input).
+		// NewAmbient (MAQ-323): the relay quotes a human's words, and the
+		// reviewer machinery weighs comments by author — so unlike every
+		// machine comment (verdicts, pickups, merge-up notes, which post as
+		// the bot identity when PIPELINE_GH_BOT_TOKEN is set) this one must
+		// keep the ambient human identity or it would vanish from every
+		// round prompt and stop re-opening rounds.
 		b.SetPipelineReplyFunc(func(ctx context.Context, taskID, text string) (int, string, error) {
-			return pipeline.PostPRComment(ctx, pool, gh.New(), taskID, text)
+			return pipeline.PostPRComment(ctx, pool, gh.NewAmbient(), taskID, text)
 		})
 	}
 	if tCfg := pipeline.FromEnv(); tCfg.Enabled() && pool != nil {

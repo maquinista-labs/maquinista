@@ -46,6 +46,19 @@ MAQUINISTA_DEFAULT_AGENT=maquinista
 # MAQUINISTA_DEFAULT_CWD=~/code/maquinista
 # MAQUINISTA_QUEUE_TOPIC_ID=123       # topic ID for queue status notifications
 # MAQUINISTA_APPROVALS_TOPIC_ID=456   # topic ID for approval requests
+
+# Pipeline bot identity (MAQ-323): when set, every machine comment the
+# daemon posts on PRs (verdicts, pickup markers, merge-up failure notes,
+# park fan-out) lands as this bot author instead of your human gh account.
+# PIPELINE_GH_BOT_TOKEN is the bot's token (GitHub App installation token
+# or a dedicated bot-account PAT); PIPELINE_GH_BOT_LOGIN is that identity's
+# GitHub login, used to recognize the bot's comments on read (a bot-account
+# token's comments keep REST Type="User", so the login is what makes the
+# reround/verdict guards classify them as machine output). Unset = the
+# daemon posts with the ambient gh auth and the body needles remain the
+# only guard (MAQ-319).
+# PIPELINE_GH_BOT_TOKEN=github_pat_xxx
+# PIPELINE_GH_BOT_LOGIN=maquinista-pipeline
 ```
 
 ### 3. First-Run Sequence
