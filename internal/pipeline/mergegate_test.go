@@ -431,7 +431,7 @@ func TestRunTestGate_RedTestFails(t *testing.T) {
 	if passed {
 		t.Fatal("a failing test passed the gate")
 	}
-	if got, want := gateCmd, "go test -timeout 25m ."; got != want {
+	if got, want := gateCmd, "go test -p 1 -timeout 25m ."; got != want {
 		t.Errorf("gateCmd = %q, want %q", got, want)
 	}
 	for _, want := range []string{"--- FAIL: TestGateMustNotPass", "test gate rejects this branch"} {
@@ -452,7 +452,7 @@ func TestRunTestGate_PassingTestPasses(t *testing.T) {
 	if err != nil || !passed {
 		t.Fatalf("passing test must pass: passed=%v err=%v out=%q", passed, err, out)
 	}
-	if got, want := gateCmd, "go test -timeout 25m ."; got != want {
+	if got, want := gateCmd, "go test -p 1 -timeout 25m ."; got != want {
 		t.Errorf("gateCmd = %q, want %q", got, want)
 	}
 	assertNoGateLeak(t, repo)
@@ -487,7 +487,7 @@ func TestRunTestGate_PackageSelection(t *testing.T) {
 		if err != nil || !passed {
 			t.Fatalf("go.mod-only branch must pass: %v", err)
 		}
-		if got, want := gateCmd, "go test -timeout 25m ./..."; got != want {
+		if got, want := gateCmd, "go test -p 1 -timeout 25m ./..."; got != want {
 			t.Errorf("gateCmd = %q, want the whole module", got)
 		}
 		assertNoGateLeak(t, repo)
@@ -511,7 +511,7 @@ func TestRunTestGate_PackageSelection(t *testing.T) {
 		if err != nil || !passed {
 			t.Fatalf("deleting a package must not red-flag the branch: %v", err)
 		}
-		if got, want := gateCmd, "go test -timeout 25m ."; got != want {
+		if got, want := gateCmd, "go test -p 1 -timeout 25m ."; got != want {
 			t.Errorf("gateCmd = %q, want only the surviving package", got)
 		}
 		assertNoGateLeak(t, repo)
@@ -538,7 +538,7 @@ func TestRunTestGate_PackageSelection(t *testing.T) {
 		if err != nil || !passed {
 			t.Fatalf("emptying a package must not red-flag the branch: %v", err)
 		}
-		if got, want := gateCmd, "go test -timeout 25m ."; got != want {
+		if got, want := gateCmd, "go test -p 1 -timeout 25m ."; got != want {
 			t.Errorf("gateCmd = %q, want only the surviving package", got)
 		}
 		assertNoGateLeak(t, repo)

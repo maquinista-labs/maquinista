@@ -4,6 +4,23 @@
 // for the comment-command surface (MAQ-12) — thin, ugly-on-purpose wrappers
 // around gh subcommands, so all branching stays in the pipeline package
 // where it is testable.
+//
+// Posting identity (MAQ-323): the daemon's ambient gh token is a human
+// account, so its own PR comments used to arrive as an allowed human login
+// and every consumer had to needle-guard them. When PIPELINE_GH_BOT_TOKEN
+// is set, the runner posts ALL pipeline comments (MAQ-16 verdicts, MAQ-25
+// pickups, merge-up failure notes, MAQ-34 park fan-out) through the bot
+// identity instead — a GitHub App token or a dedicated bot-account token —
+// so the author itself marks machine output. PIPELINE_GH_BOT_LOGIN names
+// that login for the READ side: GitHub flags App-posted comments with
+// Type=Bot (the login ends in [bot]) but a plain bot-account token keeps
+// Type=User, so the configured login is what makes c.IsBot recognize the
+// pipeline's own posts. The MAQ-24 Telegram-reply relay must NOT use the
+// bot identity (a relay quotes a human's words so the reviewer weighs it
+// as human input): build it with NewAmbient, which posts with the ambient
+// gh auth. Author-keyed guards are primary; the body needles (MAQ-319)
+// remain defense-in-depth for comments posted before the cutover or with
+// the knobs unset.
 package gh
 
 import (
@@ -11,6 +28,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -18,11 +36,49 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/pipeline"
 )
 
-// Runner executes gh against the current directory's repo.
-type Runner struct{}
+// Runner executes gh against the current directory's repo. botToken is the
+// posting identity for pipeline comment output (PIPELINE_GH_BOT_TOKEN, MAQ-323);
+// botLogin is that identity's GitHub login (PIPELINE_GH_BOT_LOGIN) — the
+// read-side IsBot match for a bot-account token, whose comments GitHub
+// still types "User". Empty botToken = the ambient gh auth (today's
+// behavior); botLogin is independent of botToken and always consulted.
+type Runner struct {
+	botToken string
+	botLogin string
+}
 
-// New returns the CLI-backed GhRunner.
-func New() *Runner { return &Runner{} }
+// New returns the CLI-backed GhRunner: comment posts run as the pipeline's
+// bot identity when PIPELINE_GH_BOT_TOKEN is set (MAQ-323).
+func New() *Runner {
+	return &Runner{
+		botToken: os.Getenv("PIPELINE_GH_BOT_TOKEN"),
+		botLogin: os.Getenv("PIPELINE_GH_BOT_LOGIN"),
+	}
+}
+
+// NewAmbient returns a runner whose comment posts use the ambient gh auth
+// (no bot identity). The one intended caller is the MAQ-24 Telegram-reply
+// relay: it quotes a human's words into the PR conversation, and the
+// reviewer machinery weighs comments by author — a bot-authored relay would
+// vanish from every round prompt and stop re-opening rounds (MAQ-30).
+// Read-side botLogin classification still applies.
+func NewAmbient() *Runner {
+	return &Runner{botLogin: os.Getenv("PIPELINE_GH_BOT_LOGIN")}
+}
+
+// commentPostEnv builds the env for a comment-posting gh invocation: the
+// bot token overrides any ambient GH_TOKEN/GITHUB_TOKEN (later values win
+// in exec.Cmd's dedup), so the post lands as the bot author (MAQ-323).
+// nil inherits the parent env unchanged (ambient identity).
+func (r Runner) commentPostEnv() []string {
+	if r.botToken == "" {
+		return nil
+	}
+	return append(os.Environ(),
+		"GH_TOKEN="+r.botToken,
+		"GITHUB_TOKEN="+r.botToken,
+	)
+}
 
 // rollup is the slice of `gh pr view --json statusCheckRollup` we consume.
 type rollup struct {
@@ -88,7 +144,7 @@ func (Runner) PRMergeSquash(ctx context.Context, pr int) error {
 // created_at here — one fetch, exact window. A zero since returns every
 // comment (the reviewer-prompt caller): the since parameter is omitted
 // entirely — GitHub 422s on since=0001-01-01T00:00:00Z (MAQ-28).
-func (Runner) PRComments(ctx context.Context, pr int, since time.Time) ([]pipeline.PRComment, error) {
+func (r Runner) PRComments(ctx context.Context, pr int, since time.Time) ([]pipeline.PRComment, error) {
 	uri := fmt.Sprintf("repos/{owner}/{repo}/issues/%d/comments?per_page=100", pr)
 	if !since.IsZero() {
 		uri += "&since=" + since.UTC().Format(time.RFC3339)
@@ -100,13 +156,28 @@ func (Runner) PRComments(ctx context.Context, pr int, since time.Time) ([]pipeli
 	if err != nil {
 		return nil, fmt.Errorf("gh api issue comments %d: %s: %w", pr, strings.TrimSpace(stderr.String()), err)
 	}
-	return parseComments(out, since)
+	return parseComments(out, since, r.botLogin)
+}
+
+// isBotAuthor reports whether a comment's author is machine output:
+// GitHub's REST Bot type (GitHub Apps — the login then ends in "[bot]"),
+// or the configured pipeline bot login (a bot-account token keeps
+// Type="User", so the login match is what makes IsBot recognize the
+// pipeline's own posts — MAQ-323). Case-insensitive on the configured
+// login; GitHub logins are case-insensitive in practice.
+func isBotAuthor(login, userType, botLogin string) bool {
+	if userType == "Bot" || strings.HasSuffix(login, "[bot]") {
+		return true
+	}
+	return botLogin != "" && strings.EqualFold(login, botLogin)
 }
 
 // parseComments maps the issue-comments JSON payload onto []pipeline.PRComment,
 // flagging bot authors from every shape the field has taken (REST type,
-// "[bot]" login suffix) and dropping anything not created after since.
-func parseComments(out []byte, since time.Time) ([]pipeline.PRComment, error) {
+// "[bot]" login suffix, the configured PIPELINE_GH_BOT_LOGIN — a
+// bot-account token's comments keep Type=User, MAQ-323) and dropping
+// anything not created after since.
+func parseComments(out []byte, since time.Time, botLogin string) ([]pipeline.PRComment, error) {
 	var raw []struct {
 		ID        int64     `json:"id"`
 		Body      string    `json:"body"`
@@ -127,7 +198,7 @@ func parseComments(out []byte, since time.Time) ([]pipeline.PRComment, error) {
 		comments = append(comments, pipeline.PRComment{
 			ID:        c.ID,
 			Author:    c.User.Login,
-			IsBot:     c.User.Type == "Bot" || strings.HasSuffix(c.User.Login, "[bot]"),
+			IsBot:     isBotAuthor(c.User.Login, c.User.Type, botLogin),
 			Body:      c.Body,
 			CreatedAt: c.CreatedAt,
 		})
@@ -135,9 +206,11 @@ func parseComments(out []byte, since time.Time) ([]pipeline.PRComment, error) {
 	return comments, nil
 }
 
-// PRPostComment posts body as a new comment on the PR.
-func (Runner) PRPostComment(ctx context.Context, pr int, body string) error {
+// PRPostComment posts body as a new comment on the PR — as the pipeline's
+// bot identity when one is configured (MAQ-323).
+func (r Runner) PRPostComment(ctx context.Context, pr int, body string) error {
 	cmd := exec.CommandContext(ctx, "gh", "pr", "comment", fmt.Sprint(pr), "--body", body)
+	cmd.Env = r.commentPostEnv()
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("gh pr comment %d: %s: %w", pr, string(out), err)
 	}
@@ -146,9 +219,12 @@ func (Runner) PRPostComment(ctx context.Context, pr int, body string) error {
 
 // PRPostCommentURL posts body as a new PR comment and returns the comment's
 // URL (gh prints it on success) — the delivery confirmation the MAQ-24
-// Telegram-reply path quotes back into the Pipeline topic.
+// Telegram-reply path quotes back into the Pipeline topic. The identity is
+// the caller's choice: bot for every machine comment (MAQ-323), ambient for
+// the human-voiced relay (NewAmbient).
 func (r Runner) PRPostCommentURL(ctx context.Context, pr int, body string) (string, error) {
 	cmd := exec.CommandContext(ctx, "gh", "pr", "comment", fmt.Sprint(pr), "--body", body)
+	cmd.Env = r.commentPostEnv()
 	out, err := cmd.Output()
 	if err != nil {
 		return "", fmt.Errorf("gh pr comment %d: %w", pr, err)
@@ -252,4 +328,73 @@ func (Runner) PRHeadBranch(ctx context.Context, pr int) (string, error) {
 		return "", fmt.Errorf("gh pr view %d headRefName: %w", pr, err)
 	}
 	return strings.TrimSpace(string(out)), nil
+}
+
+// PRExistsForHead returns the URL of the open PR whose head is the given
+// branch, or "" when none exists (MAQ-320: the work-plane outbox drainer
+// adopts an already-opened PR instead of creating a duplicate on retry).
+func (Runner) PRExistsForHead(ctx context.Context, branch string) (string, error) {
+	out, err := exec.CommandContext(ctx, "gh", "pr", "list", "--head", branch,
+		"--json", "url", "--jq", ".[0].url").Output()
+	if err != nil {
+		return "", fmt.Errorf("gh pr list --head %s: %w", branch, err)
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+// PROpenForKey returns the URL of the open PR whose title or body carries
+// the bracketed ticket key ("[MAQ-293]" for key MAQ-293), or "" when none
+// does (MAQ-318: the PR-link writeback's key match — a PR a role opened
+// from its own branch name is still the task's PR; matching by head-branch
+// equality alone left such PRs invisible, so the merge queue never saw
+// them). The open-PR list is fetched once and filtered locally: the repo's
+// open-PR volume is a handful, and GitHub search's indexing lag would
+// defeat the whole point (a fresh invisible PR is exactly the incident).
+func (Runner) PROpenForKey(ctx context.Context, key string) (string, error) {
+	out, err := exec.CommandContext(ctx, "gh", "pr", "list", "--state", "open",
+		"--limit", "100", "--json", "url,title,body").Output()
+	if err != nil {
+		return "", fmt.Errorf("gh pr list (key %s): %w", key, err)
+	}
+	return prForKey(out, key)
+}
+
+// prForKey filters a `gh pr list --json url,title,body` payload for the
+// first PR whose title or body carries the bracketed key, case-insensitively
+// ("[maq-293]" in prose still matches). Pure so tests can drive it with
+// canned payloads — the filter IS the contract, the exec is plumbing.
+func prForKey(payload []byte, key string) (string, error) {
+	var prs []struct {
+		URL   string `json:"url"`
+		Title string `json:"title"`
+		Body  string `json:"body"`
+	}
+	if err := json.Unmarshal(payload, &prs); err != nil {
+		return "", fmt.Errorf("gh pr list payload: %w", err)
+	}
+	needle := "[" + strings.ToLower(strings.TrimSpace(key)) + "]"
+	for _, pr := range prs {
+		if strings.Contains(strings.ToLower(pr.Title), needle) ||
+			strings.Contains(strings.ToLower(pr.Body), needle) {
+			return pr.URL, nil
+		}
+	}
+	return "", nil
+}
+
+// PRCreate opens a PR from head with the given title and body, returning
+// the new PR's URL (gh prints it on success). MAQ-320: the outbox
+// drainer's create fallback when no PR exists for the head branch.
+func (Runner) PRCreate(ctx context.Context, head, title, body string) (string, error) {
+	cmd := exec.CommandContext(ctx, "gh", "pr", "create", "--head", head,
+		"--title", title, "--body", body)
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("gh pr create --head %s: %w", head, err)
+	}
+	url := strings.TrimSpace(string(out))
+	if url == "" {
+		return "", fmt.Errorf("gh pr create --head %s: empty output — no PR url", head)
+	}
+	return url, nil
 }

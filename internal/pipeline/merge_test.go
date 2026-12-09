@@ -40,6 +40,25 @@ type fakeGh struct {
 	commentsErr  error
 	postedBodies []string // bodies passed to PRPostComment, in order
 	postErr      error
+
+	// MAQ-320: PR lifecycle fakes for the work-plane outbox drainer.
+	prURL         string // canned PRExistsForHead result (existing PR URL; "" = none)
+	prCreateURL   string // canned PRCreate result (newly created PR URL)
+	prExistsErr   error
+	prCreateErr   error
+	prCreateCalls int
+	createdPRs    []string // heads passed to PRCreate, in order
+	createdTitles []string // titles passed to PRCreate, in order (MAQ-318)
+	// openPRs is the fake's open-PR population for PROpenForKey (MAQ-318):
+	// the same title/body carrier contract as production filtering.
+	openPRs []fakeOpenPR
+}
+
+// fakeOpenPR is one open PR in the fake's list payload.
+type fakeOpenPR struct {
+	URL   string
+	Title string
+	Body  string
 }
 
 func (f *fakeGh) PRChecks(ctx context.Context, pr int) (string, error) {
@@ -70,6 +89,36 @@ func (f *fakeGh) PRUpdateBranch(ctx context.Context, pr int, expectedHeadSHA str
 		f.updateBranchFn()
 	}
 	return nil
+}
+
+func (f *fakeGh) PRExistsForHead(ctx context.Context, branch string) (string, error) {
+	if f.prExistsErr != nil {
+		return "", f.prExistsErr
+	}
+	return f.prURL, nil
+}
+
+func (f *fakeGh) PRCreate(ctx context.Context, head, title, body string) (string, error) {
+	f.prCreateCalls++
+	f.createdPRs = append(f.createdPRs, head)
+	f.createdTitles = append(f.createdTitles, title)
+	if f.prCreateErr != nil {
+		return "", f.prCreateErr
+	}
+	return f.prCreateURL, nil
+}
+
+// PROpenForKey mirrors the production contract: the bracketed key must
+// appear in the title or body, case-insensitively; first hit wins.
+func (f *fakeGh) PROpenForKey(ctx context.Context, key string) (string, error) {
+	needle := "[" + strings.ToLower(key) + "]"
+	for _, pr := range f.openPRs {
+		if strings.Contains(strings.ToLower(pr.Title), needle) ||
+			strings.Contains(strings.ToLower(pr.Body), needle) {
+			return pr.URL, nil
+		}
+	}
+	return "", nil
 }
 
 type fakeProvider struct {

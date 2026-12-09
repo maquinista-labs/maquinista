@@ -67,12 +67,13 @@ func TestPickupNeedles_NoCrossRoundCollision(t *testing.T) {
 
 func TestIsOwnPRComment(t *testing.T) {
 	own := []string{
-		"[review round 1] VERDICT: approve",                          // MAQ-16 verdict
-		"🔁 [MAQ-25] review round 2 started",                         // reviewer pickup
-		"🔁 review round 2 started",                                  // keyless
-		"🔧 [MAQ-25] fixer round 2 picked this up - 1) tests missing", // fixer pickup
-		"🚀 [MAQ-25] merge gate running",                             // merge leg
-		"🚀 merge gate running",                                      // keyless
+		"[review round 1] VERDICT: approve",                                               // MAQ-16 verdict
+		"🔁 [MAQ-25] review round 2 started",                                               // reviewer pickup
+		"🔁 review round 2 started",                                                        // keyless
+		"🔧 [MAQ-25] fixer round 2 picked this up - 1) tests missing",                      // fixer pickup
+		"🚀 [MAQ-25] merge gate running",                                                   // merge leg
+		"🚀 merge gate running",                                                            // keyless
+		"🤖 Auto merge-up failed (attempt 1/2): `b` cannot be merged into `main` cleanly.", // merge-up failure (MAQ-319)
 	}
 	for _, b := range own {
 		if !isOwnPRComment(b) {
@@ -98,12 +99,13 @@ func TestRenderHumanComments_FiltersPickups(t *testing.T) {
 		{Author: "deploy-bot", IsBot: true, Body: "🚀 merge gate running"},
 		{Author: "gh-human", Body: "🔧 [MAQ-25] fixer round 1 picked this up - 1) tests missing"},
 		{Author: "gh-human", Body: "🔁 [MAQ-25] review round 2 started"},
+		{Author: "gh-human", Body: "🤖 Auto merge-up failed (attempt 1/2): `b` cannot be merged into `main` cleanly."},
 	}
 	out := renderHumanComments(comments, nil)
 	if !strings.Contains(out, "alice") {
 		t.Errorf("human comment dropped: %q", out)
 	}
-	for _, own := range []string{"picked this up", "review round 2 started", "merge gate running"} {
+	for _, own := range []string{"picked this up", "review round 2 started", "merge gate running", "Auto merge-up failed"} {
 		if strings.Contains(out, own) {
 			t.Errorf("our own pickup leaked into the human feed: %q", out)
 		}

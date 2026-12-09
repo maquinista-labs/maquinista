@@ -113,12 +113,27 @@ const (
 
 // testGateCmd is the command the test leg appends the touched packages to.
 // A var so tests can substitute a stub; production always runs the stock Go
-// toolchain from PATH. -timeout 25m sets the go-test package alarm BELOW the
-// gate's own testGateTimeout (30m): a genuinely hung test produces the
-// go-test panic report (with stacks — see maxBuildErrLines keeping the LAST
-// lines for the test leg) instead of the gate silently killing the
-// subprocess at its own deadline.
-var testGateCmd = []string{"go", "test", "-timeout", "25m"}
+// toolchain from PATH.
+//
+// `-p 1` serializes package execution: DB-backed suites here spin a disposable
+// Postgres container per test (dbtest.PgContainer), and when several packages
+// churn containers concurrently — the default multi-package `go test` runs
+// them in parallel — peak memory (containers + parallel compiles) on this
+// co-tenanted box has killed the test binary mid-suite: a bare `FAIL` with no
+// `--- FAIL` block on a branch whose full suite passes serialized (the
+// 2026-12-07 MAQ-277 gate red: approved twice, green in isolation, dead at
+// end-of-suite). Same tests, same verdicts — scheduling only.
+//
+// `-timeout 25m` sets the go-test package alarm BELOW the gate's own
+// testGateTimeout (30m): a genuinely hung test produces the go-test panic
+// report (with stacks — see maxBuildErrLines keeping the LAST lines for the
+// test leg) instead of the gate silently killing the subprocess at its own
+// deadline. MAQ-275 round: four consecutive reds at exactly 600.1s were the
+// stock 10m package alarm firing mid-test while internal/pipeline (the
+// heaviest container churner, under the concurrent healer fleet) was still
+// progressing normally — not a real hang. Serialized wall time stays inside
+// testGateTimeout.
+var testGateCmd = []string{"go", "test", "-p", "1", "-timeout", "25m"}
 
 // buildGateStep / testGateStep name the two legs in payloads and logs.
 const (

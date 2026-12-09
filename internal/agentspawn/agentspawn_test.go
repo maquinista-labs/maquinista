@@ -1,12 +1,16 @@
 package agentspawn
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/maquinista-labs/maquinista/internal/config"
+	"github.com/maquinista-labs/maquinista/internal/monitor"
+	"github.com/maquinista-labs/maquinista/internal/sandbox"
 )
 
 func baseConfig() *config.Config {
@@ -21,7 +25,7 @@ func baseConfig() *config.Config {
 // --system-prompt flag.
 func TestResolveRunnerCmd_NilSoul(t *testing.T) {
 	cfg := baseConfig()
-	cmd, _ := ResolveRunnerCmd(cfg, "agent-1", "/tmp", false, "")
+	cmd, _ := ResolveRunnerCmd(cfg, "agent-1", "/tmp", false, "", "")
 	if strings.Contains(cmd, "--system-prompt") {
 		t.Errorf("expected no --system-prompt, got %q", cmd)
 	}
@@ -31,7 +35,7 @@ func TestResolveRunnerCmd_NilSoul(t *testing.T) {
 // injects --system-prompt.
 func TestResolveRunnerCmd_WithSoul(t *testing.T) {
 	cfg := baseConfig()
-	cmd, _ := ResolveRunnerCmd(cfg, "agent-1", "/tmp", true, "")
+	cmd, _ := ResolveRunnerCmd(cfg, "agent-1", "/tmp", true, "", "")
 	if !strings.Contains(cmd, "--system-prompt") {
 		t.Errorf("expected --system-prompt, got %q", cmd)
 	}
@@ -41,7 +45,7 @@ func TestResolveRunnerCmd_WithSoul(t *testing.T) {
 // --resume flag and no --system-prompt.
 func TestResolveRunnerCmd_Resume(t *testing.T) {
 	cfg := baseConfig()
-	cmd, _ := ResolveRunnerCmd(cfg, "agent-1", "/tmp", true, "sess-abc123")
+	cmd, _ := ResolveRunnerCmd(cfg, "agent-1", "/tmp", true, "sess-abc123", "")
 	if !strings.Contains(cmd, "--resume") {
 		t.Errorf("expected --resume, got %q", cmd)
 	}
@@ -66,6 +70,41 @@ func TestSlugifyJobName(t *testing.T) {
 		got := SlugifyJobName(tt.input)
 		if got != tt.want {
 			t.Errorf("SlugifyJobName(%q) = %q, want %q", tt.input, got, tt.want)
+		}
+	}
+}
+
+// MAQ-277 regression (07/12 incident): a firecracker FLEET must never strip
+// DATABASE_URL from tmux-TARGET spawns — every host-bound pane's runner hook
+// needs the DB to register agents.session_id, and the old deployment-level
+// gate silently produced hookless panes under a firecracker config (watchdog
+// churn, 21 doctor cards). The decision now keys on the target substrate
+// (main's TestResolveRunnerCmd_DatabaseURLByTargetBackend pins the full
+// target matrix); this sweeps every fleet-backend value at a fixed tmux
+// target so no fleet setting can reintroduce the deployment-level gate, and
+// pins the no-config case: an empty cfg.DatabaseURL must leave no key at
+// all (not an empty string the hook might treat as set). Guest isolation is
+// enforced twice over: the firecracker target never receives the URL here,
+// and the provider redacts daemon secrets at the vsock crossing regardless
+// of what the caller built (sandbox/firecracker
+// TestSpawnRedactsDaemonSecretsFromGuestEnv).
+func TestResolveRunnerCmd_DatabaseURLKeysOnTargetNotFleet(t *testing.T) {
+	for _, fleet := range []string{"", "tmux", "firecracker"} {
+		cfg := baseConfig()
+		cfg.DatabaseURL = "postgres://maquinista:secret@localhost:5434/maquinistadb"
+		cfg.SandboxBackend = fleet
+		_, env := ResolveRunnerCmd(cfg, "agent-1", t.TempDir(), false, "", "tmux")
+		if env["DATABASE_URL"] != cfg.DatabaseURL {
+			t.Errorf("fleet=%q: tmux target lost DATABASE_URL: %q", fleet, env["DATABASE_URL"])
+		}
+	}
+
+	// No URL configured — no key at all, whichever target is declared.
+	cfg := baseConfig()
+	for _, backend := range []string{"", "tmux", "firecracker"} {
+		_, env := ResolveRunnerCmd(cfg, "agent-1", t.TempDir(), false, "", backend)
+		if v, ok := env["DATABASE_URL"]; ok {
+			t.Errorf("backend=%q: DATABASE_URL present with empty cfg.DatabaseURL: %q", backend, v)
 		}
 	}
 }
@@ -127,7 +166,7 @@ func TestResolveRunnerCmd_ScriptsDirOnPath(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, env := ResolveRunnerCmd(baseConfig(), "agent-1", cwd, true, "")
+	_, env := ResolveRunnerCmd(baseConfig(), "agent-1", cwd, true, "", "")
 	wantPath := filepath.Join(cwd, "scripts") + ":$PATH"
 	if env["PATH"] != wantPath {
 		t.Errorf("PATH = %q, want %q", env["PATH"], wantPath)
@@ -147,7 +186,7 @@ func TestResolveRunnerCmd_ScriptsDirFallback(t *testing.T) {
 	cfg := baseConfig()
 	cfg.ScriptsDir = "/opt/maquinista/scripts"
 
-	_, env := ResolveRunnerCmd(cfg, "agent-1", cwd, true, "")
+	_, env := ResolveRunnerCmd(cfg, "agent-1", cwd, true, "", "")
 	if env["PATH"] != "/opt/maquinista/scripts:$PATH" {
 		t.Errorf("PATH = %q, want the configured scripts dir on PATH", env["PATH"])
 	}
@@ -160,7 +199,7 @@ func TestResolveRunnerCmd_ScriptsDirFallback(t *testing.T) {
 // non-repo-checkout spawns must not grow a mangled PATH.
 func TestResolveRunnerCmd_NoScriptsDirUnchanged(t *testing.T) {
 	cwd := t.TempDir()
-	_, env := ResolveRunnerCmd(baseConfig(), "agent-1", cwd, true, "")
+	_, env := ResolveRunnerCmd(baseConfig(), "agent-1", cwd, true, "", "")
 	if _, ok := env["PATH"]; ok {
 		t.Errorf("PATH = %q, want unset when no scripts dir exists", env["PATH"])
 	}
@@ -177,5 +216,265 @@ func TestRunnerReady_BridgeBanner(t *testing.T) {
 	}
 	if runnerReady("brisar-bridge: AGENT_ID is not set") {
 		t.Error("error output must not count as ready")
+	}
+}
+
+// --- MAQ-289: provider-aware SpawnFresh (ADR-0021) -----------------------
+
+// fakeBackend is a minimal sandbox.Provider recording which shape SpawnFresh
+// would route through. Only Backend/Spawn matter for the seam tests; the
+// rest answer the interface shape.
+type fakeBackend struct{ name string }
+
+func (f *fakeBackend) Backend() string            { return f.name }
+func (f *fakeBackend) EnsureSession(string) error { return nil }
+func (f *fakeBackend) Spawn(session, id, dir, cmd string, env map[string]string) (sandbox.Instance, error) {
+	return nil, nil
+}
+func (f *fakeBackend) Attach(session, id string) (sandbox.Instance, error) { return nil, nil }
+
+// Roles are host-bound by default: a firecracker fleet backend pins every
+// non-guest-capable role to the tmux-native path (nil provider), and nil or
+// tmux providers never route. The empty GuestCapableRoles map IS the
+// ADR-0021 decision — flip it here if a role ever earns guest capability.
+func TestBackendFor_HostBoundPin(t *testing.T) {
+	fc := &fakeBackend{name: "firecracker"}
+	tmuxProv := &fakeBackend{name: "tmux"}
+	for _, role := range []string{"implementor", "reviewer", "fixer", "merger", "healer", "user", ""} {
+		if got := backendFor(role, fc); got != nil {
+			t.Errorf("backendFor(%q, firecracker) routed to a provider — role must stay host-bound (ADR-0021)", role)
+		}
+	}
+	if got := backendFor("reviewer", tmuxProv); got != nil {
+		t.Error("a tmux provider must resolve to the tmux-native path (nil)")
+	}
+	if got := backendFor("reviewer", nil); got != nil {
+		t.Error("a nil provider must resolve to the tmux-native path (nil)")
+	}
+}
+
+// A guest-capable role rides the provider — the cutover is a map entry, not
+// a call-site change.
+func TestBackendFor_GuestCapableRoleRoutes(t *testing.T) {
+	fc := &fakeBackend{name: "firecracker"}
+	GuestCapableRoles["future-guest-role"] = true
+	defer delete(GuestCapableRoles, "future-guest-role")
+	got := backendFor("future-guest-role", fc)
+	if got == nil {
+		t.Fatal("guest-capable role under a firecracker backend must route to the provider")
+	}
+	if got.Backend() != "firecracker" {
+		t.Errorf("routed backend = %q, want firecracker", got.Backend())
+	}
+}
+
+// Guest env grooming: host-shaped fields are poison inside a VM (the guest
+// PTY replaces the child environment entirely) — PATH carries a tmux-only
+// $PATH literal, MAQUINISTA_DONE points at a host script, DATABASE_URL is
+// the credential guests must never hold. RUNNER_TYPE must carry the RESOLVED
+// runner (role-soul override), and the model override rides along.
+func TestGuestEnvFrom(t *testing.T) {
+	env := map[string]string{
+		"AGENT_ID":            "impl-1",
+		"RUNNER_TYPE":         "claude",
+		"DATABASE_URL":        "postgres://secret",
+		"PATH":                "/repo/scripts:$PATH",
+		"MAQUINISTA_DONE":     "/repo/scripts/maquinista-done",
+		"MAQUINISTA_PI_MODEL": "",
+	}
+	genv := guestEnvFrom(env, "pi", "glm-5.3-flash")
+	for _, k := range []string{"DATABASE_URL", "PATH", "MAQUINISTA_DONE"} {
+		if _, ok := genv[k]; ok {
+			t.Errorf("guest env carries %q — host-shaped values must never enter the VM", k)
+		}
+	}
+	if genv["RUNNER_TYPE"] != "pi" {
+		t.Errorf("RUNNER_TYPE = %q, want the resolved profile name", genv["RUNNER_TYPE"])
+	}
+	if genv["AGENT_ID"] != "impl-1" {
+		t.Error("AGENT_ID must survive grooming")
+	}
+	if genv["MAQUINISTA_PI_MODEL"] != "glm-5.3-flash" {
+		t.Errorf("MAQUINISTA_PI_MODEL = %q, want the override", genv["MAQUINISTA_PI_MODEL"])
+	}
+	// The caller's map is never mutated.
+	if env["DATABASE_URL"] != "postgres://secret" {
+		t.Error("guestEnvFrom must not mutate its input")
+	}
+}
+
+// The DATABASE_URL question keys off the TARGET substrate, not the fleet
+// backend: host-bound roles minted as tmux panes under a firecracker fleet
+// still need the DB (the mixed fleet is a supported steady state, MAQ-288).
+func TestResolveRunnerCmd_DatabaseURLByTargetBackend(t *testing.T) {
+	cfg := baseConfig()
+	cfg.DatabaseURL = "postgres://secret"
+	cfg.SandboxBackend = "firecracker"
+
+	if _, env := ResolveRunnerCmd(cfg, "a", "/tmp", true, "", "tmux"); env["DATABASE_URL"] == "" {
+		t.Error("tmux target under a firecracker fleet lost DATABASE_URL")
+	}
+	if _, env := ResolveRunnerCmd(cfg, "a", "/tmp", true, "", "firecracker"); env["DATABASE_URL"] != "" {
+		t.Error("firecracker target must never receive DATABASE_URL")
+	}
+	// Legacy behavior: empty backend falls back to the fleet setting.
+	if _, env := ResolveRunnerCmd(cfg, "a", "/tmp", true, "", ""); env["DATABASE_URL"] != "" {
+		t.Error("empty backend must keep the legacy fleet-backend decision")
+	}
+	cfg.SandboxBackend = "tmux"
+	if _, env := ResolveRunnerCmd(cfg, "a", "/tmp", true, "", ""); env["DATABASE_URL"] == "" {
+		t.Error("tmux fleet must keep carrying DATABASE_URL")
+	}
+}
+
+// --- MAQ-299: smart readiness (no fake deaths, no -rN churn) -------------
+
+// stubPaneCommand swaps the pane-process probe seam and restores it on
+// cleanup; it models #{pane_current_command} without a tmux server.
+func stubPaneCommand(t *testing.T, f func(session, windowID string) (string, error)) {
+	t.Helper()
+	old := probePaneCommand
+	probePaneCommand = f
+	t.Cleanup(func() { probePaneCommand = old })
+}
+
+// stubPiSession swaps the pi session-store probe seam.
+func stubPiSession(t *testing.T, f func(cwd string, since time.Time) bool) {
+	t.Helper()
+	old := probePiSession
+	probePiSession = f
+	t.Cleanup(func() { probePiSession = old })
+}
+
+// THE regression: a pi pane alive-after-15s — TUI up, footer drawn, but no
+// text marker agentspawn ever knew — must be declared READY (no
+// ErrRunnerNotReady), because the old code path is what spawned the
+// -r4/-r5/-r7/-r8 rounds. The pane process probe rescues it.
+func TestWaitForReady_AlivePaneAfter15s_NotDead(t *testing.T) {
+	// No tmux server here: capture errors, text markers unreachable — the
+	// probe must carry the verdict on its own.
+	stubPaneCommand(t, func(session, windowID string) (string, error) {
+		return "pi", nil
+	})
+	stubPiSession(t, func(cwd string, since time.Time) bool { return false })
+
+	err := WaitForReady("nosuchsession", "w1", "pi", "/tmp/x", 300*time.Millisecond)
+	if err != nil {
+		t.Fatalf("WaitForReady = %v, want ready (live pane must not be declared dead)", err)
+	}
+}
+
+// The session-store signal alone also rescues a pane: pi writes its
+// transcript ~1s after boot, before any marker the text layer knows.
+func TestWaitForReady_PiSessionStoreRescues(t *testing.T) {
+	stubPaneCommand(t, func(session, windowID string) (string, error) {
+		return "", errors.New("pane gone") // process probe unavailable
+	})
+	stubPiSession(t, func(cwd string, since time.Time) bool { return true })
+
+	err := WaitForReady("nosuchsession", "w1", "pi", "/tmp/x", 300*time.Millisecond)
+	if err != nil {
+		t.Fatalf("WaitForReady = %v, want ready (session store grew)", err)
+	}
+}
+
+// A genuinely dead pane — shell in the foreground (runner exited), no
+// session growth, no markers — times out with ErrRunnerNotReady so the
+// caller can retry-then-park instead of requeueing.
+func TestWaitForReady_DeadPane_NotReady(t *testing.T) {
+	stubPaneCommand(t, func(session, windowID string) (string, error) {
+		return "bash", nil
+	})
+	stubPiSession(t, func(cwd string, since time.Time) bool { return false })
+
+	err := WaitForReady("nosuchsession", "w1", "pi", "/tmp/x", 250*time.Millisecond)
+	if !errors.Is(err, ErrRunnerNotReady) {
+		t.Fatalf("WaitForReady = %v, want ErrRunnerNotReady", err)
+	}
+	if !strings.Contains(err.Error(), "last pane snippet") {
+		t.Errorf("error %v lost the diagnostic snippet", err)
+	}
+}
+
+// Unknown runner (empty type) must not let an arbitrary pane command pass
+// as alive: the probe is attribution-gated.
+func TestWaitForReady_UnknownRunnerNoProcessProbe(t *testing.T) {
+	stubPaneCommand(t, func(session, windowID string) (string, error) {
+		return "pi", nil // alive, but we cannot attribute it to any runner
+	})
+	stubPiSession(t, func(cwd string, since time.Time) bool { return false })
+
+	err := WaitForReady("nosuchsession", "w1", "", "/tmp/x", 250*time.Millisecond)
+	if !errors.Is(err, ErrRunnerNotReady) {
+		t.Fatalf("WaitForReady(runner=\"\") = %v, want ErrRunnerNotReady (unattributable probe must not count)", err)
+	}
+}
+
+func TestRunnerAliveCommand(t *testing.T) {
+	cases := []struct {
+		runner, cmd string
+		want        bool
+	}{
+		{"pi", "pi", true},
+		{"pi", " pi ", true},
+		{"pi", "node", true},   // pi is a node script; the exec'd identity
+		{"claude", "claude", true},
+		{"pi", "bash", false},  // runner exited, shell owns the pane
+		{"pi", "", false},
+		{"pi", "vim", false},
+		{"", "pi", false}, // conservative: unattributable
+	}
+	for _, c := range cases {
+		if got := runnerAliveCommand(c.runner, c.cmd); got != c.want {
+			t.Errorf("runnerAliveCommand(%q, %q) = %v, want %v", c.runner, c.cmd, got, c.want)
+		}
+	}
+}
+
+// pi's footer alone ("0.0%/200k (auto) ... glm-5.3-flash - medium") is NOT
+// a marker — the probe layer owns that case — but the chrome separators
+// pi draws like Claude (PI-00) do count.
+func TestRunnerReady_PiChrome(t *testing.T) {
+	footer := "0.0%/200k (auto)                              glm-5.3-flash - medium"
+	if runnerReady(footer) {
+		t.Error("bare pi footer must not be a text marker (the process probe owns it)")
+	}
+	drawn := strings.Repeat("─", 40) + "\n" + footer
+	if !runnerReady(drawn) {
+		t.Error("pi TUI chrome separators must count as ready")
+	}
+}
+
+// piSessionCreated against a fake PI_CODING_AGENT_DIR store.
+func TestPiSessionCreated(t *testing.T) {
+	cwd := "/tmp/bench-pi"
+	root := t.TempDir()
+	t.Setenv("PI_CODING_AGENT_DIR", root)
+	slug := monitor.SlugifyCWD(cwd) // e.g. --tmp-bench-pi--
+	if err := os.MkdirAll(filepath.Join(root, "sessions", slug), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	fresh := filepath.Join(root, "sessions", slug, "20261207_abc.jsonl")
+	if err := os.WriteFile(fresh, []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !piSessionCreated(cwd, time.Now().Add(-time.Minute)) {
+		t.Error("fresh session file must count as created")
+	}
+	if piSessionCreated(cwd, time.Now().Add(time.Minute)) {
+		t.Error("a file older than `since` must not count")
+	}
+	if piSessionCreated("/tmp/never-spawned", time.Now().Add(-time.Hour)) {
+		t.Error("missing cwd dir must read as no session")
+	}
+
+	// Non-jsonl noise never counts.
+	stale := filepath.Join(root, "sessions", slug, "notes.txt")
+	if err := os.WriteFile(stale, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if piSessionCreated(cwd, time.Now().Add(time.Minute)) {
+		t.Error("non-jsonl files must not count as session creation")
 	}
 }

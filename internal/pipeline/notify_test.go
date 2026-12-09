@@ -186,7 +186,8 @@ func TestWatchdog_NotifyOnStall(t *testing.T) {
 	// silence on BOTH channels, not the old sequential-sounding "no outbox
 	// activity for X past the Y spawn grace" (MAQ-36) — and lives in the
 	// task_context ledger, pinned by TestWatchdog_RetireNoteStatesRealTrigger.
-	for _, want := range []string{"🆘", "the reviewer went silent", "~30m with no activity", "fresh reviewer for the same round", "No action needed"} {
+	// The victim never streamed, so MAQ-324 prose names the stall class.
+	for _, want := range []string{"🆘", "hung before the model even responded", "~30m with no activity", "fresh reviewer for the same round", "No action needed"} {
 		if !strings.Contains(texts[0], want) {
 			t.Errorf("summary %q missing %q", texts[0], want)
 		}

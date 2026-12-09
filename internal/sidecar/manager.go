@@ -179,17 +179,60 @@ func (m *Manager) ActiveCount() int {
 // failure this dispatch exists to prevent. A tmux global provider keeps
 // driving everything tmux-side — it has no VM attach to offer.
 func (m *Manager) driverFor(agentID string) PtyDriver {
-	return PtyDriverFunc(func(ctx context.Context, text string) error {
-		handle, err := m.agentHandle(ctx, agentID)
-		if err != nil {
-			return err
-		}
-		if m.prov.Backend() == "firecracker" && !sandbox.IsTmuxHandle(handle) {
-			return m.driveVM(ctx, agentID, handle, text)
-		}
-		return m.driveTmux(ctx, agentID, handle, text)
-	})
+	return ptyDriver{m: m, agentID: agentID}
 }
+
+// ptyDriver is the Manager's per-agent drive handle. Drive dispatches on the
+// agent's substrate handle at call time (MAQ-288); Interrupt (MAQ-324) sends
+// the ESC byte — the first-token stall watch's in-place cancel for the TUI
+// runners. Both re-read the handle per call, so a respawned pane between
+// calls follows the row like any other drive.
+type ptyDriver struct {
+	m       *Manager
+	agentID string
+}
+
+// Drive implements PtyDriver.
+func (d ptyDriver) Drive(ctx context.Context, text string) error {
+	handle, err := d.m.agentHandle(ctx, d.agentID)
+	if err != nil {
+		return err
+	}
+	if d.m.prov.Backend() == "firecracker" && !sandbox.IsTmuxHandle(handle) {
+		return d.m.driveVM(ctx, d.agentID, handle, text)
+	}
+	return d.m.driveTmux(ctx, d.agentID, handle, text)
+}
+
+// Interrupt implements Interrupter: one ESC byte into the pane — pi and the
+// claude/opencode TUI family cancel an in-flight model request on it. The
+// byte rides the same Instance seam as Drive (tmux `send-keys -l` passes the
+// control character through; the firecracker guest PTY writer emits it raw).
+func (d ptyDriver) Interrupt(ctx context.Context) error {
+	handle, err := d.m.agentHandle(ctx, d.agentID)
+	if err != nil {
+		return err
+	}
+	if d.m.prov.Backend() == "firecracker" && !sandbox.IsTmuxHandle(handle) {
+		inst, aerr := d.m.prov.Attach(d.m.session, handle)
+		if aerr != nil {
+			return fmt.Errorf("sidecar %s: attach vm %s: %w", d.agentID, handle, aerr)
+		}
+		return inst.SendKeys(escKey)
+	}
+	prov := d.m.tmuxProv
+	if prov == nil { // zero-value Managers (direct struct tests) still drive
+		prov = sandboxtmux.Provider{}
+	}
+	inst, aerr := prov.Attach(d.m.session, handle)
+	if aerr != nil {
+		return fmt.Errorf("sidecar %s: attach %s: %w", d.agentID, handle, aerr)
+	}
+	return inst.SendKeys(escKey)
+}
+
+// compile-time: the production driver carries the interrupt capability.
+var _ Interrupter = ptyDriver{}
 
 // agentHandle reads the agent's current substrate handle. The tmux_window
 // column carries the instance id for both backends — the reconcile writes

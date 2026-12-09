@@ -118,3 +118,36 @@ three real gate defects at HEAD (independent of this card's finding):
 
 The dossier + these remediations share the branch/PR so the reviewer sees
 the no-op verdict and the gate repairs it surfaced in one review.
+
+## r5 resolution (2026-12-09): rebase onto post-#91 main
+
+PR #91 (MAQ-287, the complete soul carrier per the r1 verification note)
+merged while this branch waited, carrying the scoped backfill
+(`049_healer_a2a_envelope.sql`) AND the third soul fix this branch lacked
+(`wantReasoning["pipeline-healer"] = "standard"` in TestPipelineDispatchExtras).
+Rebase resolution:
+
+- **Our `049_a2a_envelope_backfill.sql` dropped** — numbering collision with
+  main's `049_healer_a2a_envelope.sql`, which already remediated the only row
+  046 left empty (verified live: `SELECT count(*) ... WHERE a2a_envelope=''`
+  → 0 templates, 0 agent_souls). Ours was broader (all empty envelopes) but
+  post-#91 it fires on zero rows — dead weight with a confusing name.
+- **Soul tests keep our `seededOutside035` delta** — still absent from main;
+  it makes TestMigration035_Seed derive the pipeline-% count instead of
+  hardcoding it.
+- **`-p 1` (MAQ-277, merged meanwhile) combined with our `-timeout 25m`**:
+  `testGateCmd = ["go", "test", "-p", "1", "-timeout", "25m"]` — serialization
+  against container-churn OOM AND the package alarm below the 30m gate budget;
+  gate-leg assertions re-anchored to `go test -p 1 -timeout 25m`.
+- **Leak-check model: ours (pid markers) replaces main's snapshot canary.**
+  MAQ-277 independently landed `gateDirsAtStart`/`gateLeak`/
+  `TestGateLeakClassification` for the same incident (two overlapping gates
+  red-ing each other). The two models contradict on one case: a mid-run
+  crashed sibling (ours: dead-owner → leak NOW; snapshot: born-mid-run →
+  never), and the snapshot false-positives on siblings that started before
+  our binary (the exact fleet-load red this branch documents). The
+  pid-marker model subsumes every case the snapshot test pinned: host tree
+  not a leak ✓, concurrent live sibling not a leak ✓ (stronger: regardless
+  of start order), previous-run survivor = leak ✓. Only residual gap is
+  pid-reuse on an abandoned marker (astronomically unlikely mid-suite); the
+  snapshot variant is retired with the subsumption recorded here.

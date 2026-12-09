@@ -36,33 +36,97 @@ with this flag set, keeping the tmux pane parked rather than respawning.
 
 ### Session registration + the doctor (ADR-0018 D5)
 
-`agents.session_id` is written exclusively by the runner hook
-(`hook/hook.go`), which fires only when `AGENT_ID` + `DATABASE_URL` are
-present in the pane's env. The three spawn paths above all inject that
-env — and the injection is **loud-fail** since MAQ-286: a tmux
-`set-environment`/`send-keys export` that errors kills the fresh window
-and fails the spawn, which DispatchOne reverts to a clean `ready` retry.
-So a **live row (running/idle/working/spawning) with an empty
-`session_id`** means the hook never fired: the monitor cannot pair the
-row with a transcript — zero outbox rows, zero errors, a silent black
-hole (P0 A2A incident 06/12/2026; the MAQ-286 cascade was the spawn
-storm that dropped one export and proved the mute path).
+`agents.session_id` is registered per runner family:
+
+- **Hook runners** (claude/openclaude): the runner hook (`hook/hook.go`)
+  fires on SessionStart and upserts the column — only when `AGENT_ID` +
+  `DATABASE_URL` are present in the pane's env. The three spawn paths
+  above all inject that env, and the injection is **loud-fail** since
+  MAQ-286: a tmux `set-environment`/`send-keys export` that errors kills
+  the fresh window and fails the spawn, which DispatchOne reverts to a
+  clean `ready` retry (the MAQ-286 cascade was the spawn storm that
+  dropped one export and proved the mute path).
+- **Hookless runners** (pi, opencode — `runner.HasSessionHook() = false`):
+  no hook fires; the monitor's transcript source backfills the column
+  from the session header of the transcript it discovers for the row
+  (`source_pi.go`/`source_opencode.go`/`source_bridge.go`). The store
+  entry only exists once the runner starts its first turn — pi creates
+  its transcript lazily, on the first prompt — so a spawned pane still
+  waiting for its prompt legitimately has an empty `session_id`.
+
+For hook runners, a **live row (running/idle/working/spawning) with an
+empty `session_id`** past the grace window therefore means the hook
+never fired: the monitor cannot pair the row with a transcript — zero
+outbox rows, zero errors, a silent black hole (P0 A2A incident
+06/12/2026). For hookless runners the signature alone proves nothing;
+the doctor falls back to the prompt pipeline's own account — see the
+sweep rules below.
 
 The daemon doctor (`internal/doctor`, started in `cmd_start.go` after
 reconcile) sweeps at boot and every 5 min (`MAQUINISTA_DOCTOR_SWEEP`;
 spawn grace `MAQUINISTA_DOCTOR_GRACE`, default 3 m — a fresh pane's hook
 needs its startup seconds, and reconciled rows refresh `started_at`).
-Each live row past grace with an empty session_id files **one operator
-card** (ADR-0017): a row in `operator_cards` (dedup:
-`(kind, COALESCE(handle, agent_id))`, open-only partial unique index),
-a Pipeline-topic announcement, and — when the tickets env is configured —
-a Linear issue carrying the `operator` label in Todo
-(`pipeline.LinearCardFiler`). The card names the handle, pane/window and
-the expected spawn path; it never auto-repairs (no hand-built env
-injection, no state surgery). Cards auto-resolve when the premise heals
-(`session_id` registers, or the row leaves the live set) — `resolved_by`
-records `doctor:healed` / `doctor:agent-gone`, and the board copy closes
-to Done best-effort.
+The sweep is runner-aware (MAQ-274, after the 07/12 healer storm —
+thirteen identically-diagnosed cards MAQ-269…MAQ-281, one per healer
+respawn, each claiming the sanctioned spawn was unsanctioned while the
+real failure was prompt delivery stalled daemon-wide):
+
+- **Hook runners**: empty session past grace files the env-injection
+  operator card (the hook should have fired at startup).
+- **Hookless runners**: the sweep consults the agent's `agent_inbox`
+  rows for delivery evidence — a `dead` row (delivery attempts
+  exhausted) files an **undelivered-prompt** card naming the
+  sidecar/daemon stall (re-spawning reproduces it); a `processed` row
+  with no transcript files a **runner-never-started** card (bad model /
+  missing API key / crash); pending or no rows are healthy-waiting and
+  are skipped — the inbox machinery owns the wait.
+
+Each cardable row files **one operator card** (ADR-0017): a row in
+`operator_cards` (dedup: `(kind, COALESCE(handle, agent_id))`, open-only
+partial unique index), a Pipeline-topic announcement, and — when the
+tickets env is configured — a Linear issue carrying the `heal` label in
+Todo (`pipeline.LinearCardFiler`, the MAQ-221 heal queue the dedicated
+pipeline-healer claims). The card names the handle, pane/window, the
+expected spawn path, and the class diagnosis. Cards auto-resolve when the
+premise heals (`session_id` registers, or the row leaves the live set) —
+`resolved_by` records `doctor:healed` / `doctor:agent-gone`, and the board
+copy closes to Done best-effort.
+
+**Tier-1: the deterministic heal seam (MAQ-273).** Since MAQ-273 the card
+is the ESCALATION path, not the first response. Before filing, each
+finding is matched against the deterministic heal registry
+(`internal/heal`; `Config.Registry`, wired to `heal.DefaultRegistry` in
+`cmd_start.go`):
+
+- **Known finding (registry hit)** — the doctor applies the fix in place,
+  logs the outcome as evidence in the daemon log, and files NO card (card
+  filing is a scarce resource: the 07/12 `USAGE_LIMIT_EXCEEDED` quota
+  incident retried every sweep while slots were exhausted). The shipped
+  fix is `requeue_dead_inbox` (kind `prompt_undelivered`): flip the
+  finding's own `agent_inbox` dead rows back to `pending`, attempts reset,
+  releasing them to the stock delivery machinery — the storm class is
+  usually a transient stall the rows never retry out of. Fixes are
+  idempotent and guarded by the same r1-suicide contract as the healer
+  soul (migration 048): a fix never restarts/redeploys the orchestrator
+  and never touches anything outside the finding's own rows — the heal
+  package has no process surface at all (enforced by test).
+- **Budget spent** — the per-finding-kind attempt counter
+  (`heal_attempts`, migration 050) increments on every applied attempt;
+  a finding still detected after `MAQUINISTA_DOCTOR_MAX_AUTO_HEALS`
+  (default 3) escalates to exactly ONE heal card whose
+  `operator_cards.metadata` embeds `{auto_heal: {kind, fix, attempts,
+  history[]}}` (mirrored into the card body), so the spawned healer
+  starts from history instead of blind retry 0. Post-escalation sweeps
+  apply no further fixes; the open-card dedup holds the line at one.
+- **Unknown finding** — no registry entry: cards immediately. Tier-1
+  never blocks tier-2.
+- **Episode reset** — a counter whose row stops being detected (healed,
+  or left the live set) is deleted: a later recurrence starts a fresh
+  episode instead of escalating on inherited attempts. The reset keys on
+  the ROW, not the class — a requeued row sitting `pending` classifies as
+  healthy-waiting (skip) but is still detected, so a persistent stall
+  keeps its count and walks to escalation instead of looping tier-1
+  forever.
 
 The sweep is **tmux-backed only (MAQ-284)**: its premise — env reaches the
 pane, so the runner can register a session — does not hold under the
@@ -73,6 +137,61 @@ no-op contract as `SweepStaleWindowBindings`): an empty `session_id`
 there is the mirror pipeline being down — re-spawning reproduces it, and
 carding it feeds the heal loop, which mints a healer whose fresh pane
 cards again (the 07/12 storm, MAQ-268…287).
+
+**Firecracker arm: the orphan run-dir sweep (MAQ-293).** The same loop
+carries the backend's complementary arm: under the firecracker backend
+(`Config.SandboxRunDir` set from the parsed config) every sweep pass
+walks `<runDir>/<agentID>/` and collects the space-heavy runtime
+artifacts (`disk.img` ≥400MB materialized rootfs, `serial.log`, the
+`api.sock`/`vmux.sock*` sockets) of dirs whose firecracker process died
+outside the provider's lifecycle — daemon SIGKILL, host crash, hand-
+killed FC: the no-orphan `Stop()` only runs on code paths that execute.
+A dir is skipped when (a) a live process binds it (one `/proc` cmdline
+scan: the `--api-sock`/`--config-file` args name the run dir — the same
+authority the dashboard's VM panel derives `running` from), (b) its
+mtime is inside the orphan grace (`MAQUINISTA_DOCTOR_ORPHAN_GRACE`,
+default 5 m — between `MkdirAll` and `cmd.Start()` the launcher copies
+the disk, so a just-booting VM owns a dir no process binds yet), or (c)
+it holds FC snapshot artifacts (`snapshot-*` = hibernated, restorable —
+their `disk.img` backs the snapshot). The durable record stays:
+`transcript/` (the monitor's VMSource), `config.json`, `profile.txt`.
+Collection is logged per dir with the bytes reclaimed (Result tally
+`Orphans`/`OrphanBytes`), never carded — removal is the fix, nothing is
+left for an operator to act on. Under tmux the arm no-ops (nothing there
+owns run dirs); the two arms are premise-exclusive by design.
+
+**Task arm: the state-vs-artifact sweep (MAQ-321).** The same loop also
+cards tasks whose STATE promises an artifact that does not exist — runs
+for EVERY backend (tasks and their PR artifacts are host-side state, so
+the tmux-only gate does not apply) and before the backend gate. Two
+classes, measured from `tasks.status_since` (migration 051: a trigger
+bumps the timestamp whenever status changes — the time-in-state signal
+no other table carried):
+
+- **NOPR** (`doctor_ready_no_pr`, grace `MAQUINISTA_DOCTOR_NOPR_GRACE`,
+  default 10 m): `ready_to_merge` with `pr_url` NULL. The merge enqueue
+  pass requires `pr_url` AND `worktree_path`, so it skips such tasks
+  silently every tick — the board counts them Ready to Merge while
+  `merge_queue` has no row and nothing advances them.
+- **stalled without artifact** (`doctor_stalled_no_artifact`, grace
+  `MAQUINISTA_DOCTOR_STALL_GRACE`, default 15 m — wider than the freeze
+  watchdog's spawn bound so the sweep never races a working leg):
+  pipeline task in `review`/`pending_approval` with `pr_url` NULL and no
+  live agents row. The dispatch pass spawns reviewers only for `review`
+  tasks WITH a worktree, `pending_approval` is watched by no leg, and a
+  pr_url never materializes on its own. Non-pipeline tasks parked in
+  review via `MarkReview` are the DESIGNED PR-less exception (no ticket
+  mapping = excluded) — carding them was the storm-class false positive
+  this doctor just went through.
+
+Cards dedup on `(kind, task_id)` (the `operator_cards.task_id` column,
+migration 051 — agent columns stay empty), announce on the Pipeline
+topic, file via the same Filer, and auto-resolve when the premise heals
+(`pr_url` lands, the task leaves the state, a live agent picks it up) or
+the task row is deleted (`doctor:healed` / `doctor:task-gone`). Card and
+notify ONLY — no tier-1 seam: a deterministic in-place fix for a missing
+artifact does not exist (the doctor cannot invent a PR URL); the fix leg
+is the merger-phase ticket (P-01).
 
 ## Spawn paths
 

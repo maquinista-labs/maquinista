@@ -28,6 +28,13 @@ var ErrNoCapacity = errors.New("sandbox: no capacity for new instance")
 // for a backend name that has no implementation registered.
 var ErrBackendUnknown = errors.New("sandbox: unknown backend")
 
+// GuestWorkDir is the working directory every VM agent session opens in.
+// The rootfs bakes it empty (scripts/mkrootfs.sh); the guest has no host
+// mounts — no task worktree crosses the boundary (ADR-0021) — so a guest
+// session always starts here, and agents rows minted into VMs carry this
+// path in cwd (reconcile respawn feeds it back as the PTY cwd).
+const GuestWorkDir = "/work"
+
 // IsTmuxHandle reports whether an agents-row instance handle names a
 // tmux-native pane. tmux window ids (#{window_id}) are always '@' followed
 // by a decimal index (e.g. "@216"); firecracker instance ids are the agent

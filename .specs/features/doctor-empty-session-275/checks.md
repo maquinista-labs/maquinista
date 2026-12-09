@@ -69,3 +69,17 @@ onward).
 - [x] Load context for the record: the green run overlapped sibling healer
       activity (load 12–35 across the window), i.e. green is NOT a
       quiet-box artifact.
+
+## r5 rebase gate (2026-12-09, HEAD = merge of origin/main post-#91 + resolution)
+
+- [x] Merge of origin/main resolved: our 049 dropped (superseded by merged
+      #91's scoped `049_healer_a2a_envelope.sql`; live DB 0 empty-envelope
+      rows), `-p 1` (MAQ-277) combined with `-timeout 25m`, gateCmd
+      assertions re-anchored, snapshot-canary leak model retired in favor of
+      pid-marker model (subsumption documented in plan.md).
+- [x] `go build ./...` + `go vet ./internal/pipeline/` — clean.
+- [x] Focused: `go test ./internal/pipeline/ -run
+      'TestGateLeaksConcurrentOwner|TestGateTree_InvisibleToLeakChecks|TestRunTestGate|TestRunMergeDrainPass_TestGateLoopsFixerThenParks' -count=1`
+      → PASS (6.0s) with the new `go test -p 1 -timeout 25m` rendered command.
+- [x] Definitive gate: `make vet && go build ./... && go test -timeout 30m ./...`
+      → see run record below (r5).

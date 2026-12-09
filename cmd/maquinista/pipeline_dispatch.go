@@ -8,6 +8,7 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/agentspawn"
 	"github.com/maquinista-labs/maquinista/internal/config"
 	"github.com/maquinista-labs/maquinista/internal/pipeline"
+	"github.com/maquinista-labs/maquinista/internal/sandbox"
 	"github.com/maquinista-labs/maquinista/internal/sidecar"
 )
 
@@ -18,6 +19,10 @@ type pipelineReviewerSpawner struct {
 	pool     *pgxpool.Pool
 	cfg      *config.Config
 	sidecars *sidecar.Manager
+	// prov is the daemon sandbox provider (MAQ-289). Roles are host-bound
+	// by default (ADR-0021), so a firecracker fleet logs the pin and spawns
+	// tmux-native; a future guest-capable reviewer would ride this through.
+	prov sandbox.Provider
 }
 
 // errNoSidecars parks reviewer spawning when the sidecar manager is
@@ -48,6 +53,7 @@ func (s pipelineReviewerSpawner) SpawnReviewer(ctx context.Context, p pipeline.R
 		Role:           role,
 		TaskID:         p.TaskID,
 		ModelOverride:  p.Model,
+		Prov:           s.prov,
 	}, s.sidecars)
 	return err
 }

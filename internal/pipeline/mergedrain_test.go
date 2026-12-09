@@ -315,7 +315,7 @@ func TestRunMergeDrainPass_TestGateLoopsFixerThenParks(t *testing.T) {
 	if len(texts) != 1 {
 		t.Fatalf("emitted %d notes, want 1: %q", len(texts), texts)
 	}
-	for _, want := range []string{"🆘", "test gate failed", "go test -timeout 25m .", "Sending it back to the fixer", "attempt 1 of 3"} {
+	for _, want := range []string{"🆘", "test gate failed", "go test -p 1 -timeout 25m .", "Sending it back to the fixer", "attempt 1 of 3"} {
 		if !strings.Contains(texts[0], want) {
 			t.Errorf("note %q missing %q", texts[0], want)
 		}

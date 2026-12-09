@@ -71,6 +71,20 @@ type GhRunner interface {
 	// moved (mapped to ErrMergeUpRace). A 422 — base cannot merge cleanly —
 	// maps to ErrMergeUpConflict.
 	PRUpdateBranch(ctx context.Context, pr int, expectedHeadSHA string) error
+	// PRExistsForHead returns the URL of the open PR whose head is the given
+	// branch, or "" when none exists (MAQ-320: the drainer's adopt-first
+	// step — a retry must never open a second PR).
+	PRExistsForHead(ctx context.Context, branch string) (string, error)
+	// PROpenForKey returns the URL of the open PR whose title or body
+	// carries the bracketed ticket key ("[MAQ-293]" for key MAQ-293), or ""
+	// when none does (MAQ-318: the writeback's key match — a PR a role
+	// opened from its own branch name is still the task's PR; head-branch
+	// equality alone produced the invisible ready_to_merge task). Runs only
+	// when the branch match found nothing.
+	PROpenForKey(ctx context.Context, key string) (string, error)
+	// PRCreate opens a PR from head with the given title/body and returns
+	// the new PR's URL (MAQ-320: the drainer's create fallback).
+	PRCreate(ctx context.Context, head, title, body string) (string, error)
 }
 
 // MergeConfig carries the merge-mode knobs plus the GhRunner. Gh is nil in

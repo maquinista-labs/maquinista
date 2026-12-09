@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,6 +23,7 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/egress"
 	"github.com/maquinista-labs/maquinista/internal/gh"
 	"github.com/maquinista-labs/maquinista/internal/git"
+	"github.com/maquinista-labs/maquinista/internal/heal"
 	"github.com/maquinista-labs/maquinista/internal/inboxecho"
 	"github.com/maquinista-labs/maquinista/internal/jobreg"
 	"github.com/maquinista-labs/maquinista/internal/listener"
@@ -33,6 +35,7 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/runner"
 	"github.com/maquinista-labs/maquinista/internal/sandbox"
 	"github.com/maquinista-labs/maquinista/internal/sandbox/firecracker"
+	"github.com/maquinista-labs/maquinista/internal/sandbox/gitrelay"
 	sandboxtmux "github.com/maquinista-labs/maquinista/internal/sandbox/tmux"
 	"github.com/maquinista-labs/maquinista/internal/scheduler"
 	"github.com/maquinista-labs/maquinista/internal/sidecar"
@@ -219,6 +222,10 @@ func runOrchestratorSupervised(ctx context.Context) error {
 		return fmt.Errorf("sandbox backend %q unavailable: %w", cfg.SandboxBackend, provErr)
 	}
 	log.Printf("sandbox backend: %s", prov.Backend())
+	// MAQ-289: the pipeline/job spawn legs need the sandbox provider too, but
+	// the ticket-bridge block below shadows `prov` with the ticket provider —
+	// capture the sandbox one under its own name before any of that.
+	sandboxProv := prov
 
 	liveBindings := b.ReconcileState()
 	log.Printf("Startup: %d live bindings recovered", liveBindings)
@@ -286,6 +293,13 @@ func runOrchestratorSupervised(ctx context.Context) error {
 		// MAQ-284: the sweep's hook/env premise is tmux-specific; the parsed
 		// config (defaults applied) is the authority on the backend.
 		dcfg.SandboxBackend = cfg.SandboxBackend
+		// MAQ-293: same authority for the orphan sweep's run dir — the
+		// firecracker arm of the loop collects dead VM runDirs under it.
+		dcfg.SandboxRunDir = cfg.SandboxRunDir
+		// MAQ-273: the tier-1 deterministic heal seam — known findings are
+		// fixed in place before any card is filed (nil registry = every
+		// finding cards). Same instance serves boot + periodic sweeps.
+		dcfg.Registry = heal.DefaultRegistry(pool)
 		if tcfg := pipeline.FromEnv(); tcfg.Enabled() && (tcfg.Provider == "" || tcfg.Provider == "linear") {
 			dcfg.Filer = pipeline.LinearCardFiler{
 				Client: pipeline.NewLinearClient(tcfg.APIKey),
@@ -296,7 +310,8 @@ func runOrchestratorSupervised(ctx context.Context) error {
 			log.Printf("doctor: boot sweep: %v", err)
 		}
 		go doctor.Run(ctx, pool, dcfg)
-		log.Printf("doctor: started (sweep every %s, spawn grace %s)", dcfg.Interval, dcfg.Grace)
+		log.Printf("doctor: started (sweep every %s, spawn grace %s, orphan grace %s, no-pr grace %s, stall grace %s, tier-1 registry %s, budget %d)",
+			dcfg.Interval, dcfg.Grace, dcfg.EffectiveOrphanGrace(), dcfg.EffectiveReadyNoPRGrace(), dcfg.EffectiveStallGrace(), heal.RegistryOn(dcfg.Registry), dcfg.EffectiveMaxAutoHeals())
 	}
 
 	claudeSrc := monitor.NewClaudeSource(cfg, pool, b.State(), ms)
@@ -427,7 +442,7 @@ func runOrchestratorSupervised(ctx context.Context) error {
 				finalCWD := cwd
 				var finalSidecar agentspawn.AgentSpawner = sidecarMgr
 				schedCfg.SpawnFunc = func(ctx context.Context, job scheduler.FiredJob) error {
-					return dispatchJobSpawn(ctx, pool, cfg, finalSidecar, finalCWD, job)
+					return dispatchJobSpawn(ctx, pool, cfg, finalSidecar, finalCWD, sandboxProv, job)
 				}
 			}
 			if err := scheduler.Run(ctx, pool, schedCfg); err != nil && ctx.Err() == nil {
@@ -460,6 +475,17 @@ func runOrchestratorSupervised(ctx context.Context) error {
 			}
 		}()
 		log.Println("dispatcher: started")
+
+		// Work-plane outbox drainer (MAQ-320): executes the open_pr
+		// intents applyVerdict enqueues in the same tx as the
+		// ready_to_merge transition — adopt-first, at-least-once, so a
+		// crash between the two legs can never leave a ghost card.
+		go func() {
+			if err := pipeline.RunOutboxDrain(ctx, pool, gh.New(), pipeline.DefaultOutboxConfig()); err != nil && ctx.Err() == nil {
+				log.Printf("outbox drain: %v", err)
+			}
+		}()
+		log.Println("outbox drain: started")
 
 		// Inbox echo fanout: fans non-Telegram inbox rows to inbox_echoes
 		// so dashboard (and future Slack/Discord) messages are mirrored
@@ -613,10 +639,14 @@ func runOrchestratorSupervised(ctx context.Context) error {
 
 		// MAQ-24 reply comments: a plain reply to a pipeline notification in
 		// the Pipeline topic lands as a PR comment on the task's open PR.
-		// gh is the poster (the gh CLI account authors the comment, which is
-		// what makes MAQ-16's reviewer weigh it as human input).
+		// NewAmbient (MAQ-323): the relay quotes a human's words, and the
+		// reviewer machinery weighs comments by author — so unlike every
+		// machine comment (verdicts, pickups, merge-up notes, which post as
+		// the bot identity when PIPELINE_GH_BOT_TOKEN is set) this one must
+		// keep the ambient human identity or it would vanish from every
+		// round prompt and stop re-opening rounds.
 		b.SetPipelineReplyFunc(func(ctx context.Context, taskID, text string) (int, string, error) {
-			return pipeline.PostPRComment(ctx, pool, gh.New(), taskID, text)
+			return pipeline.PostPRComment(ctx, pool, gh.NewAmbient(), taskID, text)
 		})
 	}
 	if tCfg := pipeline.FromEnv(); tCfg.Enabled() && pool != nil {
@@ -634,7 +664,7 @@ func runOrchestratorSupervised(ctx context.Context) error {
 		// provider — runs even if NewProvider failed above (the MAQ-34
 		// park fan-out degrades to the PR surface only).
 		go func() {
-			spawner := pipelineReviewerSpawner{pool: pool, cfg: cfg, sidecars: sidecarMgr}
+			spawner := pipelineReviewerSpawner{pool: pool, cfg: cfg, sidecars: sidecarMgr, prov: sandboxProv}
 			dcfg := pipeline.DispatchConfigFromEnv(cfg.TmuxSessionName)
 			dcfg.Gh = gh.New() // MAQ-16: verdict comments + human-comment reads on PRs
 			dcfg.Prov = prov   // MAQ-34: park fan-out comments the mapped issue
@@ -646,7 +676,7 @@ func runOrchestratorSupervised(ctx context.Context) error {
 		// ensureTaskWorker. Same liveness scope as the bridge/dispatch.
 		go func() {
 			if err := taskscheduler.Run(ctx, pool, taskscheduler.Config{
-				EnsureAgent: ensureTaskWorker(pool, cfg, sidecarMgr),
+				EnsureAgent: ensureTaskWorker(pool, cfg, sidecarMgr, sandboxProv),
 				// MAQ-31 freeze arms: pane cleanup on auto-retires.
 				SessionName: cfg.TmuxSessionName,
 				KillWindow:  tmux.KillWindow,
@@ -729,7 +759,7 @@ func runOrchestratorSupervised(ctx context.Context) error {
 				Merge:  mCfg,
 				Prov:   prov,
 				TeamID: tCfg.TeamID,
-				Spawn:  pipelineReviewerSpawner{pool: pool, cfg: cfg, sidecars: sidecarMgr},
+				Spawn:  pipelineReviewerSpawner{pool: pool, cfg: cfg, sidecars: sidecarMgr, prov: sandboxProv},
 			})
 			log.Println("pipeline: merge drain + GitHub comment commands started (gh mode)")
 		}
@@ -807,10 +837,27 @@ func sandboxProvider(cfg *config.Config, pool *pgxpool.Pool) (sandbox.Provider, 
 // agent whose allowlist is empty — or whose rule lookup fails — gets nil:
 // no proxy and no proxy env, so guest children fail loudly instead of
 // silently egressing.
+//
+// MAQ-302: agents with a git.relay rule row (inserted at VM spawn by
+// agentspawn) also get the credentialed git relay mounted as a LocalRoute on
+// their proxy — the guest clones/pushes plain http://git.relay/... and the
+// host-side handler does the TLS + token against GitHub. The relay is
+// scoped to the agent's task repo (resolved from its worktree origin):
+// no slug, no route — a scoped relay that can serve anything would make the
+// host-held PAT an open proxy.
 func egressFactory(pool *pgxpool.Pool) firecracker.EgressFactory {
 	store := egress.NewPGStore(pool)
 	creds := egress.NewEnvCredentialSource()
 	logger := log.New(os.Stderr, "egress ", log.LstdFlags)
+	relayLog := log.New(os.Stderr, "gitrelay ", log.LstdFlags)
+	// One shared credential source + startup loudness: a missing
+	// MAQUINISTA_EGRESS_CRED_GITHUB is a BOOT log line, not a surprise the
+	// first git clone discovers (fail-loud gate, no silent empty-auth).
+	probe := gitrelay.MustNew(gitrelay.Config{Creds: creds, Logger: relayLog})
+	if err := probe.CheckCredential(context.Background()); err != nil {
+		log.Printf("gitrelay: WARNING — guest git is refused until %s is set (form: basic:x-access-token:<PAT>)",
+			"MAQUINISTA_EGRESS_CRED_"+strings.ToUpper(gitrelay.DefaultCredRef))
+	}
 	return func(agentID string) *egress.Proxy {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -822,6 +869,51 @@ func egressFactory(pool *pgxpool.Pool) firecracker.EgressFactory {
 		if len(rules) == 0 {
 			return nil
 		}
-		return egress.NewProxy(agentID, store, creds, logger)
+		px := egress.NewProxy(agentID, store, creds, logger)
+		if h := agentGitRelay(ctx, pool, agentID, creds, relayLog); h != nil {
+			px.LocalRoutes = map[string]http.Handler{gitrelay.Host: h}
+		}
+		return px
 	}
+}
+
+// agentGitRelay resolves the agent's task-repo slug (its worktree origin, on
+// the host) and returns a relay scoped to it. Any failure = nil + loud log:
+// unscoped git relay access is never the fallback. The token itself is
+// resolved per request by the relay (CheckCredential loudness happened at
+// factory construction); here only the SCOPE is resolved.
+func agentGitRelay(ctx context.Context, pool *pgxpool.Pool, agentID string, creds egress.CredentialSource, logger *log.Logger) http.Handler {
+	var root, cwd string
+	if err := pool.QueryRow(ctx, `
+		SELECT COALESCE(workspace_repo_root, ''), COALESCE(cwd, '')
+		FROM agents WHERE id = $1`, agentID).Scan(&root, &cwd); err != nil {
+		log.Printf("gitrelay: agent row %s: %v — no git.relay route (fail closed)", agentID, err)
+		return nil
+	}
+	slug := ""
+	for _, dir := range []string{root, cwd} {
+		if dir == "" {
+			continue
+		}
+		s, err := gitrelay.OriginSlug(ctx, dir)
+		if err == nil {
+			slug = s
+			break
+		}
+	}
+	if slug == "" {
+		log.Printf("gitrelay: agent %s: no origin slug under %q/%q — git.relay rule present but no route (fail closed)", agentID, root, cwd)
+		return nil
+	}
+	r, err := gitrelay.New(gitrelay.Config{
+		Creds:        creds,
+		AllowedRepos: map[string]bool{slug: true},
+		Logger:       logger,
+	})
+	if err != nil {
+		log.Printf("gitrelay: agent %s: %v — no git.relay route", agentID, err)
+		return nil
+	}
+	log.Printf("gitrelay: agent %s routed to %s via %s (scoped)", agentID, gitrelay.RemoteURL(slug), gitrelay.Host)
+	return r
 }

@@ -35,6 +35,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/maquinista-labs/maquinista/internal/db"
 	"github.com/maquinista-labs/maquinista/internal/mailbox"
 )
 
@@ -299,6 +300,13 @@ func RunDispatch(ctx context.Context, pool *pgxpool.Pool, cfg DispatchConfig, sp
 		if err := mergeEnqueuePass(ctx, pool); err != nil {
 			log.Printf("pipeline: dispatch: merge enqueue pass: %v", err)
 		}
+		// MAQ-318 belt: a task sitting ready_to_merge with no recorded PR is
+		// invisible to the merge queue (the enqueue pass skips it) — one ⏳
+		// per stint past the bound. After the enqueue pass so its transitions
+		// land first and the belt reads post-pass state.
+		if err := readyNoPRAlertPass(ctx, pool); err != nil {
+			log.Printf("pipeline: dispatch: ready-no-pr alert pass: %v", err)
+		}
 		if err := parkedMergeUpPass(ctx, pool, cfg.Gh); err != nil {
 			log.Printf("pipeline: dispatch: parked merge-up pass: %v", err)
 		}
@@ -374,7 +382,7 @@ func dispatchPass(ctx context.Context, pool *pgxpool.Pool, g GhRunner, spawn Rev
 			log.Printf("pipeline: dispatch: spawn reviewer %s for %s: %v", agentID, c.taskID, err)
 			continue
 		}
-		round, err := recordReviewRound(ctx, pool, g, agentID, c.taskID)
+		round, err := dispatchReviewerRound(ctx, pool, g, agentID, c.taskID)
 		if err != nil {
 			log.Printf("pipeline: dispatch: record round %s: %v", c.taskID, err)
 			continue
@@ -397,11 +405,13 @@ func dispatchPass(ctx context.Context, pool *pgxpool.Pool, g GhRunner, spawn Rev
 // 'running' forever. The uq_agents_task_live index then blocks every
 // reviewer/fixer spawn for the task until a human retires the row by hand.
 // The self-heal: on a unique-live spawn failure, if the blocking live row IS
-// the task's implementor and its last outbox activity is older than
+// the task's worker (implementor or healer — both are scheduler-spawned
+// roles; the heal queue's rows wedged review before MAQ-271's round added
+// them to this transition) and its last outbox activity is older than
 // idleAfter, the turn is over for good — retire it (the guarded UPDATE fires
 // at most once, which is also the exactly-once notification dedup) and let
-// the next tick spawn the reviewer. Fresh, still-streaming implementors are
-// left alone; non-implementor blockers (reviewer/fixer rows) keep the
+// the next tick spawn the reviewer. Fresh, still-streaming workers are
+// left alone; non-worker blockers (reviewer/fixer rows) keep the
 // generic retry path.
 
 // isUniqueLiveErr reports the one-live-agent-per-task violation
@@ -411,26 +421,27 @@ func isUniqueLiveErr(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "uq_agents_task_live")
 }
 
-// implementorLiveSQL: the live implementor row bound to a task (uq index
-// guarantees at most one), with its outbox idleness in seconds — last
-// agent_outbox write, falling back to started_at for agents that never
-// streamed.
-const implementorLiveSQL = `
+// workerLiveSQL: the live worker row (implementor or healer —
+// CompletionRolesSQL; uq index guarantees at most one per task) bound to a
+// task, with its outbox idleness in seconds — last agent_outbox write,
+// falling back to started_at for agents that never streamed.
+const workerLiveSQL = `
 SELECT a.id,
        EXTRACT(EPOCH FROM NOW() - COALESCE(
              (SELECT MAX(o.created_at) FROM agent_outbox o WHERE o.agent_id = a.id),
              a.started_at))
 FROM agents a
-WHERE a.task_id = $1 AND a.status <> 'dead' AND a.role = 'implementor'`
+WHERE a.task_id = $1 AND a.status <> 'dead' AND a.role IN (` + CompletionRolesSQL + `)`
 
-// retireStuckImplementor retires the task's implementor row when it has been
-// outbox-idle past idleAfter (see the package comment above). Returns
-// retired=true when THIS call performed the retire (notification included);
-// live=true when a live implementor row exists but is not stale enough yet.
-func retireStuckImplementor(ctx context.Context, pool *pgxpool.Pool, taskID string, idleAfter time.Duration) (retired, live bool, err error) {
+// retireStuckWorker retires the task's live worker row (implementor or
+// healer) when it has been outbox-idle past idleAfter (see the package
+// comment above). Returns retired=true when THIS call performed the retire
+// (notification included); live=true when a live worker row exists but is
+// not stale enough yet.
+func retireStuckWorker(ctx context.Context, pool *pgxpool.Pool, taskID string, idleAfter time.Duration) (retired, live bool, err error) {
 	var agentID string
 	var idleSecs float64
-	err = pool.QueryRow(ctx, implementorLiveSQL, taskID).Scan(&agentID, &idleSecs)
+	err = pool.QueryRow(ctx, workerLiveSQL, taskID).Scan(&agentID, &idleSecs)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, false, nil // blocker is a reviewer/fixer row — not ours
 	}
@@ -442,7 +453,7 @@ func retireStuckImplementor(ctx context.Context, pool *pgxpool.Pool, taskID stri
 	}
 	tag, err := pool.Exec(ctx, `
 		UPDATE agents SET status='dead', last_seen=NOW()
-		WHERE id=$1 AND status <> 'dead' AND role='implementor'
+		WHERE id=$1 AND status <> 'dead' AND role IN (`+CompletionRolesSQL+`)
 	`, agentID)
 	if err != nil {
 		return false, true, err
@@ -458,14 +469,14 @@ func retireStuckImplementor(ctx context.Context, pool *pgxpool.Pool, taskID stri
 }
 
 // handleUniqueLiveBlocker classifies a spawn failure. When it is the
-// unique-live violation it runs the stuck-implementor self-heal and reports
-// whether the caller should stay silent (retired, or implementor still
-// fresh); false means "not our case, log the error generically".
+// unique-live violation it runs the stuck-worker self-heal and reports
+// whether the caller should stay silent (retired, or worker still fresh);
+// false means "not our case, log the error generically".
 func handleUniqueLiveBlocker(ctx context.Context, pool *pgxpool.Pool, taskID string, err error, idleAfter time.Duration, arm string) bool {
 	if !isUniqueLiveErr(err) {
 		return false
 	}
-	retired, _, herr := retireStuckImplementor(ctx, pool, taskID, idleAfter)
+	retired, _, herr := retireStuckWorker(ctx, pool, taskID, idleAfter)
 	if herr != nil {
 		log.Printf("pipeline: dispatch: stuck-implementor check %s: %v", taskID, herr)
 		return true
@@ -617,6 +628,98 @@ func recordReviewRound(ctx context.Context, pool *pgxpool.Pool, g GhRunner, agen
 		return round, err
 	}
 	return round, tx.Commit(ctx)
+}
+
+// dispatchReviewerRound records a reviewer leg's round: a GENUINE dispatch
+// bumps review_rounds (recordReviewRound); a first-token-stall respawn
+// RE-ISSUES the same round untouched (MAQ-324).
+//
+// Rounds measure reviewer iteration, not infra retries. Before MAQ-324 every
+// watchdog respawn of a frozen reviewer went through recordReviewRound, so
+// a leg that hung before the model's first token consumed a round AND reset
+// the freeze respawn budget (the round-scoped prefix moved with the bump) —
+// the MAQ-318 shape: a task parked pending_approval without one byte of
+// review having happened. The watchdog classifies never-streamed freezes
+// cause=first_token_stall; this pass reads that classification and reuses
+// the round.
+func dispatchReviewerRound(ctx context.Context, pool *pgxpool.Pool, g GhRunner, agentID, taskID string) (int, error) {
+	round, reuse, err := reviewerStallReuseRound(ctx, pool, taskID)
+	if err != nil {
+		// Unreadable classification must never block a round: fail toward the
+		// genuine-dispatch path (today's behavior).
+		log.Printf("pipeline: dispatch: stall-reuse check %s: %v — dispatching as a new round", taskID, err)
+		reuse, round = false, 0
+	}
+	if reuse {
+		// Re-issue round N to the fresh reviewer: same prompt key
+		// (review:<task>:<N> — the retired leg's prompt rows were dropped by
+		// the retire tx, so the dedup slot is free), no bump, no "round
+		// starting" claim (the round already started once). The PR pickup
+		// marker dedups on the same needle upstream.
+		if err := enqueueReviewPrompt(ctx, pool, g, agentID, taskID, round); err != nil {
+			return round, err
+		}
+		notifyTaskf(ctx, pool, taskID,
+			"👀 %s: code review round %d re-dispatched — the previous leg hung before the model responded; no new round burned.",
+			TaskTitle(ctx, pool, taskID), round)
+		log.Printf("pipeline: dispatch: re-issued reviewer %s for task %s round %d (first-token-stall respawn — review_rounds untouched)", agentID, taskID, round)
+		return round, nil
+	}
+	return recordReviewRound(ctx, pool, g, agentID, taskID)
+}
+
+// reviewerStallReuseRound decides whether a fresh reviewer for task should
+// re-issue the CURRENT round (reuse=true, round=tasks.review_rounds) instead
+// of bumping it. Reuse requires ALL of:
+//
+//  1. the task's NEWEST reviewer-freeze observation is a first-token stall
+//     (cause first_token_stall — the watchdog only classifies never-streamed
+//     legs this way), and
+//  2. no verdict row landed after that retire — a verdict means the round
+//     COMPLETED after the stall (fixer loop, reround), so the task re-entered
+//     review through the genuine path and the spawn is a real new round, and
+//  3. review_rounds >= 1 — a stall implies a started round; anything else is
+//     a ledger pathology and fails toward the bump.
+func reviewerStallReuseRound(ctx context.Context, pool *pgxpool.Pool, taskID string) (round int, reuse bool, err error) {
+	var cause *string
+	var retiredAt time.Time
+	err = pool.QueryRow(ctx, `
+		SELECT tc.cause, tc.created_at
+		FROM task_context tc
+		WHERE tc.task_id = $1 AND tc.kind = 'observation'
+		  AND tc.content LIKE 'watchdog: reviewer frozen%'
+		ORDER BY tc.created_at DESC
+		LIMIT 1
+	`, taskID).Scan(&cause, &retiredAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, false, nil // no reviewer freeze ever — genuine dispatch
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	if cause == nil || *cause != CauseFirstTokenStall {
+		return 0, false, nil // a freeze with output (true_freeze) = genuine progress lost; new round is real
+	}
+	var newerVerdict bool
+	if err := pool.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM task_context v
+			WHERE v.task_id = $1 AND v.kind = 'verdict' AND v.created_at > $2
+		)
+	`, taskID, retiredAt).Scan(&newerVerdict); err != nil {
+		return 0, false, err
+	}
+	if newerVerdict {
+		return 0, false, nil // the stalled round ended legitimately; this spawn starts a real one
+	}
+	if err := pool.QueryRow(ctx,
+		`SELECT review_rounds FROM tasks WHERE id = $1`, taskID).Scan(&round); err != nil {
+		return 0, false, err
+	}
+	if round < 1 {
+		return 0, false, nil
+	}
+	return round, true, nil
 }
 
 // reviewPromptBody is the per-round task briefing. The reviewer soul carries
@@ -876,6 +979,17 @@ func applyVerdict(ctx context.Context, pool *pgxpool.Pool, agentID, taskID, verd
 	}
 	if _, err := tx.Exec(ctx, `UPDATE agents SET status='dead', last_seen=NOW() WHERE id=$1`, agentID); err != nil {
 		return "", false, err
+	}
+	// MAQ-320: a task landing in ready_to_merge owes an open_pr side effect.
+	// Enqueue the intent in the SAME tx — transition + obligation atomic, so
+	// a crash between the two legs can never leave a ghost card (a
+	// ready_to_merge task with pr_url NULL that the merge leg never sees).
+	// Duplicate live intents are rejected by uq_task_outbox_live, making the
+	// enqueue idempotent; applied=false (raced row) never reaches here.
+	if landed == "ready_to_merge" {
+		if err := db.EnqueueOutboxIntent(ctx, tx, taskID, "open_pr"); err != nil {
+			return "", false, err
+		}
 	}
 	return landed, true, tx.Commit(ctx)
 }

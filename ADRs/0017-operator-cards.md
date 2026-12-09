@@ -133,3 +133,33 @@ routed to the dedicated pipeline-healer soul (migration 048).
 mutual-exclusion and the R-00/R-01 plumbing are unchanged. The
 deterministic tier — doctor attempts sanctioned respawn before filing,
 with an attempts counter on operator_cards — is a follow-up.
+
+## Amendment — doctor tier-1: the deterministic heal seam (MAQ-273, 2026-12-07)
+
+The follow-up above landed, in registry form (the card is now the
+ESCALATION path). The daemon doctor consults a deterministic heal registry
+(`internal/heal`) before filing: a KNOWN finding is fixed in place and
+logged as evidence in the daemon log — no card, no agent spawn. Card
+filing is a scarce resource (the 07/12 `USAGE_LIMIT_EXCEEDED` free-plan
+quota made retries burn every sweep while slots were exhausted), so only
+unknown or persistently recurring findings reach the queue.
+
+- **Registry contract:** typed findings (`heal.Finding`, routed by kind)
+  map to at most one fix per kind. Fixes are idempotent and guarded by the
+  same r1-suicide contract as the healer soul (migration 048): a fix never
+  restarts/redeploys the orchestrator hosting it and never touches
+  anything outside the finding's own rows. The guard is structural — the
+  package carries no process surface at all (test-enforced). First
+  registry entry: `requeue_dead_inbox` (the storm class — dead prompt rows
+  requeued to `pending`, the stock delivery machinery retries them).
+- **Attempt counter:** `heal_attempts` (migration 050) counts applied
+  auto-heals per (finding kind, dedup key) with a JSON history; after
+  `MAQUINISTA_DOCTOR_MAX_AUTO_HEALS` (default 3) attempts with the finding
+  still detected, exactly ONE heal card files with the history embedded in
+  `operator_cards.metadata` (`{auto_heal: ...}`) and mirrored into the
+  card body — the spawned healer starts from history instead of blind
+  retry 0. A finding with no registry entry skips tier-1 and files
+  immediately; the counter resets when the finding stops being detected.
+- Intake claim semantics, label mutual-exclusion, and the R-00/R-01
+  plumbing remain unchanged; the heal card is still the tier-2 contract
+  this ADR's heal-queue amendment defines.

@@ -222,7 +222,10 @@ func newTopicAgentSpawner(cfg *config.Config, pool *pgxpool.Pool, botState *stat
 			agentID,
 		).Scan(&resumeSessionID)
 
-		runnerCmd, env := agentspawn.ResolveRunnerCmd(cfg, agentID, cwd, hasSoul, resumeSessionID)
+		// This path mints tmux-native panes directly (MAQ-288) regardless of the
+		// fleet backend — the TARGET substrate decides the env, so the pane keeps
+		// DB credentials even under a firecracker fleet.
+		runnerCmd, env := agentspawn.ResolveRunnerCmd(cfg, agentID, cwd, hasSoul, resumeSessionID, "tmux")
 
 		windowID, err := tmux.NewWindow(cfg.TmuxSessionName, agentID, cwd, runnerCmd, env)
 		if err != nil {
@@ -231,8 +234,10 @@ func newTopicAgentSpawner(cfg *config.Config, pool *pgxpool.Pool, botState *stat
 		log.Printf("spawn_topic_agent: spawned %s at %s:%s (cwd=%s, runner=%s, soul=%v)",
 			agentID, cfg.TmuxSessionName, windowID, cwd, runnerCmd, hasSoul)
 
-		// Block until the runner's TUI is ready to accept keystrokes.
-		if err := agentspawn.WaitForReady(cfg.TmuxSessionName, windowID, 15*time.Second); err != nil {
+		// Block until the runner's TUI is ready to accept keystrokes. MAQ-299:
+		// pass the runner + cwd so the smart probe (pane process, pi session
+		// store) rescues live-but-slow panes instead of logging a fake death.
+		if err := agentspawn.WaitForReady(cfg.TmuxSessionName, windowID, cfg.DefaultRunner, cwd, 15*time.Second); err != nil {
 			log.Printf("spawn_topic_agent: %s not ready within timeout: %v (first message may need manual Enter)",
 				agentID, err)
 		}
@@ -284,4 +289,3 @@ func tmuxWindowExists(session, windowID string) bool {
 	}
 	return false
 }
-

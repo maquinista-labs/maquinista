@@ -16,9 +16,29 @@ type Window struct {
 	CWD  string
 }
 
-// SessionExists checks if a tmux session exists.
+// SessionExists checks if a tmux session with the EXACT name exists.
+//
+// tmux resolves -t targets with fnmatch(3): `has-session -t maquinista`
+// also matches `maquinista-e2e`. A deployment whose configured name is a
+// prefix of another live session (production `maquinista` vs the e2e
+// harness's `maquinista-e2e` on the shared default socket) would adopt
+// the foreign session: EnsureSession never created the real one and every
+// spawned pane landed inside it (07/12 incident MAQ-270 — production
+// panes homed in the e2e session, one `kill-session` away from a
+// cross-deployment massacre via runOrchestratorStop). Existence is
+// therefore compared exactly; targeting by the configured name stays
+// safe because tmux prefers the exact match once it exists.
 func SessionExists(name string) bool {
-	return exec.Command("tmux", "has-session", "-t", name).Run() == nil
+	out, err := exec.Command("tmux", "list-sessions", "-F", "#{session_name}").Output()
+	if err != nil {
+		return false // no server or no sessions at all
+	}
+	for _, s := range strings.Split(string(out), "\n") {
+		if strings.TrimSpace(s) == name {
+			return true
+		}
+	}
+	return false
 }
 
 // InitWindowName is the name given to the placeholder window created by EnsureSession.
@@ -248,6 +268,14 @@ func CapturePaneLines(session, window string, lines int) (string, error) {
 	return strings.TrimRight(string(out), "\n"), nil
 }
 
+// PaneCurrentCommand reports the pane's foreground command basename
+// (tmux's #{pane_current_command}) — the liveness probe behind
+// agentspawn's smart readiness (MAQ-299): a pane whose foreground process
+// IS the runner is alive even when its TUI text never matched a marker.
+func PaneCurrentCommand(session, windowID string) (string, error) {
+	return DisplayMessage(session+":"+windowID, "#{pane_current_command}")
+}
+
 // IsWindowDead checks if a tmux error indicates the target window/session no longer exists.
 func IsWindowDead(err error) bool {
 	if err == nil {
@@ -274,8 +302,11 @@ func CleanupInitWindow(session string) {
 }
 
 // KillSession kills an entire tmux session and all its windows.
+// The `=` prefix disables tmux's fnmatch session matching: a kill is
+// destructive and irreversible, so it must never glob onto a session
+// whose name merely starts with the requested one (MAQ-270).
 func KillSession(session string) error {
-	cmd := exec.Command("tmux", "kill-session", "-t", session)
+	cmd := exec.Command("tmux", "kill-session", "-t", "="+session)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		wrapped := fmt.Errorf("killing session %s: %s: %w", session, string(out), err)
 		if IsWindowDead(wrapped) {
@@ -305,7 +336,7 @@ func WaitForReady(session, windowID string, timeout time.Duration) bool {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		text, err := CapturePane(session, windowID, false)
-		if err == nil && hasChromeSeparator(text) {
+		if err == nil && HasChromeSeparator(text) {
 			return true
 		}
 		time.Sleep(500 * time.Millisecond)
@@ -313,7 +344,11 @@ func WaitForReady(session, windowID string, timeout time.Duration) bool {
 	return false
 }
 
-func hasChromeSeparator(text string) bool {
+// HasChromeSeparator reports whether the pane text carries the TUI chrome
+// separator ('─'/'━' full-width lines). Exported for agentspawn's
+// runnerReady (MAQ-299) so both readiness implementations agree on the
+// same marker — pi draws the same separators as Claude (PI-00 probe).
+func HasChromeSeparator(text string) bool {
 	for _, line := range strings.Split(text, "\n") {
 		trimmed := strings.TrimSpace(line)
 		if len(trimmed) == 0 {

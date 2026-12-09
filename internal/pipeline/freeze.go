@@ -46,6 +46,7 @@ package pipeline
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -107,10 +108,11 @@ const FreezeFilterSQL = `
   AND (a.last_transcript_at IS NULL
        OR a.last_transcript_at < NOW() - make_interval(secs => $1))`
 
-// Freeze causes (ADR-0008): why a frozen agent froze. The classifier is
-// FreezeCauseOf; the cause rides every freeze observation row
+// Freeze causes (ADR-0008, extended MAQ-324): why a frozen agent froze. The
+// classifier is FreezeCauseOf; the cause rides every freeze observation row
 // (task_context.cause) and gates the respawn budget — CountFreezeRetires
-// counts only true freezes, so silent successes retire for free.
+// counts only true freezes and first-token stalls, so silent successes retire
+// for free.
 const (
 	// CauseSilentSuccess: a turn end was observed and nothing streamed
 	// after it — the agent finished speaking and never called
@@ -120,8 +122,22 @@ const (
 	CauseSilentSuccess = "silent_success"
 	// CauseTrueFreeze: no turn end observed (crash, hang mid-turn — the
 	// transcript grew after the last turn end, or never showed one).
-	// Unchanged MAQ-31 behavior: counts against the respawn cap.
+	// Counts against the respawn cap.
 	CauseTrueFreeze = "true_freeze"
+	// CauseFirstTokenStall: a true freeze where the leg NEVER streamed —
+	// no outbox row ever and no transcript growth during its life. The
+	// LLM-boundary hang (MAQ-324): the model never emitted a first token,
+	// so nothing under review exists and the freeze is an infra retry,
+	// not lost work. Counts against the respawn cap (the circuit breaker
+	// must stay armed for a systemic endpoint outage) but — unlike a
+	// true freeze of a leg that had streamed — the reviewer respawn
+	// RE-ISSUES the same review round instead of burning a new one
+	// (dispatch's reviewerStallReuseRound): rounds measure reviewer
+	// iteration, not infra retries. The sidecar's first-token watch
+	// (internal/sidecar/firsttoken.go) writes the same cause on its
+	// in-place stall observations, so one value labels the whole
+	// hang-before-first-token class everywhere.
+	CauseFirstTokenStall = "first_token_stall"
 )
 
 // FreezeCauseOf classifies a frozen agent from its monitor-written
@@ -174,25 +190,61 @@ func FreezeRespawnCapFromEnv() int {
 	return respawnCap
 }
 
-// CountFreezeRetires counts one arm's prior TRUE-FREEZE retirements for a
-// task — the observation rows each guarded retire writes are the respawn
-// budget's ledger, and since ADR-0008 only 'true_freeze' rows burn budget:
-// a silent success (turn end observed, no done verb) retires for free
-// instead of punishing completed work as a freeze failure. The prefix is
-// arm- and round-scoped ('watchdog: reviewer frozen (round 2)'), so each
-// new round starts with a fresh budget. Rows from before the cause column
-// existed carry NULL and stop counting — a deploy-time budget reset per
-// task+round, bounded and harmless (the systemic-outage loop the cap
-// guards against re-parks within ~2h at the default bounds).
+// CountFreezeRetires counts one arm's prior respawn-burning retirements for
+// a task — the observation rows each guarded retire writes are the respawn
+// budget's ledger. Two causes burn budget: 'true_freeze' (the MAQ-31 infra
+// retry) and — since MAQ-324 — 'first_token_stall' (the never-streamed LLM
+// hang; the cap is what turns a poisoned endpoint into a needs-human park
+// instead of an endless freeze→respawn loop). 'silent_success' rows still
+// retire for free: a turn end was observed, no done verb — completed work
+// is not a freeze failure. The prefix is arm- and round-scoped ('watchdog:
+// reviewer frozen (round 2)'), so each new round starts with a fresh
+// budget. Rows from before the cause column existed carry NULL and stop
+// counting — a deploy-time budget reset per task+round, bounded and
+// harmless (the systemic-outage loop the cap guards against re-parks within
+// ~2h at the default bounds).
 func CountFreezeRetires(ctx context.Context, pool *pgxpool.Pool, taskID, prefix string) (int, error) {
 	var n int
 	err := pool.QueryRow(ctx, `
 		SELECT COUNT(*) FROM task_context
 		WHERE task_id = $1 AND kind = 'observation'
-		  AND content LIKE $2 || '%' AND cause = $3
-	`, taskID, prefix, CauseTrueFreeze).Scan(&n)
+		  AND content LIKE $2 || '%' AND cause IN ($3, $4)
+	`, taskID, prefix, CauseTrueFreeze, CauseFirstTokenStall).Scan(&n)
 	return n, err
 }
+
+// AgentProducedOutput reports whether the agent EVER streamed: at least one
+// outbox row, or transcript growth during its life (last_transcript_at
+// after started_at — growth before the row existed belongs to a previous
+// pane). The MAQ-324 stall classifier: a frozen leg that never produced
+// output hung before its first token — an infra retry, not lost work.
+// Best-effort at the call sites: an unreadable row (vanished mid-pass)
+// reads as no-output, harmless because the caller's guarded retire then
+// no-ops on the raced row.
+func AgentProducedOutput(ctx context.Context, pool *pgxpool.Pool, agentID string) (bool, error) {
+	var out bool
+	err := pool.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM agent_outbox WHERE agent_id = $1)
+		    OR COALESCE(a.last_transcript_at > a.started_at, FALSE)
+		FROM agents a WHERE a.id = $1
+	`, agentID).Scan(&out)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	return out, err
+}
+
+// NeverStreamedSuffix is the note clause the stall classification adds:
+// the honest name for a freeze with zero output (MAQ-324). Exported — the
+// taskscheduler's implementor arm composes the same ledger note.
+const NeverStreamedSuffix = "; never streamed any output (first-token stall: the model never responded)"
+
+// StallCardKind is the ADR-0017 operator-card kind the first-token stall
+// class files (sidecar give-up path, MAQ-324). It lives here — beside the
+// cause ledger — so the filing side (internal/sidecar, which imports this
+// package) and every resolving side share one value and one meaning:
+// "this leg hung before the model's first token".
+const StallCardKind = "first_token_stall"
 
 // ParkEpisodeTx parks a task needs-human inside a freeze retire's tx —
 // guarded on the episode status so a raced transition writes nothing — and
@@ -368,6 +420,23 @@ func watchdogPass(ctx context.Context, pool *pgxpool.Pool, idle, spawn time.Dura
 			}
 			continue
 		}
+		// MAQ-324: the stall split within true freezes. A frozen reviewer that
+		// NEVER streamed (no outbox row ever, no transcript growth during its
+		// life) hung before the model's first token — the LLM-boundary class
+		// the sidecar's first-token watch already retried in place. Its retire
+		// carries cause=first_token_stall, so dispatch's respawn RE-ISSUES the
+		// same round instead of burning a new one, while the respawn budget
+		// (which counts stall rows) still bounds a systemic endpoint outage.
+		output, oerr := AgentProducedOutput(ctx, pool, r.agentID)
+		stalled := oerr == nil && !output
+		stallNote := ""
+		if stalled {
+			stallNote = NeverStreamedSuffix
+		}
+		cause := CauseTrueFreeze
+		if stalled {
+			cause = CauseFirstTokenStall
+		}
 		spent, err := CountFreezeRetires(ctx, pool, r.taskID, fmt.Sprintf("watchdog: reviewer frozen (round %d)", r.round))
 		if err != nil {
 			return err
@@ -377,9 +446,9 @@ func watchdogPass(ctx context.Context, pool *pgxpool.Pool, idle, spawn time.Dura
 			// way (systemic outage, undeliverable prompt). Circuit-break to
 			// needs-human — retire + park in one tx, the guarded retire is
 			// still the exactly-once dedup.
-			note := fmt.Sprintf("watchdog: reviewer frozen (round %d) — %s; %d in-round respawns already spent, parking needs-human", r.round, freezeCause(idle, spawn), spent)
+			note := fmt.Sprintf("watchdog: reviewer frozen (round %d) — %s%s; %d in-round respawns already spent, parking needs-human", r.round, freezeCause(idle, spawn), stallNote, spent)
 			human := fmt.Sprintf("the reviewer hung %d times (each ~%s with no activity) — the machine gave up and is waiting for you.", spent, DurHuman(idle))
-			applied, err := RetireFrozenAgentCause(ctx, pool, r.agentID, r.taskID, note, human, CauseTrueFreeze, func(tx pgx.Tx) error {
+			applied, err := RetireFrozenAgentCause(ctx, pool, r.agentID, r.taskID, note, human, cause, func(tx pgx.Tx) error {
 				return ParkEpisodeTx(ctx, tx, r.taskID, "review", note)
 			})
 			if err != nil {
@@ -403,11 +472,14 @@ func watchdogPass(ctx context.Context, pool *pgxpool.Pool, idle, spawn time.Dura
 			log.Printf("pipeline: dispatch: watchdog: salvage findings %s: %v — respawning without", r.agentID, err)
 			salvage = ""
 		}
-		note := fmt.Sprintf("watchdog: reviewer frozen (round %d) — %s; auto-retired, fresh reviewer respawns in-round", r.round, freezeCause(idle, spawn))
+		note := fmt.Sprintf("watchdog: reviewer frozen (round %d) — %s%s; auto-retired, fresh reviewer respawns in-round", r.round, freezeCause(idle, spawn), stallNote)
 		// MAQ-37: the round number stays in the ledger note; prose says "the
 		// same round" — a raw 0/1 round digit reads like machine state.
 		human := fmt.Sprintf("the reviewer went silent (~%s with no activity) — retired it and started a fresh reviewer for the same round. No action needed.", DurHuman(idle))
-		applied, err := RetireFrozenAgentCause(ctx, pool, r.agentID, r.taskID, note, human, CauseTrueFreeze, func(tx pgx.Tx) error {
+		if stalled {
+			human = fmt.Sprintf("the reviewer hung before the model even responded (~%s with no activity) — retired it and started a fresh reviewer for the same round. No action needed.", DurHuman(idle))
+		}
+		applied, err := RetireFrozenAgentCause(ctx, pool, r.agentID, r.taskID, note, human, cause, func(tx pgx.Tx) error {
 			return insertSalvagedFindingsTx(ctx, tx, r.taskID, r.agentID, salvage)
 		})
 		if err != nil {
@@ -471,6 +543,18 @@ func watchdogPass(ctx context.Context, pool *pgxpool.Pool, idle, spawn time.Dura
 			}
 			continue
 		}
+		// MAQ-324: same stall classification as the reviewer arm — a fixer
+		// that never streamed hung before the model's first token. The fixer
+		// re-arm already reuses the round (episode release, no bump), so only
+		// the ledger cause changes; the budget still counts stall rows.
+		output, oerr := AgentProducedOutput(ctx, pool, r.agentID)
+		stalled := oerr == nil && !output
+		stallNote := ""
+		fixerCause := CauseTrueFreeze
+		if stalled {
+			stallNote = NeverStreamedSuffix
+			fixerCause = CauseFirstTokenStall
+		}
 		spent, err := CountFreezeRetires(ctx, pool, r.taskID, fmt.Sprintf("watchdog: fixer frozen (round %d)", r.round))
 		if err != nil {
 			return err
@@ -479,9 +563,9 @@ func watchdogPass(ctx context.Context, pool *pgxpool.Pool, idle, spawn time.Dura
 			// Budget spent — park instead of re-arming. Same episode release
 			// as the respawn arm, so a human flipping the task back to
 			// changes_requested re-arms clean.
-			note := fmt.Sprintf("watchdog: fixer frozen (round %d) — %s; %d episode re-arms already spent, parking needs-human", r.round, freezeCause(idle, spawn), spent)
+			note := fmt.Sprintf("watchdog: fixer frozen (round %d) — %s%s; %d episode re-arms already spent, parking needs-human", r.round, freezeCause(idle, spawn), stallNote, spent)
 			human := fmt.Sprintf("the fixer hung %d times (each ~%s with no activity) — the machine gave up and is waiting for you.", spent, DurHuman(idle))
-			applied, err := RetireFrozenAgentCause(ctx, pool, r.agentID, r.taskID, note, human, CauseTrueFreeze, func(tx pgx.Tx) error {
+			applied, err := RetireFrozenAgentCause(ctx, pool, r.agentID, r.taskID, note, human, fixerCause, func(tx pgx.Tx) error {
 				if err := releaseFixEpisodeTx(ctx, tx, r.taskID); err != nil {
 					return err
 				}
@@ -497,7 +581,7 @@ func watchdogPass(ctx context.Context, pool *pgxpool.Pool, idle, spawn time.Dura
 			}
 			continue
 		}
-		note := fmt.Sprintf("watchdog: fixer frozen (round %d) — %s; auto-retired, fix episode re-armed", r.round, freezeCause(idle, spawn))
+		note := fmt.Sprintf("watchdog: fixer frozen (round %d) — %s%s; auto-retired, fix episode re-armed", r.round, freezeCause(idle, spawn), stallNote)
 		human := fmt.Sprintf("the fixer went silent (~%s with no activity) — retired it and re-armed the fix round with a fresh fixer. No action needed.", DurHuman(idle))
 		// MAQ-54: same re-arm contract as the silent-success arm — where the
 		// fixer pass cannot re-derive the episode (superseded: no
@@ -509,10 +593,10 @@ func watchdogPass(ctx context.Context, pool *pgxpool.Pool, idle, spawn time.Dura
 			return err
 		}
 		if superseded {
-			note = fmt.Sprintf("watchdog: fixer frozen (round %d) — %s; auto-retired, episode re-armed via ready requeue (no request_changes verdict behind it — the fixer leg cannot re-derive)", r.round, freezeCause(idle, spawn))
+			note = fmt.Sprintf("watchdog: fixer frozen (round %d) — %s%s; auto-retired, episode re-armed via ready requeue (no request_changes verdict behind it — the fixer leg cannot re-derive)", r.round, freezeCause(idle, spawn), stallNote)
 			human = fmt.Sprintf("the fixer went silent (~%s with no activity) — retired it and returned the task to the ready queue; a fresh worker picks it up and re-derives the round. No action needed.", DurHuman(idle))
 		}
-		applied, err := RetireFrozenAgentCause(ctx, pool, r.agentID, r.taskID, note, human, CauseTrueFreeze, func(tx pgx.Tx) error {
+		applied, err := RetireFrozenAgentCause(ctx, pool, r.agentID, r.taskID, note, human, fixerCause, func(tx pgx.Tx) error {
 			// Release the episode: fixerCandidatesSQL keys on the round's
 			// fix row, so deleting it lets the next fixerPass mint a fresh
 			// fixer (-rN) for the SAME round. The frozen agent's own fix
@@ -634,6 +718,17 @@ func retireFrozenAgentTx(ctx context.Context, pool *pgxpool.Pool, agentID, taskI
 	if _, err := tx.Exec(ctx, `
 		DELETE FROM agent_inbox WHERE agent_id = $1 AND origin_channel = 'task'
 	`, agentID); err != nil {
+		return false, err
+	}
+	// MAQ-324: a retired leg can never produce its first token — resolve the
+	// open first_token_stall card the sidecar's give-up path filed for it.
+	// A respawn that stalls again files its own card under the fresh -rN id,
+	// so recurring cards stay the systemic-outage signal they exist to be.
+	if _, err := tx.Exec(ctx, `
+		UPDATE operator_cards
+		SET    status = 'resolved', resolved_by = 'watchdog:retired', resolved_at = NOW()
+		WHERE  kind = $2 AND agent_id = $1 AND status = 'open'
+	`, agentID, StallCardKind); err != nil {
 		return false, err
 	}
 	if extra != nil {

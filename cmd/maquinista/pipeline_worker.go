@@ -10,18 +10,19 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/agentspawn"
 	"github.com/maquinista-labs/maquinista/internal/config"
 	"github.com/maquinista-labs/maquinista/internal/pipeline"
+	"github.com/maquinista-labs/maquinista/internal/sandbox"
 	"github.com/maquinista-labs/maquinista/internal/sidecar"
 	"github.com/maquinista-labs/maquinista/internal/taskscheduler"
 )
 
 // ensureTaskWorker is the production EnsureAgent for the task-scheduler
 // (EX-07): a task-bound implementor pane with the pipeline-worker soul,
-// spawned through the FULL chain (agents row, soul clone, tmux window,
+// spawned through the FULL chain (agents row, soul clone, session window,
 // sidecar inbox goroutine) via agentspawn.SpawnFresh — mirroring
-// pipelineReviewerSpawner. The orchestrator.EnsureAgent stub used by the
-// standalone task-scheduler subcommand only marks the row live; this
-// adapter owns the whole spawn.
-func ensureTaskWorker(pool *pgxpool.Pool, cfg *config.Config, sidecars *sidecar.Manager) taskscheduler.EnsureAgentFn {
+// pipelineReviewerSpawner. prov is the daemon sandbox provider (MAQ-289):
+// the implementor is host-bound (ADR-0021) so the provider branch serves
+// the pin log today, but the seam is threaded for the P5/P6 cutover.
+func ensureTaskWorker(pool *pgxpool.Pool, cfg *config.Config, sidecars *sidecar.Manager, prov sandbox.Provider) taskscheduler.EnsureAgentFn {
 	return func(ctx context.Context, role, taskID string) (string, error) {
 		if sidecars == nil {
 			return "", errNoSidecars
@@ -65,6 +66,7 @@ func ensureTaskWorker(pool *pgxpool.Pool, cfg *config.Config, sidecars *sidecar.
 			Role:           role,
 			TaskID:         taskID,
 			ModelOverride:  model,
+			Prov:           prov,
 		}, sidecars); err != nil {
 			return "", err
 		}

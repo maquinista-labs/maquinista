@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/maquinista-labs/maquinista/internal/db"
 )
 
 // ---- fakes -------------------------------------------------------------
@@ -68,11 +69,18 @@ func seedReviewer(t *testing.T, pool *pgxpool.Pool, agentID, taskID string) {
 // startedAt is a raw SQL timestamptz expression (e.g. "NOW() - interval '1 hour'").
 func seedImplementor(t *testing.T, pool *pgxpool.Pool, agentID, taskID, startedAt string) {
 	t.Helper()
+	seedWorker(t, pool, agentID, taskID, startedAt, "implementor")
+}
+
+// seedWorker inserts a live scheduler worker row with the given role
+// (implementor or healer — the CompletionRolesSQL set).
+func seedWorker(t *testing.T, pool *pgxpool.Pool, agentID, taskID, startedAt, role string) {
+	t.Helper()
 	execOK(t, pool, `
 		INSERT INTO agents (id, tmux_session, tmux_window, role, task_id, status,
 		                    runner_type, cwd, window_name, started_at, last_seen, stop_requested)
-		VALUES ($1, 'sess', $1, 'implementor', $2, 'running', 'pi', '/tmp/wt', $1, `+startedAt+`, NOW(), FALSE)
-	`, agentID, taskID)
+		VALUES ($1, 'sess', $1, $3, $2, 'running', 'pi', '/tmp/wt', $1, `+startedAt+`, NOW(), FALSE)
+	`, agentID, taskID, role)
 }
 
 // seedOutboxRow gives the agent an assistant outbox row aged by the raw SQL
@@ -467,24 +475,30 @@ func TestWatchdog_FrozenReviewerRetired(t *testing.T) {
 	if status != "dead" {
 		t.Fatalf("frozen reviewer status = %q, want dead", status)
 	}
-	// The freeze observation lands for downstream attempts.
-	var note string
+	// The freeze observation lands for downstream attempts — and since
+	// MAQ-324 the victim shape (spawned, never streamed) classifies as a
+	// first-token stall, not a true freeze.
+	var note, cause string
 	if err := pool.QueryRow(ctx, `
-		SELECT content FROM task_context WHERE task_id='tw' AND kind='observation'
-	`).Scan(&note); err != nil {
+		SELECT content, cause FROM task_context WHERE task_id='tw' AND kind='observation'
+	`).Scan(&note, &cause); err != nil {
 		t.Fatalf("freeze observation row: %v", err)
 	}
 	if !strings.Contains(note, "watchdog") {
 		t.Fatalf("observation content = %q, want watchdog note", note)
 	}
-	// 🆘 exactly once: a second pass must be a no-op.
+	if cause != CauseFirstTokenStall {
+		t.Fatalf("observation cause = %q, want first_token_stall (never streamed)", cause)
+	}
+	// 🆘 exactly once: a second pass must be a no-op. MAQ-37 prose names the
+	// stall class, not the generic silence.
 	if err := watchdogPass(ctx, pool, 30*time.Minute, 10*time.Minute, 3, "sess", nil, parkFanout{}); err != nil {
 		t.Fatalf("second watchdogPass: %v", err)
 	}
 	var notifies int
 	if err := pool.QueryRow(ctx, `
 		SELECT COUNT(*) FROM agent_outbox
-		WHERE agent_id = 'pipeline' AND content->>'text' LIKE '%reviewer went silent%'
+		WHERE agent_id = 'pipeline' AND content->>'text' LIKE '%hung before the model even responded%'
 	`).Scan(&notifies); err != nil {
 		t.Fatalf("notify count: %v", err)
 	}
@@ -492,13 +506,19 @@ func TestWatchdog_FrozenReviewerRetired(t *testing.T) {
 		t.Fatalf("🆘 notifications = %d, want exactly 1 after two passes", notifies)
 	}
 
-	// And the re-dispatch: the next spawn pass mints a FRESH reviewer (-r2).
+	// And the re-dispatch: the next spawn pass mints a FRESH reviewer (-r2)
+	// and — the MAQ-324 half of this test — re-issues the same round: the
+	// retired leg never streamed, so no round burns and the prompt rides the
+	// same review:<task>:<round> key.
 	sp := &fakeSpawner{t: t, pool: pool, insertRow: false}
 	if err := dispatchPass(ctx, pool, nil, sp, 10*time.Minute); err != nil {
 		t.Fatalf("dispatchPass: %v", err)
 	}
 	if len(sp.spawns) != 1 || sp.spawns[0].AgentID != "reviewer-tw-r2" {
 		t.Fatalf("respawn = %+v, want exactly reviewer-tw-r2", sp.spawns)
+	}
+	if got := taskCol(t, pool, "tw", "review_rounds"); got != "1" {
+		t.Fatalf("review_rounds after stall respawn = %q, want 1 (round not burned)", got)
 	}
 }
 
@@ -886,6 +906,50 @@ func TestDispatch_StuckImplementor_AutoRetireThenReviewerSpawns(t *testing.T) {
 	}
 }
 
+// A live HEALER row (the heal queue's scheduler-spawned worker, MAQ-221)
+// wedged review before the stuck-worker self-heal covered the healer role:
+// the blocker read as "reviewer/fixer row — not ours" and every reviewer
+// spawn retried forever on uq_agents_task_live. Regression proof for the
+// CompletionRolesSQL extension: same contract as the implementor case.
+func TestDispatch_StuckHealer_AutoRetireThenReviewerSpawns(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	seedReviewTask(t, pool, "th", "uuid-h", "/tmp/wt-th")
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, agent_id, kind, content)
+		VALUES ('th', 'healer-th', 'result', 'opened the PR')
+	`)
+	seedWorker(t, pool, "healer-th", "th", `NOW() - interval '1 hour'`, "healer")
+	seedOutboxRow(t, pool, "healer-th", "30 minutes")
+
+	// Tick 1: spawn dies on the unique-live index → self-heal retires.
+	sp := &fakeSpawner{t: t, pool: pool, failUniqueLive: true}
+	if err := dispatchPass(ctx, pool, nil, sp, 10*time.Minute); err != nil {
+		t.Fatalf("dispatchPass: %v", err)
+	}
+	if len(sp.spawns) != 0 {
+		t.Fatalf("spawns = %d, want 0 (blocked tick)", len(sp.spawns))
+	}
+	if got := agentStatus(t, pool, "healer-th"); got != "dead" {
+		t.Fatalf("stuck healer status = %q, want dead", got)
+	}
+	if n := pipelineNotifications(t, pool, "th"); n != 1 {
+		t.Fatalf("auto-retire notifications = %d, want exactly 1", n)
+	}
+
+	// Tick 2: blocker gone → reviewer spawns; no second notification.
+	sp2 := &fakeSpawner{t: t, pool: pool, insertRow: true}
+	if err := dispatchPass(ctx, pool, nil, sp2, 10*time.Minute); err != nil {
+		t.Fatalf("dispatchPass 2: %v", err)
+	}
+	if len(sp2.spawns) != 1 || sp2.spawns[0].AgentID != "reviewer-th" {
+		t.Fatalf("spawns = %+v, want one reviewer-th", sp2.spawns)
+	}
+	if n := pipelineNotifications(t, pool, "th"); n != 1 {
+		t.Fatalf("notifications after recovery = %d, want still 1", n)
+	}
+}
+
 // An implementor that never streamed a single outbox row idles from
 // started_at (COALESCE fallback) — same self-heal bound.
 func TestDispatch_StuckImplementor_NeverStreamed(t *testing.T) {
@@ -1125,5 +1189,69 @@ func TestWatchdog_NoFindings_NoSalvage(t *testing.T) {
 	}
 	if prompt := inboxPrompts(t, pool, "reviewer-tnf-r2")[0]; strings.Contains(prompt, "Salvaged review") {
 		t.Fatalf("fallback prompt leaked a salvage section:\n%s", prompt)
+	}
+}
+
+// ---- work-plane outbox (MAQ-320) ----------------------------------------
+
+// TestApplyVerdict_ReadyToMerge_EnqueuesOpenPrIntent: an approve landing a
+// task in ready_to_merge enqueues EXACTLY one pending open_pr intent in the
+// same tx — transition + obligation atomic (the ghost-card fix).
+func TestApplyVerdict_ReadyToMerge_EnqueuesOpenPrIntent(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	seedReviewTask(t, pool, "ob-approve", "uuid-ob", t.TempDir())
+	seedReviewer(t, pool, "reviewer-ob", "ob-approve")
+
+	landed, applied, err := applyVerdict(ctx, pool, "reviewer-ob", "ob-approve",
+		VerdictApprove, "ready_to_merge", 3)
+	if err != nil {
+		t.Fatalf("applyVerdict: %v", err)
+	}
+	if !applied || landed != "ready_to_merge" {
+		t.Fatalf("applyVerdict = (%q, %v), want (ready_to_merge, true)", landed, applied)
+	}
+
+	var status string
+	if err := pool.QueryRow(ctx, `SELECT status FROM tasks WHERE id='ob-approve'`).Scan(&status); err != nil {
+		t.Fatalf("task: %v", err)
+	}
+	if status != "ready_to_merge" {
+		t.Fatalf("task status = %s, want ready_to_merge", status)
+	}
+	if n := count(t, pool, `SELECT count(*) FROM task_outbox
+		WHERE task_id='ob-approve' AND kind='open_pr' AND status='pending'`); n != 1 {
+		t.Fatalf("pending open_pr intents = %d, want exactly 1", n)
+	}
+	// The invariant probe must come back empty: every ready_to_merge task
+	// carries its obligation.
+	orphan, err := db.ReadyToMergeWithoutIntent(ctx, pool)
+	if err != nil {
+		t.Fatalf("ReadyToMergeWithoutIntent: %v", err)
+	}
+	if len(orphan) != 0 {
+		t.Fatalf("orphans = %v, want none", orphan)
+	}
+}
+
+// TestApplyVerdict_RaceNoIntent: applied=false (the task row raced out of
+// 'review') must NOT enqueue an intent.
+func TestApplyVerdict_RaceNoIntent(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	// Task NOT in 'review' — the guarded UPDATE matches nothing.
+	execOK(t, pool, `INSERT INTO tasks (id, title, status) VALUES ('ob-race', 'raced', 'done')`)
+	seedReviewer(t, pool, "reviewer-race", "ob-race")
+
+	landed, applied, err := applyVerdict(ctx, pool, "reviewer-race", "ob-race",
+		VerdictApprove, "ready_to_merge", 3)
+	if err != nil {
+		t.Fatalf("applyVerdict: %v", err)
+	}
+	if applied || landed != "" {
+		t.Fatalf("applyVerdict = (%q, %v), want ('', false) on the raced row", landed, applied)
+	}
+	if n := count(t, pool, `SELECT count(*) FROM task_outbox WHERE task_id='ob-race'`); n != 0 {
+		t.Fatalf("intents on raced row = %d, want 0", n)
 	}
 }

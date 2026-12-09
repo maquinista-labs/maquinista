@@ -6,11 +6,13 @@ package taskscheduler
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/maquinista-labs/maquinista/internal/pipeline"
 )
 
 // seedClaim inserts a claimed task with a worktree and a live implementor
@@ -545,5 +547,75 @@ func TestRetireFrozenClaims_NilPaneProbeShipsUnknown(t *testing.T) {
 	}
 	if n := pipelineNotifyCount(t, pool, "pane"); n != 0 {
 		t.Fatalf("🆘 notes mentioning a pane = %d, want 0 (unknown → no claim)", n)
+	}
+}
+
+// TestRetireFrozenClaims_NeverStreamedClassifiedStall (MAQ-324): a frozen
+// implementor that NEVER streamed (no outbox row ever, no transcript growth
+// during its life) hung before the model's first token — its retire carries
+// cause=first_token_stall and the note names the class, while the respawn
+// budget is UNCHANGED: stall rows count (CountFreezeRetires includes the
+// cause), so the cap still parks a poisoned endpoint.
+func TestRetireFrozenClaims_NeverStreamedClassifiedStall(t *testing.T) {
+	pool := setup(t)
+	ctx := context.Background()
+	seedClaim(t, pool, "FS", "impl-fs")
+
+	retired, err := RetireFrozenClaims(ctx, pool, 30*time.Minute, 10*time.Minute, 3, "maquinista", nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if retired != 1 {
+		t.Fatalf("retired = %d, want 1", retired)
+	}
+	var cause, note string
+	if err := pool.QueryRow(ctx, `
+		SELECT cause, content FROM task_context WHERE task_id='FS' AND kind='observation'
+	`).Scan(&cause, &note); err != nil {
+		t.Fatalf("observation row: %v", err)
+	}
+	if cause != pipeline.CauseFirstTokenStall {
+		t.Fatalf("retire cause = %q, want first_token_stall (never streamed)", cause)
+	}
+	if !strings.Contains(note, pipeline.NeverStreamedSuffix) {
+		t.Fatalf("retire note = %q, want the never-streamed clause", note)
+	}
+
+	// Two more stall respawns then the cap: the budget accrues on stall rows
+	// (the reclassification changed the ledger's LABEL, not its arithmetic),
+	// and the fourth freeze parks instead of requeueing.
+	reseed := func(agentID string) {
+		exec(t, pool, `UPDATE tasks SET status='claimed', claimed_by=$1, claimed_at=NOW() WHERE id='FS'`, "@"+agentID)
+		exec(t, pool, `
+			INSERT INTO agents (id, tmux_session, tmux_window, role, task_id, status, runner_type, cwd,
+			                    window_name, started_at, last_seen, stop_requested)
+			VALUES ($1, 'sess', $1, 'implementor', 'FS', 'running', 'pi', '/tmp/wt',
+			        $1, NOW() - interval '31 minutes', NOW(), FALSE)
+		`, agentID)
+	}
+	for i := 2; i <= 4; i++ {
+		agentID := "impl-fs-r" + strconv.Itoa(i)
+		reseed(agentID)
+		retired, err := RetireFrozenClaims(ctx, pool, 30*time.Minute, 10*time.Minute, 3, "maquinista", nil, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if retired != 1 {
+			t.Fatalf("cycle %d: retired = %d, want 1", i, retired)
+		}
+	}
+	// The fourth stall hit the cap: parked, never having requeued again.
+	if got := taskStatus(t, pool, "FS"); got != "pending_approval" {
+		t.Fatalf("status after cap = %q, want pending_approval", got)
+	}
+	var stalls int
+	if err := pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM task_context
+		WHERE task_id='FS' AND kind='observation' AND cause = 'first_token_stall'
+	`).Scan(&stalls); err != nil {
+		t.Fatal(err)
+	}
+	if stalls != 4 {
+		t.Fatalf("stall rows = %d, want 4 (three respawn retires + the cap park)", stalls)
 	}
 }

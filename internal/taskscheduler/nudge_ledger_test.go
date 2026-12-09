@@ -140,6 +140,37 @@ func TestNudgeTurnEndedClaims_FreshRoundNudges(t *testing.T) {
 	}
 }
 
+// TestNudgeTurnEndedClaims_HealerCovered pins the heal-queue extension: a
+// healer-role worker whose turn ended without the done verb rides the same
+// one-shot nudge contract — the heal task's soul follows the identical
+// ADR-0008 turn-end contract, and without the role the healer would idle
+// the full freeze window before the retire arm noticed.
+func TestNudgeTurnEndedClaims_HealerCovered(t *testing.T) {
+	pool := setup(t)
+	ctx := context.Background()
+	seedTurnEndedClaim(t, pool, "NH", "healer-nh-r1", 2*time.Minute)
+	exec(t, pool, `UPDATE agents SET role='healer' WHERE id='healer-nh-r1'`)
+
+	fired, err := NudgeTurnEndedClaims(ctx, pool, 30*time.Minute, 10*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fired != 1 {
+		t.Fatalf("fired = %d, want 1 (healer rows are nudge candidates too)", fired)
+	}
+	if n := inboxCount(t, pool, "healer-nh-r1", "nudge:NH:healer-nh-r1"); n != 1 {
+		t.Fatalf("healer nudge inbox rows = %d, want exactly 1", n)
+	}
+
+	// One-shot per round holds for the healer row as well.
+	if _, err := NudgeTurnEndedClaims(ctx, pool, 30*time.Minute, 10*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if n := inboxCount(t, pool, "healer-nh-r1", "nudge:NH:healer-nh-r1"); n != 1 {
+		t.Fatalf("healer nudge inbox rows after re-pass = %d, want still 1", n)
+	}
+}
+
 // TestNudgeTurnEndedClaims_FrozenExcluded pins the arm split: an agent past
 // the freeze bounds belongs to the retire arm (which classifies cause), not
 // the nudge — a nudge into a corpse would be a wasted prompt.
@@ -361,6 +392,13 @@ func TestRetireFrozenClaims_TrueFreezeStillParks(t *testing.T) {
 	pool := setup(t)
 	ctx := context.Background()
 	seedClaim(t, pool, "TF", "impl-tf") // no turn-end signal at all
+	// Streamed-then-hung shape (one outbox row, silent past the bound): a
+	// TRUE freeze — output existed, so MAQ-324 does not reclassify it as a
+	// first-token stall.
+	exec(t, pool, `
+		INSERT INTO agent_outbox (agent_id, content, created_at)
+		VALUES ('impl-tf', '{"text":"working the spec"}'::jsonb, NOW() - INTERVAL '39 minutes')
+	`)
 	for i := 0; i < 3; i++ {
 		exec(t, pool, `
 			INSERT INTO task_context (task_id, agent_id, kind, content, cause)

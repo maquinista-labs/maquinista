@@ -293,7 +293,7 @@ func respawnAgent(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, b
 		log.Printf("reconcile: soul check for %s: %v (continuing)", agentID, err)
 	}
 
-	runnerCmd, env := agentspawn.ResolveRunnerCmd(cfg, agentID, cwd, hasSoul, sessionID)
+	runnerCmd, env := agentspawn.ResolveRunnerCmd(cfg, agentID, cwd, hasSoul, sessionID, prov.Backend())
 	if prov.Backend() == "firecracker" {
 		// P4 orchestrator-driven VMs: the guest runs the static runner
 		// profile (internal/sandbox/runner) resolved from env["RUNNER_TYPE"]
@@ -323,7 +323,7 @@ func respawnAgent(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, b
 	// surfaces on the first drive and fails the inbox row with retry.
 	if prov.Backend() == "firecracker" {
 		log.Printf("reconcile: %s booting in VM (readiness checked at first drive)", agentID)
-	} else if err := agentspawn.WaitForReady(cfg.TmuxSessionName, windowID, 15*time.Second); err != nil {
+	} else if err := agentspawn.WaitForReady(cfg.TmuxSessionName, windowID, runnerType, cwd, 15*time.Second); err != nil {
 		log.Printf("reconcile: %s not ready within timeout: %v", agentID, err)
 		// If the pane is already gone and we were resuming a session, the
 		// session ID is stale. Kill the dead window, clear session_id and
