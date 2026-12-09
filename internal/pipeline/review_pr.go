@@ -42,8 +42,10 @@ func reviewCommentMarker(round int) string {
 }
 
 // reviewMarkerPrefix matches our own comments regardless of round — used to
-// keep them out of the human-comment feed (the gh CLI may be authenticated
-// as a human account, so the marker, not the author, identifies them).
+// keep them out of the human-comment feed. Defense-in-depth since MAQ-323:
+// bot authors are the primary identifier there (the pipeline posts its
+// verdicts through the bot identity); the marker still guards verdicts
+// posted before the cutover or with the bot token unset (MAQ-319).
 const reviewMarkerPrefix = "[review round "
 
 // verdictCommentBody renders the PR comment: marker + the contract verdict
@@ -125,12 +127,12 @@ const (
 )
 
 // renderHumanComments renders the human comments for the round prompt:
-// filters out bot authors and the pipeline's own comments (the `[review
-// round N]` verdicts — MAQ-16 — and the pickup markers — MAQ-25; the gh CLI
-// may be authenticated as a human account, so the marker, not the author,
-// identifies them), applies the cutoff (nil = no cutoff), trims oversized
-// bodies, and frames the section as input-not-verbs. Returns "" when
-// nothing survives (the prompt then ships without the section).
+// filters out bot authors (MAQ-323 — the primary guard: the pipeline's own
+// comments arrive bot-authored) and any needle-carrying body (MAQ-319 —
+// the `[review round N]` verdicts and the pickup markers, defense-in-depth
+// for pre-cutover posts), applies the cutoff (nil = no cutoff), trims
+// oversized bodies, and frames the section as input-not-verbs. Returns ""
+// when nothing survives (the prompt then ships without the section).
 func renderHumanComments(comments []PRComment, cutoff *time.Time) string {
 	kept := make([]PRComment, 0, len(comments))
 	for _, c := range comments {

@@ -75,10 +75,10 @@ func fixerPickupNeedle(round int) string {
 // pickupMarkers identifies the pipeline's own PR comments for the
 // human-comment feed and the MAQ-30 reround guard: emoji + structural
 // fragment pairs from the bodies above, plus the merge-up failure note
-// (mergeUpCommentBody). The gh CLI may be authenticated as a human account
-// (MAQ-319: the daemon's token is a human identity, never IsBot), so the
-// marker — not the author — is what identifies our comments (same stance as
-// MAQ-16's reviewMarkerPrefix).
+// (mergeUpCommentBody). MAQ-323 makes the author the primary identifier —
+// the pipeline posts every machine comment through the bot identity, so
+// IsBot recognizes its output; these needles are defense-in-depth (MAQ-319)
+// for posts made before the cutover or with the bot token unset.
 var pickupMarkers = []struct{ emoji, head, tail string }{
 	{"🔁", "review round ", " started"},
 	{"🔧", "fixer round ", " picked this up"},
@@ -89,10 +89,12 @@ var pickupMarkers = []struct{ emoji, head, tail string }{
 // isOwnPRComment reports whether body was posted by the pipeline itself:
 // the MAQ-16 verdict comments by their [review round N] marker, the MAQ-25
 // pickup markers by emoji + fragment, and the merge-up failure note by its
-// own fragment. Used to keep them out of the next round's human-comment
-// feed and out of the reround trigger (MAQ-319: a needle-carrying body is
-// machine output whatever account posted it — a parked conflict must never
-// spawn a comment-fix episode any more than a verdict may re-open review).
+// own fragment. Defense-in-depth for the author-keyed guard (MAQ-323: bot
+// authors are primary now); it keeps needle-carrying bodies out of the
+// reround trigger and the human-comment feed even when they were posted by
+// a human account — before the bot cutover, or with the token unset
+// (MAQ-319: a parked conflict must never spawn a comment-fix episode any
+// more than a verdict may re-open review).
 func isOwnPRComment(body string) bool {
 	if strings.Contains(body, reviewMarkerPrefix) {
 		return true

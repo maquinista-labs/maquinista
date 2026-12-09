@@ -323,11 +323,12 @@ verdict INPUT:
   `started_at` is the row's creation time). No prior reviewer row (round 1)
   = the PR-open baseline: every human comment counts.
 - **filters** — bot authors (all three spellings: `is_bot`, `__typename
-  Bot`, `[bot]` login suffix), the pipeline's own comments — the MAQ-16
-  `[review round N]` verdicts and the MAQ-25 pickup markers (the gh CLI may
-  be authenticated as a human account, so the marker — not the author —
-  identifies them; `isOwnPRComment`), blank bodies, and everything
-  at/before the cutoff.
+  Bot`, `[bot]` login suffix — plus the configured pipeline bot login,
+  MAQ-323), the pipeline's own comments — the MAQ-16
+  `[review round N]` verdicts and the MAQ-25 pickup markers
+  (`isOwnPRComment`, defense-in-depth since MAQ-323: the author is primary
+  now, the marker still guards pre-cutover or token-unset posts), blank
+  bodies, and everything at/before the cutoff.
 - **framing** — the section is rendered explicitly as INPUT ONLY (never
   approve/request_changes verbs; the verb surface stays MAQ-11's
   Telegram/Linear/comments path). Oversized bodies are trimmed per comment
@@ -405,8 +406,10 @@ comments (`reviewPickupNeedle` / `fixerPickupNeedle` / `mergePickupNeedle`)
 dedups reposts; every failure — no PR, gh outage — only logs and never
 blocks or fails the spawn/record path. The same emoji+fragment markers
 (`pickupMarkers`, via `isOwnPRComment`) identify the pipeline's own
-comments for the MAQ-16 human-comment feed and the MAQ-30 reround guard —
-the author cannot (MAQ-319).
+comments for the MAQ-16 human-comment feed and the MAQ-30 reround guard as
+defense-in-depth — MAQ-323 makes the author primary (machine comments post
+through the bot identity), and the needles cover posts made before the
+cutover or with the token unset (MAQ-319).
 
 **Verdict pass.** Scans each live reviewer's newest outbox rows for the
 contract verdict line (`ParseVerdict`, line-anchored, exact three-value
@@ -755,6 +758,8 @@ error — the guarded UPDATE's rowcount is the exactly-once guard.
 | `MAQUINISTA_MERGE_ATTEMPTS_MAX` | red-PR reclaim cap before the task parks needs-human | `5` |
 | `PIPELINE_GH_ALLOWED_LOGINS` | GitHub logins allowed to issue PR comment commands; unset = repo-collaborator check via gh | (collaborators) |
 | `PIPELINE_GH_COMMENTS_POLL` | comment-command poll interval (floor 30s) | `60s` |
+| `PIPELINE_GH_BOT_TOKEN` | posting identity for every machine PR comment (verdicts, pickups, merge-up notes, park fan-out — MAQ-323): a GitHub App installation token or bot-account PAT; unset = ambient gh auth (human identity, needles-only guard) | (ambient) |
+| `PIPELINE_GH_BOT_LOGIN` | the bot identity's GitHub login — the read-side `IsBot` match (a bot-account token's comments keep REST Type=`User`); consult regardless of which runner reads | (unset) |
 
 Without key + team the bridge is a logged no-op; nothing else in the
 orchestrator changes. The Linear provider additionally honors the legacy
@@ -1113,12 +1118,14 @@ human feedback and a human objection gates the merge.
     that drain).
   - `review` → no-op (a round is in flight; the next prompt build reads the
     comment). `done`, non-pipeline tasks, unknown statuses → no-op.
-- **Guards, in order** — machine output (MAQ-319: bot authors, and any body
-  carrying a pipeline needle — the MAQ-16 `[review round N]` verdict marker,
-  the MAQ-25 pickups, the merge-up failure note — claimed no-op, no gh
-  calls; the daemon's gh token is a human identity, so IsBot alone can
-  never recognize its own posts, and a verdict comment that re-opened
-  review killed pending merge entries ~40 s after enqueue on PR #107), the
+- **Guards, in order** — machine output (MAQ-323 primary: bot authors —
+  the pipeline posts every machine comment through the bot identity, so
+  the author itself marks its output; MAQ-319 defense-in-depth: any body
+  carrying a pipeline needle — the MAQ-16 `[review round N]` verdict
+  marker, the MAQ-25 pickups, the merge-up failure note — both claimed
+  no-op, no gh calls; before the bot cutover a verdict comment the daemon
+  posted with its human token re-opened review and killed pending merge
+  entries ~40 s after enqueue on PR #107), the
   shared auth (`PIPELINE_GH_ALLOWED_LOGINS` / collaborator fallback;
   non-allowed claimed `unauthorized`), id-less task resolution, then per
   leg: `worktree_path` non-empty (never bypassed — a round without a
@@ -1273,9 +1280,10 @@ silent degradation.
 Feedback no longer requires a browser: a non-verb reply to a pipeline
 notification in the Pipeline topic lands as a PR comment on that task's
 open PR, and the next review round weighs it through MAQ-16's existing
-human-comment machinery (the comment is authored by the gh CLI account and
-carries no `[review round N]` marker, so it counts as human INPUT
-unchanged).
+human-comment machinery (the relay posts with the AMBIENT gh identity —
+`gh.NewAmbient`, MAQ-323: unlike every machine comment it must NOT use the
+bot token, and it carries no `[review round N]` marker, so it counts as
+human INPUT unchanged).
 
 - **Target resolution, no prose parsing** — task-aware notifications stamp
   their task id into the outbox content (`NotifyTask`/`notifyTaskf`; every
