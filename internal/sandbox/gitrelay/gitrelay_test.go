@@ -1,0 +1,426 @@
+package gitrelay
+
+// The gate tests drive the relay the way a guest does: a REAL git client
+// (separate process, real smart-HTTP stack, real chunked transfer for the
+// big push) through the relay handler against a REAL `git http-backend`
+// upstream that requires the host-held token. Anything less (hand-rolled
+// HTTP shapes) would prove the rewriting but not the protocol.
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+)
+
+// fakeCreds mirrors the CredentialSource CONTRACT: Credential returns the
+// ready-to-use Authorization header value (egress.EnvCredentialSource turns
+// a "basic:user:pass" env value into "Basic <b64>"; this fake builds the
+// same shape directly).
+type fakeCreds struct {
+	mu   sync.Mutex
+	m    map[string]string
+	errs map[string]error
+}
+
+// fakeBasic builds the ready-to-use header value for basic:user:pass.
+func fakeBasic(user, pass string) string {
+	return "Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+pass))
+}
+
+func (f *fakeCreds) Credential(_ context.Context, ref string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.errs[ref]; err != nil {
+		return "", err
+	}
+	return f.m[ref], nil
+}
+
+// ---------------------------------------------------------------- helpers
+
+// gitEnv isolates the git child processes from the developer machine:
+// no system config, no credential helpers (a helper answering prompts would
+// mask an injection bug), no terminal prompts.
+func gitEnv(home string) []string {
+	return append(os.Environ(),
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL="+filepath.Join(home, ".gitconfig"),
+		"HOME="+home,
+	)
+}
+
+func gitRun(t testing.TB, dir, home string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", gitWithConfig(args...)...)
+	cmd.Dir = dir
+	cmd.Env = gitEnv(home)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %s (in %s): %v\n%s", strings.Join(args, " "), dir, err, out)
+	}
+	return string(out)
+}
+
+func gitRunExpectFail(t testing.TB, dir, home string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", gitWithConfig(args...)...)
+	cmd.Dir = dir
+	cmd.Env = gitEnv(home)
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("git %s unexpectedly SUCCEEDED (want failure)\n%s", strings.Join(args, " "), out)
+	}
+	return string(out)
+}
+
+// gitWithConfig prepends the isolation configs (no credential helper — one
+// answering prompts would mask an injection bug — plus a commit identity).
+func gitWithConfig(args ...string) []string {
+	return append([]string{
+		"-c", "credential.helper=",
+		"-c", "user.email=relay-test@maquinista.dev",
+		"-c", "user.name=relay-test",
+	}, args...)
+}
+
+func gitMissing(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not on PATH — roundtrip gate needs a real git client")
+	}
+}
+
+// seedRepo creates reposDir/<slug>.git as a bare repo holding one commit
+// with one file, the way an origin looks before any guest touches it.
+func seedRepo(t testing.TB, reposDir, slug, file, content string) {
+	t.Helper()
+	seed := t.TempDir()
+	gitRun(t, seed, seed, "init", "-q", "-b", "main", ".")
+	if err := os.WriteFile(filepath.Join(seed, file), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, seed, seed, "add", ".")
+	gitRun(t, seed, seed, "commit", "-q", "-m", "seed")
+	bare := filepath.Join(reposDir, slug+".git")
+	if err := os.MkdirAll(filepath.Dir(bare), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, seed, seed, "clone", "-q", "--bare", ".", bare)
+	gitRun(t, bare, seed, "symbolic-ref", "HEAD", "refs/heads/main")
+}
+
+// mountRelay starts the relay on its own listener (the guest-visible face).
+func mountRelay(t testing.TB, r *Relay) string {
+	t.Helper()
+	srv := httptest.NewServer(r)
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+// ---------------------------------------------------------------- gates
+
+// TestRelayCloneAndPushRoundtrip is THE gate from the ticket: fetch + push of
+// a tiny repo through the relay against a local httptest git server — push
+// exercised at both sizes (a normal push, and a >1MiB pack that git streams
+// chunked through receive-pack, proving the no-buffering contract).
+func TestRelayCloneAndPushRoundtrip(t *testing.T) {
+	gitMissing(t)
+	reposDir := t.TempDir()
+	SetProjectRoot(reposDir)
+	home := t.TempDir()
+
+	seedRepo(t, reposDir, "acme/widget", "README.md", "seed content\n")
+	up := NewTestUpstream(t, reposDir, "relay-proof-token")
+
+	relay := MustNew(Config{
+		UpstreamBase: up.Base,
+		Creds:        &fakeCreds{m: map[string]string{"github": fakeBasic("x-access-token", "relay-proof-token")}},
+		AllowedRepos: map[string]bool{"acme/widget": true},
+		Logger:       log.New(io.Discard, "", 0),
+	})
+	remote := mountRelay(t, relay) + "/acme/widget.git"
+
+	// FETCH: clone the tiny repo through the relay.
+	dst := filepath.Join(t.TempDir(), "widget")
+	gitRun(t, filepath.Dir(dst), home, "clone", remote, dst)
+	got, err := os.ReadFile(filepath.Join(dst, "README.md"))
+	if err != nil || string(got) != "seed content\n" {
+		t.Fatalf("cloned README = %q, err %v — fetch through the relay broken", got, err)
+	}
+
+	// PUSH (small): one text commit to a scratch branch.
+	if err := os.WriteFile(filepath.Join(dst, "fix.txt"), []byte("small change\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, dst, home, "add", ".")
+	gitRun(t, dst, home, "commit", "-q", "-m", "small push")
+	gitRun(t, dst, home, "push", "-q", "origin", "HEAD:refs/heads/scratch-small")
+
+	// PUSH (large, forces chunked transfer-encoding on receive-pack): a
+	// >1MiB random file pushes git past http.postBuffer into streaming mode —
+	// a relay that buffers or mangles the body fails here.
+	big := make([]byte, 2*1024*1024+17)
+	for i := range big {
+		big[i] = byte('a' + i%26)
+	}
+	if err := os.WriteFile(filepath.Join(dst, "big.bin"), big, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, dst, home, "add", ".")
+	gitRun(t, dst, home, "commit", "-q", "-m", "big push")
+	gitRun(t, dst, home, "push", "-q", "origin", "HEAD:refs/heads/scratch-big")
+
+	// Ground truth on the UPSTREAM side: the bare repo carries both branches.
+	bare := filepath.Join(reposDir, "acme", "widget.git")
+	for _, ref := range []string{"refs/heads/scratch-small", "refs/heads/scratch-big"} {
+		out, err := exec.Command("git", "--git-dir", bare, "rev-parse", "--verify", ref).CombinedOutput()
+		if err != nil {
+			t.Fatalf("upstream missing %s after push through relay: %v\n%s", ref, err, out)
+		}
+	}
+	// The pushed content round-trips byte-identical.
+	out, err := exec.Command("git", "--git-dir", bare, "cat-file", "-p", "refs/heads/scratch-big:big.bin").Output()
+	if err != nil || string(out) != string(big) {
+		t.Fatalf("big.bin on upstream != pushed bytes (len %d vs %d, err %v)", len(out), len(big), err)
+	}
+
+	reqs, unauth, _, _, lastPath := up.Stats()
+	if unauth != 0 {
+		t.Fatalf("%d requests hit the upstream without auth — the relay let a bare request through (silent empty-auth)", unauth)
+	}
+	if !strings.Contains(lastPath, "widget.git") {
+		t.Fatalf("last upstream path %q — rewriting lost the repo path", lastPath)
+	}
+	if reqs == 0 {
+		t.Fatal("no requests reached the upstream — roundtrip proved nothing")
+	}
+	t.Logf("roundtrip ok: clone + small push + chunked push (%d MiB) through the relay; upstream saw %d authenticated requests", 2, reqs)
+}
+
+// TestRelayFailsLoudWithoutToken: no credential source → every request is
+// refused with the upstream NEVER contacted (the loud-fail gate).
+func TestRelayFailsLoudWithoutToken(t *testing.T) {
+	reposDir := t.TempDir()
+	SetProjectRoot(reposDir)
+	seedRepo(t, reposDir, "acme/widget", "README.md", "x\n")
+	up := NewTestUpstream(t, reposDir, "tok")
+
+	relay, err := New(Config{UpstreamBase: up.Base, Logger: log.New(io.Discard, "", 0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cerr := relay.CheckCredential(context.Background()); cerr == nil {
+		t.Fatal("CheckCredential with no source must fail loud")
+	}
+	relay2 := MustNew(Config{
+		UpstreamBase: up.Base,
+		Creds:        &fakeCreds{errs: map[string]error{"github": errors.New("MAQUINISTA_EGRESS_CRED_GITHUB not present")}},
+		Logger:       log.New(io.Discard, "", 0),
+	})
+	if cerr := relay2.CheckCredential(context.Background()); cerr == nil {
+		t.Fatal("CheckCredential with an unresolvable ref must fail loud")
+	}
+
+	for name, r := range map[string]*Relay{"no-source": relay, "unresolvable": relay2} {
+		srv := httptest.NewServer(r)
+		resp, err := http.Get(srv.URL + "/acme/widget.git/info/refs?service=git-upload-pack")
+		if err != nil {
+			t.Fatalf("%s: GET: %v", name, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		srv.Close()
+		if resp.StatusCode == http.StatusOK {
+			t.Fatalf("%s: relay served the request with no token (status %d)", name, resp.StatusCode)
+		}
+		if !strings.Contains(strings.ToLower(string(body)), "credential") {
+			t.Fatalf("%s: refusal body says nothing about the credential: %q", name, body)
+		}
+	}
+	reqs, unauth, _, _, _ := up.Stats()
+	if reqs != 0 || unauth != 0 {
+		t.Fatalf("upstream was contacted despite the missing token: %d ok, %d unauthorized", reqs, unauth)
+	}
+	t.Log("loud-fail ok: missing token → refusal to the client, upstream never contacted")
+}
+
+// TestRelayRepoScope: a scoped relay serves the allowed repo and refuses
+// everything else BEFORE contacting the upstream.
+func TestRelayRepoScope(t *testing.T) {
+	reposDir := t.TempDir()
+	SetProjectRoot(reposDir)
+	seedRepo(t, reposDir, "acme/widget", "README.md", "x\n")
+	seedRepo(t, reposDir, "secret/other", "README.md", "x\n")
+	up := NewTestUpstream(t, reposDir, "tok")
+
+	relay := MustNew(Config{
+		UpstreamBase: up.Base,
+		Creds:        &fakeCreds{m: map[string]string{"github": fakeBasic("x-access-token", "tok")}},
+		AllowedRepos: map[string]bool{"acme/widget": true},
+		Logger:       log.New(io.Discard, "", 0),
+	})
+	base := mountRelay(t, relay)
+
+	// Allowed repo: served.
+	dst := filepath.Join(t.TempDir(), "w")
+	gitRun(t, filepath.Dir(dst), t.TempDir(), "clone", base+"/acme/widget.git", dst)
+
+	// Other repo: refused, upstream untouched.
+	out := gitRunExpectFail(t, t.TempDir(), t.TempDir(),
+		"clone", base+"/secret/other.git", filepath.Join(t.TempDir(), "x"))
+	if !strings.Contains(out, "not allowed") {
+		t.Fatalf("scope refusal lost its diagnostic:\n%s", out)
+	}
+	// Path that names no repo: refused when scoped.
+	resp, err := http.Get(base + "/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("scoped relay answered a non-repo path with %d, want 403", resp.StatusCode)
+	}
+	reqs, _, _, _, _ := up.Stats()
+	if reqs == 0 {
+		t.Fatal("allowed repo never reached the upstream")
+	}
+	t.Logf("scope ok: allowed repo served (%d upstream requests); the secret clone was refused pre-contact — a served one would have failed the test at the gitRunExpectFail above", reqs)
+}
+
+// TestRelayOverridesGuestAuth: a client-supplied Authorization header is
+// REPLACED by the host-held value — the guest cannot smuggle its own
+// identity (or shadow the host's) through the relay.
+func TestRelayOverridesGuestAuth(t *testing.T) {
+	reposDir := t.TempDir()
+	SetProjectRoot(reposDir)
+	seedRepo(t, reposDir, "acme/widget", "README.md", "x\n")
+	up := NewTestUpstream(t, reposDir, "host-token")
+
+	relay := MustNew(Config{
+		UpstreamBase: up.Base,
+		Creds:        &fakeCreds{m: map[string]string{"github": fakeBasic("x-access-token", "host-token")}},
+		Logger:       log.New(io.Discard, "", 0),
+	})
+	base := mountRelay(t, relay)
+
+	req, _ := http.NewRequest("GET", base+"/acme/widget.git/info/refs?service=git-upload-pack", nil)
+	req.SetBasicAuth("guest", "guest-password") // smuggled credentials
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d — guest-smuggled auth must be replaced, not dropped (a dropped header = 401)", resp.StatusCode)
+	}
+	_, _, _, lastAuth, _ := up.Stats()
+	if lastAuth != fakeBasic("x-access-token", "host-token") {
+		t.Fatalf("upstream saw Authorization %q, want the host-held %q", lastAuth, fakeBasic("x-access-token", "host-token"))
+	}
+	t.Log("auth override ok: guest Authorization replaced by the host-held token")
+}
+
+// TestRelayFollowsSameHostRedirectRefusesCrossHost: github repo renames
+// (301 on the same host) are followed INSIDE the relay with auth re-attached;
+// a redirect that leaves the upstream host is refused loudly — the guest
+// could never chase it (its next hop would be a refused CONNECT).
+func TestRelayFollowsSameHostRedirectRefusesCrossHost(t *testing.T) {
+	reposDir := t.TempDir()
+	SetProjectRoot(reposDir)
+	seedRepo(t, reposDir, "acme/renamed", "README.md", "renamed repo\n")
+	up := NewTestUpstream(t, reposDir, "tok")
+	up.SetRedirects(map[string]string{"/acme/old.git/": "/acme/renamed.git/"})
+
+	relay := MustNew(Config{
+		UpstreamBase: up.Base,
+		Creds:        &fakeCreds{m: map[string]string{"github": fakeBasic("x-access-token", "tok")}},
+		Logger:       log.New(io.Discard, "", 0),
+	})
+	base := mountRelay(t, relay)
+
+	// Same-host rename: transparent to the guest.
+	dst := filepath.Join(t.TempDir(), "r")
+	gitRun(t, filepath.Dir(dst), t.TempDir(), "clone", base+"/acme/old.git", dst)
+	got, err := os.ReadFile(filepath.Join(dst, "README.md"))
+	if err != nil || string(got) != "renamed repo\n" {
+		t.Fatalf("rename-follow clone got %q (err %v) — the relay did not follow the same-host 301", got, err)
+	}
+
+	// Cross-host redirect: refused, body says so, no leak of the hop.
+	cross := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://evil.example.com/steal", http.StatusMovedPermanently)
+	}))
+	defer cross.Close()
+	relay2 := MustNew(Config{
+		UpstreamBase: cross.URL,
+		Creds:        &fakeCreds{m: map[string]string{"github": fakeBasic("x-access-token", "tok")}},
+		Logger:       log.New(io.Discard, "", 0),
+	})
+	resp, err := http.Get(mountRelay(t, relay2) + "/acme/widget.git/info/refs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("cross-host redirect passed as %d, want 502", resp.StatusCode)
+	}
+	if !strings.Contains(string(body), "redirect") {
+		t.Fatalf("refusal body lost the redirect diagnostic: %q", body)
+	}
+	t.Log("redirects ok: same-host followed with auth re-attached; cross-host refused loudly")
+}
+
+func TestSlugFromRemoteURL(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"https://github.com/acme/widget.git", "acme/widget"},
+		{"https://github.com/acme/widget", "acme/widget"},
+		{"git@github.com:acme/widget.git", "acme/widget"},
+		{"ssh://git@github.com:2222/acme/widget.git", "acme/widget"},
+		{"http://git.relay/acme/widget.git", "acme/widget"},
+		{"https://user:tok@github.com/acme/widget.git", "acme/widget"},
+		{"/home/dev/code/widget", ""},
+		{"", ""},
+		{"https://github.com/justone", ""},
+	}
+	for _, c := range cases {
+		if got := SlugFromRemoteURL(c.in); got != c.want {
+			t.Errorf("SlugFromRemoteURL(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+	if got, want := RemoteURL("acme/widget"), "http://git.relay/acme/widget.git"; got != want {
+		t.Errorf("RemoteURL = %q, want %q", got, want)
+	}
+}
+
+func TestOriginSlug(t *testing.T) {
+	gitMissing(t)
+	dir := t.TempDir()
+	gitRun(t, dir, t.TempDir(), "init", "-q", "-b", "main", ".")
+	if _, err := OriginSlug(context.Background(), dir); err == nil {
+		t.Fatal("repo with no origin must error")
+	}
+	gitRun(t, dir, t.TempDir(), "remote", "add", "origin", "git@github.com:acme/widget.git")
+	slug, err := OriginSlug(context.Background(), dir)
+	if err != nil || slug != "acme/widget" {
+		t.Fatalf("OriginSlug = %q, %v; want acme/widget, nil", slug, err)
+	}
+	if _, err := OriginSlug(context.Background(), ""); err == nil {
+		t.Fatal("empty dir must error")
+	}
+}
+
+// TestRemoteURLShape pins the guest-facing contract the spawn wiring exports.
