@@ -110,8 +110,11 @@ func TestOutbox_StaleIntent_NoSideEffects(t *testing.T) {
 }
 
 // TestOutbox_AdoptPath: the head branch already has an open PR — the
-// drainer adopts it (no create), records pr_url, flips the task to review,
-// and completes the intent.
+// drainer adopts it (no create), records pr_url KEEPING ready_to_merge
+// (the same state-awareness tasks.SetPRUrl has had since MAQ-325, PR #117
+// on main; MAQ-326 finding B brings the drainer's inline replica to full
+// parity, removing the review-flip divergence), notes "PR linked" on the
+// Pipeline topic, and completes the intent.
 func TestOutbox_AdoptPath(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
@@ -132,8 +135,18 @@ func TestOutbox_AdoptPath(t *testing.T) {
 		Scan(&prURL, &prState, &status); err != nil {
 		t.Fatalf("task: %v", err)
 	}
-	if prURL != "https://github.com/o/r/pull/7" || prState != "open" || status != "review" {
+	if prURL != "https://github.com/o/r/pull/7" || prState != "open" || status != "ready_to_merge" {
 		t.Fatalf("task after adopt: pr_url=%q pr_state=%q status=%q", prURL, prState, status)
+	}
+	var text string
+	if err := pool.QueryRow(ctx, `
+		SELECT content->>'text' FROM agent_outbox
+		WHERE agent_id = $1 AND content->>'task_id' = 'ob-adopt'`, NotifyAgentID).
+		Scan(&text); err != nil {
+		t.Fatalf("notify: %v", err)
+	}
+	if !strings.Contains(text, "PR linked") || !strings.Contains(text, "ready_to_merge kept") {
+		t.Fatalf("note text = %q, want the PR-linked kept-ready wording", text)
 	}
 	if gh.prCreateCalls != 0 {
 		t.Fatalf("PRCreate called %d times on adopt path, want 0", gh.prCreateCalls)
@@ -144,7 +157,9 @@ func TestOutbox_AdoptPath(t *testing.T) {
 }
 
 // TestOutbox_CreatePath: no PR exists for the head branch — the drainer
-// creates one on that branch (the idempotency key) and records it.
+// creates one on that branch (the idempotency key) and records it, keeping
+// the task in ready_to_merge (MAQ-326 finding B: the inline SetPRUrl
+// replica no longer downgrades an already-approved task to review).
 func TestOutbox_CreatePath(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
@@ -171,7 +186,7 @@ func TestOutbox_CreatePath(t *testing.T) {
 		Scan(&prURL, &status); err != nil {
 		t.Fatalf("task: %v", err)
 	}
-	if prURL != "https://github.com/o/r/pull/8" || status != "review" {
+	if prURL != "https://github.com/o/r/pull/8" || status != "ready_to_merge" {
 		t.Fatalf("task after create: pr_url=%q status=%q", prURL, status)
 	}
 	if s := intentStatus(t, pool, it.ID); s != "done" {
@@ -349,7 +364,8 @@ func TestOutbox_GuestOpenPR_StaleGuards(t *testing.T) {
 // carrying the task's ticket key does — a role opened it from its own
 // branch name (the MAQ-318 incident: the healer's maq293-orphan-sweep
 // against task branch maq293). The drainer adopts it instead of creating a
-// duplicate, records pr_url, and completes the intent.
+// duplicate, records pr_url keeping ready_to_merge (MAQ-326: state-aware
+// record), and completes the intent.
 func TestOutbox_AdoptByKey(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
@@ -376,8 +392,8 @@ func TestOutbox_AdoptByKey(t *testing.T) {
 		Scan(&prURL, &status); err != nil {
 		t.Fatalf("task: %v", err)
 	}
-	if prURL != "https://github.com/o/r/pull/105" || status != "review" {
-		t.Fatalf("task after key adopt: pr_url=%q status=%q, want the key-matched PR + review", prURL, status)
+	if prURL != "https://github.com/o/r/pull/105" || status != "ready_to_merge" {
+		t.Fatalf("task after key adopt: pr_url=%q status=%q, want the key-matched PR + kept ready_to_merge", prURL, status)
 	}
 	if gh.prCreateCalls != 0 {
 		t.Fatalf("PRCreate called %d times on key-adopt path, want 0 (no duplicate PR)", gh.prCreateCalls)
@@ -462,5 +478,68 @@ func TestOutbox_Create_TitleKeyPrefix(t *testing.T) {
 	}
 	if len(gh.createdTitles) != 1 || gh.createdTitles[0] != "[MAQ-318] untitled heal work" {
 		t.Fatalf("created title = %v, want the [MAQ-318] prefix", gh.createdTitles)
+	}
+}
+
+// TestReadyIntentBackfill (MAQ-326 finding B): a ready_to_merge task with
+// NO open_pr intent row — a ghost from a pre-MAQ-320 landing — is minted an
+// intent by the dispatch-loop arm, so the standard drain discharges the
+// obligation. Healthy tasks (live intent), tasks in other statuses, and a
+// second pass are all no-ops.
+func TestReadyIntentBackfill(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+
+	// The ghost: approved, no intent row — invisible to the drainer, the
+	// MAQ-325 incident shape.
+	execOK(t, pool, `INSERT INTO tasks (id, title, status)
+		VALUES ('ob-ghost', 'ghost task', 'ready_to_merge')`)
+	// Healthy: approved with a live intent — must stay untouched.
+	execOK(t, pool, `INSERT INTO tasks (id, title, status)
+		VALUES ('ob-live', 'live task', 'ready_to_merge')`)
+	execOK(t, pool, `INSERT INTO task_outbox (task_id, kind) VALUES ('ob-live', 'open_pr')`)
+	// Not ready_to_merge: not the invariant's subject.
+	execOK(t, pool, `INSERT INTO tasks (id, title, status)
+		VALUES ('ob-rev', 'review task', 'review')`)
+
+	if err := readyIntentBackfillPass(ctx, pool); err != nil {
+		t.Fatalf("backfill: %v", err)
+	}
+
+	var ghostIntents, liveIntents, revIntents int
+	if err := pool.QueryRow(ctx,
+		`SELECT count(*) FROM task_outbox WHERE task_id='ob-ghost' AND kind='open_pr' AND status='pending'`).
+		Scan(&ghostIntents); err != nil {
+		t.Fatalf("ghost intents: %v", err)
+	}
+	if ghostIntents != 1 {
+		t.Fatalf("ghost open_pr intents = %d, want exactly 1 pending", ghostIntents)
+	}
+	if err := pool.QueryRow(ctx,
+		`SELECT count(*) FROM task_outbox WHERE task_id='ob-live'`).Scan(&liveIntents); err != nil {
+		t.Fatalf("live intents: %v", err)
+	}
+	if liveIntents != 1 {
+		t.Fatalf("live task intent rows = %d, want 1 (untouched)", liveIntents)
+	}
+	if err := pool.QueryRow(ctx,
+		`SELECT count(*) FROM task_outbox WHERE task_id='ob-rev'`).Scan(&revIntents); err != nil {
+		t.Fatalf("review-task intents: %v", err)
+	}
+	if revIntents != 0 {
+		t.Fatalf("review task got an intent minted, want 0")
+	}
+
+	// Idempotent: the second pass mints nothing (ON CONFLICT DO NOTHING
+	// against uq_task_outbox_live).
+	if err := readyIntentBackfillPass(ctx, pool); err != nil {
+		t.Fatalf("second backfill: %v", err)
+	}
+	if err := pool.QueryRow(ctx,
+		`SELECT count(*) FROM task_outbox WHERE task_id='ob-ghost'`).Scan(&ghostIntents); err != nil {
+		t.Fatalf("ghost intents re-count: %v", err)
+	}
+	if ghostIntents != 1 {
+		t.Fatalf("ghost intent rows after second pass = %d, want still 1", ghostIntents)
 	}
 }

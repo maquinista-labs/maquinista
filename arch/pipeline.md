@@ -224,14 +224,16 @@ running bot.
 one successfully pushed; a row is due when they differ and
 `next_attempt_at` ≤ now.
 
-Mapping (`DerivedState`), task status → canonical column:
+Mapping (`DerivedState`), task status (+ whether a PR is recorded) →
+canonical column:
 
 | tasks.status | Column |
 |---|---|
 | `ready`, `claimed` | In Progress |
 | `review` | In Review |
 | `changes_requested` | Changes Requested |
-| `ready_to_merge` | Ready to Merge |
+| `ready_to_merge` with `pr_url` | Ready to Merge |
+| `ready_to_merge` without `pr_url` | In Review (MAQ-326: the column promises a mergeable PR — a card saying Ready to Merge with no PR in any repo is exactly the drift the vigia flags; the approval is banked but the artifact does not exist until the drainer stamps `pr_url`, at which point the derived column advances) |
 | `pending_approval`, `failed` | Needs Human |
 | `done` | Done |
 | anything else | (skipped) |
@@ -1370,24 +1372,41 @@ and opens or adopts the PR on the task's branch — adopt-first (head
 branch, then the bracketed ticket key in title/body so a PR a role opened
 from its own branch name is still adopted rather than duplicated,
 MAQ-318), so a retried intent never double-opens — then records `pr_url`
-with `SetPRUrl`'s guarded-notify semantics (guarded UPDATE +
-exactly-once notify). Parity covers those only, not the status
-semantics: since MAQ-325 `SetPRUrl` additionally keeps a task already in
-`ready_to_merge` (operator path, no review downgrade), while the
-drainer's inline replica deliberately takes the review flip (MAQ-320's
-PR-exists → re-review design). `merge_queue` still owns everything
-post-PR: the merge itself, the rebase/conflict legs, and the merge-mode
-gate are unchanged. Full pattern + extension rules:
-[outbox.md](outbox.md).
+with `SetPRUrl`'s guarded, state-aware semantics (MAQ-325: a task already
+in `ready_to_merge` KEEPS that status — the URL stamping in makes it
+merge-enqueue-eligible immediately. MAQ-325 (PR #117) fixed the template
+on main; MAQ-326 brings the drainer's inline replica to the same
+semantics — finding B — closing the status divergence, so the copies are
+in lockstep again).
+`merge_queue` still owns everything post-PR: the merge itself, the
+rebase/conflict legs, and the merge-mode gate are unchanged. Full pattern
++ extension rules: [outbox.md](outbox.md).
+
+### Ready-to-merge ghost backfill (MAQ-326)
+
+The intent insert lives in the transition tx, but tasks that landed under
+a pre-MAQ-320 binary carry NO intent row: invisible to the drainer and
+the merge enqueue pass, and until MAQ-326 only detectable after the fact
+(the belt below, the doctor sweep — both reactive). The dispatch loop now
+runs `readyIntentBackfillPass` (in `outbox.go`): every `ready_to_merge`
+task without an `open_pr` intent row gets one minted (the
+`ReadyToMergeWithoutIntent` invariant probe, finally enforced), so the
+standard drain — adopt-first, attempt-capped, park-on-escape — discharges
+the obligation through exactly the machinery every other approved task
+uses. Runs before the belt so repair precedes the alert; the minted
+intent's `created_at` becomes the belt's stint anchor, giving the healed
+attempt its own fresh window.
 
 ### Ready-to-merge silence belt (MAQ-318)
 
 The merge enqueue pass skips `ready_to_merge` tasks with an empty
 `pr_url` — by design, and invisibly: the MAQ-293 incident left a
 merged-ready task linked to nothing for 6+ hours with zero logs. The
-dispatch loop now runs `readyNoPRAlertPass` (in `readyalert.go`): any
-task stuck in `ready_to_merge` with no recorded `pr_url` past 15 minutes
-gets one ⏳ one-liner on the Pipeline topic per ready_to_merge STINT.
+dispatch loop now runs `readyNoPRAlertPass` (in `readyalert.go`, after
+the merge-enqueue and ghost-backfill passes so both read post-repair
+state): any task stuck in `ready_to_merge` with no recorded `pr_url`
+past 15 minutes gets one ⏳ one-liner on the Pipeline topic per
+ready_to_merge STINT.
 The stint anchor is the newest `open_pr` intent's `created_at` (written
 in the same tx as the flip), falling back to the newest non-marker
 task_context row, then task creation; the exactly-once claim is the
