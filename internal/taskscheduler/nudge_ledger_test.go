@@ -392,6 +392,13 @@ func TestRetireFrozenClaims_TrueFreezeStillParks(t *testing.T) {
 	pool := setup(t)
 	ctx := context.Background()
 	seedClaim(t, pool, "TF", "impl-tf") // no turn-end signal at all
+	// Streamed-then-hung shape (one outbox row, silent past the bound): a
+	// TRUE freeze — output existed, so MAQ-324 does not reclassify it as a
+	// first-token stall.
+	exec(t, pool, `
+		INSERT INTO agent_outbox (agent_id, content, created_at)
+		VALUES ('impl-tf', '{"text":"working the spec"}'::jsonb, NOW() - INTERVAL '39 minutes')
+	`)
 	for i := 0; i < 3; i++ {
 		exec(t, pool, `
 			INSERT INTO task_context (task_id, agent_id, kind, content, cause)

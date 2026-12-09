@@ -375,7 +375,7 @@ func dispatchPass(ctx context.Context, pool *pgxpool.Pool, g GhRunner, spawn Rev
 			log.Printf("pipeline: dispatch: spawn reviewer %s for %s: %v", agentID, c.taskID, err)
 			continue
 		}
-		round, err := recordReviewRound(ctx, pool, g, agentID, c.taskID)
+		round, err := dispatchReviewerRound(ctx, pool, g, agentID, c.taskID)
 		if err != nil {
 			log.Printf("pipeline: dispatch: record round %s: %v", c.taskID, err)
 			continue
@@ -621,6 +621,98 @@ func recordReviewRound(ctx context.Context, pool *pgxpool.Pool, g GhRunner, agen
 		return round, err
 	}
 	return round, tx.Commit(ctx)
+}
+
+// dispatchReviewerRound records a reviewer leg's round: a GENUINE dispatch
+// bumps review_rounds (recordReviewRound); a first-token-stall respawn
+// RE-ISSUES the same round untouched (MAQ-324).
+//
+// Rounds measure reviewer iteration, not infra retries. Before MAQ-324 every
+// watchdog respawn of a frozen reviewer went through recordReviewRound, so
+// a leg that hung before the model's first token consumed a round AND reset
+// the freeze respawn budget (the round-scoped prefix moved with the bump) —
+// the MAQ-318 shape: a task parked pending_approval without one byte of
+// review having happened. The watchdog classifies never-streamed freezes
+// cause=first_token_stall; this pass reads that classification and reuses
+// the round.
+func dispatchReviewerRound(ctx context.Context, pool *pgxpool.Pool, g GhRunner, agentID, taskID string) (int, error) {
+	round, reuse, err := reviewerStallReuseRound(ctx, pool, taskID)
+	if err != nil {
+		// Unreadable classification must never block a round: fail toward the
+		// genuine-dispatch path (today's behavior).
+		log.Printf("pipeline: dispatch: stall-reuse check %s: %v — dispatching as a new round", taskID, err)
+		reuse, round = false, 0
+	}
+	if reuse {
+		// Re-issue round N to the fresh reviewer: same prompt key
+		// (review:<task>:<N> — the retired leg's prompt rows were dropped by
+		// the retire tx, so the dedup slot is free), no bump, no "round
+		// starting" claim (the round already started once). The PR pickup
+		// marker dedups on the same needle upstream.
+		if err := enqueueReviewPrompt(ctx, pool, g, agentID, taskID, round); err != nil {
+			return round, err
+		}
+		notifyTaskf(ctx, pool, taskID,
+			"👀 %s: code review round %d re-dispatched — the previous leg hung before the model responded; no new round burned.",
+			TaskTitle(ctx, pool, taskID), round)
+		log.Printf("pipeline: dispatch: re-issued reviewer %s for task %s round %d (first-token-stall respawn — review_rounds untouched)", agentID, taskID, round)
+		return round, nil
+	}
+	return recordReviewRound(ctx, pool, g, agentID, taskID)
+}
+
+// reviewerStallReuseRound decides whether a fresh reviewer for task should
+// re-issue the CURRENT round (reuse=true, round=tasks.review_rounds) instead
+// of bumping it. Reuse requires ALL of:
+//
+//  1. the task's NEWEST reviewer-freeze observation is a first-token stall
+//     (cause first_token_stall — the watchdog only classifies never-streamed
+//     legs this way), and
+//  2. no verdict row landed after that retire — a verdict means the round
+//     COMPLETED after the stall (fixer loop, reround), so the task re-entered
+//     review through the genuine path and the spawn is a real new round, and
+//  3. review_rounds >= 1 — a stall implies a started round; anything else is
+//     a ledger pathology and fails toward the bump.
+func reviewerStallReuseRound(ctx context.Context, pool *pgxpool.Pool, taskID string) (round int, reuse bool, err error) {
+	var cause *string
+	var retiredAt time.Time
+	err = pool.QueryRow(ctx, `
+		SELECT tc.cause, tc.created_at
+		FROM task_context tc
+		WHERE tc.task_id = $1 AND tc.kind = 'observation'
+		  AND tc.content LIKE 'watchdog: reviewer frozen%'
+		ORDER BY tc.created_at DESC
+		LIMIT 1
+	`, taskID).Scan(&cause, &retiredAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, false, nil // no reviewer freeze ever — genuine dispatch
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	if cause == nil || *cause != CauseFirstTokenStall {
+		return 0, false, nil // a freeze with output (true_freeze) = genuine progress lost; new round is real
+	}
+	var newerVerdict bool
+	if err := pool.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM task_context v
+			WHERE v.task_id = $1 AND v.kind = 'verdict' AND v.created_at > $2
+		)
+	`, taskID, retiredAt).Scan(&newerVerdict); err != nil {
+		return 0, false, err
+	}
+	if newerVerdict {
+		return 0, false, nil // the stalled round ended legitimately; this spawn starts a real one
+	}
+	if err := pool.QueryRow(ctx,
+		`SELECT review_rounds FROM tasks WHERE id = $1`, taskID).Scan(&round); err != nil {
+		return 0, false, err
+	}
+	if round < 1 {
+		return 0, false, nil
+	}
+	return round, true, nil
 }
 
 // reviewPromptBody is the per-round task briefing. The reviewer soul carries

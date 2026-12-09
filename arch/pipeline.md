@@ -288,15 +288,21 @@ live reviewer agent:
   `high` → `MAQUINISTA_PI_MODEL_HIGH`, else `MAQUINISTA_PI_MODEL`, empty
   model = the runner's own chain
 - spawns via `ReviewSpawner` (wraps `agentspawn.SpawnFresh`: agents row
-  task-bound, soul clone, tmux pane, sidecar), then bumps
+  task-bound, soul clone, tmux pane, sidecar), then records the round via
+  `dispatchReviewerRound`: a GENUINE dispatch bumps
   `tasks.review_rounds` (autocommit — its presence makes the next tick a
   no-op for the spawn pass; the bump is also the exactly-once guard for
-  the MAQ-22 "code review round N starting" one-liner), builds the
-  round prompt (see **Human PR comments**, below — deliberately with NO
-  transaction open, so the gh comment fetch never holds a DB tx), and
-  enqueues the prompt in its own tx (`external_msg_id =
-  review:<task>:<round>` dedups). A crash between bump and enqueue heals
-  via the prompt pass
+  the MAQ-22 "code review round N starting" one-liner), while a
+  first-token-stall respawn (MAQ-324 — the newest reviewer freeze
+  observation is `first_token_stall` and no verdict landed after it)
+  RE-ISSUES the same round: same prompt key (`review:<task>:<round>`,
+  freed by the retire's undriven-prompt drop), no bump, and a
+  "re-dispatched — no new round burned" note instead of the claim.
+  Either way the round prompt is built (see **Human PR comments**, below
+  — deliberately with NO transaction open, so the gh comment fetch never
+  holds a DB tx) and enqueued in its own tx (`external_msg_id =
+  review:<task>:<round>` dedups). A crash between record and enqueue
+  heals via the prompt pass
 - on a `uq_agents_task_live` spawn failure, runs the **stuck-worker
   self-heal (MAQ-14)**: if the blocking live row is the task's worker —
   implementor or healer, the `CompletionRolesSQL` set (the heal queue's
@@ -600,7 +606,9 @@ false needs-human park):
   transcript growth) — vs `true_freeze` — transcript growth after the
   last turn end (a later turn started and died mid-way) or no turn end
   ever. `silent_success` retires WITHOUT burning respawn budget:
-  `CountFreezeRetires` counts only `true_freeze` rows. For the
+  `CountFreezeRetires` counts `true_freeze` AND `first_token_stall` rows
+  (MAQ-324 — the circuit breaker must stay armed for infra stalls);
+  `silent_success` rows stay free. For the
   implementor phase, when the artifacts allow (PR `pr_state='open'`,
   branch clean and current with base — `git.BranchUpToDate` — and the
   task ticket-mapped), the retire tx flips the task straight to `review`
@@ -618,6 +626,34 @@ false needs-human park):
   with the claim released, so the scheduler re-derives the leg instead of
   the task wedging unclaimed. Mergers are out of scope: the money path
   keeps its needs-human park (unclassified cause).
+- **First-token stall class (MAQ-324).** Within the true freezes there is
+  a finer split, decided at the retire site by `AgentProducedOutput` (≥1
+  outbox row ever, or transcript growth during the row's life): a leg
+  that NEVER streamed hung before the model's first token — the
+  LLM-boundary class the sidecar's first-token watch already retried in
+  place (see arch/sidecar.md). Its retire carries cause
+  `first_token_stall`, and the two budget/round semantics follow the
+  "is there lost work?" question:
+  - **Budget:** stall rows COUNT (`CountFreezeRetires` includes the
+    cause) — a poisoned model endpoint still reaches the cap and parks
+    instead of looping freeze→respawn forever.
+  - **Review rounds:** a reviewer respawn whose predecessor was a stall
+    RE-ISSUES the same round (`dispatchReviewerRound` →
+    `reviewerStallReuseRound`: newest reviewer-freeze observation is a
+    stall AND no verdict landed after it → re-enqueue the round prompt on
+    the same `review:<task>:<round>` key, no bump). Rounds measure
+    reviewer iteration, not infra retries — before MAQ-324 a leg that
+    hung pre-first-token burned a round per respawn AND reset the
+    round-scoped freeze budget (the bump moved the prefix), which is how
+    MAQ-318 parked with zero work done. A freeze AFTER output
+    (`true_freeze`) still means a genuine new round: there was review
+    work to lose. The reuse un-pins once a verdict lands after the stall
+    (the round completed; the next review entry is real).
+  - **Observability:** the sidecar's give-up path files the stall events
+    (task_context observations, one Pipeline note, one deduped
+    `first_token_stall` operator card); every guarded retire resolves
+    the retired leg's open card (a dead leg cannot produce its first
+    token), and the watch itself resolves on recovery.
 - **Bounds unchanged.** 30m idle / 10m spawn grace / respawn cap 3 — the
   watchdog stops being the primary completion detector and becomes the
   crash/hang safety net it should have been. Rows written before the
@@ -748,7 +784,9 @@ error — the guarded UPDATE's rowcount is the exactly-once guard.
 | `MAQUINISTA_TICKETS_POLL` | claim-loop interval; also the heartbeat's stall-bound unit (bound = 3× interval, floor 10m — MAQ-93) | `60s` |
 | `MAQUINISTA_WATCHDOG_IDLE` | freeze silence bound: a live pipeline agent with no outbox row AND no transcript growth this long (past the spawn grace) is auto-retired and its work re-dispatched (MAQ-31) | `30m` |
 | `MAQUINISTA_WATCHDOG_SPAWN` | freeze newborn grace: agents younger than this are never frozen (pi cold boot); also the dispatch-liveness bound (MAQ-54) — a spawn-expecting task with no live agent past this fires its one needs-human note | `10m` |
-| `MAQUINISTA_WATCHDOG_RESPAWN_CAP` | freeze→respawn circuit breaker: after this many watchdog retires of one episode (task+round for reviewer/fixer, task for implementor) the next freeze parks needs-human instead of re-dispatching | `3` |
+| `MAQUINISTA_WATCHDOG_RESPAWN_CAP` | freeze→respawn circuit breaker: after this many watchdog retires of one episode (task+round for reviewer/fixer, task for implementor; both `true_freeze` and `first_token_stall` rows count) the next freeze parks needs-human instead of re-dispatching | `3` |
+| `MAQUINISTA_FIRST_TOKEN_TIMEOUT` | first-token bound at the LLM boundary (MAQ-324): a task leg whose transcript shows no growth this long after a drive is stalling pre-first-token; the sidecar interrupts (ESC) and re-drives the same prompt in place | `2m` |
+| `MAQUINISTA_FIRST_TOKEN_RETRIES` | consecutive stalled windows the sidecar repairs in place before giving up to the freeze watchdog (and filing the stall events) | `2` |
 | `MAQUINISTA_IMPLEMENTOR_IDLE_AFTER` | stuck-worker self-heal bound: outbox idleness past this retires a `uq_agents_task_live`-blocking worker row (implementor or healer) | `10m` |
 | `MAQUINISTA_REVIEW_ROUNDS_MAX` | fixer-loop cap: the request_changes landing at/after this review round parks the task | `3` |
 | `MAQUINISTA_PI_MODEL_HIGH` | model for `reasoning_class: high` reviewers | falls back to `MAQUINISTA_PI_MODEL` |

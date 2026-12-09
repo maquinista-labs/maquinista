@@ -223,6 +223,10 @@ func TestWatchdog_TrueFreezeReviewerStillParks(t *testing.T) {
 	seedReviewer(t, pool, "reviewer-nt", "nt")
 	execOK(t, pool, `UPDATE agents SET started_at = NOW() - interval '31 minutes',
 	                                  last_transcript_at = NOW() - interval '31 minutes' WHERE id='reviewer-nt'`)
+	// Streamed-then-hung shape (one outbox row): a true freeze — output
+	// existed, so the freeze is NOT a first-token stall and its respawn is
+	// a genuine round.
+	seedOutboxRow(t, pool, "reviewer-nt", "31 minutes")
 	execOK(t, pool, `UPDATE tasks SET review_rounds = 1 WHERE id = 'nt'`)
 	for i := 0; i < 3; i++ {
 		execOK(t, pool, `
