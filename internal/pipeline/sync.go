@@ -18,13 +18,24 @@ import (
 
 const syncInterval = 10 * time.Second
 
-// DerivedState maps tasks.status → the canonical column it mirrors. The bool
-// is false for unmapped statuses (skip). Review-loop statuses (EX-03) derive
-// directly: `changes_requested` and `ready_to_merge` are written by the
-// dispatch loop's verdict transitions, `review` by the done-path branch. An
+// DerivedState maps tasks.status → the canonical column it mirrors, taking
+// whether the task has a recorded PR (hasPR). The bool is false for unmapped
+// statuses (skip). Review-loop statuses (EX-03) derive directly:
+// `changes_requested` and `ready_to_merge` are written by the dispatch
+// loop's verdict transitions, `review` by the done-path branch. An
 // operator's explicit pending_state (set via the map row) still wins over
 // every derived value until synced.
-func DerivedState(status string) (Column, bool) {
+//
+// A `ready_to_merge` task whose PR is not recorded yet derives In Review,
+// not Ready to Merge (MAQ-326 finding B): the column promises a mergeable
+// PR, and the vigia flagged exactly that lie — a Ready-to-Merge card with
+// pr_url NULL and no PR in any repo. The approval is banked, but the
+// artifact does not exist until the outbox drainer stamps pr_url; the
+// derived column advances the moment it does. Every ready_to_merge task
+// owes an open_pr intent (the outbox invariant), so the wait is bounded —
+// and a task stuck past it is the MAQ-318 belt's business, not the
+// board's.
+func DerivedState(status string, hasPR bool) (Column, bool) {
 	switch status {
 	case "ready", "claimed":
 		return ColInProgress, true
@@ -35,6 +46,9 @@ func DerivedState(status string) (Column, bool) {
 	case "pending_approval", "failed":
 		return ColNeedsHuman, true
 	case "ready_to_merge":
+		if !hasPR {
+			return ColInReview, true
+		}
 		return ColReadyToMerge, true
 	case "done":
 		return ColDone, true
@@ -96,7 +110,8 @@ func RunSync(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider, teamI
 func ReconcileOnce(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider, teamID string) (int, error) {
 	rows, err := pool.Query(ctx, `
 		SELECT m.issue_id, COALESCE(m.pending_state, ''), COALESCE(m.last_synced_state, ''),
-		       m.attempts, m.next_attempt_at, t.status
+		       m.attempts, m.next_attempt_at, t.status,
+		       COALESCE(t.pr_url, '') <> ''
 		FROM   ticket_issue_map m
 		JOIN   tasks t ON t.id = m.task_id`)
 	if err != nil {
@@ -118,14 +133,15 @@ func ReconcileOnce(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider,
 			issueID, pend, last, status string
 			attempts                    int
 			nextAttempt                 time.Time
+			hasPR                       bool
 		)
-		if err := rows.Scan(&issueID, &pend, &last, &attempts, &nextAttempt, &status); err != nil {
+		if err := rows.Scan(&issueID, &pend, &last, &attempts, &nextAttempt, &status, &hasPR); err != nil {
 			return 0, fmt.Errorf("pipeline: sync scan: %w", err)
 		}
 		var wantCol Column
 		if pend == "" || pend == last {
 			// Nothing unsynced is pending: the derived value may fill in.
-			d, ok := DerivedState(status)
+			d, ok := DerivedState(status, hasPR)
 			if !ok || d.String() == last {
 				continue // unmapped status, or already mirrored
 			}

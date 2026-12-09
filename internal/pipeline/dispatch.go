@@ -300,10 +300,18 @@ func RunDispatch(ctx context.Context, pool *pgxpool.Pool, cfg DispatchConfig, sp
 		if err := mergeEnqueuePass(ctx, pool); err != nil {
 			log.Printf("pipeline: dispatch: merge enqueue pass: %v", err)
 		}
+		// MAQ-326 finding B: a ready_to_merge task with NO open_pr intent row
+		// (landed under a pre-MAQ-320 binary) is invisible to the drainer and
+		// the merge enqueue pass — mint the missing intent so the standard
+		// drain discharges the obligation. Before the belt below so repair
+		// precedes the alert.
+		if err := readyIntentBackfillPass(ctx, pool); err != nil {
+			log.Printf("pipeline: dispatch: ready-intent backfill pass: %v", err)
+		}
 		// MAQ-318 belt: a task sitting ready_to_merge with no recorded PR is
 		// invisible to the merge queue (the enqueue pass skips it) — one ⏳
-		// per stint past the bound. After the enqueue pass so its transitions
-		// land first and the belt reads post-pass state.
+		// per stint past the bound. After the enqueue and backfill passes so
+		// their transitions land first and the belt reads post-pass state.
 		if err := readyNoPRAlertPass(ctx, pool); err != nil {
 			log.Printf("pipeline: dispatch: ready-no-pr alert pass: %v", err)
 		}

@@ -41,12 +41,21 @@ func TestSync_DerivedState(t *testing.T) {
 		"done":             ColDone,
 	}
 	for status, want := range cases {
-		got, ok := DerivedState(status)
+		got, ok := DerivedState(status, false)
 		if !ok || got != want {
-			t.Errorf("DerivedState(%q) = (%v, %v), want (%v, true)", status, got, ok, want)
+			t.Errorf("DerivedState(%q, false) = (%v, %v), want (%v, true)", status, got, ok, want)
 		}
 	}
-	if got, ok := DerivedState("pending"); ok {
+	// MAQ-326 finding B: ready_to_merge promises a mergeable PR. Without a
+	// recorded pr_url the honest mirror is In Review (approval banked,
+	// artifact pending); with one it is Ready to Merge.
+	if got, ok := DerivedState("ready_to_merge", false); !ok || got != ColInReview {
+		t.Errorf("DerivedState(ready_to_merge, false) = (%v, %v), want (In Review, true)", got, ok)
+	}
+	if got, ok := DerivedState("ready_to_merge", true); !ok || got != ColReadyToMerge {
+		t.Errorf("DerivedState(ready_to_merge, true) = (%v, %v), want (Ready to Merge, true)", got, ok)
+	}
+	if got, ok := DerivedState("pending", false); ok {
 		t.Errorf("DerivedState(pending) = (%v, true), want unmapped (ok=false)", got)
 	}
 }
@@ -122,6 +131,45 @@ func TestSync_DerivedOverwriteRule(t *testing.T) {
 	pend, last, _, _, _ = mapRow(t, pool, "uuid-derived")
 	if pend == nil || *pend != ColDone.String() || last == nil || *last != ColDone.String() {
 		t.Errorf("(b) pend=%v last=%v, want both Done", pend, last)
+	}
+}
+
+// TestSync_ReadyToMergeNeedsPR (MAQ-326 finding B): the board only promises
+// Ready to Merge when the PR exists. A ready_to_merge task whose pr_url is
+// not yet stamped derives In Review — no push when the card already sits
+// there from the review stint; the moment pr_url lands, the derived column
+// advances and the push fires.
+func TestSync_ReadyToMergeNeedsPR(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	cols := fullCols()
+	cols[ColReadyToMerge] = "s-rtm"
+	fake := &fakeTickets{cols: cols}
+
+	// Approved, PR not materialised yet (the drainer is between legs): the
+	// card stays In Review — honestly, since no PR exists anywhere.
+	seedMappedTask(t, pool, "tsk-rtm", "ready_to_merge", "uuid-rtm", "", ColInReview.String(), 0, -5)
+	n, err := ReconcileOnce(ctx, pool, fake, "team-maq")
+	if err != nil || n != 0 {
+		t.Fatalf("pushed=%d err=%v, want 0/nil (card must not promise a PR that does not exist)", n, err)
+	}
+	if len(fake.updates) != 0 {
+		t.Fatalf("pr-less ready_to_merge was pushed as Ready to Merge: %+v", fake.updates)
+	}
+
+	// The drainer stamps pr_url → the next tick advances the card.
+	execOK(t, pool, `UPDATE tasks SET pr_url = 'https://github.com/o/r/pull/1', pr_state = 'open'
+		WHERE id = 'tsk-rtm'`)
+	n, err = ReconcileOnce(ctx, pool, fake, "team-maq")
+	if err != nil || n != 1 {
+		t.Fatalf("pushed=%d err=%v, want 1/nil after pr_url landed", n, err)
+	}
+	if len(fake.updates) != 1 || fake.updates[0].issueID != "uuid-rtm" || fake.updates[0].columnID != "s-rtm" {
+		t.Fatalf("updates = %+v, want one push of uuid-rtm to s-rtm", fake.updates)
+	}
+	pend, last, _, _, _ := mapRow(t, pool, "uuid-rtm")
+	if pend == nil || *pend != ColReadyToMerge.String() || last == nil || *last != ColReadyToMerge.String() {
+		t.Fatalf("pend=%v last=%v, want both Ready to Merge", pend, last)
 	}
 }
 

@@ -146,13 +146,11 @@ func RunOutboxDrain(ctx context.Context, pool *pgxpool.Pool, g GhRunner, cfg Out
 // that is gone, no longer ready_to_merge, or already carries a PR URL has
 // nothing left to owe — the intent is completed (terminal) without side
 // effects. Otherwise the PR is opened adopt-first on the task's branch,
-// then recorded with SetPRUrl's guarded-notify semantics (replicated
-// inline here because internal/tools/tasks imports this package — D3).
-// Parity covers the guarded UPDATE + exactly-once notify only, NOT the
-// status semantics: since MAQ-325 SetPRUrl keeps a task already in
-// 'ready_to_merge' (operator path, no review downgrade), while this
-// drainer's record deliberately takes the review flip (MAQ-320's
-// PR-exists → re-review design). See recordPRURL.
+// then recorded with SetPRUrl's exact guarded, state-aware semantics
+// (replicated inline here because internal/tools/tasks imports this
+// package — D3). Since MAQ-326 the parity is FULL — guarded UPDATE,
+// exactly-once notify, and the status semantics (a task already in
+// 'ready_to_merge' keeps it; see recordPRURL).
 func runIntent(ctx context.Context, pool *pgxpool.Pool, g GhRunner, cfg OutboxConfig, intent db.OutboxIntent) error {
 	switch intent.Kind {
 	case OutboxKindOpenPr:
@@ -251,8 +249,8 @@ func runOpenPRIntent(ctx context.Context, pool *pgxpool.Pool, g GhRunner, cfg Ou
 		return failIntent(ctx, pool, g, cfg, intent, err)
 	}
 
-	// ── Record the PR (inline replica — drainer keeps the review
-	// flip, see recordPRURL — D3) ──────────────────────────────────
+	// ── Record the PR (inline SetPRUrl replica — state-aware, see
+	// recordPRURL — D3) ────────────────────────────────────────────
 	if err := recordPRURL(ctx, pool, intent.TaskID, prURL); err != nil {
 		return failIntent(ctx, pool, g, cfg, intent, err)
 	}
@@ -316,29 +314,37 @@ func openPRForTask(ctx context.Context, g GhRunner, taskID, worktree, title, key
 	return url, nil
 }
 
-// recordPRURL applies the PR URL to the task with the guarded-notify
-// semantics of tasks.SetPRUrl (replicated inline — internal/tools/tasks
-// imports this package, so importing it back would be a cycle): the
-// guarded UPDATE only fires when something actually changes, and the
-// 📤 notify fires exactly like SetPRUrl's.
+// recordPRURL applies the PR URL to the task with the exact guarded,
+// state-aware semantics of tasks.SetPRUrl (replicated inline —
+// internal/tools/tasks imports this package, so importing it back would be
+// a cycle): the guarded UPDATE only fires when something actually changes,
+// a task already in 'ready_to_merge' KEEPS that status (the approval is
+// banked — the merge enqueue pass picks the task up as soon as the URL
+// stamps in, no reviewer round re-derives it), and the notify wording
+// follows the landed status exactly like SetPRUrl's.
 //
-// One deliberate divergence since MAQ-325: SetPRUrl keeps a task already
-// in 'ready_to_merge' (the operator path — `tasks set-pr` must not
-// downgrade a merge-eligible task), while this drainer replica always
-// takes the status = 'review' flip — MAQ-320's PR-exists → re-review
-// design wants a drainer-recorded PR to re-enter review rather than
-// become merge-eligible on the URL stamp alone. Parity is therefore the
-// guarded UPDATE + exactly-once notify, not the status semantics.
+// The template has been state-aware since MAQ-325 (PR #117, on main).
+// Until MAQ-326 this replica deliberately kept the status = 'review' flip,
+// framed as MAQ-320's "PR-exists → re-review" — but that rationale never
+// applied here: the stale-guard in runIntent completes any intent whose
+// task is not 'ready_to_merge', so every PR this drainer records belongs
+// to an already-approved task, and flipping it to 'review' discarded the
+// approval and hid the task from the merge enqueue pass. MAQ-326 (finding
+// B) closes the divergence: parity is now full — guarded UPDATE,
+// exactly-once notify, AND status semantics. Both copies MUST move
+// together (D3).
 func recordPRURL(ctx context.Context, pool *pgxpool.Pool, taskID, url string) error {
-	var landedTitle string
+	var landedTitle, landedStatus string
 	err := pool.QueryRow(ctx, `
 		UPDATE tasks
-		SET pr_url = $2, pr_state = 'open', status = 'review'
+		SET pr_url = $2, pr_state = 'open',
+		    status = CASE WHEN status = 'ready_to_merge' THEN status ELSE 'review' END
 		WHERE id = $1
 		  AND (pr_url IS DISTINCT FROM $2
 		       OR COALESCE(pr_state, '') IS DISTINCT FROM 'open'
-		       OR status IS DISTINCT FROM 'review')
-		RETURNING title`, taskID, url).Scan(&landedTitle)
+		       OR (status IS DISTINCT FROM 'review'
+		           AND status IS DISTINCT FROM 'ready_to_merge'))
+		RETURNING title, status`, taskID, url).Scan(&landedTitle, &landedStatus)
 	if errors.Is(err, pgx.ErrNoRows) {
 		// Guard found nothing to change: either the task is already in the
 		// target state (idempotent re-set — no-op, like SetPRUrl) or it is
@@ -356,8 +362,51 @@ func recordPRURL(ctx context.Context, pool *pgxpool.Pool, taskID, url string) er
 	if err != nil {
 		return fmt.Errorf("record PR url for %s: %w", taskID, err)
 	}
+	if landedStatus == "ready_to_merge" {
+		NotifyTaskf(ctx, pool, taskID, "🔗 %s: PR linked → ready_to_merge kept (no review downgrade).\n🔗 PR: %s",
+			TaskTitle(ctx, pool, taskID), url)
+		return nil
+	}
 	NotifyTaskf(ctx, pool, taskID, "📤 %s: PR opened → review.\n🔗 PR: %s",
 		TaskTitle(ctx, pool, taskID), url)
+	return nil
+}
+
+// readyIntentBackfillPass is the dispatch-loop arm that enforces MAQ-320's
+// invariant as a self-healing property (MAQ-326 finding B): every
+// 'ready_to_merge' task must carry an open_pr intent row. Tasks that landed
+// under a pre-MAQ-320 binary carry NO intent row — invisible to the
+// drainer, skipped by the merge enqueue pass (no pr_url), and until now
+// only detectable after the fact (the MAQ-318 belt's ⏳ note, the doctor
+// sweep's heal card — both reactive). This arm mints the missing intent so
+// the standard drain (adopt-first, attempt-capped, park-on-escape)
+// discharges the obligation through exactly the machinery every other
+// ready_to_merge task uses. Runs BEFORE the ready-no-pr belt so repair
+// precedes the alert; the minted intent's created_at becomes the belt's
+// stint anchor, so the healed attempt gets its own fresh window.
+func readyIntentBackfillPass(ctx context.Context, pool *pgxpool.Pool) error {
+	ghosts, err := db.ReadyToMergeWithoutIntent(ctx, pool)
+	if err != nil {
+		return err
+	}
+	for _, taskID := range ghosts {
+		// One tx per mint: a poisoned ghost cannot block the others, and
+		// EnqueueOutboxIntent's ON CONFLICT DO NOTHING makes a raced
+		// applyVerdict enqueue (the producer side landing a fresh stint)
+		// a no-op here.
+		tx, err := pool.BeginTx(ctx, pgx.TxOptions{})
+		if err != nil {
+			return err
+		}
+		if err := db.EnqueueOutboxIntent(ctx, tx, taskID, OutboxKindOpenPr); err != nil {
+			_ = tx.Rollback(ctx)
+			return err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return err
+		}
+		log.Printf("pipeline: ready-intent backfill: minted open_pr intent for ghost task %s", taskID)
+	}
 	return nil
 }
 

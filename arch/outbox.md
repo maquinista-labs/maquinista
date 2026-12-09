@@ -72,14 +72,18 @@ fix is layering, not retry:
   the bracketed `[MAQ-n]` carrier in title/body, MAQ-318) → else create
   (`gh pr create --head`, title prefixed with `[MAQ-n]` when the task
   title lacks it, so the created PR is itself key-matchable) → record
-  `pr_url`/`pr_state`/`review` with `SetPRUrl`'s guarded-notify
-  semantics (replicated inline — `internal/tools/tasks` imports
-  `internal/pipeline`; importing back would be a cycle) → complete.
-  Since MAQ-325 the two arms diverge deliberately on status: `SetPRUrl`
-  keeps a task already in `ready_to_merge` (the operator `tasks set-pr`
-  path — no review downgrade), while this drainer replica always takes
-  the review flip (MAQ-320's PR-exists → re-review design). Parity is
-  the guarded UPDATE + exactly-once notify, not the status semantics.
+  `pr_url`/`pr_state` with `SetPRUrl`'s exact guarded, state-aware
+  semantics — a task already in `ready_to_merge` keeps that status
+  (MAQ-325 made the template state-aware — PR #117, on main. Until
+  MAQ-326 this drainer replica still took the review flip, framed as
+  MAQ-320's "PR-exists → re-review" — a rationale that never applied
+  here: the stale-guard completes any intent whose task is not
+  `ready_to_merge`, so every PR the drainer records belongs to a task
+  already approved. MAQ-326 — finding B — closes the divergence,
+  restoring full parity: guarded UPDATE, exactly-once notify, AND status
+  semantics. The replica is duplicated because `internal/tools/tasks`
+  imports `internal/pipeline`; importing back would be a cycle, so both
+  copies MUST move together) → complete.
   The key match exists because head-branch equality alone misses PRs a
   role opened from its own branch name (the MAQ-293 incident: the
   healer's `maq293-orphan-sweep` against task branch `maq293` was
@@ -98,6 +102,10 @@ fix is layering, not retry:
   implementor; the agent's `done` envelope completes the task).
 - `ReadyToMergeWithoutIntent` is the invariant probe: any
   `ready_to_merge` task without a live `open_pr` intent is a ghost.
+  Since MAQ-326 it is also enforced: the dispatch loop's
+  `readyIntentBackfillPass` mints the missing intent for any ghost
+  (tasks that landed under a pre-MAQ-320 binary), so the standard drain
+  discharges the obligation instead of the state waiting for a human.
 
 ## When to extend
 

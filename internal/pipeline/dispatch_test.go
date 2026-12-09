@@ -825,14 +825,20 @@ func TestWatchdog_YoungAgentUntouched(t *testing.T) {
 // TestDerivedState_ReviewTransitions pins the new EX-03 arms; the existing
 // TestSync_DerivedState covers the pre-change regression set.
 func TestDerivedState_ReviewTransitions(t *testing.T) {
-	cases := map[string]Column{
-		"changes_requested": ColChangesRequested,
-		"ready_to_merge":    ColReadyToMerge,
+	type tc struct {
+		hasPR bool
+		want  Column
 	}
-	for status, want := range cases {
-		got, ok := DerivedState(status)
-		if !ok || got != want {
-			t.Fatalf("DerivedState(%q) = (%v,%v), want (%v,true)", status, got, ok, want)
+	cases := map[string]tc{
+		"changes_requested":   {false, ColChangesRequested},
+		"ready_to_merge":      {true, ColReadyToMerge},
+		"ready_to_merge_nopr": {false, ColInReview},
+	}
+	for name, c := range cases {
+		status := strings.TrimSuffix(name, "_nopr")
+		got, ok := DerivedState(status, c.hasPR)
+		if !ok || got != c.want {
+			t.Fatalf("DerivedState(%q, %v) = (%v,%v), want (%v,true)", status, c.hasPR, got, ok, c.want)
 		}
 	}
 	if name := ColReadyToMerge.String(); name != "Ready to Merge" {
