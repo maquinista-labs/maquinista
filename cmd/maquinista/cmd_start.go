@@ -665,7 +665,19 @@ func runOrchestratorSupervised(ctx context.Context) error {
 		// provider — runs even if NewProvider failed above (the MAQ-34
 		// park fan-out degrades to the PR surface only).
 		go func() {
-			spawner := pipelineReviewerSpawner{pool: pool, cfg: cfg, sidecars: sidecarMgr, prov: sandboxProv}
+			spawner := pipelineReviewerSpawner{
+				pool: pool, cfg: cfg, sidecars: sidecarMgr, prov: sandboxProv,
+				// Fresh VM spawns must own their window in the monitor's
+				// runner map ("vm") or the transcript mirror is never read
+				// (MAQ-301 box proof; reconcile adoption covers restarts
+				// only). Same shape guard as adoptLiveAgent.
+				registerWindow: func(windowID string) {
+					if sandboxProv != nil && sandboxProv.Backend() == "firecracker" && !sandbox.IsTmuxHandle(windowID) {
+						b.State().SetWindowRunner(windowID, "vm")
+						_ = b.State().Save(filepath.Join(cfg.MaquinistaDir, "state.json"))
+					}
+				},
+			}
 			dcfg := pipeline.DispatchConfigFromEnv(cfg.TmuxSessionName)
 			dcfg.Gh = gh.New() // MAQ-16: verdict comments + human-comment reads on PRs
 			dcfg.Prov = prov   // MAQ-34: park fan-out comments the mapped issue
