@@ -303,6 +303,28 @@ func respawnAgent(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, b
 		// VMSource tails into agent_outbox. NB: the agent row's cwd must be
 		// a guest path (e.g. /work) when the backend is firecracker.
 		runnerCmd = ""
+		// Pre-boot stage-in on respawn (MAQ-301): the fresh disk copy lost
+		// the dead VM's /work, so a guest-capable pipeline role respawns
+		// WITH a fresh stage snapshot of its task worktree — same artifacts,
+		// same loud failure (a respawned reviewer facing an empty /work
+		// would fabricate a verdict). Rows without a task binding (tier-3
+		// topics, jobs) keep the bare guest boot: nothing to stage.
+		role, wt, err := taskWorktreeFor(ctx, pool, agentID)
+		if err != nil {
+			return fmt.Errorf("resolve stage source for %s: %w", agentID, err)
+		}
+		if role != "" && agentspawn.GuestCapableRoles[role] {
+			stager, ok := prov.(sandbox.Stager)
+			if !ok {
+				return fmt.Errorf("reconcile: backend %q lacks sandbox.Stager — cannot stage the task worktree for guest-capable %s (respawn fails loud, ADR-0021)", prov.Backend(), agentID)
+			}
+			if wt == "" {
+				return fmt.Errorf("reconcile: guest-capable %s (role %s) has no task worktree to stage — refusing an empty-/work respawn", agentID, role)
+			}
+			if err := agentspawn.StageWorktreeInto(stager, agentID, wt); err != nil {
+				return err
+			}
+		}
 	}
 	inst, err := prov.Spawn(cfg.TmuxSessionName, agentID, cwd, runnerCmd, env)
 	if err != nil {
@@ -430,4 +452,38 @@ func injectResumeCatchup(ctx context.Context, pool *pgxpool.Pool, agentID string
 	}
 	log.Printf("reconcile: injected memory catch-up for %s (%d bytes)", agentID, len(payload.Text))
 	return nil
+}
+
+// taskWorktreeFor resolves the stage source for one agent row: its role and
+// its task's worktree path ("" when the row has no task binding — tier-3
+// topics, jobs — nothing to stage for those). Missing task rows surface as
+// an error: a guest-capable pipeline role whose task vanished must not
+// respawn silently into an empty /work (MAQ-301).
+func taskWorktreeFor(ctx context.Context, pool *pgxpool.Pool, agentID string) (role, worktree string, err error) {
+	var taskID *string
+	var wt *string
+	if err := pool.QueryRow(ctx,
+		`SELECT role, task_id FROM agents WHERE id = $1`, agentID,
+	).Scan(&role, &taskID); err != nil {
+		return "", "", fmt.Errorf("read agent row: %w", err)
+	}
+	if taskID == nil {
+		return role, "", nil
+	}
+	if err := pool.QueryRow(ctx,
+		`SELECT worktree_path FROM tasks WHERE id = $1`, *taskID,
+	).Scan(&wt); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return role, "", fmt.Errorf("task %s vanished under guest-capable agent %s — refusing to respawn without a stage source", *taskID, agentID)
+		}
+		return "", "", fmt.Errorf("read task row: %w", err)
+	}
+	return role, stringOrEmpty(wt), nil
+}
+
+func stringOrEmpty(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
 }

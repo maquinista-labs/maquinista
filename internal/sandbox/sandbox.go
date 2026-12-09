@@ -114,3 +114,20 @@ type Stats struct {
 	MemBytes uint64
 	CPUMs    uint64
 }
+
+// Stager is the optional pre-boot stage-in capability (ADR-0021 unblock 4,
+// MAQ-301): files a guest-capable role needs inside the VM, injected into
+// the instance's disk BEFORE boot so the guest's init finds them under
+// /stage. The seam is type-asserted at the call site, like any optional
+// capability — a backend that cannot stage must make every guest-capable
+// spawn FAIL LOUD (no silent fallback to an empty work dir: a reviewer that
+// sees nothing will fabricate a verdict).
+//
+// StageIn is called before Spawn for the same id. Staged content is bound
+// to that instance's lifecycle: a spawn consumes it (the fresh disk copy
+// carries it over the boundary exactly once — crash-consistency is "crashed
+// VM = respawn = fresh stage"), an abandoned stage is garbage-collected
+// with the instance dir. Files are keyed by their /stage basename.
+type Stager interface {
+	StageIn(id string, files map[string][]byte) error
+}

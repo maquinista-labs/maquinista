@@ -93,6 +93,32 @@ hostname sandbox
 # ip/ifconfig are NOT busybox applets in this image (verified via debugfs —
 # "applet not found"), hence iproute2 in the apk add below.
 ip link set lo up 2>/dev/null || true
+
+# P5 stage-in (MAQ-301 / ADR-0021 unblock 4): /stage carries the task
+# worktree snapshot the host wrote into this VM's disk BEFORE boot
+# (debugfs; worktree.tar = committed tree, task.bundle = replayed seed
+# bundle with refs/heads/task + refs/heads/origin/main). Expand into /work
+# and bootstrap git so a guest reviewer sees branch structure and can
+# compute the base…HEAD diff offline. Failure must be LOUD on the serial
+# console: an empty-/work reviewer would fabricate a verdict. On success
+# /stage is removed — its ~90 MB are dead weight for the rest of the
+# session (no write-back exists in this slice).
+if [ -f /stage/worktree.tar ]; then
+  mkdir -p /work
+  if tar -xf /stage/worktree.tar -C /work; then
+    if [ -f /stage/task.bundle ]; then
+      git -C /work init -q
+      if git -C /work fetch -q /stage/task.bundle '+refs/heads/*:refs/heads/*' \
+         && git -C /work checkout -q -f -B task refs/heads/task; then
+        rm -rf /stage
+      else
+        echo "STAGE-IN-FAILED: git bootstrap from /stage/task.bundle" >&2
+      fi
+    fi
+  else
+    echo "STAGE-IN-FAILED: tar extract /stage/worktree.tar" >&2
+  fi
+fi
 EOF
 chmod 755 "$STAGE/etc/rc.sandbox"
 
