@@ -12,9 +12,15 @@ SUMMARY="${2:?Usage: maquinista-done <id> <summary>}"
 AGENT_ID="${AGENT_ID:?AGENT_ID not set}"
 DB="${DATABASE_URL:?DATABASE_URL not set}"
 
-# Resolve test command: from task metadata, env, or default
+# Resolve test command: from task metadata, env, or default. The default
+# carries -timeout 30m: go test's per-package alarm defaults to 10m, and
+# internal/pipeline (the heaviest container churner) needs longer than
+# that on this box whenever the healer fleet is running — four
+# consecutive reds (MAQ-275 heal round, 2026-12-07) were all the alarm
+# firing mid-test while the suite was still progressing normally, not a
+# real hang. 30m is runaway insurance, not the expected spend.
 TEST_CMD=$(psql "$DB" -t -A -c \
-  "SELECT COALESCE(metadata->>'test_cmd', 'go test ./...') FROM tasks WHERE id='$TASK_ID'")
+  "SELECT COALESCE(metadata->>'test_cmd', 'go test -timeout 30m ./...') FROM tasks WHERE id='$TASK_ID'")
 TEST_CMD="${MINUANO_TEST_CMD:-$TEST_CMD}"
 
 echo "▶ Running: $TEST_CMD"
