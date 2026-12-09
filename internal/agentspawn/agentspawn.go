@@ -78,25 +78,44 @@ type FreshParams struct {
 	// tmux-native path. Nil preserves the legacy behavior for callers that
 	// have no provider (tests, CLI one-shots).
 	Prov sandbox.Provider
+	// RegisterWindowRunner, when set, is called with the instance id after a
+	// successful VM spawn so the monitor's window→runner map learns "vm" —
+	// the transcript sources own windows by runner mapping, and an unregistered
+	// VM window is skipped by every source: the mirror grows, no transcript
+	// entry ever reaches the outbox, the round starves (observed live on the
+	// p5gate box proof 09/12 — the reviewer finished INSIDE the VM while the
+	// host saw nothing). Reconcile adoption does the same mapping on restart
+	// (adoptLiveAgent); this is the fresh-spawn half. The daemon wires its
+	// bot state here; nil (tests, CLI one-shots) skips registration.
+	RegisterWindowRunner func(windowID string)
 }
 
 // GuestCapableRoles names the roles that may run inside a sandbox VM.
 //
-// EMPTY by decision of ADR-0021: every role SpawnFresh mints today needs a
-// host resource the guest cannot reach — the task worktree (read-write for
-// implementor/fixer, the review surface for reviewer), credentialed git/gh
-// delivery (the PR is the deliverable; the egress proxy refuses credentialed
-// CONNECT by design, so a guest can never push or open a PR), and the
-// completion verbs (maquinista-done writes Postgres; guests hold no DB
-// credentials — the P4 contract). Spawning one of them into a VM would
-// wedge the turn into the freeze/nudge loop and park needs-human.
+// ADR-0021's default-deny pin, with the first cutover entry (MAQ-301,
+// unblock condition 4 — pre-boot stage-in): reviewer. The review surface
+// ships into the VM as a READ-ONLY stage snapshot (agentspawn stage.go:
+// `git archive` tar + a replayed seed bundle written into the per-VM disk
+// via debugfs before boot); the reviewer never writes (no write-back
+// channel exists) and its VERDICT is already parsed host-side from the
+// transcript mirror, so neither the credential wall (1), the completion
+// wall (2) nor the proof wall (3) applies to this role.
 //
-// The map stays as the cutover seam: when the P5/P6 chain lands (worktree
-// staging into the guest, a guest→host completion channel, credentialed
-// git delivery), add the role here and SpawnFresh's provider branch takes
-// over with no further call-site change. Default-deny, like the egress
-// allowlist: a new role is host-bound until proven otherwise.
-var GuestCapableRoles = map[string]bool{}
+// Everything else stays host-bound: implementor/fixer/merger need RW
+// worktrees plus credentialed git/gh (the PR is the deliverable — the
+// egress proxy refuses credentialed CONNECT by design) and DB completion
+// verbs (maquinista-done writes Postgres; guests hold no credentials).
+// Adding a role here requires its unblock condition landed AND the guest
+// bootstrap that consumes /stage (scripts/mkrootfs.sh rc.sandbox) baked
+// into the deployed rootfs — an image without the rc.sandbox stage-in
+// block would boot guest reviewers into an empty /work.
+//
+// The map stays the cutover seam: a new entry flips that role's spawns to
+// the provider branch with no call-site change. Default-deny, like the
+// egress allowlist: a new role is host-bound until proven otherwise.
+var GuestCapableRoles = map[string]bool{
+	"reviewer": true,
+}
 
 // backendFor resolves the substrate a SpawnFresh session runs on: nil means
 // the tmux-native path (internal/tmux window), non-nil means a sandbox
@@ -152,9 +171,26 @@ func guestEnvFrom(env map[string]string, runnerType, modelOverride string) map[s
 // (no task worktree crosses the boundary — ADR-0021), and readiness is only
 // observable at first drive (the sidecar's first inbox drive; a gone VM
 // fails that row with retry).
-func spawnFreshVM(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config, p FreshParams, runnerType string, prov sandbox.Provider) (string, error) {
+func spawnFreshVM(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config, p FreshParams, runnerType string, role string, prov sandbox.Provider) (string, error) {
 	if err := prov.EnsureSession(cfg.TmuxSessionName); err != nil {
 		return "", fmt.Errorf("ensure sandbox session: %w", err)
+	}
+	// Pre-boot stage-in (ADR-0021 unblock 4, MAQ-301): a task-scoped
+	// guest-capable role enters the VM WITH its worktree — committed tar +
+	// replayed bundle, written into the fresh per-VM disk before boot. A
+	// backend without the Stager capability must never silently boot an
+	// empty /work for a guest-capable role: fail loud, no tmux fallback.
+	if pipelineTaskScopedRoles[role] {
+		stager, ok := prov.(sandbox.Stager)
+		if !ok {
+			return "", fmt.Errorf("agentspawn: backend %q lacks sandbox.Stager — cannot stage the task worktree for guest-capable role %q (agent %s); refusing to boot an empty-VM spawn (ADR-0021)", prov.Backend(), role, p.AgentID)
+		}
+		if p.CWD == "" {
+			return "", fmt.Errorf("agentspawn: guest-capable role %q for %s has no worktree — nothing to stage into the VM (ADR-0021: fails loud, no tmux fallback)", role, p.AgentID)
+		}
+		if err := StageWorktreeInto(stager, p.AgentID, p.CWD); err != nil {
+			return "", err
+		}
 	}
 	_, env := ResolveRunnerCmd(cfg, p.AgentID, p.CWD, true, "", "firecracker")
 	genv := guestEnvFrom(env, runnerType, p.ModelOverride)
@@ -187,14 +223,25 @@ func spawnFreshVM(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config, p
 		return "", fmt.Errorf("sandbox spawn %s: %w", p.AgentID, err)
 	}
 	windowID := inst.ID()
+	if p.RegisterWindowRunner != nil {
+		p.RegisterWindowRunner(windowID)
+	}
 	log.Printf("agentspawn: spawned %s at %s (backend=%s, cwd=%s, runner profile %q, readiness checked at first drive)",
 		p.AgentID, windowID, prov.Backend(), sandbox.GuestWorkDir, runnerType)
 	// The row's cwd becomes the guest path: reconcile respawn feeds it back
 	// as the PTY cwd, and a host worktree path there would kill every
 	// respawn. The task worktree stays recorded on the tasks row for the
-	// host legs (merge gate, gh surface).
+	// host legs (merge gate, gh surface). runner_type flips to the 'vm'
+	// MARKER (same convention as the P4 e2e spawn path): the monitor's
+	// window-ownership check resolves windows through agents.runner_type
+	// when a pool is attached (state.GetWindowRunner DB path) — a resolved
+	// runner name there makes every transcript source skip the window and
+	// the mirror starves the outbox (observed live, p5gate box proof
+	// 09/12). The guest's actual runner profile persists in the VM runDir
+	// (profile.txt) and rides env RUNNER_TYPE; reconcile respawn treats
+	// 'vm' as "use the daemon default" by design.
 	if _, err := pool.Exec(ctx, `
-		UPDATE agents SET tmux_window=$2, cwd=$3, status='running', last_seen=NOW() WHERE id=$1
+		UPDATE agents SET tmux_window=$2, cwd=$3, status='running', runner_type='vm', last_seen=NOW() WHERE id=$1
 	`, p.AgentID, windowID, sandbox.GuestWorkDir); err != nil {
 		return "", fmt.Errorf("finalize agent row: %w", err)
 	}
@@ -289,7 +336,7 @@ func SpawnFresh(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config, p F
 	// backend can host this role, else the tmux-native path below.
 	prov := backendFor(role, p.Prov)
 	if prov != nil {
-		windowID, err = spawnFreshVM(ctx, pool, cfg, p, runnerType, prov)
+		windowID, err = spawnFreshVM(ctx, pool, cfg, p, runnerType, role, prov)
 		if err != nil {
 			return "", err
 		}

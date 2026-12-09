@@ -21,6 +21,13 @@ type VMSpec struct {
 	GuestCID uint32 // virtio-vsock context id (unique among running VMs)
 	VCPUs    int
 	MemMib   int
+	// StageDir, when set, is a host dir whose files are written into the
+	// fresh disk copy under /stage before boot (pre-boot stage-in, MAQ-301
+	// / ADR-0021 unblock 4). The guest's rc.sandbox expands /stage into
+	// /work. Injection happens here — between materializeDisk and the FC
+	// process start — because that is the only moment the image has no
+	// reader; a boot failure discards the disk with the staged copy.
+	StageDir string
 }
 
 // VMProcess is a running VM as the provider sees it. Done() closes when the
@@ -135,6 +142,13 @@ func (l *firecrackerLauncher) Launch(spec VMSpec) (VMProcess, error) {
 	rootfs, err := l.materializeDisk(spec.RunDir)
 	if err != nil {
 		return nil, err
+	}
+	// Pre-boot stage-in (MAQ-301): the staged files must be inside the image
+	// before the FC process exists — after this point the VM owns the disk.
+	if spec.StageDir != "" {
+		if err := injectStage(rootfs, spec.StageDir); err != nil {
+			return nil, fmt.Errorf("stage into %s: %w (spawn fails loud, no empty-/work boot)", rootfs, err)
+		}
 	}
 	vcpus := spec.VCPUs
 	if vcpus <= 0 {

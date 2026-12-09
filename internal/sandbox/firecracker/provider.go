@@ -188,9 +188,22 @@ func (p *Provider) Spawn(session, id, dir, cmd string, env map[string]string) (s
 	p.mu.Unlock()
 
 	runDir := fmt.Sprintf("%s/%s", p.cfg.RunDir, id)
+	// Pre-boot stage-in (MAQ-301): files StageIn'd for this id ride the fresh
+	// disk copy exactly once. The host copy is consumed by the launch —
+	// removed on every exit path, since the disk it was written into dies
+	// with the VM process (fcProcess.Stop) and a leftover host copy would
+	// only leak space. An abandoned stage (Spawn never reached) is collected
+	// by the orphan sweep.
+	stageDir := filepath.Join(runDir, stageDirName)
+	specStage := ""
+	if entries, serr := os.ReadDir(stageDir); serr == nil && len(entries) > 0 {
+		specStage = stageDir
+		defer os.RemoveAll(stageDir)
+	}
 	proc, err := p.launcher.Launch(VMSpec{
 		ID: id, RunDir: runDir, GuestCID: cid,
 		VCPUs: p.cfg.VCPUs, MemMib: p.cfg.MemMib,
+		StageDir: specStage,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("firecracker: launch %s: %w", id, err)

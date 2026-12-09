@@ -233,17 +233,22 @@ func (f *fakeBackend) Spawn(session, id, dir, cmd string, env map[string]string)
 }
 func (f *fakeBackend) Attach(session, id string) (sandbox.Instance, error) { return nil, nil }
 
-// Roles are host-bound by default: a firecracker fleet backend pins every
-// non-guest-capable role to the tmux-native path (nil provider), and nil or
-// tmux providers never route. The empty GuestCapableRoles map IS the
-// ADR-0021 decision — flip it here if a role ever earns guest capability.
+// Default-deny pin (ADR-0021) with the first cutover: reviewer is
+// guest-capable since MAQ-301 (pre-boot stage-in of the task worktree is
+// the unblock condition 4 it needed; VERDICT is parsed host-side from the
+// transcript mirror). Every other pipeline role still needs a host resource
+// the guest cannot reach (RW worktree + credentialed push for
+// implementor/fixer, credentialed gh for merger) and stays pinned.
 func TestBackendFor_HostBoundPin(t *testing.T) {
 	fc := &fakeBackend{name: "firecracker"}
 	tmuxProv := &fakeBackend{name: "tmux"}
-	for _, role := range []string{"implementor", "reviewer", "fixer", "merger", "healer", "user", ""} {
+	for _, role := range []string{"implementor", "fixer", "merger", "healer", "user", ""} {
 		if got := backendFor(role, fc); got != nil {
 			t.Errorf("backendFor(%q, firecracker) routed to a provider — role must stay host-bound (ADR-0021)", role)
 		}
+	}
+	if got := backendFor("reviewer", fc); got == nil {
+		t.Error("reviewer is guest-capable since MAQ-301 — must route to the provider")
 	}
 	if got := backendFor("reviewer", tmuxProv); got != nil {
 		t.Error("a tmux provider must resolve to the tmux-native path (nil)")

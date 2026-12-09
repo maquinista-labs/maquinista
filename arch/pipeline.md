@@ -99,15 +99,22 @@ provider implementation (`linear.go` for Linear).
 SpawnFresh is provider-aware: it receives the daemon sandbox provider and,
 under a firecracker fleet, boots guest-capable roles as real VMs
 (`cmd=""` → static runner profile, cwd `/work`, no tmux readiness wait,
-transcript mirror). **Every pipeline role is host-bound by default**: the
-guest cannot hold the task worktree (no credentialed push/PR through the
+transcript mirror). **The host-bound pin is default-deny**: the guest
+cannot hold a RW task worktree (no credentialed push/PR through the
 fail-closed egress proxy), cannot run the completion verbs (no DB
 credentials in guests — ADR-0014), and cannot produce green proofs (no Go
 toolchain in the rootfs). `agentspawn.GuestCapableRoles` is the cutover
-seam — empty today; adding a role there flips its spawns to VMs with no
-call-site change. Until then a firecracker fleet logs the pin and mints
-tmux-native panes: the flip is inert for the pipeline BY DECISION, not by
-omission. Rollback stays one env line + restart.
+seam — adding a role there flips its spawns to VMs with no call-site
+change. **`reviewer` is guest-capable since MAQ-301** (ADR-0021 unblock 4,
+pre-boot stage-in): the review surface ships into the VM read-only
+(`git archive` tar + a seed-replay bundle debugfs-written into the per-VM
+disk before boot; `rc.sandbox` expands `/stage` into `/work`), the
+reviewer never writes, and the VERDICT is already parsed host-side from
+the transcript mirror — none of the three walls applies. Stage failure
+kills the spawn loud (no tmux fallback, no empty-VM boot). The pinned
+roles (implementor/fixer/merger) still mint tmux-native panes under a
+firecracker fleet: by DECISION, not omission. Rollback stays one env-line
+map edit + restart.
 
 `taskscheduler.Run` runs inside `orchestrator start` (cmd_start.go), in the
 same tickets-enabled block as review dispatch. Wake triggers: LISTEN

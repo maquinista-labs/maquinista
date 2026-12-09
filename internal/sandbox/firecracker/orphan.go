@@ -108,7 +108,9 @@ func sweepOrphans(runDir string, grace time.Duration, now func() time.Time, live
 
 // collectArtifacts removes one orphan dir's space-heavy runtime artifacts
 // — disk.img, serial.log and every api/vmux socket (the egress listener
-// names them <vmux.sock>_<port>) — and reports what went.
+// names them <vmux.sock>_<port>) — plus an unconsumed stage-in dir (MAQ-301:
+// StageIn parked files that Spawn never injected are pure space) — and
+// reports what went.
 func collectArtifacts(dir string) CollectedDir {
 	out := CollectedDir{Dir: dir}
 	names := []string{
@@ -118,6 +120,21 @@ func collectArtifacts(dir string) CollectedDir {
 	}
 	if sockets, err := filepath.Glob(filepath.Join(dir, "vmux.sock*")); err == nil {
 		names = append(names, sockets...)
+	}
+	// The stage dir is collected as a subtree; its files count toward the
+	// reclaimed bytes.
+	stageDir := filepath.Join(dir, stageDirName)
+	if entries, err := os.ReadDir(stageDir); err == nil {
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			if info, err := e.Info(); err == nil {
+				out.Bytes += info.Size()
+				out.Files = append(out.Files, filepath.Join(stageDirName, e.Name()))
+			}
+		}
+		_ = entries
 	}
 	for _, p := range names {
 		info, err := os.Stat(p)
@@ -133,6 +150,11 @@ func collectArtifacts(dir string) CollectedDir {
 		}
 		out.Files = append(out.Files, filepath.Base(p))
 		out.Bytes += info.Size()
+	}
+	// The stage subtree goes with the rest of the artifacts (its files are
+	// accounted above). A missing dir is a no-op.
+	if err := os.RemoveAll(stageDir); err != nil {
+		log.Printf("firecracker: orphan sweep %s: remove %s: %v (kept)", dir, stageDir, err)
 	}
 	return out
 }
