@@ -1370,7 +1370,12 @@ and opens or adopts the PR on the task's branch — adopt-first (head
 branch, then the bracketed ticket key in title/body so a PR a role opened
 from its own branch name is still adopted rather than duplicated,
 MAQ-318), so a retried intent never double-opens — then records `pr_url`
-with `SetPRUrl`'s guarded semantics. `merge_queue` still owns everything
+with `SetPRUrl`'s guarded-notify semantics (guarded UPDATE +
+exactly-once notify). Parity covers those only, not the status
+semantics: since MAQ-325 `SetPRUrl` additionally keeps a task already in
+`ready_to_merge` (operator path, no review downgrade), while the
+drainer's inline replica deliberately takes the review flip (MAQ-320's
+PR-exists → re-review design). `merge_queue` still owns everything
 post-PR: the merge itself, the rebase/conflict legs, and the merge-mode
 gate are unchanged. Full pattern + extension rules:
 [outbox.md](outbox.md).
