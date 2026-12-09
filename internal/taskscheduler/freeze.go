@@ -124,11 +124,26 @@ func RetireFrozenClaims(ctx context.Context, pool *pgxpool.Pool, idle, spawn tim
 			continue
 		}
 		// true_freeze: unchanged MAQ-31 behavior — budget burns, cap parks.
+		// MAQ-324: the stall split within true freezes — a leg that NEVER
+		// streamed (no outbox row ever, no transcript growth during its life)
+		// hung before the model's first token. Its retire carries
+		// cause=first_token_stall (the ledger names the infra class; the
+		// sidecar's first-token watch already retried it in place and failed)
+		// but the respawn budget is UNCHANGED: CountFreezeRetires counts stall
+		// rows, so the cap still parks a systemic endpoint outage.
+		output, oerr := pipeline.AgentProducedOutput(ctx, pool, f.agentID)
+		stalled := oerr == nil && !output
+		stallNote := ""
+		cause := pipeline.CauseTrueFreeze
+		if stalled {
+			stallNote = pipeline.NeverStreamedSuffix
+			cause = pipeline.CauseFirstTokenStall
+		}
 		spent, err := pipeline.CountFreezeRetires(ctx, pool, f.taskID, "watchdog: implementor")
 		if err != nil {
 			return retired, err
 		}
-		note := fmt.Sprintf("watchdog: implementor %s frozen — no outbox activity for %s past the %s spawn grace; tmux pane for this id: %s; auto-retired, claim requeues to ready for a fresh attempt", f.agentID, idle, spawn, pane)
+		note := fmt.Sprintf("watchdog: implementor %s frozen — no outbox activity for %s past the %s spawn grace%s; tmux pane for this id: %s; auto-retired, claim requeues to ready for a fresh attempt", f.agentID, idle, spawn, stallNote, pane)
 		// MAQ-37: the 🆘 carries prose, not the ledger's machine block. The
 		// pane fact stays in the note above; the sentence only surfaces it
 		// when it contradicts the freeze (a live pane over a silent agent is
@@ -142,13 +157,13 @@ func RetireFrozenClaims(ctx context.Context, pool *pgxpool.Pool, idle, spawn tim
 			// Respawn budget spent — a fresh implementor would freeze the
 			// same way. Park needs-human atomically with the retire (the
 			// guarded retire is still the exactly-once dedup).
-			note = fmt.Sprintf("watchdog: implementor %s frozen — no outbox activity for %s past the %s spawn grace; tmux pane for this id: %s; %d respawns already spent, parking needs-human", f.agentID, idle, spawn, pane, spent)
+			note = fmt.Sprintf("watchdog: implementor %s frozen — no outbox activity for %s past the %s spawn grace%s; tmux pane for this id: %s; %d respawns already spent, parking needs-human", f.agentID, idle, spawn, stallNote, pane, spent)
 			human = fmt.Sprintf("the implementor hung %d times (each ~%s with no activity) — the machine gave up and is waiting for you.", spent, pipeline.DurHuman(idle))
 			cleanup = func(tx pgx.Tx) error {
 				return pipeline.ParkEpisodeTx(ctx, tx, f.taskID, "claimed", note)
 			}
 		}
-		applied, err := pipeline.RetireFrozenAgentCause(ctx, pool, f.agentID, f.taskID, note, human, pipeline.CauseTrueFreeze, cleanup)
+		applied, err := pipeline.RetireFrozenAgentCause(ctx, pool, f.agentID, f.taskID, note, human, cause, cleanup)
 		if err != nil {
 			return retired, err
 		}

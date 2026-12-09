@@ -74,6 +74,15 @@ type Config struct {
 	WorkerID string
 	Lease    time.Duration
 	Poll     time.Duration
+	// FirstTokenTimeout is the LLM-boundary first-token bound (MAQ-324):
+	// after driving a prompt into a task-scoped agent, the sidecar watches
+	// the transcript watermark this long and repairs a hung model call in
+	// place (ESC cancel + same-prompt re-drive). 0 disables the watch.
+	FirstTokenTimeout time.Duration
+	// FirstTokenRetries is how many consecutive stalled windows the watch
+	// repairs in place before giving up to the freeze watchdog (and filing
+	// the stall events). See firsttoken.go.
+	FirstTokenRetries int
 	// OnClaim is called just after an inbox row is claimed and before it is
 	// driven to the PTY. The monitor's OutboxSink reads this mapping to stamp
 	// in_reply_to on outbox rows so the relay can route responses back to
@@ -81,13 +90,17 @@ type Config struct {
 	OnClaim func(agentID, inboxID string)
 }
 
-// DefaultConfig returns production defaults.
+// DefaultConfig returns production defaults. The first-token watch bounds
+// come from the shared env pair so one line tunes every sidecar.
 func DefaultConfig(agentID string) Config {
+	timeout, retries := FirstTokenWatchFromEnv()
 	return Config{
-		AgentID:  agentID,
-		WorkerID: fmt.Sprintf("sidecar-%s-%s", agentID, uuid.New().String()[:8]),
-		Lease:    5 * time.Minute,
-		Poll:     10 * time.Second,
+		AgentID:           agentID,
+		WorkerID:          fmt.Sprintf("sidecar-%s-%s", agentID, uuid.New().String()[:8]),
+		Lease:             5 * time.Minute,
+		Poll:              10 * time.Second,
+		FirstTokenTimeout: timeout,
+		FirstTokenRetries: retries,
 	}
 }
 
@@ -206,6 +219,11 @@ func (s *SidecarRunner) processOneInbox(ctx context.Context) (bool, error) {
 	}
 
 	text := extractInboxText(row.Content)
+	// MAQ-324: capture the transcript watermark BEFORE the drive, so the
+	// first-token watch can tell "the model responded" (any watermark
+	// advance — including one racing the drive) from "hung before the first
+	// token" (no advance within the bound).
+	baseline := s.transcriptWatermark(ctx)
 	driveErr := s.driver.Drive(ctx, text)
 
 	tx2, err := s.pool.Begin(ctx)
@@ -220,7 +238,17 @@ func (s *SidecarRunner) processOneInbox(ctx context.Context) (bool, error) {
 	} else if aerr := mailbox.AckInbox(ctx, tx2, row.ID); aerr != nil {
 		log.Printf("sidecar %s: ack %s: %v", s.cfg.AgentID, row.ID, aerr)
 	}
-	return true, tx2.Commit(ctx)
+	if err := tx2.Commit(ctx); err != nil {
+		return true, err
+	}
+	// First-token watch (MAQ-324) runs AFTER the ack commit: the row is done
+	// (the lease question is settled), and the watch — which may re-drive the
+	// same prompt after an ESC cancel — serializes against the next claim
+	// simply by blocking this sidecar's inbox loop for its duration.
+	if driveErr == nil {
+		s.watchFirstToken(ctx, text, baseline)
+	}
+	return true, nil
 }
 
 func (s *SidecarRunner) consumeTranscript(ctx context.Context, events <-chan TranscriptEvent) {

@@ -475,24 +475,30 @@ func TestWatchdog_FrozenReviewerRetired(t *testing.T) {
 	if status != "dead" {
 		t.Fatalf("frozen reviewer status = %q, want dead", status)
 	}
-	// The freeze observation lands for downstream attempts.
-	var note string
+	// The freeze observation lands for downstream attempts — and since
+	// MAQ-324 the victim shape (spawned, never streamed) classifies as a
+	// first-token stall, not a true freeze.
+	var note, cause string
 	if err := pool.QueryRow(ctx, `
-		SELECT content FROM task_context WHERE task_id='tw' AND kind='observation'
-	`).Scan(&note); err != nil {
+		SELECT content, cause FROM task_context WHERE task_id='tw' AND kind='observation'
+	`).Scan(&note, &cause); err != nil {
 		t.Fatalf("freeze observation row: %v", err)
 	}
 	if !strings.Contains(note, "watchdog") {
 		t.Fatalf("observation content = %q, want watchdog note", note)
 	}
-	// 🆘 exactly once: a second pass must be a no-op.
+	if cause != CauseFirstTokenStall {
+		t.Fatalf("observation cause = %q, want first_token_stall (never streamed)", cause)
+	}
+	// 🆘 exactly once: a second pass must be a no-op. MAQ-37 prose names the
+	// stall class, not the generic silence.
 	if err := watchdogPass(ctx, pool, 30*time.Minute, 10*time.Minute, 3, "sess", nil, parkFanout{}); err != nil {
 		t.Fatalf("second watchdogPass: %v", err)
 	}
 	var notifies int
 	if err := pool.QueryRow(ctx, `
 		SELECT COUNT(*) FROM agent_outbox
-		WHERE agent_id = 'pipeline' AND content->>'text' LIKE '%reviewer went silent%'
+		WHERE agent_id = 'pipeline' AND content->>'text' LIKE '%hung before the model even responded%'
 	`).Scan(&notifies); err != nil {
 		t.Fatalf("notify count: %v", err)
 	}
@@ -500,13 +506,19 @@ func TestWatchdog_FrozenReviewerRetired(t *testing.T) {
 		t.Fatalf("🆘 notifications = %d, want exactly 1 after two passes", notifies)
 	}
 
-	// And the re-dispatch: the next spawn pass mints a FRESH reviewer (-r2).
+	// And the re-dispatch: the next spawn pass mints a FRESH reviewer (-r2)
+	// and — the MAQ-324 half of this test — re-issues the same round: the
+	// retired leg never streamed, so no round burns and the prompt rides the
+	// same review:<task>:<round> key.
 	sp := &fakeSpawner{t: t, pool: pool, insertRow: false}
 	if err := dispatchPass(ctx, pool, nil, sp, 10*time.Minute); err != nil {
 		t.Fatalf("dispatchPass: %v", err)
 	}
 	if len(sp.spawns) != 1 || sp.spawns[0].AgentID != "reviewer-tw-r2" {
 		t.Fatalf("respawn = %+v, want exactly reviewer-tw-r2", sp.spawns)
+	}
+	if got := taskCol(t, pool, "tw", "review_rounds"); got != "1" {
+		t.Fatalf("review_rounds after stall respawn = %q, want 1 (round not burned)", got)
 	}
 }
 
