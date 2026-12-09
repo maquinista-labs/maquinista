@@ -1364,11 +1364,29 @@ previously the PR was owed to a separate leg that could die between the
 two writes, leaving `ready_to_merge` with `pr_url NULL` and approvals
 consumed against a card nobody would ever merge). `RunOutboxDrain`
 claims those intents (`FOR UPDATE SKIP LOCKED`, per-task single-flight)
-and opens or adopts the PR on the task's branch — adopt-first, so a
-retried intent never double-opens — then records `pr_url` with
-`SetPRUrl`'s guarded semantics. `merge_queue` still owns everything
+and opens or adopts the PR on the task's branch — adopt-first (head
+branch, then the bracketed ticket key in title/body so a PR a role opened
+from its own branch name is still adopted rather than duplicated,
+MAQ-318), so a retried intent never double-opens — then records `pr_url`
+with `SetPRUrl`'s guarded semantics. `merge_queue` still owns everything
 post-PR: the merge itself, the rebase/conflict legs, and the merge-mode
-gate are unchanged. Full pattern + extension rules: [outbox.md](outbox.md).
+gate are unchanged. Full pattern + extension rules:
+[outbox.md](outbox.md).
+
+### Ready-to-merge silence belt (MAQ-318)
+
+The merge enqueue pass skips `ready_to_merge` tasks with an empty
+`pr_url` — by design, and invisibly: the MAQ-293 incident left a
+merged-ready task linked to nothing for 6+ hours with zero logs. The
+dispatch loop now runs `readyNoPRAlertPass` (in `readyalert.go`): any
+task stuck in `ready_to_merge` with no recorded `pr_url` past 15 minutes
+gets one ⏳ one-liner on the Pipeline topic per ready_to_merge STINT.
+The stint anchor is the newest `open_pr` intent's `created_at` (written
+in the same tx as the flip), falling back to the newest non-marker
+task_context row, then task creation; the exactly-once claim is the
+parkfanout marker shape (INSERT of the anchor as a 'readynopr'
+task_context row), so a new stint re-arms. Notify-only by design —
+recovery is operator work (`tasks set-pr`) or a merge-leg re-arm.
 
 ## TODO
 
