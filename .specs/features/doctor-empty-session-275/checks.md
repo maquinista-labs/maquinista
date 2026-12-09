@@ -83,3 +83,21 @@ onward).
       → PASS (6.0s) with the new `go test -p 1 -timeout 25m` rendered command.
 - [x] Definitive gate: `make vet && go build ./... && go test -timeout 30m ./...`
       → see run record below (r5).
+- [x] First r5 full run red-ed 3× — all attributed, none code-regressions of
+      this branch's content: (1) `TestMigration035_Seed` count 6-vs-7 — OUR
+      stale `seededOutside035` delta double-counted pipeline-healer (merged
+      #91 had already moved it INTO `pipelineTemplateIDs`); resolved by
+      taking main's version wholesale (our delta fully superseded). (2)
+      `TestSpawnRedactsDaemonSecretsFromGuestEnv` — `bind: invalid
+      argument`: the long private GOTMPDIR pushed the vmux unix-socket path
+      past the 108-char limit; environment artifact, green at
+      GOTMPDIR=/home/barceloneta/t (short). (3)
+      `TestEnsureAgent_Concurrency_UniqueLive` (orchestrator, untouched by
+      this branch) — duplicate-pk under full-suite parallel load; PASSES in
+      isolation (2.3s, `go test ./internal/orchestrator/ -run
+      TestEnsureAgent_Concurrency_UniqueLive -count=1`) and in the rerun.
+- [x] **Definitive gate r5b (14:47–15:14 CET): `make vet && go build ./... &&
+      go test -timeout 30m ./...` → EXIT=0, ok 48/48 packages** — pipeline
+      715.5s, soul 72.0s, orchestrator 16.0s, firecracker 3.9s. Private
+      GOCACHE under /home/barceloneta/tmp, GOTMPDIR=/home/barceloneta/t
+      (short — unix-socket path budget; /tmp itself at 73%).
