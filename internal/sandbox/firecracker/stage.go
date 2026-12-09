@@ -91,10 +91,12 @@ func (p *Provider) StageIn(id string, files map[string][]byte) error {
 	return nil
 }
 
-// debugfsBin resolves the debugfs binary (e2fsprogs). On Debian it lives in
-// /sbin — off the PATH of an unprivileged daemon shell — so the well-known
-// sbin dirs are probed explicitly.
-func debugfsBin() (string, error) {
+// resolveDebugfs resolves the debugfs binary (e2fsprogs). On Debian it lives
+// in /sbin — off the PATH of an unprivileged daemon shell — so the well-known
+// sbin dirs are probed explicitly. (Named resolveDebugfs, not debugfsBin:
+// completion_gate_test.go on main owns the debugfsBin test-helper name —
+// the round-5 merge gate caught the redeclaration.)
+func resolveDebugfs() (string, error) {
 	if p, err := exec.LookPath("debugfs"); err == nil {
 		return p, nil
 	}
@@ -125,7 +127,7 @@ var stageStatBlocksRe = regexp.MustCompile(`Blockcount:\s+(\d+)`)
 // under /stage, verifying each one back. The disk is a fresh materialized
 // copy that no VM has opened — this MUST run before the FC process starts.
 func injectStage(disk, stageDir string) error {
-	bin, err := debugfsBin()
+	bin, err := resolveDebugfs()
 	if err != nil {
 		return err
 	}
