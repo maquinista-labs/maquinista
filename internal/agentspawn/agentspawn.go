@@ -231,9 +231,17 @@ func spawnFreshVM(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config, p
 	// The row's cwd becomes the guest path: reconcile respawn feeds it back
 	// as the PTY cwd, and a host worktree path there would kill every
 	// respawn. The task worktree stays recorded on the tasks row for the
-	// host legs (merge gate, gh surface).
+	// host legs (merge gate, gh surface). runner_type flips to the 'vm'
+	// MARKER (same convention as the P4 e2e spawn path): the monitor's
+	// window-ownership check resolves windows through agents.runner_type
+	// when a pool is attached (state.GetWindowRunner DB path) — a resolved
+	// runner name there makes every transcript source skip the window and
+	// the mirror starves the outbox (observed live, p5gate box proof
+	// 09/12). The guest's actual runner profile persists in the VM runDir
+	// (profile.txt) and rides env RUNNER_TYPE; reconcile respawn treats
+	// 'vm' as "use the daemon default" by design.
 	if _, err := pool.Exec(ctx, `
-		UPDATE agents SET tmux_window=$2, cwd=$3, status='running', last_seen=NOW() WHERE id=$1
+		UPDATE agents SET tmux_window=$2, cwd=$3, status='running', runner_type='vm', last_seen=NOW() WHERE id=$1
 	`, p.AgentID, windowID, sandbox.GuestWorkDir); err != nil {
 		return "", fmt.Errorf("finalize agent row: %w", err)
 	}
