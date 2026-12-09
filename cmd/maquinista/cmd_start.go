@@ -474,6 +474,17 @@ func runOrchestratorSupervised(ctx context.Context) error {
 		}()
 		log.Println("dispatcher: started")
 
+		// Work-plane outbox drainer (MAQ-320): executes the open_pr
+		// intents applyVerdict enqueues in the same tx as the
+		// ready_to_merge transition — adopt-first, at-least-once, so a
+		// crash between the two legs can never leave a ghost card.
+		go func() {
+			if err := pipeline.RunOutboxDrain(ctx, pool, gh.New(), pipeline.DefaultOutboxConfig()); err != nil && ctx.Err() == nil {
+				log.Printf("outbox drain: %v", err)
+			}
+		}()
+		log.Println("outbox drain: started")
+
 		// Inbox echo fanout: fans non-Telegram inbox rows to inbox_echoes
 		// so dashboard (and future Slack/Discord) messages are mirrored
 		// back to the agent's Telegram topic as "👤 sender: text".

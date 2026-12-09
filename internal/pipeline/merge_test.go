@@ -40,6 +40,14 @@ type fakeGh struct {
 	commentsErr  error
 	postedBodies []string // bodies passed to PRPostComment, in order
 	postErr      error
+
+	// MAQ-320: PR lifecycle fakes for the work-plane outbox drainer.
+	prURL         string // canned PRExistsForHead result (existing PR URL; "" = none)
+	prCreateURL   string // canned PRCreate result (newly created PR URL)
+	prExistsErr   error
+	prCreateErr   error
+	prCreateCalls int
+	createdPRs    []string // heads passed to PRCreate, in order
 }
 
 func (f *fakeGh) PRChecks(ctx context.Context, pr int) (string, error) {
@@ -70,6 +78,22 @@ func (f *fakeGh) PRUpdateBranch(ctx context.Context, pr int, expectedHeadSHA str
 		f.updateBranchFn()
 	}
 	return nil
+}
+
+func (f *fakeGh) PRExistsForHead(ctx context.Context, branch string) (string, error) {
+	if f.prExistsErr != nil {
+		return "", f.prExistsErr
+	}
+	return f.prURL, nil
+}
+
+func (f *fakeGh) PRCreate(ctx context.Context, head, title, body string) (string, error) {
+	f.prCreateCalls++
+	f.createdPRs = append(f.createdPRs, head)
+	if f.prCreateErr != nil {
+		return "", f.prCreateErr
+	}
+	return f.prCreateURL, nil
 }
 
 type fakeProvider struct {

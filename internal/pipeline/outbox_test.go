@@ -1,0 +1,238 @@
+package pipeline
+
+// Work-plane outbox drainer tests (MAQ-320). Each scenario drives
+// runIntent directly against a disposable Postgres (testPool) with the gh
+// side faked at the GhRunner seam (fakeGh, merge_test.go pattern) — no gh
+// exec in tests. The worktree is a real temp git repo (house pattern: the
+// merge tests run actual git machinery); branch resolution is the
+// idempotency key (D1 — no maq/<taskID> convention).
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/maquinista-labs/maquinista/internal/db"
+)
+
+// seedOutboxWorktree creates a temp git repo with one commit on a known
+// branch so git.CurrentBranch resolves deterministically.
+func seedOutboxWorktree(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	run := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	run("init", "-b", "feat/outbox-task")
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("outbox\n"), 0o644); err != nil {
+		t.Fatalf("write readme: %v", err)
+	}
+	run("add", ".")
+	run("-c", "user.email=test@maquinista", "-c", "user.name=test", "commit", "-m", "init")
+	return dir
+}
+
+// claimOne claims the single pending intent for taskID and returns it.
+func claimOne(t *testing.T, pool *pgxpool.Pool, taskID string) db.OutboxIntent {
+	t.Helper()
+	intents, err := db.ClaimOutboxIntents(context.Background(), pool, 1)
+	if err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	for _, it := range intents {
+		if it.TaskID == taskID {
+			return it
+		}
+	}
+	t.Fatalf("no claimed intent for task %s", taskID)
+	return db.OutboxIntent{}
+}
+
+func intentStatus(t *testing.T, pool *pgxpool.Pool, id int64) string {
+	t.Helper()
+	var s string
+	if err := pool.QueryRow(context.Background(),
+		`SELECT status FROM task_outbox WHERE id=$1`, id).Scan(&s); err != nil {
+		t.Fatalf("intent status: %v", err)
+	}
+	return s
+}
+
+// TestOutbox_StaleIntent_NoSideEffects: an intent whose task already moved
+// on (status != ready_to_merge, or a PR URL already recorded) is completed
+// WITHOUT touching the task or calling gh.
+func TestOutbox_StaleIntent_NoSideEffects(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+
+	// Case A: task left ready_to_merge (parked by a human).
+	execOK(t, pool, `INSERT INTO tasks (id, title, status, worktree_path)
+		VALUES ('ob-stale-a', 'stale a', 'pending_approval', '')`)
+	execOK(t, pool, `INSERT INTO task_outbox (task_id, kind) VALUES ('ob-stale-a', 'open_pr')`)
+
+	// Case B: task still ready_to_merge but a PR URL is already recorded
+	// (a previous attempt got the PR and died before completing).
+	execOK(t, pool, `INSERT INTO tasks (id, title, status, pr_url, pr_state)
+		VALUES ('ob-stale-b', 'stale b', 'ready_to_merge', 'https://github.com/o/r/pull/1', 'open')`)
+	execOK(t, pool, `INSERT INTO task_outbox (task_id, kind) VALUES ('ob-stale-b', 'open_pr')`)
+
+	gh := &fakeGh{prURL: "https://github.com/o/r/pull/99"}
+	cfg := DefaultOutboxConfig()
+	for _, taskID := range []string{"ob-stale-a", "ob-stale-b"} {
+		it := claimOne(t, pool, taskID)
+		if err := runIntent(ctx, pool, gh, cfg, it); err != nil {
+			t.Fatalf("runIntent %s: %v", taskID, err)
+		}
+		if s := intentStatus(t, pool, it.ID); s != "done" {
+			t.Fatalf("%s: intent status = %s, want done", taskID, s)
+		}
+	}
+	if gh.prCreateCalls != 0 {
+		t.Fatalf("PRCreate called %d times on stale intents, want 0", gh.prCreateCalls)
+	}
+	var statusB string
+	if err := pool.QueryRow(ctx, `SELECT status FROM tasks WHERE id='ob-stale-b'`).Scan(&statusB); err != nil {
+		t.Fatalf("task b: %v", err)
+	}
+	if statusB != "ready_to_merge" {
+		t.Fatalf("task b status = %s, want untouched ready_to_merge", statusB)
+	}
+}
+
+// TestOutbox_AdoptPath: the head branch already has an open PR — the
+// drainer adopts it (no create), records pr_url, flips the task to review,
+// and completes the intent.
+func TestOutbox_AdoptPath(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	worktree := seedOutboxWorktree(t)
+	execOK(t, pool, `INSERT INTO tasks (id, title, status, worktree_path)
+		VALUES ('ob-adopt', 'adopt me', 'ready_to_merge', $1)`, worktree)
+	execOK(t, pool, `INSERT INTO task_outbox (task_id, kind) VALUES ('ob-adopt', 'open_pr')`)
+
+	gh := &fakeGh{prURL: "https://github.com/o/r/pull/7"} // PRExistsForHead finds it
+	it := claimOne(t, pool, "ob-adopt")
+	if err := runIntent(ctx, pool, gh, DefaultOutboxConfig(), it); err != nil {
+		t.Fatalf("runIntent: %v", err)
+	}
+
+	var prURL, prState, status string
+	if err := pool.QueryRow(ctx,
+		`SELECT COALESCE(pr_url,''), COALESCE(pr_state,''), status FROM tasks WHERE id='ob-adopt'`).
+		Scan(&prURL, &prState, &status); err != nil {
+		t.Fatalf("task: %v", err)
+	}
+	if prURL != "https://github.com/o/r/pull/7" || prState != "open" || status != "review" {
+		t.Fatalf("task after adopt: pr_url=%q pr_state=%q status=%q", prURL, prState, status)
+	}
+	if gh.prCreateCalls != 0 {
+		t.Fatalf("PRCreate called %d times on adopt path, want 0", gh.prCreateCalls)
+	}
+	if s := intentStatus(t, pool, it.ID); s != "done" {
+		t.Fatalf("intent status = %s, want done", s)
+	}
+}
+
+// TestOutbox_CreatePath: no PR exists for the head branch — the drainer
+// creates one on that branch (the idempotency key) and records it.
+func TestOutbox_CreatePath(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	worktree := seedOutboxWorktree(t)
+	execOK(t, pool, `INSERT INTO tasks (id, title, status, worktree_path)
+		VALUES ('ob-create', 'create me', 'ready_to_merge', $1)`, worktree)
+	execOK(t, pool, `INSERT INTO task_outbox (task_id, kind) VALUES ('ob-create', 'open_pr')`)
+
+	gh := &fakeGh{prCreateURL: "https://github.com/o/r/pull/8"} // PRExistsForHead finds none; PRCreate succeeds
+	it := claimOne(t, pool, "ob-create")
+	if err := runIntent(ctx, pool, gh, DefaultOutboxConfig(), it); err != nil {
+		t.Fatalf("runIntent: %v", err)
+	}
+
+	if gh.prCreateCalls != 1 {
+		t.Fatalf("PRCreate calls = %d, want 1", gh.prCreateCalls)
+	}
+	if len(gh.createdPRs) != 1 || gh.createdPRs[0] != "feat/outbox-task" {
+		t.Fatalf("created heads = %v, want [feat/outbox-task]", gh.createdPRs)
+	}
+	var prURL, status string
+	if err := pool.QueryRow(ctx,
+		`SELECT COALESCE(pr_url,''), status FROM tasks WHERE id='ob-create'`).
+		Scan(&prURL, &status); err != nil {
+		t.Fatalf("task: %v", err)
+	}
+	if prURL != "https://github.com/o/r/pull/8" || status != "review" {
+		t.Fatalf("task after create: pr_url=%q status=%q", prURL, status)
+	}
+	if s := intentStatus(t, pool, it.ID); s != "done" {
+		t.Fatalf("intent status = %s, want done", s)
+	}
+}
+
+// TestOutbox_FailThenCap: each failure re-parks the intent with attempts+1;
+// once the attempt cap is spent the task is parked pending_approval with the
+// reason recorded in task_context and the intent terminalised (done).
+func TestOutbox_FailThenCap(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	// Empty worktree_path → openPRForTask fails as an execution failure
+	// (attempts path), no git machinery needed.
+	execOK(t, pool, `INSERT INTO tasks (id, title, status, worktree_path)
+		VALUES ('ob-cap', 'caps out', 'ready_to_merge', '')`)
+	execOK(t, pool, `INSERT INTO task_outbox (task_id, kind, attempts) VALUES ('ob-cap', 'open_pr', 0)`)
+
+	gh := &fakeGh{}
+	cfg := DefaultOutboxConfig()
+	cfg.MaxAttempts = 1 // cap after one retry: attempts 1 → retry, 2 → park
+
+	// Round 1: fail → attempts=1 ≤ cap → intent re-parked pending.
+	it := claimOne(t, pool, "ob-cap")
+	if err := runIntent(ctx, pool, gh, cfg, it); err != nil {
+		t.Fatalf("runIntent round 1: %v", err)
+	}
+	if s := intentStatus(t, pool, it.ID); s != "pending" {
+		t.Fatalf("round 1: intent status = %s, want pending (re-parked)", s)
+	}
+	var attempts int
+	if err := pool.QueryRow(ctx, `SELECT attempts FROM task_outbox WHERE id=$1`, it.ID).Scan(&attempts); err != nil {
+		t.Fatalf("attempts: %v", err)
+	}
+	if attempts != 1 {
+		t.Fatalf("attempts = %d, want 1", attempts)
+	}
+
+	// Round 2: fail → attempts=2 > cap → park + terminalise.
+	it2 := claimOne(t, pool, "ob-cap")
+	if err := runIntent(ctx, pool, gh, cfg, it2); err != nil {
+		t.Fatalf("runIntent round 2: %v", err)
+	}
+	if s := intentStatus(t, pool, it2.ID); s != "done" {
+		t.Fatalf("round 2: intent status = %s, want done (terminal)", s)
+	}
+	var status string
+	if err := pool.QueryRow(ctx, `SELECT status FROM tasks WHERE id='ob-cap'`).Scan(&status); err != nil {
+		t.Fatalf("task: %v", err)
+	}
+	if status != "pending_approval" {
+		t.Fatalf("task status = %s, want pending_approval (parked on cap)", status)
+	}
+	var reason string
+	if err := pool.QueryRow(ctx, `
+		SELECT content FROM task_context
+		WHERE task_id='ob-cap' AND kind='verdict' AND content LIKE 'outbox: open_pr failed%'`).
+		Scan(&reason); err != nil {
+		t.Fatalf("park reason missing from task_context: %v", err)
+	}
+	if !strings.Contains(reason, "after 2 attempts") {
+		t.Fatalf("park reason = %q, want it to name the attempt count", reason)
+	}
+}

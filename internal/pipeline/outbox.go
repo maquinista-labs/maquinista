@@ -1,0 +1,280 @@
+package pipeline
+
+// Work-plane outbox drainer (MAQ-320). applyVerdict enqueues an open_pr
+// intent in the SAME tx that lands a task in 'ready_to_merge'; this loop
+// claims those intents and executes the owed side effect — open (or adopt)
+// the PR — at-least-once and idempotently. A daemon crash mid-execution is
+// self-healing: stale claims are reclaimable, and the drainer is
+// adopt-first, so a retry never opens a second PR.
+//
+// Mirror of the relay loop (internal/relay): LISTEN task_outbox_new with a
+// poll-interval fallback, batch claim, bounded concurrency.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"sync"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/maquinista-labs/maquinista/internal/db"
+	"github.com/maquinista-labs/maquinista/internal/git"
+)
+
+// OutboxKindOpenPr is the only kind the drainer executes today: the PR the
+// ready_to_merge transition owes.
+const OutboxKindOpenPr = "open_pr"
+
+// OutboxConfig carries the drainer knobs. Zero values fall back to the
+// defaults in DefaultOutboxConfig.
+type OutboxConfig struct {
+	// MaxAttempts caps how many times one intent may fail before the task
+	// is parked pending_approval with the failure reason recorded in
+	// task_context (the escape — no infinite retry loop).
+	MaxAttempts int
+	// PollInterval is the WaitForNotification timeout; a notification is
+	// the fast path, the poll the fallback (and the post-restart catch-up).
+	PollInterval time.Duration
+	// StaleClaim is how long a 'running' claim may sit before another
+	// drainer may reclaim it (daemon-restart self-heal). The window is
+	// enforced by the claim SQL in db.ClaimOutboxIntents (10 minutes);
+	// the field documents the contract.
+	StaleClaim time.Duration
+	// MaxConcurrent bounds how many intents run at once per drain round.
+	MaxConcurrent int
+}
+
+// DefaultOutboxConfig is the frozen default set.
+func DefaultOutboxConfig() OutboxConfig {
+	return OutboxConfig{
+		MaxAttempts:   5,
+		PollInterval:  10 * time.Second,
+		StaleClaim:    10 * time.Minute,
+		MaxConcurrent: 4,
+	}
+}
+
+// withDefaults fills zero knobs from DefaultOutboxConfig.
+func (c OutboxConfig) withDefaults() OutboxConfig {
+	d := DefaultOutboxConfig()
+	if c.MaxAttempts <= 0 {
+		c.MaxAttempts = d.MaxAttempts
+	}
+	if c.PollInterval <= 0 {
+		c.PollInterval = d.PollInterval
+	}
+	if c.StaleClaim <= 0 {
+		c.StaleClaim = d.StaleClaim
+	}
+	if c.MaxConcurrent <= 0 {
+		c.MaxConcurrent = d.MaxConcurrent
+	}
+	return c
+}
+
+// RunOutboxDrain starts the outbox drainer loop. It subscribes to NOTIFY
+// task_outbox_new and, on each wake (or a PollInterval poll fallback),
+// claims a batch of intents and executes them with bounded concurrency.
+// The loop exits when ctx is cancelled.
+func RunOutboxDrain(ctx context.Context, pool *pgxpool.Pool, g GhRunner, cfg OutboxConfig) error {
+	cfg = cfg.withDefaults()
+
+	listener, err := pool.Acquire(ctx)
+	if err != nil {
+		return fmt.Errorf("outbox drain: acquire listener: %w", err)
+	}
+	defer listener.Release()
+
+	if _, err := listener.Exec(ctx, "LISTEN task_outbox_new"); err != nil {
+		return fmt.Errorf("outbox drain: LISTEN: %w", err)
+	}
+
+	sem := make(chan struct{}, cfg.MaxConcurrent)
+	var wg sync.WaitGroup
+
+	drainBatch := func() {
+		intents, err := db.ClaimOutboxIntents(ctx, pool, cfg.MaxConcurrent)
+		if err != nil {
+			log.Printf("outbox drain: claim: %v", err)
+			return
+		}
+		for _, intent := range intents {
+			wg.Add(1)
+			go func(it db.OutboxIntent) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				if err := runIntent(ctx, pool, g, cfg, it); err != nil {
+					log.Printf("outbox drain: intent %d (task %s, %s): %v",
+						it.ID, it.TaskID, it.Kind, err)
+				}
+			}(intent)
+		}
+		wg.Wait()
+	}
+
+	for {
+		// Drain anything queued up before blocking on the next notify.
+		drainBatch()
+
+		waitCtx, cancel := context.WithTimeout(ctx, cfg.PollInterval)
+		_, notifyErr := listener.Conn().WaitForNotification(waitCtx)
+		cancel()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if notifyErr != nil && !errors.Is(notifyErr, context.DeadlineExceeded) {
+			return fmt.Errorf("outbox drain: wait notify: %w", notifyErr)
+		}
+	}
+}
+
+// runIntent executes one claimed intent. The stale-guard runs FIRST: a task
+// that is gone, no longer ready_to_merge, or already carries a PR URL has
+// nothing left to owe — the intent is completed (terminal) without side
+// effects. Otherwise the PR is opened adopt-first on the task's branch,
+// then recorded with the same guarded semantics SetPRUrl uses (replicated
+// inline here because internal/tools/tasks imports this package — D3).
+func runIntent(ctx context.Context, pool *pgxpool.Pool, g GhRunner, cfg OutboxConfig, intent db.OutboxIntent) error {
+	if intent.Kind != OutboxKindOpenPr {
+		log.Printf("outbox drain: unknown kind %q on intent %d — completing", intent.Kind, intent.ID)
+		return db.CompleteOutboxIntent(ctx, pool, intent.ID, intent.TaskID)
+	}
+
+	// ── Stale-guard ────────────────────────────────────────────────
+	var status, prURL, worktree, title string
+	err := pool.QueryRow(ctx, `
+		SELECT status, COALESCE(pr_url, ''), COALESCE(worktree_path, ''), title
+		FROM tasks WHERE id = $1`, intent.TaskID).
+		Scan(&status, &prURL, &worktree, &title)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// Task gone (deleted) — the obligation died with it.
+		return db.CompleteOutboxIntent(ctx, pool, intent.ID, intent.TaskID)
+	}
+	if err != nil {
+		return fmt.Errorf("stale-guard: %w", err)
+	}
+	if status != "ready_to_merge" || prURL != "" {
+		// Already moved on, or a PR is already recorded (a previous
+		// attempt got the PR but died before completing) — nothing owed.
+		return db.CompleteOutboxIntent(ctx, pool, intent.ID, intent.TaskID)
+	}
+
+	// ── Execute: resolve branch → adopt-first → create ─────────────
+	prURL, err = openPRForTask(ctx, g, intent.TaskID, worktree, title)
+	if err != nil {
+		return failIntent(ctx, pool, g, cfg, intent, err)
+	}
+
+	// ── Record the PR (inline SetPRUrl semantics — D3) ─────────────
+	if err := recordPRURL(ctx, pool, intent.TaskID, prURL); err != nil {
+		return failIntent(ctx, pool, g, cfg, intent, err)
+	}
+	return db.CompleteOutboxIntent(ctx, pool, intent.ID, intent.TaskID)
+}
+
+// openPRForTask resolves the task's branch and opens (or adopts) its PR.
+// An empty worktree_path or a failed branch resolution is an execution
+// failure — it flows through the attempts path, not the stale-guard.
+func openPRForTask(ctx context.Context, g GhRunner, taskID, worktree, title string) (string, error) {
+	if worktree == "" {
+		return "", fmt.Errorf("task %s has no worktree_path", taskID)
+	}
+	branch, err := git.CurrentBranch(worktree)
+	if err != nil {
+		return "", fmt.Errorf("resolve branch for task %s: %w", taskID, err)
+	}
+	// Adopt-first: a retry must never open a second PR (D1 idempotency —
+	// the branch is the deterministic key, there is no maq/<taskID>
+	// branch convention).
+	if url, err := g.PRExistsForHead(ctx, branch); err != nil {
+		return "", fmt.Errorf("adopt PR for %s: %w", taskID, err)
+	} else if url != "" {
+		return url, nil
+	}
+	body := fmt.Sprintf("Automated PR for task %s (pipeline outbox, MAQ-320).", taskID)
+	url, err := g.PRCreate(ctx, branch, title, body)
+	if err != nil {
+		return "", fmt.Errorf("create PR for %s: %w", taskID, err)
+	}
+	if url == "" {
+		return "", fmt.Errorf("create PR for %s: empty PR url", taskID)
+	}
+	return url, nil
+}
+
+// recordPRURL applies the PR URL to the task with the exact guarded
+// semantics of tasks.SetPRUrl (replicated inline — internal/tools/tasks
+// imports this package, so importing it back would be a cycle): the
+// guarded UPDATE only fires when something actually changes, and the
+// 📤 notify fires exactly like SetPRUrl's.
+func recordPRURL(ctx context.Context, pool *pgxpool.Pool, taskID, url string) error {
+	var landedTitle string
+	err := pool.QueryRow(ctx, `
+		UPDATE tasks
+		SET pr_url = $2, pr_state = 'open', status = 'review'
+		WHERE id = $1
+		  AND (pr_url IS DISTINCT FROM $2
+		       OR COALESCE(pr_state, '') IS DISTINCT FROM 'open'
+		       OR status IS DISTINCT FROM 'review')
+		RETURNING title`, taskID, url).Scan(&landedTitle)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// Guard found nothing to change: either the task is already in the
+		// target state (idempotent re-set — no-op, like SetPRUrl) or it is
+		// gone.
+		var exists bool
+		if e := pool.QueryRow(ctx,
+			`SELECT EXISTS(SELECT 1 FROM tasks WHERE id = $1)`, taskID).Scan(&exists); e != nil {
+			return fmt.Errorf("check task %s: %w", taskID, e)
+		}
+		if !exists {
+			return fmt.Errorf("no task %q", taskID)
+		}
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("record PR url for %s: %w", taskID, err)
+	}
+	NotifyTaskf(ctx, pool, taskID, "📤 %s: PR opened → review.\n🔗 PR: %s",
+		TaskTitle(ctx, pool, taskID), url)
+	return nil
+}
+
+// failIntent is the failure leg: re-park the intent with attempts+1, and
+// once the attempt cap is spent, park the task pending_approval with the
+// failure reason in task_context and terminalise the intent (the escape —
+// a permanently failing gh never loops forever).
+func failIntent(ctx context.Context, pool *pgxpool.Pool, _ GhRunner, cfg OutboxConfig, intent db.OutboxIntent, cause error) error {
+	attempts, err := db.FailOutboxIntent(ctx, pool, intent.ID, intent.TaskID)
+	if err != nil {
+		return fmt.Errorf("fail intent %d: %w", intent.ID, err)
+	}
+	if attempts <= cfg.MaxAttempts {
+		return nil // retry on a later drain round
+	}
+
+	// Escape: park the task + record the reason + terminalise the intent.
+	// ParkEpisodeTx is guarded on the task still being 'ready_to_merge',
+	// so a raced transition writes nothing. The intent terminalisation is
+	// a guarded UPDATE here (not CompleteOutboxIntent — FailOutboxIntent
+	// already moved the row out of 'running').
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return fmt.Errorf("begin escape tx: %w", err)
+	}
+	defer tx.Rollback(ctx)
+	why := fmt.Sprintf("outbox: open_pr failed after %d attempts: %v", attempts, cause)
+	if err := ParkEpisodeTx(ctx, tx, intent.TaskID, "ready_to_merge", why); err != nil {
+		return fmt.Errorf("park on escape: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE task_outbox SET status = 'done', done_at = now()
+		WHERE id = $1 AND task_id = $2 AND status = 'pending'`,
+		intent.ID, intent.TaskID); err != nil {
+		return fmt.Errorf("terminalise intent %d: %w", intent.ID, err)
+	}
+	return tx.Commit(ctx)
+}
