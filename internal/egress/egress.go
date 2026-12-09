@@ -95,6 +95,20 @@ type Proxy struct {
 	Creds       CredentialSource
 	AuditLogger *log.Logger // receives audit-write failures; never silently dropped
 
+	// LocalRoutes mounts host-side handlers BEHIND the allowlist: a request
+	// for host H with an allowlist row for H and an entry LocalRoutes[H] is
+	// served by that handler in-process (origin-form) instead of being dialed
+	// upstream. This is how the git relay (internal/sandbox/gitrelay,
+	// MAQ-302) hangs off the guest's only HTTP path: guests see plain
+	// http://git.relay/... and the host-side handler does the TLS + the
+	// credential against the real git server. Routing here is TRANSPORT only:
+	// the allowlist rule row still decides reachability (a route without a
+	// rule row is 403 not_allowlisted), CONNECT tunneling to a routed host is
+	// refused (the route is plain-http by contract), and every hop is audited
+	// exactly like a dialed upstream. Nil map = no local routes (legacy
+	// behavior untouched).
+	LocalRoutes map[string]http.Handler
+
 	// client performs the upstream call. Redirects are followed here (see the
 	// package comment) with CheckRedirect re-checking the allowlist per hop.
 	client *http.Client
@@ -133,6 +147,16 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p.servePlain(w, r)
 }
 
+// localHandler returns the in-process handler for host, if the wiring mounted
+// one. Purely a routing lookup: the CALLER has already matched the allowlist.
+func (p *Proxy) localHandler(host string) (http.Handler, bool) {
+	if p.LocalRoutes == nil {
+		return nil, false
+	}
+	h, ok := p.LocalRoutes[strings.ToLower(host)]
+	return h, ok
+}
+
 // servePlain handles absolute-form http:// requests from the guest and performs
 // the upstream call itself: TLS, redirects and Authorization all stay on the
 // host, and the guest receives the final response.
@@ -157,6 +181,14 @@ func (p *Proxy) servePlain(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		p.audit(r.Context(), host, r.Method, safePath(r), false, ReasonNotAllowlisted, http.StatusForbidden, 0)
 		http.Error(w, fmt.Sprintf("egress proxy: host %q is not on the allowlist for this agent", host), http.StatusForbidden)
+		return
+	}
+
+	// A locally-routed host (the git relay) is served in-process — same
+	// policy gate as every dialed upstream (the rule above), host-side TLS
+	// and credentials inside the handler, guest still speaks plain http.
+	if h, routed := p.localHandler(host); routed {
+		p.serveLocal(w, r, h, host)
 		return
 	}
 
@@ -232,6 +264,50 @@ func (p *Proxy) authorizeRedirect(req *http.Request) error {
 	return nil
 }
 
+// serveLocal hands an allowlisted request to the in-process handler
+// (LocalRoutes): the request is normalized to ORIGIN form (scheme/host
+// cleared — the handler is not a proxy hop, it IS the host), proxy-hop
+// headers are stripped, and the response — including streamed bodies — is
+// the handler's own write to the guest. Audited with the status the handler
+// wrote, so a relay refusal lands in sandbox_egress_audit like any block.
+func (p *Proxy) serveLocal(w http.ResponseWriter, r *http.Request, h http.Handler, host string) {
+	local := r.Clone(r.Context())
+	local.URL.Scheme = ""
+	local.URL.Host = ""
+	local.RequestURI = ""
+	local.Header = upstreamHeaders(r.Header)
+	sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
+	h.ServeHTTP(sw, local)
+	p.audit(r.Context(), host, r.Method, safePath(r), true, ReasonOK, sw.status, sw.bytes)
+}
+
+// statusWriter records what the local handler wrote (status + byte count)
+// for the audit row. Status 200 is the implicit net/http default.
+type statusWriter struct {
+	http.ResponseWriter
+	status int
+	bytes  int64
+}
+
+func (w *statusWriter) WriteHeader(code int) {
+	w.status = code
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusWriter) Write(b []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(b)
+	w.bytes += int64(n)
+	return n, err
+}
+
+// Flush passes through so local handlers streaming large bodies (git
+// packs) keep progressive delivery to the guest.
+func (w *statusWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
 // serveConnect implements the CONNECT decision: tunnels exist only for
 // allowlisted hosts without a credential_ref (a pure TCP pipe, TLS end to end
 // between guest and upstream — the host can neither see nor inject into it).
@@ -253,6 +329,15 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		p.audit(r.Context(), host, r.Method, path, false, ReasonNotAllowlisted, http.StatusForbidden, 0)
 		http.Error(w, fmt.Sprintf("egress proxy: host %q is not on the allowlist for this agent", host), http.StatusForbidden)
+		return
+	}
+	// A locally-routed host has no TCP upstream to tunnel to: the route is
+	// plain-http by contract (the guest URL is http://<host>/...), and a
+	// TLS tunnel would bypass the handler entirely — refused by design,
+	// same class as credentialed CONNECT (ADR-0021's credential wall).
+	if _, routed := p.localHandler(host); routed {
+		p.audit(r.Context(), host, r.Method, path, false, ReasonConnectRefused, http.StatusForbidden, 0)
+		http.Error(w, fmt.Sprintf("egress proxy: CONNECT to %q is refused: this host is served by a host-side relay — use the plain http://%s/... URL (TLS and credentials happen on the host, never in the guest)", host, host), http.StatusForbidden)
 		return
 	}
 	if rule.CredentialRef != "" {

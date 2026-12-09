@@ -30,9 +30,10 @@
 //	MAQUINISTA_KVM_GATE_RUNDIR=dir     default ~/sandbox-gate-run (plan gate 8: never /tmp)
 //	MAQUINISTA_KVM_GATE_HOLDSECONDS=n  hold window for the abort run (default 0)
 //
-// The E2 gate (e2_gate_test.go, MAQUINISTA_E2_GATE=1) shares this TestMain:
-// setting either env var installs the signal handler, so `timeout -s TERM`
-// against the test binary tears down BOTH gates' tracked VMs.
+// The E2 gate (e2_gate_test.go, MAQUINISTA_E2_GATE=1) and the gitrelay proof
+// (gitrelay_proof_test.go, MAQUINISTA_GITRELAY_PROOF=1) share this TestMain:
+// setting any of the three env vars installs the signal handler, so
+// `timeout -s TERM` against the test binary tears down ALL gates' tracked VMs.
 package firecracker
 
 import (
@@ -101,7 +102,7 @@ func gateKillAll() {
 // the test binary mid-session must not leave an FC process behind. Non-gate
 // runs (unit tests) keep the stock behavior — no signal handler installed.
 func TestMain(m *testing.M) {
-	if os.Getenv("MAQUINISTA_KVM_GATE") != "" || os.Getenv("MAQUINISTA_E2_GATE") != "" {
+	if os.Getenv("MAQUINISTA_KVM_GATE") != "" || os.Getenv("MAQUINISTA_E2_GATE") != "" || os.Getenv("MAQUINISTA_GITRELAY_PROOF") != "" {
 		ch := make(chan os.Signal, 1)
 		signal.Notify(ch, syscall.SIGTERM, syscall.SIGINT)
 		done := make(chan int, 1)

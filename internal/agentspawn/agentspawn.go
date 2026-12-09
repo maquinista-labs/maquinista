@@ -25,6 +25,7 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/monitor"
 	"github.com/maquinista-labs/maquinista/internal/runner"
 	"github.com/maquinista-labs/maquinista/internal/sandbox"
+	"github.com/maquinista-labs/maquinista/internal/sandbox/gitrelay"
 	"github.com/maquinista-labs/maquinista/internal/soul"
 	"github.com/maquinista-labs/maquinista/internal/tmux"
 )
@@ -157,6 +158,30 @@ func spawnFreshVM(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config, p
 	}
 	_, env := ResolveRunnerCmd(cfg, p.AgentID, p.CWD, true, "", "firecracker")
 	genv := guestEnvFrom(env, runnerType, p.ModelOverride)
+	// MAQ-302: arm the credentialed git seam BEFORE the spawn — the egress
+	// factory runs inside prov.Spawn and only serves a proxy when the agent
+	// has at least one sandbox_egress_rules row, so the rule insert must
+	// land first. The rule row is the EXISTING seam (host=git.relay,
+	// credential_ref NULL — the token never enters the DB); the slug scopes
+	// the host-side relay and names the guest remote. Task-unbound or
+	// origin-less spawns get neither (loud log): an anonymous git.relay rule
+	// would advertise a service the relay refuses anyway. Best-effort by
+	// decision: today every VM spawn is host-bound for git purposes
+	// (ADR-0021 pin), so a failed arm must not kill the spawn — the log
+	// line is the audit trail until the pin opens.
+	if p.TaskID != "" {
+		if slug, serr := gitrelay.OriginSlug(ctx, p.CWD); serr != nil || slug == "" {
+			log.Printf("agentspawn: git relay not armed for %s: origin slug of %q unresolvable (%v)", p.AgentID, p.CWD, serr)
+		} else if _, ierr := pool.Exec(ctx, `
+			INSERT INTO sandbox_egress_rules (agent_id, host, scheme)
+			VALUES ($1, $2, 'https') ON CONFLICT DO NOTHING
+		`, p.AgentID, gitrelay.Host); ierr != nil {
+			log.Printf("agentspawn: git relay rule insert failed for %s: %v (continuing without the git seam)", p.AgentID, ierr)
+		} else {
+			genv["MAQUINISTA_GIT_REMOTE"] = gitrelay.RemoteURL(slug)
+			log.Printf("agentspawn: git relay armed for %s: rule host=%s, MAQUINISTA_GIT_REMOTE=%s (token stays host-side)", p.AgentID, gitrelay.Host, genv["MAQUINISTA_GIT_REMOTE"])
+		}
+	}
 	inst, err := prov.Spawn(cfg.TmuxSessionName, p.AgentID, sandbox.GuestWorkDir, "", genv)
 	if err != nil {
 		return "", fmt.Errorf("sandbox spawn %s: %w", p.AgentID, err)
