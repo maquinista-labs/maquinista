@@ -95,17 +95,27 @@ func ValidateDAG(ctx context.Context, pool *pgxpool.Pool) error {
 // fires exactly once per transition — a re-set with the same URL/state is
 // an idempotent no-op that announces nothing; a NEW URL is a new PR-opened
 // transition and announces again.
+//
+// The flip is also state-aware (MAQ-325): a task already in
+// 'ready_to_merge' keeps that status — it is never downgraded back to
+// 'review'. The merge enqueue pass scans ready_to_merge + pr_url, so
+// stamping the URL there makes the task enqueue-eligible immediately
+// instead of costing a full reviewer round to re-derive an approval it
+// already has; the note says "PR linked". Fresh tasks (and any other
+// status) keep the first-open behavior: flip to 'review' + announce.
 func SetPRUrl(ctx context.Context, pool *pgxpool.Pool, taskID, url string) error {
-	var title string
+	var title, status string
 	err := pool.QueryRow(ctx, `
 		UPDATE tasks
-		SET pr_url = $2, pr_state = 'open', status = 'review'
+		SET pr_url = $2, pr_state = 'open',
+		    status = CASE WHEN status = 'ready_to_merge' THEN status ELSE 'review' END
 		WHERE id = $1
 		  AND (pr_url IS DISTINCT FROM $2
 		       OR COALESCE(pr_state, '') IS DISTINCT FROM 'open'
-		       OR status IS DISTINCT FROM 'review')
-		RETURNING title
-	`, taskID, url).Scan(&title)
+		       OR (status IS DISTINCT FROM 'review'
+		           AND status IS DISTINCT FROM 'ready_to_merge'))
+		RETURNING title, status
+	`, taskID, url).Scan(&title, &status)
 	if errors.Is(err, pgx.ErrNoRows) {
 		// Either the task does not exist, or this exact PR state is already
 		// recorded (idempotent re-set — transition already announced).
@@ -124,7 +134,14 @@ func SetPRUrl(ctx context.Context, pool *pgxpool.Pool, taskID, url string) error
 	}
 	// Task-stamped (MAQ-37): the canonical [MAQ-n] headline and the Linear
 	// issue link ride via the notify seam's decoration; the task_id key
-	// makes the note reply-commentable (MAQ-24).
+	// makes the note reply-commentable (MAQ-24). The landed status picks
+	// the wording: ready_to_merge was kept (MAQ-325), everything else took
+	// the review flip.
+	if status == "ready_to_merge" {
+		pipeline.NotifyTaskf(ctx, pool, taskID, "🔗 %s: PR linked → ready_to_merge kept (no review downgrade).\n🔗 PR: %s",
+			pipeline.TaskTitle(ctx, pool, taskID), url)
+		return nil
+	}
 	pipeline.NotifyTaskf(ctx, pool, taskID, "📤 %s: PR opened → review.\n🔗 PR: %s",
 		pipeline.TaskTitle(ctx, pool, taskID), url)
 	return nil

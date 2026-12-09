@@ -1022,7 +1022,9 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
   scheduler; reviewer round N, review dispatch; fixer round N, fixer
   pass — the merger arm was already announced at conflict time), PR opened
   (`tools.SetPRUrl`'s guarded flip; a new URL re-announces, an idempotent
-  re-set does not), gate red (CI below cap), and requeue-after-heal (the
+  re-set does not, and a task already in `ready_to_merge` keeps that
+  status — the URL stamps in with a "PR linked" note instead of a review
+  downgrade, so the merge enqueue pass picks it up immediately — MAQ-325), gate red (CI below cap), and requeue-after-heal (the
   stale-claim reaper). Cross-package arms use the exported `Notifyf` /
   `TaskTitle`; the dead-Telegram contract holds — a failed note is logged
   and never fails the transition it reports.
@@ -1368,7 +1370,12 @@ and opens or adopts the PR on the task's branch — adopt-first (head
 branch, then the bracketed ticket key in title/body so a PR a role opened
 from its own branch name is still adopted rather than duplicated,
 MAQ-318), so a retried intent never double-opens — then records `pr_url`
-with `SetPRUrl`'s guarded semantics. `merge_queue` still owns everything
+with `SetPRUrl`'s guarded-notify semantics (guarded UPDATE +
+exactly-once notify). Parity covers those only, not the status
+semantics: since MAQ-325 `SetPRUrl` additionally keeps a task already in
+`ready_to_merge` (operator path, no review downgrade), while the
+drainer's inline replica deliberately takes the review flip (MAQ-320's
+PR-exists → re-review design). `merge_queue` still owns everything
 post-PR: the merge itself, the rebase/conflict legs, and the merge-mode
 gate are unchanged. Full pattern + extension rules:
 [outbox.md](outbox.md).

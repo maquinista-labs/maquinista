@@ -137,8 +137,13 @@ func RunOutboxDrain(ctx context.Context, pool *pgxpool.Pool, g GhRunner, cfg Out
 // that is gone, no longer ready_to_merge, or already carries a PR URL has
 // nothing left to owe — the intent is completed (terminal) without side
 // effects. Otherwise the PR is opened adopt-first on the task's branch,
-// then recorded with the same guarded semantics SetPRUrl uses (replicated
+// then recorded with SetPRUrl's guarded-notify semantics (replicated
 // inline here because internal/tools/tasks imports this package — D3).
+// Parity covers the guarded UPDATE + exactly-once notify only, NOT the
+// status semantics: since MAQ-325 SetPRUrl keeps a task already in
+// 'ready_to_merge' (operator path, no review downgrade), while this
+// drainer's record deliberately takes the review flip (MAQ-320's
+// PR-exists → re-review design). See recordPRURL.
 func runIntent(ctx context.Context, pool *pgxpool.Pool, g GhRunner, cfg OutboxConfig, intent db.OutboxIntent) error {
 	if intent.Kind != OutboxKindOpenPr {
 		log.Printf("outbox drain: unknown kind %q on intent %d — completing", intent.Kind, intent.ID)
@@ -173,7 +178,8 @@ func runIntent(ctx context.Context, pool *pgxpool.Pool, g GhRunner, cfg OutboxCo
 		return failIntent(ctx, pool, g, cfg, intent, err)
 	}
 
-	// ── Record the PR (inline SetPRUrl semantics — D3) ─────────────
+	// ── Record the PR (inline replica — drainer keeps the review
+	// flip, see recordPRURL — D3) ──────────────────────────────────
 	if err := recordPRURL(ctx, pool, intent.TaskID, prURL); err != nil {
 		return failIntent(ctx, pool, g, cfg, intent, err)
 	}
@@ -233,11 +239,19 @@ func openPRForTask(ctx context.Context, g GhRunner, taskID, worktree, title, key
 	return url, nil
 }
 
-// recordPRURL applies the PR URL to the task with the exact guarded
+// recordPRURL applies the PR URL to the task with the guarded-notify
 // semantics of tasks.SetPRUrl (replicated inline — internal/tools/tasks
 // imports this package, so importing it back would be a cycle): the
 // guarded UPDATE only fires when something actually changes, and the
 // 📤 notify fires exactly like SetPRUrl's.
+//
+// One deliberate divergence since MAQ-325: SetPRUrl keeps a task already
+// in 'ready_to_merge' (the operator path — `tasks set-pr` must not
+// downgrade a merge-eligible task), while this drainer replica always
+// takes the status = 'review' flip — MAQ-320's PR-exists → re-review
+// design wants a drainer-recorded PR to re-enter review rather than
+// become merge-eligible on the URL stamp alone. Parity is therefore the
+// guarded UPDATE + exactly-once notify, not the status semantics.
 func recordPRURL(ctx context.Context, pool *pgxpool.Pool, taskID, url string) error {
 	var landedTitle string
 	err := pool.QueryRow(ctx, `
