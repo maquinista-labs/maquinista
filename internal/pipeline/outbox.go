@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -164,7 +165,10 @@ func runIntent(ctx context.Context, pool *pgxpool.Pool, g GhRunner, cfg OutboxCo
 	}
 
 	// ── Execute: resolve branch → adopt-first → create ─────────────
-	prURL, err = openPRForTask(ctx, g, intent.TaskID, worktree, title)
+	// MAQ-318: the ticket key rides along — adoption matches by key too, so
+	// a PR a role opened from its own branch name is still the task's PR.
+	key := taskIssueKey(ctx, pool, intent.TaskID)
+	prURL, err = openPRForTask(ctx, g, intent.TaskID, worktree, title, key)
 	if err != nil {
 		return failIntent(ctx, pool, g, cfg, intent, err)
 	}
@@ -177,9 +181,14 @@ func runIntent(ctx context.Context, pool *pgxpool.Pool, g GhRunner, cfg OutboxCo
 }
 
 // openPRForTask resolves the task's branch and opens (or adopts) its PR.
-// An empty worktree_path or a failed branch resolution is an execution
-// failure — it flows through the attempts path, not the stale-guard.
-func openPRForTask(ctx context.Context, g GhRunner, taskID, worktree, title string) (string, error) {
+// Adoption is two-step (MAQ-318): head-branch equality first — exact,
+// deterministic — then the ticket key in title/body, so a PR a role opened
+// from its own branch name (the healer's `maq293-orphan-sweep` against task
+// branch `maq293`) is adopted instead of duplicated. Only when neither
+// matches is a PR created. An empty worktree_path or a failed branch
+// resolution is an execution failure — it flows through the attempts path,
+// not the stale-guard.
+func openPRForTask(ctx context.Context, g GhRunner, taskID, worktree, title, key string) (string, error) {
 	if worktree == "" {
 		return "", fmt.Errorf("task %s has no worktree_path", taskID)
 	}
@@ -195,8 +204,26 @@ func openPRForTask(ctx context.Context, g GhRunner, taskID, worktree, title stri
 	} else if url != "" {
 		return url, nil
 	}
+	// Key match (MAQ-318): the PR exists but lives on a foreign head. A gh
+	// failure here is NOT fatal — the key leg is a widening net, and failing
+	// the intent because the net tore would block the create fallback on a
+	// task whose branch legitimately has no PR.
+	if key != "" {
+		if url, err := g.PROpenForKey(ctx, key); err != nil {
+			log.Printf("outbox drain: key adopt for %s (%s): %v (falling through to create)", taskID, key, err)
+		} else if url != "" {
+			return url, nil
+		}
+	}
+	// A created PR must itself be key-matchable (the next adopt pass — and
+	// the writeback sync — key off the same [MAQ-n] carrier): prefix the
+	// bracketed key when the title lacks it.
+	createTitle := title
+	if key != "" && !strings.Contains(strings.ToLower(title), "["+strings.ToLower(key)+"]") {
+		createTitle = "[" + key + "] " + title
+	}
 	body := fmt.Sprintf("Automated PR for task %s (pipeline outbox, MAQ-320).", taskID)
-	url, err := g.PRCreate(ctx, branch, title, body)
+	url, err := g.PRCreate(ctx, branch, createTitle, body)
 	if err != nil {
 		return "", fmt.Errorf("create PR for %s: %w", taskID, err)
 	}
