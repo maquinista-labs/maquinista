@@ -106,6 +106,14 @@ ip link set lo up 2>/dev/null || true
 if [ -f /stage/worktree.tar ]; then
   mkdir -p /work
   if tar -xf /stage/worktree.tar -C /work; then
+    # The rootfs bakes /work with the BUILD host's uid (mkrootfs runs
+    # unprivileged; mke2fs -d preserves the staging dir's ownership), and
+    # busybox tar as root restores the tar's uid fields — barceloneta's.
+    # git then refuses the repo ("detected dubious ownership": /work owner
+    # 1000 != euid 0) and every guest git command dies with rc=128. The
+    # guest is single-user root: reclaim the tree (observed live on the
+    # p5gate box proof 09/12).
+    chown -R 0:0 /work 2>/dev/null || true
     if [ -f /stage/task.bundle ]; then
       git -C /work init -q
       if git -C /work fetch -q /stage/task.bundle '+refs/heads/*:refs/heads/*' \

@@ -21,8 +21,14 @@ type pipelineReviewerSpawner struct {
 	sidecars *sidecar.Manager
 	// prov is the daemon sandbox provider (MAQ-289). Roles are host-bound
 	// by default (ADR-0021), so a firecracker fleet logs the pin and spawns
-	// tmux-native; a future guest-capable reviewer would ride this through.
+	// tmux-native; a guest-capable reviewer (MAQ-301) rides this through.
 	prov sandbox.Provider
+	// registerWindow mirrors the daemon's bot-state window→runner mapping
+	// into fresh VM spawns (spawnFreshVM's RegisterWindowRunner) — the
+	// monitor-poll ownership marker that otherwise only reconcile adoption
+	// writes; without it a fresh reviewer's transcript never reaches the
+	// outbox (MAQ-301 box proof).
+	registerWindow func(windowID string)
 }
 
 // errNoSidecars parks reviewer spawning when the sidecar manager is
@@ -46,14 +52,15 @@ func (s pipelineReviewerSpawner) SpawnReviewer(ctx context.Context, p pipeline.R
 		template = pipeline.ReviewerSoulTemplate
 	}
 	_, err := agentspawn.SpawnFresh(ctx, s.pool, s.cfg, agentspawn.FreshParams{
-		AgentID:        p.AgentID,
-		CWD:            p.WorktreePath,
-		SoulTemplateID: template,
-		RunnerType:     p.RunnerType,
-		Role:           role,
-		TaskID:         p.TaskID,
-		ModelOverride:  p.Model,
-		Prov:           s.prov,
+		AgentID:              p.AgentID,
+		CWD:                  p.WorktreePath,
+		SoulTemplateID:       template,
+		RunnerType:           p.RunnerType,
+		Role:                 role,
+		TaskID:               p.TaskID,
+		ModelOverride:        p.Model,
+		Prov:                 s.prov,
+		RegisterWindowRunner: s.registerWindow,
 	}, s.sidecars)
 	return err
 }

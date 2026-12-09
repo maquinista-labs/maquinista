@@ -78,6 +78,16 @@ type FreshParams struct {
 	// tmux-native path. Nil preserves the legacy behavior for callers that
 	// have no provider (tests, CLI one-shots).
 	Prov sandbox.Provider
+	// RegisterWindowRunner, when set, is called with the instance id after a
+	// successful VM spawn so the monitor's window→runner map learns "vm" —
+	// the transcript sources own windows by runner mapping, and an unregistered
+	// VM window is skipped by every source: the mirror grows, no transcript
+	// entry ever reaches the outbox, the round starves (observed live on the
+	// p5gate box proof 09/12 — the reviewer finished INSIDE the VM while the
+	// host saw nothing). Reconcile adoption does the same mapping on restart
+	// (adoptLiveAgent); this is the fresh-spawn half. The daemon wires its
+	// bot state here; nil (tests, CLI one-shots) skips registration.
+	RegisterWindowRunner func(windowID string)
 }
 
 // GuestCapableRoles names the roles that may run inside a sandbox VM.
@@ -213,6 +223,9 @@ func spawnFreshVM(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config, p
 		return "", fmt.Errorf("sandbox spawn %s: %w", p.AgentID, err)
 	}
 	windowID := inst.ID()
+	if p.RegisterWindowRunner != nil {
+		p.RegisterWindowRunner(windowID)
+	}
 	log.Printf("agentspawn: spawned %s at %s (backend=%s, cwd=%s, runner profile %q, readiness checked at first drive)",
 		p.AgentID, windowID, prov.Backend(), sandbox.GuestWorkDir, runnerType)
 	// The row's cwd becomes the guest path: reconcile respawn feeds it back
