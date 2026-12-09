@@ -160,6 +160,39 @@ Collection is logged per dir with the bytes reclaimed (Result tally
 left for an operator to act on. Under tmux the arm no-ops (nothing there
 owns run dirs); the two arms are premise-exclusive by design.
 
+**Task arm: the state-vs-artifact sweep (MAQ-321).** The same loop also
+cards tasks whose STATE promises an artifact that does not exist — runs
+for EVERY backend (tasks and their PR artifacts are host-side state, so
+the tmux-only gate does not apply) and before the backend gate. Two
+classes, measured from `tasks.status_since` (migration 051: a trigger
+bumps the timestamp whenever status changes — the time-in-state signal
+no other table carried):
+
+- **NOPR** (`doctor_ready_no_pr`, grace `MAQUINISTA_DOCTOR_NOPR_GRACE`,
+  default 10 m): `ready_to_merge` with `pr_url` NULL. The merge enqueue
+  pass requires `pr_url` AND `worktree_path`, so it skips such tasks
+  silently every tick — the board counts them Ready to Merge while
+  `merge_queue` has no row and nothing advances them.
+- **stalled without artifact** (`doctor_stalled_no_artifact`, grace
+  `MAQUINISTA_DOCTOR_STALL_GRACE`, default 15 m — wider than the freeze
+  watchdog's spawn bound so the sweep never races a working leg):
+  pipeline task in `review`/`pending_approval` with `pr_url` NULL and no
+  live agents row. The dispatch pass spawns reviewers only for `review`
+  tasks WITH a worktree, `pending_approval` is watched by no leg, and a
+  pr_url never materializes on its own. Non-pipeline tasks parked in
+  review via `MarkReview` are the DESIGNED PR-less exception (no ticket
+  mapping = excluded) — carding them was the storm-class false positive
+  this doctor just went through.
+
+Cards dedup on `(kind, task_id)` (the `operator_cards.task_id` column,
+migration 051 — agent columns stay empty), announce on the Pipeline
+topic, file via the same Filer, and auto-resolve when the premise heals
+(`pr_url` lands, the task leaves the state, a live agent picks it up) or
+the task row is deleted (`doctor:healed` / `doctor:task-gone`). Card and
+notify ONLY — no tier-1 seam: a deterministic in-place fix for a missing
+artifact does not exist (the doctor cannot invent a PR URL); the fix leg
+is the merger-phase ticket (P-01).
+
 ## Spawn paths
 
 There are three ways an agent comes into existence:

@@ -38,9 +38,12 @@ func TestSweep_FirecrackerRunsOrphanSweep(t *testing.T) {
 		SandboxRunDir:  "/home/o/sandbox-run",
 		OrphanGrace:    7 * time.Minute,
 	}
-	// pool stays nil: the firecracker arm returns before any DB use, so
-	// this also proves the session sweep never ran.
-	res, err := SweepOnce(t.Context(), nil, cfg)
+	// MAQ-321: the task sweep (backend-independent, host-side task state)
+	// runs BEFORE the firecracker gate and needs the DB — the old nil-pool
+	// shortcut is gone. The session sweep's no-run proof is the zeroed
+	// session fields below; the empty tasks table keeps the task arm silent.
+	pool := testPool(t)
+	res, err := SweepOnce(t.Context(), pool, cfg)
 	if err != nil {
 		t.Fatalf("sweep: %v", err)
 	}
@@ -65,7 +68,7 @@ func TestSweep_FirecrackerRunsOrphanSweep(t *testing.T) {
 func TestSweep_FirecrackerOrphanSweepErrorPropagates(t *testing.T) {
 	withOrphanSeam(t, nil, errors.New("proc scan failed"))
 
-	res, err := SweepOnce(t.Context(), nil, Config{
+	res, err := SweepOnce(t.Context(), testPool(t), Config{
 		SandboxBackend: "firecracker",
 		SandboxRunDir:  "/home/o/sandbox-run",
 	})
@@ -80,7 +83,7 @@ func TestSweep_FirecrackerOrphanSweepErrorPropagates(t *testing.T) {
 func TestSweep_FirecrackerNoRunDirSkipsOrphanSweep(t *testing.T) {
 	calls := withOrphanSeam(t, nil, nil)
 
-	res, err := SweepOnce(t.Context(), nil, Config{SandboxBackend: "firecracker"})
+	res, err := SweepOnce(t.Context(), testPool(t), Config{SandboxBackend: "firecracker"})
 	if err != nil {
 		t.Fatalf("sweep: %v", err)
 	}

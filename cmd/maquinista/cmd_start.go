@@ -308,8 +308,8 @@ func runOrchestratorSupervised(ctx context.Context) error {
 			log.Printf("doctor: boot sweep: %v", err)
 		}
 		go doctor.Run(ctx, pool, dcfg)
-		log.Printf("doctor: started (sweep every %s, spawn grace %s, orphan grace %s, tier-1 registry %s, budget %d)",
-			dcfg.Interval, dcfg.Grace, dcfg.EffectiveOrphanGrace(), heal.RegistryOn(dcfg.Registry), dcfg.EffectiveMaxAutoHeals())
+		log.Printf("doctor: started (sweep every %s, spawn grace %s, orphan grace %s, no-pr grace %s, stall grace %s, tier-1 registry %s, budget %d)",
+			dcfg.Interval, dcfg.Grace, dcfg.EffectiveOrphanGrace(), dcfg.EffectiveReadyNoPRGrace(), dcfg.EffectiveStallGrace(), heal.RegistryOn(dcfg.Registry), dcfg.EffectiveMaxAutoHeals())
 	}
 
 	claudeSrc := monitor.NewClaudeSource(cfg, pool, b.State(), ms)
