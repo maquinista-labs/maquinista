@@ -72,6 +72,25 @@
 // firecracker, the orphan sweep no-ops under tmux (nothing there owns
 // runDirs). Collection is logged, never carded: removing the artifacts
 // IS the fix, and there is nothing left for an operator to act on.
+//
+// Two storm guards complete the detection (MAQ-269), both earned by the
+// same 07/12 event:
+//
+//  1. healers are never flagged — the healer is the response path;
+//     flagging one spawns another (the storm loop). The tier-1 attempt
+//     budget bounds fixes per finding, but each stalled healer row is a
+//     NEW dedup key, so without the role exemption a chain of stalled
+//     healers would still mint one card after another. A stuck healer
+//     is the watchdog's + attempt-cap's problem, not a new card.
+//  2. outbox vitality gate — the card's premise is "zero outbox rows,
+//     zero errors anywhere"; a row that HAS produced agent_outbox rows
+//     is not silent, its monitor pairing is merely lagging. Carding a
+//     talking agent prescribes a re-spawn that would kill a working
+//     pane.
+//
+// (The third guard the storm suggested — a wider blanket grace for
+// hookless runners — is superseded by the delivery-evidence
+// classification below: evidence beats any time window.)
 package doctor
 
 import (
@@ -108,9 +127,9 @@ const Kind = "doctor_unregistered_session"
 // running, and a dead row's empty session is not a live failure.
 const liveStatusSQL = `'running','idle','working','spawning'`
 
-// DefaultGrace covers the runner's startup window: a freshly spawned pane
-// fires its SessionStart hook within seconds; flagging before that would
-// file false cards on every healthy spawn.
+// DefaultGrace covers a hooked runner's startup window: a freshly
+// spawned pane fires its SessionStart hook within seconds; flagging
+// before that would file false cards on every healthy spawn.
 const DefaultGrace = 3 * time.Minute
 
 // DefaultOrphanGrace covers the firecracker launcher's boot window
@@ -166,7 +185,9 @@ type Filer interface {
 
 // Config is the doctor's runtime contract.
 type Config struct {
-	// Grace skips rows younger than this — the hook's startup window.
+	// Grace skips rows younger than this — the startup window of runners
+	// WITH a session hook. Hookless runners have no time window: they are
+	// judged on agent_inbox delivery evidence (see classify), not age.
 	Grace time.Duration
 	// Interval is the periodic sweep cadence (Run only).
 	Interval time.Duration
@@ -323,10 +344,14 @@ const (
 	// appeared — the runner started and produced nothing (bad model,
 	// missing API key, crash at first turn).
 	classPromptedNoSession
-	// classSkip: hookless runner with no delivery evidence — pending,
-	// mid-retry, or nothing enqueued yet. The delivery machinery owns the
-	// wait; carding here is the false-positive class that stormed the
-	// heal queue on 07/12.
+	// classSkip: the row is not cardable. Three reasons share the class:
+	// hookless runner with no delivery evidence (pending, mid-retry, or
+	// nothing enqueued yet — the delivery machinery owns the wait; carding
+	// here is the false-positive class that stormed the heal queue on
+	// 07/12); a healer-role row (the healer is the response path — flagging
+	// one mints another, the storm loop); or a row with outbox output (a
+	// talking agent is not a silent black hole — carding one prescribes a
+	// re-spawn that kills a working pane).
 	classSkip
 )
 
@@ -335,7 +360,20 @@ const (
 // itself falls back to the claude command line when the registry lookup
 // fails (agentspawn.ResolveRunnerCmd), so the env-injection card stays
 // the honest default.
+//
+// Two storm guards run BEFORE the runner premise (MAQ-269):
+// healer-role rows are never flagged (flagging the remedy mints another
+// remedy — the storm loop; a stuck healer is the watchdog's problem),
+// and a row that has produced agent_outbox rows is never flagged (the
+// card's premise is a SILENT black hole; a talking row's monitor pairing
+// is merely lagging).
 func classify(a UnregisteredAgent, ev inboxEvidence) cardClass {
+	if a.Role == "healer" {
+		return classSkip
+	}
+	if ev.OutboxRows > 0 {
+		return classSkip
+	}
 	r, err := runner.Get(a.Runner)
 	if err != nil || r.HasSessionHook() {
 		return classEnvFailure
@@ -358,6 +396,7 @@ type inboxEvidence struct {
 	ProcessedRows int    // rows delivered into the pane
 	DeadAttempts  int    // attempts the worst dead row burned
 	LastError     string // newest dead row's last_error ('' when none)
+	OutboxRows    int    // rows the agent PRODUCED — outbox vitality (>0: not silent)
 }
 
 const evidenceSQL = `
@@ -367,14 +406,15 @@ const evidenceSQL = `
 	       COALESCE((SELECT last_error FROM agent_inbox
 	                 WHERE agent_id = $1 AND status = 'dead'
 	                   AND last_error IS NOT NULL
-	                 ORDER BY enqueued_at DESC LIMIT 1), '')
+	                 ORDER BY enqueued_at DESC LIMIT 1), ''),
+	       (SELECT count(*) FROM agent_outbox ob WHERE ob.agent_id = $1)
 	FROM agent_inbox WHERE agent_id = $1`
 
 // inboxEvidenceFor reads one agent's delivery evidence.
 func inboxEvidenceFor(ctx context.Context, pool *pgxpool.Pool, agentID string) (inboxEvidence, error) {
 	var ev inboxEvidence
 	if err := pool.QueryRow(ctx, evidenceSQL, agentID).Scan(
-		&ev.DeadRows, &ev.ProcessedRows, &ev.DeadAttempts, &ev.LastError); err != nil {
+		&ev.DeadRows, &ev.ProcessedRows, &ev.DeadAttempts, &ev.LastError, &ev.OutboxRows); err != nil {
 		return ev, fmt.Errorf("doctor: inbox evidence %s: %w", agentID, err)
 	}
 	return ev, nil
@@ -667,6 +707,7 @@ func findingEvidence(ev inboxEvidence) map[string]string {
 		"dead_attempts":  strconv.Itoa(ev.DeadAttempts),
 		"processed_rows": strconv.Itoa(ev.ProcessedRows),
 		"last_error":     ev.LastError,
+		"outbox_rows":    strconv.Itoa(ev.OutboxRows),
 	}
 }
 
