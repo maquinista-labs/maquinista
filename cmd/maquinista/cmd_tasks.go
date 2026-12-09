@@ -63,7 +63,7 @@ var tasksValidateCmd = &cobra.Command{
 
 var tasksSetPRCmd = &cobra.Command{
 	Use:   "set-pr",
-	Short: "SetPRUrl: record PR url + flip task to 'review'/'open'",
+	Short: "SetPRUrl: record PR url + flip to 'review'/'open'; keeps ready_to_merge (MAQ-325)",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		if err := connectDB(); err != nil {
 			return err
