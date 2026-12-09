@@ -8,6 +8,7 @@ package db
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -37,12 +38,52 @@ type OutboxIntent struct {
 // are rejected by the partial unique index uq_task_outbox_live (OUT-02):
 // ON CONFLICT DO NOTHING makes the enqueue idempotent.
 func EnqueueOutboxIntent(ctx context.Context, tx pgx.Tx, taskID, kind string) error {
+	return EnqueueOutboxIntentPayload(ctx, tx, taskID, kind, nil)
+}
+
+// EnqueueOutboxIntentPayload is EnqueueOutboxIntent with an optional JSONB
+// payload (the guest completion channel stores the envelope's pr_create
+// title/body there; the drainer branch reads them). Same idempotency:
+// ON CONFLICT DO NOTHING against uq_task_outbox_live.
+func EnqueueOutboxIntentPayload(ctx context.Context, tx pgx.Tx, taskID, kind string, payload []byte) error {
 	_, err := tx.Exec(ctx, `
-		INSERT INTO task_outbox (task_id, kind)
-		VALUES ($1, $2)
+		INSERT INTO task_outbox (task_id, kind, payload)
+		VALUES ($1, $2, $3)
 		ON CONFLICT (task_id, kind) WHERE status IN ('pending', 'running')
-		DO NOTHING`, taskID, kind)
+		DO NOTHING`, taskID, kind, nullIfEmpty(payload))
 	return err
+}
+
+// nullIfEmpty maps an empty payload to SQL NULL (payload stays a NULLable
+// column; the pre-MAQ-303 rows and intents carry no payload).
+func nullIfEmpty(payload []byte) []byte {
+	if len(payload) == 0 {
+		return nil
+	}
+	return payload
+}
+
+// GuestPROptions is the task_outbox payload for guest_open_pr intents
+// (MAQ-303): the completion envelope's optional pr_create title/body.
+// Empty fields fall back to the drainer's defaults (task title, standard
+// body) — same shape as the pipeline's own open_pr intents. Marshal side:
+// internal/completion; parse side: the drainer branch — one shape, one home
+// (this file owns the outbox row contracts).
+type GuestPROptions struct {
+	Title string `json:"title,omitempty"`
+	Body  string `json:"body,omitempty"`
+}
+
+// ParseGuestPROptions decodes an intent payload. Nil/garbled payloads yield
+// the zero value (defaults apply) — a payload is advisory, never a reason
+// to fail the obligation.
+func ParseGuestPROptions(payload []byte) GuestPROptions {
+	var o GuestPROptions
+	if len(payload) == 0 {
+		return o
+	}
+	_ = json.Unmarshal(payload, &o)
+	return o
 }
 
 // ClaimOutboxIntents claims up to limit intents with FOR UPDATE SKIP LOCKED,
@@ -167,4 +208,30 @@ func ReadyToMergeWithoutIntent(ctx context.Context, pool *pgxpool.Pool) ([]strin
 		out = append(out, id)
 	}
 	return out, rows.Err()
+}
+
+// RecordGuestPRURL records a PR url on a task WITHOUT touching its status
+// (MAQ-303 guest completion channel). Unlike SetPRUrl/recordPRURL — whose
+// review flip assumes the completion transition already happened — a guest
+// pr_create (or a done envelope carrying a pr) must not complete a task the
+// requesting agent still holds: flipping 'claimed'→'review' with a live
+// claim would let the review-dispatch pass mint a reviewer against a
+// working implementor. The guard records the url exactly once (never
+// overwrites an existing pr_url — a task has one PR); the caller notifies
+// through its own seam when fired=true.
+//
+// Returns fired=true when the url was written, false when a url was already
+// recorded (idempotent re-delivery) or the task is gone.
+func RecordGuestPRURL(ctx context.Context, pool *pgxpool.Pool, taskID, url string) (bool, error) {
+	tag, err := pool.Exec(ctx, `
+		UPDATE tasks
+		SET    pr_url   = $2,
+		       pr_state = 'open'
+		WHERE  id = $1
+		  AND  COALESCE(pr_url, '') = ''
+	`, taskID, url)
+	if err != nil {
+		return false, fmt.Errorf("record guest pr url: %w", err)
+	}
+	return tag.RowsAffected() > 0, nil
 }

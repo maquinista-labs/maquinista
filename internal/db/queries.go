@@ -34,13 +34,13 @@ type Task struct {
 
 // TaskContext represents a persistent context entry for a task.
 type TaskContext struct {
-	ID         int64      `json:"id"`
-	TaskID     string     `json:"task_id"`
-	AgentID    *string    `json:"agent_id,omitempty"`
-	Kind       string     `json:"kind"`
-	Content    string     `json:"content"`
-	SourceTask *string    `json:"source_task,omitempty"`
-	CreatedAt  time.Time  `json:"created_at"`
+	ID         int64     `json:"id"`
+	TaskID     string    `json:"task_id"`
+	AgentID    *string   `json:"agent_id,omitempty"`
+	Kind       string    `json:"kind"`
+	Content    string    `json:"content"`
+	SourceTask *string   `json:"source_task,omitempty"`
+	CreatedAt  time.Time `json:"created_at"`
 }
 
 // Agent represents a running agent instance.
@@ -61,21 +61,21 @@ type Agent struct {
 
 // MergeQueueEntry represents an entry in the merge queue.
 type MergeQueueEntry struct {
-	ID             int64      `json:"id"`
-	TaskID         string     `json:"task_id"`
-	AgentID        string     `json:"agent_id"`
-	Branch         string     `json:"branch"`
-	WorktreeDir    string     `json:"worktree_dir"`
-	BaseBranch     string     `json:"base_branch"`
-	Status         string     `json:"status"`
-	CommitSHA      *string    `json:"commit_sha,omitempty"`
-	MergeSHA       *string    `json:"merge_sha,omitempty"`
-	ConflictFiles  []string   `json:"conflict_files,omitempty"`
-	ErrorMsg       *string    `json:"error_msg,omitempty"`
-	MergeupAttempts int       `json:"mergeup_attempts"`
-	EnqueuedAt     time.Time  `json:"enqueued_at"`
-	StartedAt      *time.Time `json:"started_at,omitempty"`
-	CompletedAt    *time.Time `json:"completed_at,omitempty"`
+	ID              int64      `json:"id"`
+	TaskID          string     `json:"task_id"`
+	AgentID         string     `json:"agent_id"`
+	Branch          string     `json:"branch"`
+	WorktreeDir     string     `json:"worktree_dir"`
+	BaseBranch      string     `json:"base_branch"`
+	Status          string     `json:"status"`
+	CommitSHA       *string    `json:"commit_sha,omitempty"`
+	MergeSHA        *string    `json:"merge_sha,omitempty"`
+	ConflictFiles   []string   `json:"conflict_files,omitempty"`
+	ErrorMsg        *string    `json:"error_msg,omitempty"`
+	MergeupAttempts int        `json:"mergeup_attempts"`
+	EnqueuedAt      time.Time  `json:"enqueued_at"`
+	StartedAt       *time.Time `json:"started_at,omitempty"`
+	CompletedAt     *time.Time `json:"completed_at,omitempty"`
 }
 
 // mergeEntryCols is the canonical SELECT column list for merge_queue rows.
@@ -412,6 +412,13 @@ func ClaimByID(pool *pgxpool.Pool, taskID, agentID string) (*Task, error) {
 // Pipeline tasks (metadata ticket_issue_id, ADR-0005) branch to 'review'
 // instead — the review-dispatch loop (internal/pipeline EX-03) takes over
 // from there; the sync loop mirrors 'review' as In Review.
+//
+// This is THE guarded done transition (ADR-0008): scripts/maquinista-done
+// executes its SQL verbatim in the pane, and the MAQ-303 guest completion
+// channel (internal/completion) calls it over the vsock envelope — one
+// guarded code path, two transports. The claim guard matches both claimed_by
+// spellings: the task scheduler writes '@'+agentID while AGENT_ID env (and
+// every VM instance id) is bare.
 func MarkDone(pool *pgxpool.Pool, taskID, agentID, summary string) error {
 	ctx := context.Background()
 	tx, err := pool.Begin(ctx)
@@ -420,15 +427,12 @@ func MarkDone(pool *pgxpool.Pool, taskID, agentID, summary string) error {
 	}
 	defer tx.Rollback(ctx)
 
-	_, err = tx.Exec(ctx, `
-		INSERT INTO task_context (task_id, agent_id, kind, content)
-		VALUES ($1, $2, 'result', $3)
-	`, taskID, agentID, summary)
-	if err != nil {
-		return fmt.Errorf("recording result: %w", err)
-	}
-
-	_, err = tx.Exec(ctx, `
+	// The claim guard fires FIRST: a claim mismatch (task raced out of
+	// 'claimed', wrong agent, replay after completion) no-ops the whole
+	// transition — no result row, no agent release. The pane script
+	// (scripts/maquinista-done) keeps its own verbatim SQL; this function
+	// is the guarded code path the completion channel relies on.
+	tag, err := tx.Exec(ctx, `
 		UPDATE tasks
 		SET    status     = CASE
 		                      WHEN metadata->>'ticket_issue_id' IS NOT NULL THEN 'review'
@@ -438,10 +442,20 @@ func MarkDone(pool *pgxpool.Pool, taskID, agentID, summary string) error {
 		       claimed_by = NULL,
 		       claimed_at = NULL
 		WHERE  id         = $1
-		  AND  claimed_by = $2
+		AND    claimed_by IN ($2, '@' || $2)
 	`, taskID, agentID)
 	if err != nil {
 		return fmt.Errorf("marking done: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return tx.Commit(ctx) // raced or replayed: nothing owed
+	}
+
+	if _, err = tx.Exec(ctx, `
+		INSERT INTO task_context (task_id, agent_id, kind, content)
+		VALUES ($1, $2, 'result', $3)
+	`, taskID, agentID, summary); err != nil {
+		return fmt.Errorf("recording result: %w", err)
 	}
 
 	_, err = tx.Exec(ctx, `
@@ -1282,14 +1296,14 @@ func DraftReleaseAll(pool *pgxpool.Pool, projectID string) (int, error) {
 
 // PlannerSession represents a planner session.
 type PlannerSession struct {
-	ID          string     `json:"id"`
-	TopicID     int64      `json:"topic_id"`
-	ProjectID   *string    `json:"project_id,omitempty"`
-	TmuxWindow  *string    `json:"tmux_window,omitempty"`
-	Status      string     `json:"status"`
-	StartedAt   *time.Time `json:"started_at,omitempty"`
-	StoppedAt   *time.Time `json:"stopped_at,omitempty"`
-	CreatedAt   time.Time  `json:"created_at"`
+	ID         string     `json:"id"`
+	TopicID    int64      `json:"topic_id"`
+	ProjectID  *string    `json:"project_id,omitempty"`
+	TmuxWindow *string    `json:"tmux_window,omitempty"`
+	Status     string     `json:"status"`
+	StartedAt  *time.Time `json:"started_at,omitempty"`
+	StoppedAt  *time.Time `json:"stopped_at,omitempty"`
+	CreatedAt  time.Time  `json:"created_at"`
 }
 
 // UpsertPlannerSession creates or updates a planner session.

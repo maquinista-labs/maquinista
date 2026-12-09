@@ -34,7 +34,8 @@ SKIP_DASHBOARD ?=
 
 .PHONY: build build-go test vet clean up down \
         dashboard-test dashboard-web-dev dashboard-web-test \
-        dashboard-e2e dashboard-e2e-install mcp-maquinista brisar-bridge
+        dashboard-e2e dashboard-e2e-install mcp-maquinista brisar-bridge \
+        guest-binaries
 
 # Default target: one-shot fresh build. Re-runs npm install only when
 # package.json changed; re-packages the standalone tarball only when
@@ -56,6 +57,17 @@ build-go:
 # to client hosts (e.g. the Hermes box), not to barceloneta.
 mcp-maquinista:
 	go build $(LDFLAGS) -o mcp-maquinista ./cmd/mcp-maquinista
+
+# guest-binaries: the microVM guest-side statics for mkrootfs.sh
+# (CGO_ENABLED=0: Alpine has no glibc — the mkrootfs static check
+# refuses anything else). guestagent is PID 1's channel set; vsockdone
+# is the MAQ-303 completion verb the rootfs bakes behind the
+# `maquinista-done` shim. Build into the sandbox assets dir:
+#   make guest-binaries ASSETS_OUT=~/.sandbox-assets
+ASSETS_OUT ?= ~/sandbox-assets
+guest-binaries:
+	CGO_ENABLED=0 GOOS=linux go build $(LDFLAGS) -o $(ASSETS_OUT)/guestagent ./internal/sandbox/firecracker/guestagent
+	CGO_ENABLED=0 GOOS=linux go build $(LDFLAGS) -o $(ASSETS_OUT)/vsockdone ./cmd/vsockdone
 
 # brisar-bridge: the ADR-0014 P1 tenant-brain runner (B1 transcript-compat
 # bridge). Built separately — install on the boxes that run brisar agents

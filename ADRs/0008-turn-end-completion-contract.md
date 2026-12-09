@@ -1,6 +1,15 @@
 # ADR-0008: Turn-End Completion Contract for Pipeline Agents — Watchdog Demoted to Backstop
 
 - **Status:** Accepted (2026-10-08, owner — implementation tracked in MAQ tickets)
+- **Amended by:** MAQ-303 (2026-12-09) — the guest→host vsock completion
+  channel (protocol.PortDone 5005, internal/completion) is admitted as a
+  TRANSPORT for the done verb: a VM pipeline agent — no NIC, no DATABASE_URL
+  (ADR-0021 completion wall) — signals done by sending one JSON envelope
+  over vsock, and the host performs the EXISTING guarded transition
+  (db.MarkDone) instead of the agent writing Postgres itself. The verb
+  semantics are unchanged: exactly one completion per (task, agent, seq),
+  the envelope IS the verb, and the silent-success escape stays forbidden —
+  a refused envelope means the turn did not complete.
 - **Amended by:** MAQ-54 (2026-10-15) — the silent-success re-arm must be a STATE
   TRANSITION, not a log line. ADR-0008 classified the cause and freed the budget,
   but left "re-armed" meaning a released fix row plus hope that an existing pass
@@ -21,6 +30,18 @@
 - **Amends:** none — refines MAQ-31's freeze semantics without superseding them
 
 ## Context
+
+> **Correction (2026-12-09, MAQ-303).** The Context below says "no
+> agent-side change, no new protocol" — true for tmux-native panes, where
+> `maquinista-done` reaches Postgres from the pane's own env. The 07/12
+> firecracker flip (ADR-0021) exposed the boundary this took for granted:
+> a VM implementor has no DB credentials, so the verb cannot run AT ALL —
+> the completion mechanism was host-shaped, not substrate-neutral. MAQ-303
+> amends the contract: the done verb now has two transports over ONE
+> guarded transition — the pane script (verbatim SQL in the pane) and the
+> guest envelope (vsock → internal/completion → db.MarkDone). Decision 5's
+> state-machine rule is what made the amendment mechanical: the channel
+> was added as a transition, not a one-off.
 
 Pipeline agents have two completion mechanisms today:
 

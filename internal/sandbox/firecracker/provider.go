@@ -76,6 +76,15 @@ type Provider struct {
 	// path and no proxy env in its children.
 	Egress EgressFactory
 
+	// Completion, when set, serves the MAQ-303 guest→host completion
+	// channel (protocol.PortDone 5005) for every VM: one envelope line in
+	// (the guest's done verb), one ack line back, guarded transitions
+	// host-side (internal/completion). Injected like Egress — this package
+	// stays free of the database — and nil means the channel is off: guest
+	// dials fail fast (ECONNREFUSED), which is the honest state for a
+	// daemon wiring that opted out.
+	Completion CompletionSink
+
 	mu      sync.Mutex
 	vms     map[string]*Instance // live instances by agent id
 	nextCID uint32               // guest CIDs are allocated monotonically
@@ -237,6 +246,18 @@ func (p *Provider) Spawn(session, id, dir, cmd string, env map[string]string) (s
 		// Owned by the instance: Kill closes it and drops the socket file.
 		inst.addCloser(egressSrv)
 	}
+	// MAQ-303: serve the completion listener BEFORE the runner's first
+	// turn — an implementor that finishes before we finished wiring would
+	// dial into ECONNREFUSED. A failure is logged, not fatal (same
+	// contract as egress): the VM stays usable, its guest verb fails
+	// loudly instead of silently mis-completing.
+	if p.Completion != nil {
+		if srv, cerr := serveCompletion(uds, id, p.Completion); cerr != nil {
+			log.Printf("firecracker: completion channel disabled for %s: %v", id, cerr)
+		} else {
+			inst.addCloser(srv)
+		}
+	}
 	if transcriptGlob != "" {
 		if err := p.startTranscriptMirror(inst, transcriptGlob); err != nil {
 			proc.Stop()
@@ -380,6 +401,19 @@ func (p *Provider) Attach(session, id string) (sandbox.Instance, error) {
 		} else {
 			inst.addCloser(srv)
 			log.Printf("firecracker: egress re-served for adopted %s", id)
+		}
+	}
+	// MAQ-303 adoption wiring: like the egress proxy, the completion
+	// listener died with the previous orchestrator process — re-serve it
+	// (the guest env points at the stable <vmux.sock>_5005 UDS). A
+	// completion-less adopted VM implementor could work but never signal
+	// done; a re-serve failure is logged, not fatal (mirror egress).
+	if p.Completion != nil {
+		if srv, cerr := serveCompletion(uds, id, p.Completion); cerr != nil {
+			log.Printf("firecracker: completion re-serve for adopted %s: %v", id, cerr)
+		} else {
+			inst.addCloser(srv)
+			log.Printf("firecracker: completion channel re-served for adopted %s", id)
 		}
 	}
 	if glob := attachProfileGlob(runDir); glob != "" {

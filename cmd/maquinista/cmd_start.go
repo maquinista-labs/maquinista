@@ -16,6 +16,7 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/agent"
 	"github.com/maquinista-labs/maquinista/internal/agentspawn"
 	"github.com/maquinista-labs/maquinista/internal/bot"
+	"github.com/maquinista-labs/maquinista/internal/completion"
 	"github.com/maquinista-labs/maquinista/internal/config"
 	"github.com/maquinista-labs/maquinista/internal/db"
 	"github.com/maquinista-labs/maquinista/internal/dispatcher"
@@ -829,6 +830,10 @@ func sandboxProvider(cfg *config.Config, pool *pgxpool.Pool) (sandbox.Provider, 
 	p := firecracker.NewProvider(fcCfg, nil) // nil ⇒ the real Firecracker launcher
 	if pool != nil {
 		p.Egress = egressFactory(pool)
+		// MAQ-303: the guest→host completion channel — the VM done verb.
+		// One handler for the fleet: envelopes are (task, agent, seq)
+		// deduped and land in the guarded done transition host-side.
+		p.Completion = completion.NewHandler(pool).HandleLine
 	}
 	return p, nil
 }

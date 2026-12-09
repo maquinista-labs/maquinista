@@ -24,12 +24,20 @@
 // frames carrying raw appended file bytes. The host mirror is append-only
 // per file: a header frame names the file to (re)open/truncate, so offsets
 // never mix across files.
+//
+// Port 5005 (completion, MAQ-303): GUEST-initiated like the egress channel.
+// The guest sends ONE JSON DoneEnvelope line; the host replies ONE JSON
+// DoneAck line and closes. It is the guest's done verb — the envelope
+// crosses the vsock, the guarded transition stays host-side.
 package protocol
 
 import (
+	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"io"
+	"strings"
 )
 
 // vsock ports served by the guest agent.
@@ -51,6 +59,20 @@ const (
 	// into it. The direction and the <uds>_<port> naming are proven by
 	// docs/run-logs/2026-12-02-sandbox-p4-egress-probe.md.
 	PortEgress = 5004
+
+	// PortDone is the MAQ-303 guest→host completion channel. Like the
+	// egress channel it is GUEST-initiated: a guest process (cmd/vsockdone,
+	// behind the rootfs's `maquinista-done` verb) dials AF_VSOCK CID 2 on
+	// this port, Firecracker lands the connection on the host unix socket
+	// <uds_path>_5005, and the provider serves the completion listener
+	// there (internal/sandbox/firecracker completion.go →
+	// internal/completion). One JSON DoneEnvelope line in, one JSON DoneAck
+	// line back, close. A guest has no NIC and no DATABASE_URL
+	// (ADR-0014/0021), so this channel IS its done verb: the envelope
+	// crosses the boundary, the guarded transition (db.MarkDone) stays
+	// host-side. ADR-0008 as amended by MAQ-303 admits the transport; the
+	// silent-success escape stays forbidden.
+	PortDone = 5005
 )
 
 // EgressLoopback is where the guest agent serves the loopback forwarder that
@@ -82,9 +104,130 @@ const (
 	FrameTranscriptData byte = 0x06
 )
 
+// Envelope types for the completion channel (port 5005).
+const (
+	// EnvelopeDone is the completion signal: the guest signals done for a
+	// task. The host performs the existing guarded done transition
+	// (db.MarkDone — pipeline tasks re-enter 'review'), recording proof
+	// (and pr, when carried) as the result context row.
+	EnvelopeDone = "done"
+	// EnvelopePRCreate asks the host to open the task's PR (gh pr create in
+	// the task worktree — the token never crosses to the guest). The host
+	// enqueues a durable `guest_open_pr` intent on the task outbox; the
+	// drainer executes it at-least-once, adopt-first (arch/outbox.md).
+	EnvelopePRCreate = "pr_create"
+)
+
+// Size caps for envelope string fields. The line itself is capped by
+// MaxDoneLine in the host listener; these bound what one field may carry
+// so a guest cannot smuggle megabytes of "summary" into task_context.
+const (
+	MaxTaskIDLen = 128
+	MaxProofLen  = 8 << 10 // 8 KiB
+	MaxPRLen     = 512
+	MaxTitleLen  = 300
+	MaxBodyLen   = 8 << 10 // 8 KiB
+)
+
+// DoneEnvelope is the ONE JSON line a guest sends over port 5005.
+//
+// Type "done": Task and Proof required (Proof is the completion summary —
+// the guest has no test suite, ADR-0021 proof wall, so the proof is the
+// agent's claimed result; the gate stays host-side); PR optionally names
+// the PR that carries the work (recorded guarded: never overwrites an
+// existing pr_url).
+//
+// Type "pr_create": Task required; Title/Body optional (defaults: the
+// task's title and a standard body); Proof unused.
+//
+// Seq is the idempotency sequence: the host dedupes on (task, agent, seq)
+// — a retried envelope (ack lost in flight) must carry the SAME seq and is
+// then answered duplicate:true without repeating the transition.
+type DoneEnvelope struct {
+	Type  string `json:"type"`
+	Task  string `json:"task"`
+	Proof string `json:"proof,omitempty"`
+	PR    string `json:"pr,omitempty"`
+	Seq   int64  `json:"seq"`
+	// pr_create only:
+	Title string `json:"title,omitempty"`
+	Body  string `json:"body,omitempty"`
+}
+
+// DoneAck is the ONE JSON line the host replies before closing. OK=false
+// means the envelope was refused (parse/validation failure, unknown task,
+// transition error) — Error says why. Duplicate=true with OK=true means the
+// (task, agent, seq) key was already processed: answered, no transition
+// repeated. Status is the task's status after processing ("review" for
+// pipeline tasks — the fresh-round reviewer handoff). PR echoes the task's
+// recorded PR url when known (a queued pr_create cannot know it yet — the
+// drainer opens the PR asynchronously; the url lands on the task row).
+type DoneAck struct {
+	OK        bool   `json:"ok"`
+	Duplicate bool   `json:"duplicate,omitempty"`
+	Status    string `json:"status,omitempty"`
+	PR        string `json:"pr,omitempty"`
+	Error     string `json:"error,omitempty"`
+}
+
+// ParseDoneEnvelope parses and validates one completion-envelope line.
+// Lenient on seq (absent or 0 ⇒ 1: single-shot envelopes are the norm;
+// retries that need dedupe set it explicitly) and strict on everything
+// else: type must be a known envelope type, task must be present and
+// bounded, string fields must fit their caps. done requires a non-empty
+// proof (an empty completion carries no information and would only
+// pollute task_context).
+func ParseDoneEnvelope(line []byte) (DoneEnvelope, error) {
+	var env DoneEnvelope
+	dec := json.NewDecoder(bytes.NewReader(line))
+	if err := dec.Decode(&env); err != nil {
+		return env, fmt.Errorf("envelope json: %w", err)
+	}
+	if dec.More() {
+		return env, fmt.Errorf("envelope line carries more than one json value")
+	}
+	switch env.Type {
+	case EnvelopeDone, EnvelopePRCreate:
+	default:
+		return env, fmt.Errorf("unknown envelope type %q", env.Type)
+	}
+	if env.Task == "" {
+		return env, fmt.Errorf("task required")
+	}
+	if len(env.Task) > MaxTaskIDLen {
+		return env, fmt.Errorf("task id %d chars > max %d", len(env.Task), MaxTaskIDLen)
+	}
+	if env.Seq <= 0 {
+		env.Seq = 1
+	}
+	if len(env.Proof) > MaxProofLen {
+		return env, fmt.Errorf("proof %d bytes > max %d", len(env.Proof), MaxProofLen)
+	}
+	if len(env.PR) > MaxPRLen {
+		return env, fmt.Errorf("pr %d bytes > max %d", len(env.PR), MaxPRLen)
+	}
+	if env.Type == EnvelopeDone && strings.TrimSpace(env.Proof) == "" {
+		return env, fmt.Errorf("done envelope requires a non-empty proof")
+	}
+	if env.Type == EnvelopePRCreate {
+		if len(env.Title) > MaxTitleLen {
+			return env, fmt.Errorf("title %d bytes > max %d", len(env.Title), MaxTitleLen)
+		}
+		if len(env.Body) > MaxBodyLen {
+			return env, fmt.Errorf("body %d bytes > max %d", len(env.Body), MaxBodyLen)
+		}
+	}
+	return env, nil
+}
+
 // MaxPayload caps a single frame payload. Guards against garbage after a
 // desynchronized stream from wedging the agent.
 const MaxPayload = 1 << 20 // 1 MiB
+
+// MaxDoneLine caps one completion-envelope line (the guest is untrusted;
+// a listener must not buffer unbounded input before the caps in
+// ParseDoneEnvelope ever run).
+const MaxDoneLine = 64 << 10 // 64 KiB
 
 // HeaderLen is the frame header size: type byte + 32-bit BE length.
 const HeaderLen = 5
