@@ -37,6 +37,34 @@ if command -v file >/dev/null; then
 fi
 install -m 755 "$ASSETS/guestagent" "$STAGE/sbin/guest-agent"
 
+# MAQ-303: the guest completion verb. vsockdone dials the host over vsock
+# (CID 2 port 5005) with the done envelope — a guest has no DATABASE_URL,
+# so the rootfs's `maquinista-done` is this wrapper, not the host script:
+# the envelope IS the verb (ADR-0008 as amended). Same static-binary rule
+# as the agent (Alpine has no glibc; refuse anything else).
+if [ ! -x "$ASSETS/vsockdone" ]; then
+  echo "mkrootfs: $ASSETS/vsockdone missing — build with: CGO_ENABLED=0 GOOS=linux go build -o <assets>/vsockdone ./cmd/vsockdone" >&2
+  exit 1
+fi
+if command -v file >/dev/null; then
+  if ! file "$ASSETS/vsockdone" | grep -q 'statically linked'; then
+    echo "mkrootfs: $ASSETS/vsockdone is not a static binary — refusing (build with CGO_ENABLED=0)" >&2
+    exit 1
+  fi
+fi
+install -m 755 "$ASSETS/vsockdone" "$STAGE/usr/bin/vsockdone"
+# The verb keeps its host name so the pipeline souls' completion contract
+# ("finish with maquinista-done …") reads verbatim inside a VM; the shim
+# passes the same argv shape (<task-id> "<summary>" and flags) through.
+cat > "$STAGE/usr/bin/maquinista-done" <<'EOF'
+#!/bin/sh
+# Guest completion verb (MAQ-303): wraps vsockdone — no DB in the guest.
+# Proof wall note (ADR-0021): no test suite runs here; the proof argument
+# is the agent's claimed result and the gate stays host-side.
+exec /usr/bin/vsockdone "$@"
+EOF
+chmod 755 "$STAGE/usr/bin/maquinista-done"
+
 cat > "$STAGE/etc/inittab" <<'EOF'
 # Sandbox guest: minimal busybox init. No openrc — respawn the vsock
 # exec agent directly; it IS the guest's purpose.

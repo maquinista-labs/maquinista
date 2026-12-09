@@ -24,9 +24,18 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/git"
 )
 
-// OutboxKindOpenPr is the only kind the drainer executes today: the PR the
-// ready_to_merge transition owes.
+// OutboxKindOpenPr is the pipeline's own kind: the PR a task landing in
+// 'ready_to_merge' owes.
 const OutboxKindOpenPr = "open_pr"
+
+// OutboxKindGuestOpenPr is the MAQ-303 guest completion channel's kind: a
+// VM implementor asked the host (pr_create envelope, port 5005) to open its
+// PR. Same side effect as open_pr, different stale-guard — the requesting
+// agent still HOLDS the claim, so unlike the pipeline kind the task is not
+// expected in 'ready_to_merge', and the record leg must NOT flip status
+// (a claimed task surfacing as 'review' would let the dispatch pass mint a
+// reviewer against a working implementor; the done envelope completes).
+const OutboxKindGuestOpenPr = "guest_open_pr"
 
 // OutboxConfig carries the drainer knobs. Zero values fall back to the
 // defaults in DefaultOutboxConfig.
@@ -139,10 +148,70 @@ func RunOutboxDrain(ctx context.Context, pool *pgxpool.Pool, g GhRunner, cfg Out
 // then recorded with the same guarded semantics SetPRUrl uses (replicated
 // inline here because internal/tools/tasks imports this package — D3).
 func runIntent(ctx context.Context, pool *pgxpool.Pool, g GhRunner, cfg OutboxConfig, intent db.OutboxIntent) error {
-	if intent.Kind != OutboxKindOpenPr {
+	switch intent.Kind {
+	case OutboxKindOpenPr:
+		return runOpenPRIntent(ctx, pool, g, cfg, intent)
+	case OutboxKindGuestOpenPr:
+		return runGuestOpenPRIntent(ctx, pool, g, cfg, intent)
+	default:
 		log.Printf("outbox drain: unknown kind %q on intent %d — completing", intent.Kind, intent.ID)
 		return db.CompleteOutboxIntent(ctx, pool, intent.ID, intent.TaskID)
 	}
+}
+
+// runGuestOpenPRIntent executes a guest_open_pr intent (MAQ-303): open (or
+// adopt) the claiming guest agent's PR, record it guarded WITHOUT a status
+// flip, notify, complete. Stale-guard: a task gone (deleted) or one that
+// already records a PR owes nothing.
+func runGuestOpenPRIntent(ctx context.Context, pool *pgxpool.Pool, g GhRunner, cfg OutboxConfig, intent db.OutboxIntent) error {
+	// ── Stale-guard ────────────────────────────────────────────────
+	var prURL, worktree, title string
+	err := pool.QueryRow(ctx, `
+		SELECT COALESCE(pr_url, ''), COALESCE(worktree_path, ''), title
+		FROM tasks WHERE id = $1`, intent.TaskID).
+		Scan(&prURL, &worktree, &title)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// Task gone (deleted) — the obligation died with it.
+		return db.CompleteOutboxIntent(ctx, pool, intent.ID, intent.TaskID)
+	}
+	if err != nil {
+		return fmt.Errorf("stale-guard: %w", err)
+	}
+	if prURL != "" {
+		// Already recorded (a previous attempt got the PR but died before
+		// completing, or the done envelope carried the url first) — nothing
+		// owed. Status is deliberately NOT part of this guard: the guest
+		// may legitimately still hold the claim in any state.
+		return db.CompleteOutboxIntent(ctx, pool, intent.ID, intent.TaskID)
+	}
+
+	// ── Execute: envelope options → resolve branch → adopt-first → create
+	opts := db.ParseGuestPROptions(intent.Payload)
+	if opts.Title != "" {
+		title = opts.Title
+	}
+	prURL, err = openPRForTask(ctx, g, intent.TaskID, worktree, title, opts.Body)
+	if err != nil {
+		return failIntent(ctx, pool, g, cfg, intent, err)
+	}
+
+	// ── Record the PR (guarded, no status flip — db.RecordGuestPRURL) ──
+	fired, err := db.RecordGuestPRURL(ctx, pool, intent.TaskID, prURL)
+	if err != nil {
+		return failIntent(ctx, pool, g, cfg, intent, err)
+	}
+	if fired {
+		NotifyTaskf(ctx, pool, intent.TaskID,
+			"📤 %s: guest agent opened PR (vsock completion channel) — task completes when its done envelope lands.\n🔗 PR: %s",
+			TaskTitle(ctx, pool, intent.TaskID), prURL)
+	}
+	return db.CompleteOutboxIntent(ctx, pool, intent.ID, intent.TaskID)
+}
+
+// runOpenPRIntent is the pipeline's own open_pr leg (MAQ-320), extracted
+// verbatim under the kind switch — ready_to_merge tasks, review-flipping
+// record, the works.
+func runOpenPRIntent(ctx context.Context, pool *pgxpool.Pool, g GhRunner, cfg OutboxConfig, intent db.OutboxIntent) error {
 
 	// ── Stale-guard ────────────────────────────────────────────────
 	var status, prURL, worktree, title string
@@ -164,7 +233,7 @@ func runIntent(ctx context.Context, pool *pgxpool.Pool, g GhRunner, cfg OutboxCo
 	}
 
 	// ── Execute: resolve branch → adopt-first → create ─────────────
-	prURL, err = openPRForTask(ctx, g, intent.TaskID, worktree, title)
+	prURL, err = openPRForTask(ctx, g, intent.TaskID, worktree, title, "")
 	if err != nil {
 		return failIntent(ctx, pool, g, cfg, intent, err)
 	}
@@ -179,7 +248,9 @@ func runIntent(ctx context.Context, pool *pgxpool.Pool, g GhRunner, cfg OutboxCo
 // openPRForTask resolves the task's branch and opens (or adopts) its PR.
 // An empty worktree_path or a failed branch resolution is an execution
 // failure — it flows through the attempts path, not the stale-guard.
-func openPRForTask(ctx context.Context, g GhRunner, taskID, worktree, title string) (string, error) {
+// body overrides the standard PR body when non-empty (the MAQ-303 guest
+// envelope may carry its own; the pipeline kind passes "").
+func openPRForTask(ctx context.Context, g GhRunner, taskID, worktree, title, body string) (string, error) {
 	if worktree == "" {
 		return "", fmt.Errorf("task %s has no worktree_path", taskID)
 	}
@@ -195,7 +266,9 @@ func openPRForTask(ctx context.Context, g GhRunner, taskID, worktree, title stri
 	} else if url != "" {
 		return url, nil
 	}
-	body := fmt.Sprintf("Automated PR for task %s (pipeline outbox, MAQ-320).", taskID)
+	if body == "" {
+		body = fmt.Sprintf("Automated PR for task %s (pipeline outbox, MAQ-320).", taskID)
+	}
 	url, err := g.PRCreate(ctx, branch, title, body)
 	if err != nil {
 		return "", fmt.Errorf("create PR for %s: %w", taskID, err)

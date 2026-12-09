@@ -14,7 +14,7 @@ Three outbox-shaped tables, one pattern, three planes:
 |-------|-------|----------|---------|-------------|
 | `agent_outbox` | message | agents (assistant turns) | relay (`internal/relay`) | fan-out to `channel_deliveries` + `[@mention]` inbox rows |
 | `channel_deliveries` | message | relay fan-out | dispatcher (`internal/dispatcher`) | Telegram API send |
-| `task_outbox` | work | `applyVerdict` (pipeline), same tx as the status transition | outbox drainer (`internal/pipeline` `RunOutboxDrain`) | open/adopt the task's PR (`open_pr` kind) |
+| `task_outbox` | work | `applyVerdict` (pipeline), same tx as the status transition; `internal/completion` (MAQ-303 guest `pr_create` envelopes), own tx | outbox drainer (`internal/pipeline` `RunOutboxDrain`) | open/adopt the task's PR (`open_pr`, `guest_open_pr`) |
 
 `agent_outbox`/`channel_deliveries` carry messages between planes;
 `task_outbox` carries an *obligation* the work plane owes the outside
@@ -71,6 +71,16 @@ fix is layering, not retry:
   → record `pr_url`/`pr_state`/`review` with `SetPRUrl`'s exact guarded
   semantics (replicated inline — `internal/tools/tasks` imports
   `internal/pipeline`; importing back would be a cycle) → complete.
+- **`guest_open_pr` (MAQ-303)** — the second kind, sanctioned by §How to
+  extend #1: the VM completion channel's `pr_create` envelope enqueues it
+  (internal/completion, own tx, payload = envelope title/body via
+  `db.GuestPROptions`). The drainer branch differs from `open_pr` in
+  exactly two ways: the stale-guard gates only on the task existing and
+  pr_url empty (the requesting guest agent still HOLDS the claim — any
+  status is legitimate), and the record leg is `db.RecordGuestPRURL` —
+  guarded, only-if-empty, **no status flip** (a claimed task surfacing as
+  `review` would let the dispatch pass mint a reviewer against a working
+  implementor; the agent's `done` envelope completes the task).
 - `ReadyToMergeWithoutIntent` is the invariant probe: any
   `ready_to_merge` task without a live `open_pr` intent is a ghost.
 

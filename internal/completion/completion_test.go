@@ -1,0 +1,357 @@
+package completion
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"testing"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/maquinista-labs/maquinista/internal/db"
+	"github.com/maquinista-labs/maquinista/internal/dbtest"
+	"github.com/maquinista-labs/maquinista/internal/pipeline"
+	"github.com/maquinista-labs/maquinista/internal/sandbox/firecracker/protocol"
+)
+
+// The MAQ-303 gates, against a real Postgres: envelope parse (protocol
+// tests), idempotency ((task, agent, seq) dedupe + refused envelopes must
+// not burn the key), and the guarded transition path (db.MarkDone claim
+// guard, incl. the '@'+agentID scheduler spelling; the PR record's
+// never-overwrite guard; the guest_open_pr intent's no-status-flip rule).
+
+func testPool(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	pool, _ := dbtest.PgContainer(t)
+	if _, err := db.RunMigrations(pool); err != nil {
+		t.Fatalf("RunMigrations: %v", err)
+	}
+	return pool
+}
+
+func seedTicketTask(t *testing.T, pool *pgxpool.Pool, taskID, claimedBy string) {
+	t.Helper()
+	if _, err := pool.Exec(context.Background(), `
+		INSERT INTO tasks (id, title, status, claimed_by, metadata, worktree_path)
+		VALUES ($1, 'task '||$1, 'claimed', NULLIF($2,''), '{"ticket_issue_id":"uuid-1"}', '')
+	`, taskID, claimedBy); err != nil {
+		t.Fatalf("seed task %s: %v", taskID, err)
+	}
+}
+
+func seedAgent(t *testing.T, pool *pgxpool.Pool, id string) {
+	t.Helper()
+	if _, err := pool.Exec(context.Background(), `
+		INSERT INTO agents (id, tmux_session, tmux_window, status, role, runner_type)
+		VALUES ($1, 'sess', $1, 'working', 'implementor', 'pi')
+	`, id); err != nil {
+		t.Fatalf("seed agent %s: %v", id, err)
+	}
+}
+
+func taskState(t *testing.T, pool *pgxpool.Pool, taskID string) (status, claimedBy, prURL string) {
+	t.Helper()
+	var cb, pr *string
+	if err := pool.QueryRow(context.Background(), `
+		SELECT status, claimed_by, pr_url FROM tasks WHERE id = $1`, taskID).
+		Scan(&status, &cb, &pr); err != nil {
+		t.Fatalf("task %s: %v", taskID, err)
+	}
+	if cb != nil {
+		claimedBy = *cb
+	}
+	if pr != nil {
+		prURL = *pr
+	}
+	return status, claimedBy, prURL
+}
+
+func contextRows(t *testing.T, pool *pgxpool.Pool, taskID, kind string) int {
+	t.Helper()
+	var n int
+	if err := pool.QueryRow(context.Background(), `
+		SELECT count(*) FROM task_context WHERE task_id=$1 AND kind=$2`, taskID, kind).Scan(&n); err != nil {
+		t.Fatalf("context rows: %v", err)
+	}
+	return n
+}
+
+func ackOf(t *testing.T, ack []byte) protocol.DoneAck {
+	t.Helper()
+	var a protocol.DoneAck
+	if err := json.Unmarshal(ack, &a); err != nil {
+		t.Fatalf("ack parse (%q): %v", ack, err)
+	}
+	return a
+}
+
+func doneLine(task, proof, pr string, seq int64) []byte {
+	return []byte(fmt.Sprintf(`{"type":"done","task":%q,"proof":%q,"pr":%q,"seq":%d}`, task, proof, pr, seq))
+}
+
+func prCreateLine(task, title, body string, seq int64) []byte {
+	return []byte(fmt.Sprintf(`{"type":"pr_create","task":%q,"title":%q,"body":%q,"seq":%d}`, task, title, body, seq))
+}
+
+// TestHandleLine_Done_PipelineTaskReachesReview — the headline gate: the
+// guarded transition fires for the scheduler's '@'+agentID claim spelling,
+// the task re-enters 'review', the claim is released, the proof lands as
+// the result context row, and the ack carries the post-transition status.
+func TestHandleLine_Done_PipelineTaskReachesReview(t *testing.T) {
+	pool := testPool(t)
+	h := NewHandler(pool)
+	seedTicketTask(t, pool, "mtask-1", "@implementor-mtask-1-r1")
+	seedAgent(t, pool, "implementor-mtask-1-r1")
+
+	ack := ackOf(t, h.HandleLine("implementor-mtask-1-r1", doneLine("mtask-1", "proof: go test green", "", 1)))
+	if !ack.OK || ack.Duplicate || ack.Status != "review" {
+		t.Fatalf("ack = %+v, want ok status=review", ack)
+	}
+	status, claimedBy, _ := taskState(t, pool, "mtask-1")
+	if status != "review" || claimedBy != "" {
+		t.Fatalf("task = (%s, claimed_by=%q), want (review, released)", status, claimedBy)
+	}
+	if contextRows(t, pool, "mtask-1", "result") != 1 {
+		t.Fatal("exactly one result row expected")
+	}
+}
+
+// TestHandleLine_Done_PlainTaskReachesDone proves the MarkDone branch stays
+// metadata-gated over the channel too (non-ticket tasks complete, EX-03
+// regression guard).
+func TestHandleLine_Done_PlainTaskReachesDone(t *testing.T) {
+	pool := testPool(t)
+	h := NewHandler(pool)
+	if _, err := pool.Exec(context.Background(), `
+		INSERT INTO tasks (id, title, status, claimed_by)
+		VALUES ('mplain-1', 'plain', 'claimed', 'agent-x')`); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	ack := ackOf(t, h.HandleLine("agent-x", doneLine("mplain-1", "done", "", 1)))
+	if !ack.OK || ack.Status != "done" {
+		t.Fatalf("ack = %+v, want ok status=done", ack)
+	}
+	if status, _, _ := taskState(t, pool, "mplain-1"); status != "done" {
+		t.Fatalf("status = %s, want done", status)
+	}
+}
+
+// TestHandleLine_Done_WrongAgentNoOps — the guard's teeth: an envelope
+// claiming a task held by ANOTHER agent must not move anything. The ack is
+// ok (the envelope was valid and processed) but reports the unchanged
+// status — the guest sees the truth.
+func TestHandleLine_Done_WrongAgentNoOps(t *testing.T) {
+	pool := testPool(t)
+	h := NewHandler(pool)
+	seedTicketTask(t, pool, "mtask-2", "@implementor-other-r1")
+	seedAgent(t, pool, "implementor-imposter-r1")
+
+	ack := ackOf(t, h.HandleLine("implementor-imposter-r1", doneLine("mtask-2", "not mine", "", 1)))
+	if !ack.OK || ack.Status != "claimed" {
+		t.Fatalf("ack = %+v, want ok status=claimed (unchanged)", ack)
+	}
+	if status, claimedBy, _ := taskState(t, pool, "mtask-2"); status != "claimed" || claimedBy != "@implementor-other-r1" {
+		t.Fatalf("task moved: (%s, %q)", status, claimedBy)
+	}
+	if contextRows(t, pool, "mtask-2", "result") != 0 {
+		t.Fatal("no result row expected on a no-op")
+	}
+}
+
+// TestHandleLine_Done_Idempotency — the exactly-once gate: the same
+// (task, agent, seq) answered duplicate:true with NO second transition
+// (one result row, the ledger answered). A different seq from the same
+// agent is a NEW signal and processes (the DB guards make that harmless).
+func TestHandleLine_Done_Idempotency(t *testing.T) {
+	pool := testPool(t)
+	h := NewHandler(pool)
+	seedTicketTask(t, pool, "mtask-3", "@impl-3-r1")
+	seedAgent(t, pool, "impl-3-r1")
+
+	first := ackOf(t, h.HandleLine("impl-3-r1", doneLine("mtask-3", "finished", "", 7)))
+	if !first.OK || first.Duplicate {
+		t.Fatalf("first ack = %+v, want ok non-duplicate", first)
+	}
+	dup := ackOf(t, h.HandleLine("impl-3-r1", doneLine("mtask-3", "finished", "", 7)))
+	if !dup.OK || !dup.Duplicate {
+		t.Fatalf("replay ack = %+v, want ok duplicate", dup)
+	}
+	if contextRows(t, pool, "mtask-3", "result") != 1 {
+		t.Fatalf("result rows = %d, want 1 (no second transition)", contextRows(t, pool, "mtask-3", "result"))
+	}
+	// A different agent's envelope with the same task+seq is its own key —
+	// and its guarded UPDATE no-ops on the claim (already released).
+	dup2 := ackOf(t, h.HandleLine("impl-3-r2", doneLine("mtask-3", "finished", "", 7)))
+	if !dup2.OK || dup2.Duplicate {
+		t.Fatalf("other-agent ack = %+v, want ok non-duplicate (own key)", dup2)
+	}
+}
+
+// TestHandleLine_RefusedDoesNotBurnKey — a refused envelope must not
+// consume its dedupe key: the agent fixes its mistake and retries with the
+// SAME seq, and the corrected envelope processes.
+func TestHandleLine_RefusedDoesNotBurnKey(t *testing.T) {
+	pool := testPool(t)
+	h := NewHandler(pool)
+
+	refused := ackOf(t, h.HandleLine("impl-4-r1", doneLine("missing-task", "oops", "", 1)))
+	if refused.OK {
+		t.Fatalf("ack = %+v, want refusal for unknown task", refused)
+	}
+	seedTicketTask(t, pool, "mtask-4", "@impl-4-r1")
+	seedAgent(t, pool, "impl-4-r1")
+	retry := ackOf(t, h.HandleLine("impl-4-r1", doneLine("mtask-4", "fixed", "", 1)))
+	if !retry.OK || retry.Duplicate || retry.Status != "review" {
+		t.Fatalf("retry ack = %+v, want ok fresh review", retry)
+	}
+}
+
+// TestHandleLine_MalformedRefused — unparseable/unknown-type lines get
+// honest refusals, never panics.
+func TestHandleLine_MalformedRefused(t *testing.T) {
+	pool := testPool(t)
+	h := NewHandler(pool)
+	for _, line := range []string{
+		`not json at all`,
+		`{"type":"nudge","task":"t"}`,
+		`{"type":"done","task":"t"}`,
+	} {
+		ack := ackOf(t, h.HandleLine("agent-z", []byte(line)))
+		if ack.OK || ack.Error == "" {
+			t.Fatalf("line %q: ack = %+v, want refusal with error", line, ack)
+		}
+	}
+}
+
+// TestHandleLine_Done_RecordsPRGuarded — a done envelope carrying a PR
+// records it only-if-empty (a task has one PR; the pipeline's writeback
+// owns the url when one is already recorded) and lands it in the result
+// row.
+func TestHandleLine_Done_RecordsPRGuarded(t *testing.T) {
+	pool := testPool(t)
+	h := NewHandler(pool)
+	seedTicketTask(t, pool, "mtask-5", "@impl-5-r1")
+	seedAgent(t, pool, "impl-5-r1")
+
+	ack := ackOf(t, h.HandleLine("impl-5-r1", doneLine("mtask-5", "shipped", "https://github.com/o/r/pull/1", 1)))
+	if !ack.OK || ack.PR != "https://github.com/o/r/pull/1" {
+		t.Fatalf("ack = %+v, want pr echoed", ack)
+	}
+	if _, _, pr := taskState(t, pool, "mtask-5"); pr != "https://github.com/o/r/pull/1" {
+		t.Fatalf("pr_url = %q, want recorded", pr)
+	}
+
+	// Second task with an EXISTING pr_url: the guard must not overwrite.
+	seedTicketTask(t, pool, "mtask-6", "@impl-6-r1")
+	seedAgent(t, pool, "impl-6-r1")
+	if _, err := pool.Exec(context.Background(),
+		`UPDATE tasks SET pr_url='https://github.com/o/r/pull/9', pr_state='open' WHERE id='mtask-6'`); err != nil {
+		t.Fatalf("pre-set pr: %v", err)
+	}
+	ack = ackOf(t, h.HandleLine("impl-6-r1", doneLine("mtask-6", "shipped elsewhere", "https://github.com/o/r/pull/2", 1)))
+	if !ack.OK {
+		t.Fatalf("ack = %+v, want ok", ack)
+	}
+	if _, _, pr := taskState(t, pool, "mtask-6"); pr != "https://github.com/o/r/pull/9" {
+		t.Fatalf("pr_url = %q, want original kept", pr)
+	}
+}
+
+// TestHandleLine_PRCreate_QueuesIntent — pr_create enqueues exactly one
+// durable guest_open_pr intent (payload carries title/body), answers ok,
+// and does NOT move the task: a claimed task surfacing as 'review' would
+// let the dispatch pass mint a reviewer against a working implementor.
+func TestHandleLine_PRCreate_QueuesIntent(t *testing.T) {
+	pool := testPool(t)
+	h := NewHandler(pool)
+	seedTicketTask(t, pool, "mtask-7", "@impl-7-r1")
+	seedAgent(t, pool, "impl-7-r1")
+
+	ack := ackOf(t, h.HandleLine("impl-7-r1", prCreateLine("mtask-7", "Custom title", "Custom body", 1)))
+	if !ack.OK || ack.Status != "claimed" || ack.PR != "" {
+		t.Fatalf("ack = %+v, want ok queued, status untouched, no pr yet", ack)
+	}
+	if status, _, _ := taskState(t, pool, "mtask-7"); status != "claimed" {
+		t.Fatalf("status = %s, want claimed (pr_create never completes)", status)
+	}
+
+	var kind string
+	var payload []byte
+	if err := pool.QueryRow(context.Background(), `
+		SELECT kind, payload FROM task_outbox WHERE task_id='mtask-7'`).Scan(&kind, &payload); err != nil {
+		t.Fatalf("intent row: %v", err)
+	}
+	if kind != pipeline.OutboxKindGuestOpenPr {
+		t.Fatalf("intent kind = %s, want guest_open_pr", kind)
+	}
+	opts := db.ParseGuestPROptions(payload)
+	if opts.Title != "Custom title" || opts.Body != "Custom body" {
+		t.Fatalf("payload = %+v, want title/body carried", opts)
+	}
+
+	// Duplicate pr_create (retry after lost ack): answered duplicate, no
+	// second intent (the partial-unique index + the ledger).
+	dup := ackOf(t, h.HandleLine("impl-7-r1", prCreateLine("mtask-7", "Custom title", "Custom body", 1)))
+	if !dup.OK || !dup.Duplicate {
+		t.Fatalf("replay ack = %+v, want ok duplicate", dup)
+	}
+	var n int
+	if err := pool.QueryRow(context.Background(),
+		`SELECT count(*) FROM task_outbox WHERE task_id='mtask-7'`).Scan(&n); err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("intent rows = %d, want 1", n)
+	}
+}
+
+// TestHandleLine_PRCreate_AlreadyHasPR — a task that already records a PR
+// is answered ok with the existing url; nothing owed, no intent.
+func TestHandleLine_PRCreate_AlreadyHasPR(t *testing.T) {
+	pool := testPool(t)
+	h := NewHandler(pool)
+	seedTicketTask(t, pool, "mtask-8", "@impl-8-r1")
+	seedAgent(t, pool, "impl-8-r1")
+	if _, err := pool.Exec(context.Background(),
+		`UPDATE tasks SET pr_url='https://github.com/o/r/pull/5' WHERE id='mtask-8'`); err != nil {
+		t.Fatalf("pre-set pr: %v", err)
+	}
+	ack := ackOf(t, h.HandleLine("impl-8-r1", prCreateLine("mtask-8", "", "", 1)))
+	if !ack.OK || ack.PR != "https://github.com/o/r/pull/5" {
+		t.Fatalf("ack = %+v, want ok with existing pr", ack)
+	}
+	var n int
+	if err := pool.QueryRow(context.Background(),
+		`SELECT count(*) FROM task_outbox WHERE task_id='mtask-8'`).Scan(&n); err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("intent rows = %d, want 0", n)
+	}
+}
+
+// TestLedger_FIFOEviction — the ledger is the fast belt, not the truth:
+// capped, oldest keys evicted first, and the DB guards make an evicted-key
+// replay harmless anyway.
+func TestLedger_FIFOEviction(t *testing.T) {
+	l := newLedger(2)
+	k1 := dedupeKey{"t", "a", 1}
+	k2 := dedupeKey{"t", "a", 2}
+	k3 := dedupeKey{"t", "a", 3}
+	if l.mark(k1) || l.mark(k2) {
+		t.Fatal("fresh keys reported duplicate")
+	}
+	if !l.mark(k1) {
+		t.Fatal("k1 replay not caught before eviction")
+	}
+	l.mark(k3) // evicts k1 (oldest)
+	if l.mark(k1) {
+		t.Fatal("evicted k1 should be forgotten (DB guards own correctness)")
+	}
+	// k1's re-insertion re-inserted it (evicting k2): both survivors dedupe.
+	if !l.mark(k1) || !l.mark(k3) {
+		t.Fatal("live keys must still dedupe")
+	}
+	if len(l.seen) != 2 {
+		t.Fatalf("ledger size = %d, want cap 2", len(l.seen))
+	}
+}

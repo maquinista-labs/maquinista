@@ -47,6 +47,14 @@ Secondary: sibling worktrees carry `.git` as a *file* pointing into the host rep
 
 ### Unblock conditions (all required before any role enters the map)
 
+> **Update (2026-12-09, MAQ-303).** Condition 2 LANDED: the guest→host
+> completion channel exists — guest-initiated vsock to CID 2 port 5005
+> (protocol.PortDone), one JSON envelope, host-side guarded transition
+> (db.MarkDone) via internal/completion; the durable `guest_open_pr` intent
+> covers host-side PR delivery; ADR-0008 amended accordingly. Conditions 1
+> (credentialed git), 3 (guest proofs) and 4 (staging + write-back) remain
+> open — the pin stays until all four hold.
+
 - **Credentialed git delivery**: a host-side git relay (smart-HTTP over the egress channel with host-held tokens) or a push surrogate — new ADR, never raw credentials in the guest.
 - **Guest→host completion channel**: an exec-channel relay or gateway `/inbox` leg plus a STATE TRANSITION the pipeline parses (AGENTS.md rule: add the transition, not a one-off). ADR-0008 would be amended to admit it.
 - **Guest proofs**: a Go toolchain in the rootfs (image cost) or host-side gate execution on collected diffs.

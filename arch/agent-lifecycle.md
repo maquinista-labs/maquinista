@@ -250,6 +250,14 @@ exactly one accepted completion verb — `maquinista-done <task-id>
 for reviewers. The contract lives in the souls (migration 035), the CLI
 prompt builder, and the review/fix prompt bodies.
 
+The done verb has two transports over ONE guarded transition (db.MarkDone,
+ADR-0008 as amended by MAQ-303): the host pane runs the verbatim script
+SQL (scripts/maquinista-done), while a VM guest sends the completion
+envelope over vsock port 5005 (see sandbox.md §Completion channel —
+internal/completion performs the same guarded transition host-side). The
+verb semantics — exactly-once, claim-checked, never a red proof — are
+substrate-invariant.
+
 What happens when a turn ends without the verb (the monitor observes turn
 ends via `agents.last_turn_end_at`):
 

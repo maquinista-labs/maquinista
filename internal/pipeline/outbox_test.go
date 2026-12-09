@@ -9,6 +9,7 @@ package pipeline
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -234,5 +235,112 @@ func TestOutbox_FailThenCap(t *testing.T) {
 	}
 	if !strings.Contains(reason, "after 2 attempts") {
 		t.Fatalf("park reason = %q, want it to name the attempt count", reason)
+	}
+}
+
+// seedGuestTask seeds a task still CLAIMED by its VM implementor — the
+// guest_open_pr stale-guard contract's precondition (any status, PR empty).
+func seedGuestTask(t *testing.T, pool *pgxpool.Pool, taskID, status string) {
+	t.Helper()
+	execOK(t, pool, `INSERT INTO tasks (id, title, status, worktree_path)
+		VALUES ($1, 'guest '||$1, $2, $3)`, taskID, status, seedOutboxWorktree(t))
+}
+
+// TestOutbox_GuestOpenPR_CreatesWithoutStatusFlip (MAQ-303): a claimed
+// task's guest_open_pr intent opens the PR host-side, records the url
+// WITHOUT flipping status (a claimed task surfacing as 'review' would let
+// the dispatch pass mint a reviewer against a working implementor), and
+// completes the intent.
+func TestOutbox_GuestOpenPR_CreatesWithoutStatusFlip(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	seedGuestTask(t, pool, "ob-guest-1", "claimed")
+	payload, _ := json.Marshal(db.GuestPROptions{Title: "Custom guest title", Body: "Guest body"})
+	execOK(t, pool, `INSERT INTO task_outbox (task_id, kind, payload)
+		VALUES ('ob-guest-1', 'guest_open_pr', $1)`, payload)
+
+	gh := &fakeGh{prCreateURL: "https://github.com/o/r/pull/77"}
+	it := claimOne(t, pool, "ob-guest-1")
+	if err := runIntent(ctx, pool, gh, DefaultOutboxConfig(), it); err != nil {
+		t.Fatalf("runIntent: %v", err)
+	}
+	if s := intentStatus(t, pool, it.ID); s != "done" {
+		t.Fatalf("intent status = %s, want done", s)
+	}
+	var status, prURL string
+	if err := pool.QueryRow(ctx,
+		`SELECT status, pr_url FROM tasks WHERE id='ob-guest-1'`).Scan(&status, &prURL); err != nil {
+		t.Fatalf("task: %v", err)
+	}
+	if status != "claimed" {
+		t.Fatalf("task status = %s, want claimed (no flip)", status)
+	}
+	if prURL != "https://github.com/o/r/pull/77" {
+		t.Fatalf("pr_url = %q, want created url", prURL)
+	}
+	if gh.prCreateCalls != 1 || len(gh.createdPRs) != 1 || gh.createdPRs[0] != "feat/outbox-task" {
+		t.Fatalf("gh calls = %d %v, want one create on the worktree's branch", gh.prCreateCalls, gh.createdPRs)
+	}
+}
+
+// TestOutbox_GuestOpenPR_AdoptFirst — a retried guest intent (or one racing
+// the agent's own delivery) must adopt the existing PR by head branch
+// before creating a second one.
+func TestOutbox_GuestOpenPR_AdoptFirst(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	seedGuestTask(t, pool, "ob-guest-2", "claimed")
+	execOK(t, pool, `INSERT INTO task_outbox (task_id, kind) VALUES ('ob-guest-2', 'guest_open_pr')`)
+
+	gh := &fakeGh{prURL: "https://github.com/o/r/pull/7"} // PRExistsForHead finds it
+	it := claimOne(t, pool, "ob-guest-2")
+	if err := runIntent(ctx, pool, gh, DefaultOutboxConfig(), it); err != nil {
+		t.Fatalf("runIntent: %v", err)
+	}
+	var prURL string
+	if err := pool.QueryRow(ctx,
+		`SELECT pr_url FROM tasks WHERE id='ob-guest-2'`).Scan(&prURL); err != nil {
+		t.Fatalf("task: %v", err)
+	}
+	if prURL != "https://github.com/o/r/pull/7" {
+		t.Fatalf("pr_url = %q, want adopted url", prURL)
+	}
+	if gh.prCreateCalls != 0 {
+		t.Fatalf("PRCreate called %d times on adopt path, want 0", gh.prCreateCalls)
+	}
+}
+
+// TestOutbox_GuestOpenPR_StaleGuards — task gone or PR already recorded:
+// complete the intent untouched (any task status is legitimate for the
+// guest kind — the requesting agent still holds the claim).
+func TestOutbox_GuestOpenPR_StaleGuards(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+
+	// Gone: FK prevents orphan task_outbox rows surviving a delete, so the
+	// gone-case guard protects the read error path only — exercise the
+	// already-recorded case (review status, pr set).
+	seedGuestTask(t, pool, "ob-guest-3", "review")
+	execOK(t, pool, `UPDATE tasks SET pr_url='https://github.com/o/r/pull/3' WHERE id='ob-guest-3'`)
+	execOK(t, pool, `INSERT INTO task_outbox (task_id, kind) VALUES ('ob-guest-3', 'guest_open_pr')`)
+
+	gh := &fakeGh{}
+	it := claimOne(t, pool, "ob-guest-3")
+	if err := runIntent(ctx, pool, gh, DefaultOutboxConfig(), it); err != nil {
+		t.Fatalf("runIntent: %v", err)
+	}
+	if s := intentStatus(t, pool, it.ID); s != "done" {
+		t.Fatalf("intent status = %s, want done (stale)", s)
+	}
+	if gh.prCreateCalls != 0 {
+		t.Fatalf("PRCreate called %d times on stale intent, want 0", gh.prCreateCalls)
+	}
+	var prURL string
+	if err := pool.QueryRow(ctx,
+		`SELECT pr_url FROM tasks WHERE id='ob-guest-3'`).Scan(&prURL); err != nil {
+		t.Fatalf("task: %v", err)
+	}
+	if prURL != "https://github.com/o/r/pull/3" {
+		t.Fatalf("pr_url = %q, want untouched", prURL)
 	}
 }
