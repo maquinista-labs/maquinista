@@ -183,6 +183,122 @@ func TestSetPRUrl_NotifyOncePerTransition(t *testing.T) {
 	}
 }
 
+// TestSetPRUrl_ReadyToMergeStaysPut (MAQ-325): set-pr on a task already in
+// ready_to_merge must NOT downgrade it back to review (that cost a full
+// reviewer round re-deriving an approval the task already had — G-5, PR
+// #108 → MAQ-319). The URL stamps in, the status stays, the note says
+// "PR linked" (not "PR opened"), and a re-set stays idempotent-silent.
+func TestSetPRUrl_ReadyToMergeStaysPut(t *testing.T) {
+	pool := setup(t)
+	ctx := context.Background()
+	if err := CreateTask(ctx, pool, Task{ID: "RM", Title: "rm task"}); err != nil {
+		t.Fatal(err)
+	}
+	notifyTexts := func() []string {
+		t.Helper()
+		rows, err := pool.Query(ctx, `
+			SELECT content->>'text' FROM agent_outbox
+			WHERE agent_id = 'pipeline'
+			ORDER BY created_at, id
+		`)
+		if err != nil {
+			t.Fatalf("query outbox: %v", err)
+		}
+		defer rows.Close()
+		var texts []string
+		for rows.Next() {
+			var s string
+			if err := rows.Scan(&s); err != nil {
+				t.Fatalf("scan: %v", err)
+			}
+			texts = append(texts, s)
+		}
+		return texts
+	}
+	taskState := func() (status, prURL, prState string) {
+		t.Helper()
+		err := pool.QueryRow(ctx,
+			`SELECT status, COALESCE(pr_url, ''), COALESCE(pr_state, '') FROM tasks WHERE id='RM'`).
+			Scan(&status, &prURL, &prState)
+		if err != nil {
+			t.Fatalf("query task: %v", err)
+		}
+		return status, prURL, prState
+	}
+
+	// AC2: fresh task still flips to review and announces the PR-opened
+	// transition (covered end-to-end by TestSetPRUrl_NotifyOncePerTransition;
+	// asserted here as the setup for the ready_to_merge arm).
+	if err := SetPRUrl(ctx, pool, "RM", "https://x/pull/7"); err != nil {
+		t.Fatalf("first set: %v", err)
+	}
+	if status, _, _ := taskState(); status != "review" {
+		t.Fatalf("fresh task status = %q, want review", status)
+	}
+
+	// The reviewer approves: review → ready_to_merge.
+	if _, err := pool.Exec(ctx, `UPDATE tasks SET status='ready_to_merge' WHERE id='RM'`); err != nil {
+		t.Fatal(err)
+	}
+
+	// AC1 + AC3, the exact G-5 regression: set-pr re-run on the approved
+	// task with the same already-stamped URL is an idempotent no-op — the
+	// status STAYS ready_to_merge and nothing is announced.
+	if err := SetPRUrl(ctx, pool, "RM", "https://x/pull/7"); err != nil {
+		t.Fatalf("ready_to_merge re-set: %v", err)
+	}
+	if status, _, _ := taskState(); status != "ready_to_merge" {
+		t.Fatalf("re-set downgraded status to %q, want ready_to_merge kept", status)
+	}
+	if texts := notifyTexts(); len(texts) != 1 {
+		t.Fatalf("after re-set: %d notes, want still 1 (silent no-op)", len(texts))
+	}
+
+	// AC1, stamp path: a NEW URL while ready_to_merge (PR re-opened)
+	// stamps in, keeps the status, and announces "PR linked" — not a
+	// review flip.
+	if err := SetPRUrl(ctx, pool, "RM", "https://x/pull/8"); err != nil {
+		t.Fatalf("new-url ready_to_merge set: %v", err)
+	}
+	status, prURL, prState := taskState()
+	if status != "ready_to_merge" || prURL != "https://x/pull/8" || prState != "open" {
+		t.Fatalf("after new url: status=%q pr_url=%q pr_state=%q, want ready_to_merge stamped", status, prURL, prState)
+	}
+	texts := notifyTexts()
+	if len(texts) != 2 {
+		t.Fatalf("after new url: %d notes, want 2", len(texts))
+	}
+	if strings.Contains(texts[1], "PR opened") || !strings.Contains(texts[1], "PR linked") {
+		t.Errorf("note %q should announce PR linked, not PR opened", texts[1])
+	}
+	if !strings.Contains(texts[1], "https://x/pull/8") {
+		t.Errorf("note %q missing the new url", texts[1])
+	}
+
+	// And the never-stamped arm: an approved task with NO pr_url linked
+	// for the first time keeps ready_to_merge and announces the link.
+	if err := CreateTask(ctx, pool, Task{ID: "RM2", Title: "approved, pr later"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE tasks SET status='ready_to_merge' WHERE id='RM2'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetPRUrl(ctx, pool, "RM2", "https://x/pull/9"); err != nil {
+		t.Fatalf("first link on approved task: %v", err)
+	}
+	var rm2Status string
+	if err := pool.QueryRow(ctx, `SELECT status FROM tasks WHERE id='RM2'`).Scan(&rm2Status); err != nil {
+		t.Fatal(err)
+	}
+	if rm2Status != "ready_to_merge" {
+		t.Errorf("RM2 status = %q, want ready_to_merge (enqueue-eligible immediately)", rm2Status)
+	}
+	texts = notifyTexts()
+	if len(texts) != 3 || strings.Contains(texts[2], "PR opened") || !strings.Contains(texts[2], "PR linked") {
+		t.Fatalf("after first link: %d notes %q, want third note announcing PR linked", len(texts), texts)
+	}
+}
+
 func TestTaskByPR_LookupAndMiss(t *testing.T) {
 	pool := setup(t)
 	ctx := context.Background()

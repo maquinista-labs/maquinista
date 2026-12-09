@@ -72,9 +72,14 @@ fix is layering, not retry:
   the bracketed `[MAQ-n]` carrier in title/body, MAQ-318) → else create
   (`gh pr create --head`, title prefixed with `[MAQ-n]` when the task
   title lacks it, so the created PR is itself key-matchable) → record
-  `pr_url`/`pr_state`/`review` with `SetPRUrl`'s exact guarded
+  `pr_url`/`pr_state`/`review` with `SetPRUrl`'s guarded-notify
   semantics (replicated inline — `internal/tools/tasks` imports
   `internal/pipeline`; importing back would be a cycle) → complete.
+  Since MAQ-325 the two arms diverge deliberately on status: `SetPRUrl`
+  keeps a task already in `ready_to_merge` (the operator `tasks set-pr`
+  path — no review downgrade), while this drainer replica always takes
+  the review flip (MAQ-320's PR-exists → re-review design). Parity is
+  the guarded UPDATE + exactly-once notify, not the status semantics.
   The key match exists because head-branch equality alone misses PRs a
   role opened from its own branch name (the MAQ-293 incident: the
   healer's `maq293-orphan-sweep` against task branch `maq293` was

@@ -81,6 +81,17 @@ real failure was prompt delivery stalled daemon-wide):
   missing API key / crash); pending or no rows are healthy-waiting and
   are skipped — the inbox machinery owns the wait.
 
+Two storm guards run BEFORE the runner premise (MAQ-269): healer-role
+rows are never carded — the healer is the response path, and each
+stalled healer row is a NEW dedup key, so carding a stalled healer
+mints card after card (the tier-1 budget bounds fixes per finding, not
+the healer→card→healer chain; a stuck healer is the watchdog's +
+reaper's problem — on 07/12 the reaper re-dispatched one heal task five
+times while the doctor kept carding it); and a row that HAS produced
+`agent_outbox` rows is never carded — the card's premise is a SILENT
+black hole, and a talking row's monitor pairing is merely lagging
+(re-spawning it would kill a working pane).
+
 Each cardable row files **one operator card** (ADR-0017): a row in
 `operator_cards` (dedup: `(kind, COALESCE(handle, agent_id))`, open-only
 partial unique index), a Pipeline-topic announcement, and — when the
