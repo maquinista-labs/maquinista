@@ -319,9 +319,11 @@ func TestSweep_HooklessWaitingIsSkipped(t *testing.T) {
 	p := testPool(t)
 	ctx := context.Background()
 	a := UnregisteredAgent{
-		ID: "healer-1b52cc4e-1111-4e0f-9037-6a3f05345611", Role: "healer", Runner: "pi",
+		// Role implementor — the hookless-waiting premise is role-agnostic,
+		// and healers are exempt from the sweep entirely (storm guard).
+		ID: "implementor-1b52cc4e-1111-4e0f-9037-6a3f05345611", Role: "implementor", Runner: "pi",
 		Session: "maquinista", Window: "@91",
-		WindowNm: "healer-1b52cc4e-1111-4e0f-9037-6a3f05345611",
+		WindowNm: "implementor-1b52cc4e-1111-4e0f-9037-6a3f05345611",
 		CWD:      "/home/u/code/maquinista.maq272",
 	}
 	seedAgent(t, p, a, "", "running")
@@ -358,7 +360,10 @@ func TestSweep_HooklessDeadInboxCardsUndeliveredPrompt(t *testing.T) {
 	p := testPool(t)
 	ctx := context.Background()
 	a := UnregisteredAgent{
-		ID: "healer-d93a51d2-5c09-476e-ae1c-a7ed7bad396d", Role: "healer", Runner: "pi",
+		// Role is reviewer, NOT healer: healers are never carded (the storm
+		// guard below); the id stays healer-shaped to keep asserting the
+		// sanctioned-chain spawn path (MAQ-286).
+		ID: "healer-d93a51d2-5c09-476e-ae1c-a7ed7bad396d", Role: "reviewer", Runner: "pi",
 		Session: "maquinista", Window: "@207",
 		WindowNm: "healer-d93a51d2-5c09-476e-ae1c-a7ed7bad396d",
 		CWD:      "/home/u/code/maquinista.maq272",
@@ -414,7 +419,8 @@ func TestSweep_HooklessProcessedInboxCardsNoSession(t *testing.T) {
 	p := testPool(t)
 	ctx := context.Background()
 	a := UnregisteredAgent{
-		ID: "healer-5f69c9f4-ddec-436f-8c0d-b46fd0258553", Role: "healer", Runner: "pi",
+		// Role reviewer — see the note in TestSweep_HooklessDeadInboxCardsUndeliveredPrompt.
+		ID: "healer-5f69c9f4-ddec-436f-8c0d-b46fd0258553", Role: "reviewer", Runner: "pi",
 		Session: "maquinista", Window: "@92",
 		WindowNm: "healer-5f69c9f4-ddec-436f-8c0d-b46fd0258553",
 	}
@@ -464,6 +470,84 @@ func TestSweep_HookRunnerPremiseWinsOverInboxEvidence(t *testing.T) {
 	}
 	if !strings.Contains(detail, "runner hook") || !strings.Contains(detail, "AGENT_ID/DATABASE_URL") {
 		t.Errorf("card body = %q, want the env-injection diagnosis", detail)
+	}
+}
+
+// Healers are never flagged, even with the strongest carding evidence
+// there is (a dead inbox row — for any other role this is the
+// prompt-undelivered card): the healer is the doctor's own remedy path,
+// and flagging one mints another — the storm loop. The tier-1 attempt
+// budget bounds fixes per finding, but each stalled healer row is a NEW
+// dedup key, so without the role exemption a chain of stalled healers
+// would still mint one card after another. A stuck healer is the
+// watchdog's + attempt-cap's problem (the reaper re-dispatched this very
+// task five times on 07/12), not a new card.
+func TestSweep_HealerRowsNeverFlagged(t *testing.T) {
+	p := testPool(t)
+	ctx := context.Background()
+	a := UnregisteredAgent{
+		ID: "healer-7171fe9b-5c21-45c6-8293-22889eb10122-r6", Role: "healer",
+		Runner: "pi", Session: "maquinista", Window: "@203",
+		WindowNm: "healer-7171fe9b-5c21-45c6-8293-22889eb10122-r6",
+	}
+	seedAgent(t, p, a, "", "running") // empty session, 10 min old, no outbox
+	seedInboxRow(t, p, a.ID, "dead", 5, "lease expired before send-keys")
+
+	res, err := SweepOnce(ctx, p, Config{Grace: DefaultGrace})
+	if err != nil {
+		t.Fatalf("SweepOnce: %v", err)
+	}
+	if res.Opened != 0 || res.Skipped != 1 {
+		t.Fatalf("healer row flagged: %+v — the doctor must not feed on its own remedy", res)
+	}
+	if n := countOpen(t, p); n != 0 {
+		t.Errorf("open cards = %d, want 0", n)
+	}
+}
+
+// Outbox vitality: the card's premise is "zero outbox rows, zero errors
+// anywhere" — a live session-less row that HAS produced outbox rows is
+// not silent, its monitor pairing is lagging, its voice is not. Carding a
+// talking agent prescribes a re-spawn that kills a working pane, so a
+// row with delivery evidence AND output skips too; the gate reopens once
+// the row truly goes silent.
+func TestSweep_OutboxVitalitySuppressesCard(t *testing.T) {
+	p := testPool(t)
+	ctx := context.Background()
+	a := UnregisteredAgent{
+		ID: "reviewer-02594cf5-82cd-44b4-8b7e-74ed7a5afc16-r85", Role: "reviewer", Runner: "pi",
+		Session: "maquinista", Window: "@203",
+		WindowNm: "reviewer-02594cf5-82cd-44b4-8b7e-74ed7a5afc16-r85",
+	}
+	seedAgent(t, p, a, "", "running")
+	seedInboxRow(t, p, a.ID, "processed", 1, "") // alone: the runner-start card
+	if _, err := p.Exec(ctx,
+		`INSERT INTO agent_outbox (agent_id, content) VALUES ($1, '{"type":"message","text":"working"}'::jsonb)`, a.ID); err != nil {
+		t.Fatalf("seed outbox: %v", err)
+	}
+
+	res, err := SweepOnce(ctx, p, Config{Grace: DefaultGrace})
+	if err != nil {
+		t.Fatalf("SweepOnce: %v", err)
+	}
+	if res.Opened != 0 || res.Skipped != 1 {
+		t.Fatalf("talking row flagged: %+v — outbox output contradicts the silent-black-hole premise", res)
+	}
+	if n := countOpen(t, p); n != 0 {
+		t.Errorf("open cards = %d, want 0", n)
+	}
+
+	// The row goes silent: the very same evidence now cards — the guard
+	// gates on vitality, not on the evidence existing.
+	if _, err := p.Exec(ctx, `DELETE FROM agent_outbox WHERE agent_id = $1`, a.ID); err != nil {
+		t.Fatalf("clear outbox: %v", err)
+	}
+	res, err = SweepOnce(ctx, p, Config{Grace: DefaultGrace})
+	if err != nil {
+		t.Fatalf("SweepOnce #2: %v", err)
+	}
+	if res.Opened != 1 {
+		t.Fatalf("silent row not flagged: %+v", res)
 	}
 }
 
@@ -690,6 +774,20 @@ func TestClassify(t *testing.T) {
 	if got := classify(hookless, inboxEvidence{DeadRows: 1, ProcessedRows: 3}); got != classPromptUndelivered {
 		t.Errorf("hookless, dead beats processed → %v, want classPromptUndelivered", got)
 	}
+	// Storm guard 1 (MAQ-269): healer-role rows are never carded, whatever
+	// the evidence — flagging the remedy mints another remedy.
+	healer := UnregisteredAgent{ID: "healer-x", Role: "healer", Runner: "pi"}
+	if got := classify(healer, inboxEvidence{DeadRows: 5, DeadAttempts: 5}); got != classSkip {
+		t.Errorf("healer with dead evidence → %v, want classSkip (never flag the remedy)", got)
+	}
+	// Storm guard 2 (MAQ-269): outbox vitality contradicts the silent-
+	// black-hole premise — a talking row is not cardable, whatever family.
+	if got := classify(hookless, inboxEvidence{ProcessedRows: 2, OutboxRows: 7}); got != classSkip {
+		t.Errorf("hookless with outbox output → %v, want classSkip (not silent)", got)
+	}
+	if got := classify(hook, inboxEvidence{OutboxRows: 3}); got != classSkip {
+		t.Errorf("hooked with outbox output → %v, want classSkip (a working pane must not be re-spawned)", got)
+	}
 }
 
 // ---- tier-1: the deterministic heal seam (MAQ-273) --------------------------
@@ -712,8 +810,8 @@ func TestSweep_Tier1RequeueSelfHealsWithoutCard(t *testing.T) {
 	p := testPool(t)
 	ctx := context.Background()
 	a := UnregisteredAgent{
-		ID: "healer-a1111111-1111-4111-8111-111111111111", Role: "healer", Runner: "pi",
-		Session: "maquinista", Window: "@301", WindowNm: "healer-a1111111-1111-4111-8111-111111111111",
+		ID: "implementor-a1111111-1111-4111-8111-111111111111", Role: "implementor", Runner: "pi",
+		Session: "maquinista", Window: "@301", WindowNm: "implementor-a1111111-1111-4111-8111-111111111111",
 	}
 	seedAgent(t, p, a, "", "running")
 	seedInboxRow(t, p, a.ID, "dead", 5, "lease expired before send-keys")
@@ -792,8 +890,8 @@ func TestSweep_Tier1RecurringFindingEscalatesToOneCardWithHistory(t *testing.T) 
 	p := testPool(t)
 	ctx := context.Background()
 	a := UnregisteredAgent{
-		ID: "healer-b2222222-2222-4222-8222-222222222222", Role: "healer", Runner: "pi",
-		Session: "maquinista", Window: "@302", WindowNm: "healer-b2222222-2222-4222-8222-222222222222",
+		ID: "implementor-b2222222-2222-4222-8222-222222222222", Role: "implementor", Runner: "pi",
+		Session: "maquinista", Window: "@302", WindowNm: "implementor-b2222222-2222-4222-8222-222222222222",
 	}
 	seedAgent(t, p, a, "", "running")
 	seedInboxRow(t, p, a.ID, "dead", 5, "daemon-wide delivery stall")
