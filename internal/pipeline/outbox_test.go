@@ -344,3 +344,123 @@ func TestOutbox_GuestOpenPR_StaleGuards(t *testing.T) {
 		t.Fatalf("pr_url = %q, want untouched", prURL)
 	}
 }
+
+// TestOutbox_AdoptByKey: the task's head branch has NO PR, but an open PR
+// carrying the task's ticket key does — a role opened it from its own
+// branch name (the MAQ-318 incident: the healer's maq293-orphan-sweep
+// against task branch maq293). The drainer adopts it instead of creating a
+// duplicate, records pr_url, and completes the intent.
+func TestOutbox_AdoptByKey(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	worktree := seedOutboxWorktree(t) // branch feat/outbox-task — no PR on it
+	execOK(t, pool, `INSERT INTO tasks (id, title, status, worktree_path)
+		VALUES ('ob-key', 'create me', 'ready_to_merge', $1)`, worktree)
+	execOK(t, pool, `INSERT INTO task_outbox (task_id, kind) VALUES ('ob-key', 'open_pr')`)
+	// The canonical key source: the bridge's ticket_issue_map row.
+	execOK(t, pool, `INSERT INTO ticket_issue_map (issue_id, issue_key, team_id, task_id)
+		VALUES ('issue-1', 'MAQ-293', 'team-1', 'ob-key')`)
+
+	gh := &fakeGh{openPRs: []fakeOpenPR{
+		{URL: "https://github.com/o/r/pull/105", Title: "[MAQ-293] Doctor orphan sweep: collect firecracker runDirs", Body: "healer-opened, foreign head"},
+		{URL: "https://github.com/o/r/pull/106", Title: "unrelated", Body: "mentions nothing"},
+	}} // prURL empty: PRExistsForHead finds none on the task branch
+	it := claimOne(t, pool, "ob-key")
+	if err := runIntent(ctx, pool, gh, DefaultOutboxConfig(), it); err != nil {
+		t.Fatalf("runIntent: %v", err)
+	}
+
+	var prURL, status string
+	if err := pool.QueryRow(ctx,
+		`SELECT COALESCE(pr_url,''), status FROM tasks WHERE id='ob-key'`).
+		Scan(&prURL, &status); err != nil {
+		t.Fatalf("task: %v", err)
+	}
+	if prURL != "https://github.com/o/r/pull/105" || status != "review" {
+		t.Fatalf("task after key adopt: pr_url=%q status=%q, want the key-matched PR + review", prURL, status)
+	}
+	if gh.prCreateCalls != 0 {
+		t.Fatalf("PRCreate called %d times on key-adopt path, want 0 (no duplicate PR)", gh.prCreateCalls)
+	}
+	if s := intentStatus(t, pool, it.ID); s != "done" {
+		t.Fatalf("intent status = %s, want done", s)
+	}
+}
+
+// TestOutbox_AdoptByKey_TitleFallback: no ticket_issue_map row — the key
+// still resolves from the task title's [MAQ-n] prefix (taskIssueKey's
+// fallback), and a body-only carrier matches too.
+func TestOutbox_AdoptByKey_TitleFallback(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	worktree := seedOutboxWorktree(t)
+	execOK(t, pool, `INSERT INTO tasks (id, title, status, worktree_path)
+		VALUES ('ob-key2', '[MAQ-318] PR link writeback', 'ready_to_merge', $1)`, worktree)
+	execOK(t, pool, `INSERT INTO task_outbox (task_id, kind) VALUES ('ob-key2', 'open_pr')`)
+
+	gh := &fakeGh{openPRs: []fakeOpenPR{
+		{URL: "https://github.com/o/r/pull/110", Title: "some other branch work", Body: "closes the loop for [MAQ-318] per the ticket"},
+	}}
+	it := claimOne(t, pool, "ob-key2")
+	if err := runIntent(ctx, pool, gh, DefaultOutboxConfig(), it); err != nil {
+		t.Fatalf("runIntent: %v", err)
+	}
+	var prURL string
+	if err := pool.QueryRow(ctx, `SELECT COALESCE(pr_url,'') FROM tasks WHERE id='ob-key2'`).Scan(&prURL); err != nil {
+		t.Fatalf("task: %v", err)
+	}
+	if prURL != "https://github.com/o/r/pull/110" {
+		t.Fatalf("pr_url = %q, want the body-carrier PR adopted", prURL)
+	}
+	if gh.prCreateCalls != 0 {
+		t.Fatalf("PRCreate called on key-adopt path, want 0")
+	}
+}
+
+// TestOutbox_AdoptByKey_NoCarrier_Creates: no key anywhere (no map row, no
+// [MAQ-n] title) → the key leg is skipped entirely and the create fallback
+// runs as before; the created PR title stays un-prefixed (nothing to
+// prefix with).
+func TestOutbox_AdoptByKey_NoCarrier_Creates(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	worktree := seedOutboxWorktree(t)
+	execOK(t, pool, `INSERT INTO tasks (id, title, status, worktree_path)
+		VALUES ('ob-nokey', 'plain task', 'ready_to_merge', $1)`, worktree)
+	execOK(t, pool, `INSERT INTO task_outbox (task_id, kind) VALUES ('ob-nokey', 'open_pr')`)
+
+	gh := &fakeGh{prCreateURL: "https://github.com/o/r/pull/9"}
+	it := claimOne(t, pool, "ob-nokey")
+	if err := runIntent(ctx, pool, gh, DefaultOutboxConfig(), it); err != nil {
+		t.Fatalf("runIntent: %v", err)
+	}
+	if gh.prCreateCalls != 1 {
+		t.Fatalf("PRCreate calls = %d, want 1", gh.prCreateCalls)
+	}
+	if len(gh.createdTitles) != 1 || gh.createdTitles[0] != "plain task" {
+		t.Fatalf("created title = %v, want the un-prefixed task title", gh.createdTitles)
+	}
+}
+
+// TestOutbox_Create_TitleKeyPrefix: the created PR must itself be
+// key-matchable (the next adopt pass keys off the same carrier) — a task
+// whose title lacks the [MAQ-n] prefix gets it added on the created PR.
+func TestOutbox_Create_TitleKeyPrefix(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	worktree := seedOutboxWorktree(t)
+	execOK(t, pool, `INSERT INTO tasks (id, title, status, worktree_path)
+		VALUES ('ob-prefix', 'untitled heal work', 'ready_to_merge', $1)`, worktree)
+	execOK(t, pool, `INSERT INTO task_outbox (task_id, kind) VALUES ('ob-prefix', 'open_pr')`)
+	execOK(t, pool, `INSERT INTO ticket_issue_map (issue_id, issue_key, team_id, task_id)
+		VALUES ('issue-2', 'MAQ-318', 'team-1', 'ob-prefix')`)
+
+	gh := &fakeGh{prCreateURL: "https://github.com/o/r/pull/10"}
+	it := claimOne(t, pool, "ob-prefix")
+	if err := runIntent(ctx, pool, gh, DefaultOutboxConfig(), it); err != nil {
+		t.Fatalf("runIntent: %v", err)
+	}
+	if len(gh.createdTitles) != 1 || gh.createdTitles[0] != "[MAQ-318] untitled heal work" {
+		t.Fatalf("created title = %v, want the [MAQ-318] prefix", gh.createdTitles)
+	}
+}

@@ -342,6 +342,46 @@ func (Runner) PRExistsForHead(ctx context.Context, branch string) (string, error
 	return strings.TrimSpace(string(out)), nil
 }
 
+// PROpenForKey returns the URL of the open PR whose title or body carries
+// the bracketed ticket key ("[MAQ-293]" for key MAQ-293), or "" when none
+// does (MAQ-318: the PR-link writeback's key match — a PR a role opened
+// from its own branch name is still the task's PR; matching by head-branch
+// equality alone left such PRs invisible, so the merge queue never saw
+// them). The open-PR list is fetched once and filtered locally: the repo's
+// open-PR volume is a handful, and GitHub search's indexing lag would
+// defeat the whole point (a fresh invisible PR is exactly the incident).
+func (Runner) PROpenForKey(ctx context.Context, key string) (string, error) {
+	out, err := exec.CommandContext(ctx, "gh", "pr", "list", "--state", "open",
+		"--limit", "100", "--json", "url,title,body").Output()
+	if err != nil {
+		return "", fmt.Errorf("gh pr list (key %s): %w", key, err)
+	}
+	return prForKey(out, key)
+}
+
+// prForKey filters a `gh pr list --json url,title,body` payload for the
+// first PR whose title or body carries the bracketed key, case-insensitively
+// ("[maq-293]" in prose still matches). Pure so tests can drive it with
+// canned payloads — the filter IS the contract, the exec is plumbing.
+func prForKey(payload []byte, key string) (string, error) {
+	var prs []struct {
+		URL   string `json:"url"`
+		Title string `json:"title"`
+		Body  string `json:"body"`
+	}
+	if err := json.Unmarshal(payload, &prs); err != nil {
+		return "", fmt.Errorf("gh pr list payload: %w", err)
+	}
+	needle := "[" + strings.ToLower(strings.TrimSpace(key)) + "]"
+	for _, pr := range prs {
+		if strings.Contains(strings.ToLower(pr.Title), needle) ||
+			strings.Contains(strings.ToLower(pr.Body), needle) {
+			return pr.URL, nil
+		}
+	}
+	return "", nil
+}
+
 // PRCreate opens a PR from head with the given title and body, returning
 // the new PR's URL (gh prints it on success). MAQ-320: the outbox
 // drainer's create fallback when no PR exists for the head branch.

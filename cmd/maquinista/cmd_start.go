@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -35,6 +36,7 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/runner"
 	"github.com/maquinista-labs/maquinista/internal/sandbox"
 	"github.com/maquinista-labs/maquinista/internal/sandbox/firecracker"
+	"github.com/maquinista-labs/maquinista/internal/sandbox/gitrelay"
 	sandboxtmux "github.com/maquinista-labs/maquinista/internal/sandbox/tmux"
 	"github.com/maquinista-labs/maquinista/internal/scheduler"
 	"github.com/maquinista-labs/maquinista/internal/sidecar"
@@ -840,10 +842,27 @@ func sandboxProvider(cfg *config.Config, pool *pgxpool.Pool) (sandbox.Provider, 
 // agent whose allowlist is empty — or whose rule lookup fails — gets nil:
 // no proxy and no proxy env, so guest children fail loudly instead of
 // silently egressing.
+//
+// MAQ-302: agents with a git.relay rule row (inserted at VM spawn by
+// agentspawn) also get the credentialed git relay mounted as a LocalRoute on
+// their proxy — the guest clones/pushes plain http://git.relay/... and the
+// host-side handler does the TLS + token against GitHub. The relay is
+// scoped to the agent's task repo (resolved from its worktree origin):
+// no slug, no route — a scoped relay that can serve anything would make the
+// host-held PAT an open proxy.
 func egressFactory(pool *pgxpool.Pool) firecracker.EgressFactory {
 	store := egress.NewPGStore(pool)
 	creds := egress.NewEnvCredentialSource()
 	logger := log.New(os.Stderr, "egress ", log.LstdFlags)
+	relayLog := log.New(os.Stderr, "gitrelay ", log.LstdFlags)
+	// One shared credential source + startup loudness: a missing
+	// MAQUINISTA_EGRESS_CRED_GITHUB is a BOOT log line, not a surprise the
+	// first git clone discovers (fail-loud gate, no silent empty-auth).
+	probe := gitrelay.MustNew(gitrelay.Config{Creds: creds, Logger: relayLog})
+	if err := probe.CheckCredential(context.Background()); err != nil {
+		log.Printf("gitrelay: WARNING — guest git is refused until %s is set (form: basic:x-access-token:<PAT>)",
+			"MAQUINISTA_EGRESS_CRED_"+strings.ToUpper(gitrelay.DefaultCredRef))
+	}
 	return func(agentID string) *egress.Proxy {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -855,6 +874,51 @@ func egressFactory(pool *pgxpool.Pool) firecracker.EgressFactory {
 		if len(rules) == 0 {
 			return nil
 		}
-		return egress.NewProxy(agentID, store, creds, logger)
+		px := egress.NewProxy(agentID, store, creds, logger)
+		if h := agentGitRelay(ctx, pool, agentID, creds, relayLog); h != nil {
+			px.LocalRoutes = map[string]http.Handler{gitrelay.Host: h}
+		}
+		return px
 	}
+}
+
+// agentGitRelay resolves the agent's task-repo slug (its worktree origin, on
+// the host) and returns a relay scoped to it. Any failure = nil + loud log:
+// unscoped git relay access is never the fallback. The token itself is
+// resolved per request by the relay (CheckCredential loudness happened at
+// factory construction); here only the SCOPE is resolved.
+func agentGitRelay(ctx context.Context, pool *pgxpool.Pool, agentID string, creds egress.CredentialSource, logger *log.Logger) http.Handler {
+	var root, cwd string
+	if err := pool.QueryRow(ctx, `
+		SELECT COALESCE(workspace_repo_root, ''), COALESCE(cwd, '')
+		FROM agents WHERE id = $1`, agentID).Scan(&root, &cwd); err != nil {
+		log.Printf("gitrelay: agent row %s: %v — no git.relay route (fail closed)", agentID, err)
+		return nil
+	}
+	slug := ""
+	for _, dir := range []string{root, cwd} {
+		if dir == "" {
+			continue
+		}
+		s, err := gitrelay.OriginSlug(ctx, dir)
+		if err == nil {
+			slug = s
+			break
+		}
+	}
+	if slug == "" {
+		log.Printf("gitrelay: agent %s: no origin slug under %q/%q — git.relay rule present but no route (fail closed)", agentID, root, cwd)
+		return nil
+	}
+	r, err := gitrelay.New(gitrelay.Config{
+		Creds:        creds,
+		AllowedRepos: map[string]bool{slug: true},
+		Logger:       logger,
+	})
+	if err != nil {
+		log.Printf("gitrelay: agent %s: %v — no git.relay route", agentID, err)
+		return nil
+	}
+	log.Printf("gitrelay: agent %s routed to %s via %s (scoped)", agentID, gitrelay.RemoteURL(slug), gitrelay.Host)
+	return r
 }

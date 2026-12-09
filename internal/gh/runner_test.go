@@ -328,3 +328,78 @@ func TestParsePRCommentURL(t *testing.T) {
 		t.Error("output without a comment url must error")
 	}
 }
+
+// ---- MAQ-318: PR-link writeback matches by ticket key ----------------------
+
+// TestPROpenForKey_Argv: the key lookup lists open PRs with the fields the
+// local filter consumes — never `--search` (GitHub search indexing lags
+// fresh PRs by minutes; a fresh invisible PR is exactly the MAQ-318
+// incident, so the filter must see the live list, not an index).
+func TestPROpenForKey_Argv(t *testing.T) {
+	rec := stubGh(t, "")
+	if _, err := New().PROpenForKey(context.Background(), "MAQ-293"); err != nil {
+		t.Fatalf("PROpenForKey: %v", err)
+	}
+	args := readStubbedArgs(t, rec)
+	joined := strings.Join(args, " ")
+	for _, want := range []string{"pr", "list", "--state", "open", "--json", "url,title,body"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("gh argv %q missing %q", joined, want)
+		}
+	}
+	if strings.Contains(joined, "--search") {
+		t.Errorf("gh argv %q uses --search — indexing lag defeats the key match", joined)
+	}
+}
+
+// TestPROpenForKey_ErrCarriesStderr: a gh failure surfaces as an error, not
+// an empty result — an empty result on gh trouble would fall through to the
+// create leg and open a duplicate PR.
+func TestPROpenForKey_ErrCarriesStderr(t *testing.T) {
+	stubGh(t, "gh: (HTTP 502) bad gateway")
+	if _, err := New().PROpenForKey(context.Background(), "MAQ-293"); err == nil {
+		t.Fatal("gh failure must error")
+	}
+}
+
+func TestPrForKey(t *testing.T) {
+	payload := []byte(`[
+	 {"url":"https://github.com/o/r/pull/1","title":"Unrelated chore","body":"nothing here"},
+	 {"url":"https://github.com/o/r/pull/2","title":"[MAQ-293] Doctor orphan sweep: collect firecracker runDirs","body":"see title"},
+	 {"url":"https://github.com/o/r/pull/3","title":"another one","body":"implements [MAQ-300] for the gate"},
+	 {"url":"https://github.com/o/r/pull/4","title":"lowercase key","body":"[maq-293] prose mention"}
+	]`)
+	got, err := prForKey(payload, "MAQ-293")
+	if err != nil {
+		t.Fatalf("prForKey: %v", err)
+	}
+	if got != "https://github.com/o/r/pull/2" {
+		t.Fatalf("prForKey = %q, want PR #2 (title match wins over the later body-only match)", got)
+	}
+
+	// A body-only match also counts (the ticket's own contract: title OR body).
+	bodyOnly := []byte(`[{"url":"https://github.com/o/r/pull/3","title":"another one","body":"implements [MAQ-293] for the gate"}]`)
+	if got, err := prForKey(bodyOnly, "MAQ-293"); err != nil || got != "https://github.com/o/r/pull/3" {
+		t.Fatalf("body-only match: got %q err %v", got, err)
+	}
+
+	// Case-insensitive: "[maq-293]" in prose matches key MAQ-293.
+	if got, _ := prForKey(payload, "maq-293"); got != "https://github.com/o/r/pull/2" {
+		t.Fatalf("lowercase key lookup = %q, want PR #2", got)
+	}
+
+	// No carrier → "" (none), never an error.
+	none := []byte(`[{"url":"https://github.com/o/r/pull/1","title":"Unrelated chore","body":"nothing here"}]`)
+	if got, err := prForKey(none, "MAQ-999"); err != nil || got != "" {
+		t.Fatalf("no-match = %q err %v, want \"\" nil", got, err)
+	}
+	// Empty list → "".
+	if got, err := prForKey([]byte("[]"), "MAQ-1"); err != nil || got != "" {
+		t.Fatalf("empty list = %q err %v", got, err)
+	}
+	// Bracketless key mentions must NOT match — "MAQ-293" inside other text
+	// (a version string, a diff hunk) is not the key-carrier convention.
+	if got, _ := prForKey([]byte(`[{"url":"u","title":"bump MAQ-293 somewhere","body":""}]`), "MAQ-293"); got != "" {
+		t.Fatalf("bracketless mention matched: %q", got)
+	}
+}

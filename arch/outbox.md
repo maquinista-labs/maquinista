@@ -42,8 +42,9 @@ Every outbox in the family has all seven:
    (`status='pending'`); the cap is the escape hatch, not a crash loop.
 6. **Idempotency key** — a deterministic value the side effect can be
    checked against before it fires (`task_outbox`: the task's git branch,
-   resolved via `git.CurrentBranch`; adopt an existing PR by head before
-   creating one). A retried intent must never double-execute.
+   resolved via `git.CurrentBranch`; adopt an existing PR by head — or by
+   the ticket key in title/body, MAQ-318 — before creating one). A retried
+   intent must never double-execute.
 7. **Stale-guard before the side effect** — re-read the subject row at
    claim-execution time; if the obligation is gone (subject deleted,
    state moved on, effect already recorded), complete the intent
@@ -67,10 +68,19 @@ fix is layering, not retry:
   `(task_id, kind) WHERE status IN ('pending','running')` makes the
   enqueue idempotent; `applied=false` raced rows never reach it).
 - `RunOutboxDrain` claims and executes: stale-guard → resolve branch →
-  adopt-first (`gh pr list --head`) → else create (`gh pr create --head`)
-  → record `pr_url`/`pr_state`/`review` with `SetPRUrl`'s exact guarded
+  adopt-first (`gh pr list --head`) → key match (`gh pr list` filtered on
+  the bracketed `[MAQ-n]` carrier in title/body, MAQ-318) → else create
+  (`gh pr create --head`, title prefixed with `[MAQ-n]` when the task
+  title lacks it, so the created PR is itself key-matchable) → record
+  `pr_url`/`pr_state`/`review` with `SetPRUrl`'s exact guarded
   semantics (replicated inline — `internal/tools/tasks` imports
   `internal/pipeline`; importing back would be a cycle) → complete.
+  The key match exists because head-branch equality alone misses PRs a
+  role opened from its own branch name (the MAQ-293 incident: the
+  healer's `maq293-orphan-sweep` against task branch `maq293` was
+  invisible, so the merge queue never saw it); a key-lookup gh failure
+  is logged and skipped, never fatal — the create fallback must still
+  run for branches that legitimately have no PR.
 - **`guest_open_pr` (MAQ-303)** — the second kind, sanctioned by §How to
   extend #1: the VM completion channel's `pr_create` envelope enqueues it
   (internal/completion, own tx, payload = envelope title/body via

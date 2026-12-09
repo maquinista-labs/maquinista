@@ -16,9 +16,29 @@ type Window struct {
 	CWD  string
 }
 
-// SessionExists checks if a tmux session exists.
+// SessionExists checks if a tmux session with the EXACT name exists.
+//
+// tmux resolves -t targets with fnmatch(3): `has-session -t maquinista`
+// also matches `maquinista-e2e`. A deployment whose configured name is a
+// prefix of another live session (production `maquinista` vs the e2e
+// harness's `maquinista-e2e` on the shared default socket) would adopt
+// the foreign session: EnsureSession never created the real one and every
+// spawned pane landed inside it (07/12 incident MAQ-270 — production
+// panes homed in the e2e session, one `kill-session` away from a
+// cross-deployment massacre via runOrchestratorStop). Existence is
+// therefore compared exactly; targeting by the configured name stays
+// safe because tmux prefers the exact match once it exists.
 func SessionExists(name string) bool {
-	return exec.Command("tmux", "has-session", "-t", name).Run() == nil
+	out, err := exec.Command("tmux", "list-sessions", "-F", "#{session_name}").Output()
+	if err != nil {
+		return false // no server or no sessions at all
+	}
+	for _, s := range strings.Split(string(out), "\n") {
+		if strings.TrimSpace(s) == name {
+			return true
+		}
+	}
+	return false
 }
 
 // InitWindowName is the name given to the placeholder window created by EnsureSession.
@@ -282,8 +302,11 @@ func CleanupInitWindow(session string) {
 }
 
 // KillSession kills an entire tmux session and all its windows.
+// The `=` prefix disables tmux's fnmatch session matching: a kill is
+// destructive and irreversible, so it must never glob onto a session
+// whose name merely starts with the requested one (MAQ-270).
 func KillSession(session string) error {
-	cmd := exec.Command("tmux", "kill-session", "-t", session)
+	cmd := exec.Command("tmux", "kill-session", "-t", "="+session)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		wrapped := fmt.Errorf("killing session %s: %s: %w", session, string(out), err)
 		if IsWindowDead(wrapped) {
