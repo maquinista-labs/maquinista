@@ -474,8 +474,13 @@ func buildWritebackStage(worktree, remoteURL string) (map[string][]byte, error) 
 }
 
 // packObjects feeds object ids (one per line) to git pack-objects --stdout.
+// NO --revs: in revision mode every stdin line is a positive REV and the
+// command traverses everything reachable from each — a 37 MB tip-tree pack
+// became a 402 MB full-history pack on the box (live-found, MAQ-304 proof;
+// invisible at fixture scale). Object-names mode packs EXACTLY the listed
+// ids: the enumeration above already did the reachability reasoning.
 func packObjects(worktree, ids string) ([]byte, error) {
-	cmd := exec.Command("git", "-C", worktree, "pack-objects", "--stdout", "--revs")
+	cmd := exec.Command("git", "-C", worktree, "pack-objects", "--stdout")
 	cmd.Stdin = strings.NewReader(ids)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout

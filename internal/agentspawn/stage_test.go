@@ -190,6 +190,13 @@ func writebackFixture(t *testing.T) (wt, origin, branch string) {
 	g(seed, "add", ".")
 	g(seed, "commit", "-q", "-m", "main base")
 	g(seed, "push", "-q", "origin", "main")
+	// Second commit on main so the merge-base has a PARENT — the boundary
+	// below it must stay absent from the pack (a traversal regression packs
+	// full history and blows the stage cap; asserted in the roundtrip test).
+	writeFile(t, seed, "main2.txt", "main second\n")
+	g(seed, "add", ".")
+	g(seed, "commit", "-q", "-m", "main second")
+	g(seed, "push", "-q", "origin", "main")
 
 	branch = "maq304"
 	wt = filepath.Join(root, "maquinista."+branch)
@@ -197,6 +204,8 @@ func writebackFixture(t *testing.T) (wt, origin, branch string) {
 	g(wt, "switch", "-q", "-c", branch) // the pipeline convention: branch exists LOCALLY only (worktree add -b)
 	g(wt, "config", "user.email", "worker@maquinista")
 	g(wt, "config", "user.name", "pipeline worker")
+	g(wt, "fetch", "-q", "origin")
+	g(wt, "reset", "-q", "--hard", "origin/main")
 	writeFile(t, wt, "feature.txt", "the feature\n")
 	g(wt, "add", ".")
 	g(wt, "commit", "-q", "-m", "add the feature")
@@ -372,6 +381,15 @@ func TestBuildWritebackStage(t *testing.T) {
 	parent, _ := gitOut(origin, "rev-parse", branch+"^")
 	if parent != wantHead {
 		t.Errorf("upstream parent = %q, want the real staged tip %q", parent, wantHead)
+	}
+	// Traversal regression guard: the pack must NOT carry anything below the
+	// shallow boundary. The base commit's parent ("main base") stays
+	// host-side; if the guest repo HAS it, the pack walked past the boundary
+	// (the --revs bug class — 402 MB full-history pack live on the box).
+	baseParent, _ := gitOut(wt, "rev-parse", wantBase+"^")
+	probe := exec.Command("git", "-C", guest, "cat-file", "-t", baseParent)
+	if probe.Run() == nil {
+		t.Error("guest repo holds an object BELOW the shallow boundary — the pack traversed past it (full-history regression)")
 	}
 }
 
