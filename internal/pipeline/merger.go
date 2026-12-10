@@ -96,7 +96,11 @@ func (m mergeConflictMarker) episodeLabel() string {
 }
 
 // mergeVerdictRe is the merger's line-anchored verdict vocabulary.
-var mergeVerdictRe = regexp.MustCompile(`(?m)^[ \t]*VERDICT:[ \t]*(merged|needs_human)[ \t]*$`)
+// mergeVerdictRe is the merger's line-anchored verdict vocabulary.
+// MAQ-304: markdown-bold wrappers (**VERDICT: merged**) are tolerated —
+// live-found when a guest merger's verdict sat unconsumed because the
+// model emphasized the line.
+var mergeVerdictRe = regexp.MustCompile(`(?m)^[ \t]*\*{0,2}[ \t]*VERDICT:[ \t]*(merged|needs_human)[ \t]*\*{0,2}[ \t]*$`)
 
 // ParseMergeVerdict extracts the merger verdict line (same contract shape
 // as ParseVerdict, merger vocabulary).
