@@ -387,13 +387,15 @@ func runOrchestratorSupervised(ctx context.Context) error {
 			pool = p
 		}
 	}
-	// P4-7: box convention — the pi z.ai key lives in ZAI_API_KEY in the
-	// daemon env. Map it to the egress credential ref unless the operator
-	// already set the egress form explicitly. env → env only, never logged.
-	if cfg.SandboxBackend == "firecracker" && os.Getenv("MAQUINISTA_EGRESS_CRED_ZAI") == "" {
-		if k := os.Getenv("ZAI_API_KEY"); k != "" {
-			_ = os.Setenv("MAQUINISTA_EGRESS_CRED_ZAI", "bearer:"+k)
-		}
+	// P4-7 + MAQ-336: box convention — the pi provider keys live in their
+	// provider-native vars in the daemon env. Map each to the egress
+	// credential ref the proxy resolves (MAQUINISTA_EGRESS_CRED_<REF>)
+	// unless the operator already set the egress form explicitly. env → env
+	// only, never logged. openrouter is the baked default guest provider
+	// (mkrootfs), so a missing OPENROUTER entry 403-starves EVERY guest leg
+	// at its first model call — the MAQ-335 stall class.
+	if cfg.SandboxBackend == "firecracker" {
+		bridgeProviderEgressCreds()
 	}
 	var sidecarMgr *sidecar.Manager
 	if pool != nil {
@@ -870,6 +872,35 @@ func sandboxProvider(cfg *config.Config, pool *pgxpool.Pool) (sandbox.Provider, 
 	return p, nil
 }
 
+// providerEgressBridges maps provider-native pi key vars to the egress
+// credential refs they feed (see bridgeProviderEgressCreds).
+var providerEgressBridges = [][2]string{
+	{"ZAI_API_KEY", "ZAI"},
+	{"OPENROUTER_API_KEY", "OPENROUTER"},
+}
+
+// bridgeProviderEgressCreds maps provider-native pi key vars (ZAI_API_KEY,
+// OPENROUTER_API_KEY) to the egress credential refs the proxy resolves
+// (MAQUINISTA_EGRESS_CRED_<REF>) in the daemon env. P4-7 covered z.ai only;
+// openrouter is the baked DEFAULT guest provider (mkrootfs), and the gap
+// starved every VM leg after today's systemd cutover: the operator's key
+// lived in the shell/tmux env, the unit env + .env had neither form, and
+// each guest leg's first model call came back 403 no_credential (MAQ-335).
+// Existing egress-form vars always win — the operator may have set them
+// explicitly.
+func bridgeProviderEgressCreds() {
+	for _, b := range providerEgressBridges {
+		key, ref := b[0], b[1]
+		egress := "MAQUINISTA_EGRESS_CRED_" + ref
+		if os.Getenv(egress) != "" {
+			continue
+		}
+		if k := os.Getenv(key); k != "" {
+			_ = os.Setenv(egress, "bearer:"+k)
+		}
+	}
+}
+
 // egressFactory binds the P4-6 egress machinery to firecracker spawns. An
 // agent whose allowlist is empty — or whose rule lookup fails — gets nil:
 // no proxy and no proxy env, so guest children fail loudly instead of
@@ -894,6 +925,16 @@ func egressFactory(pool *pgxpool.Pool) firecracker.EgressFactory {
 	if err := probe.CheckCredential(context.Background()); err != nil {
 		log.Printf("gitrelay: WARNING — guest git is refused until %s is set (form: basic:x-access-token:<PAT>)",
 			"MAQUINISTA_EGRESS_CRED_"+strings.ToUpper(gitrelay.DefaultCredRef))
+	}
+	// Same fail-loud gate for the guest MODEL path (MAQ-336): openrouter is
+	// the baked default guest provider (mkrootfs), so a missing credential
+	// here refuses EVERY guest leg's first model call and starves it into
+	// the freeze watchdog — the silent MAQ-335 stall class. One WARNING per
+	// provider at boot beats a 30-minutes-per-leg freeze loop discovering it.
+	for _, ref := range []string{"OPENROUTER", "ZAI"} {
+		if os.Getenv("MAQUINISTA_EGRESS_CRED_"+ref) == "" {
+			log.Printf("egress: WARNING — MAQUINISTA_EGRESS_CRED_%s is not set: guest legs on the %s model provider are refused (no_credential) at their first model call and starve into the freeze watchdog", ref, strings.ToLower(ref))
+		}
 	}
 	return func(agentID string) *egress.Proxy {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
