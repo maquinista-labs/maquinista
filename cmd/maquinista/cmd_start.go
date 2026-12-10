@@ -617,6 +617,10 @@ func runOrchestratorSupervised(ctx context.Context) error {
 			pool = p
 		}
 	}
+	// MAQ-333: the Approvals-topic card poster — the park fan-out's third
+	// leg. One handler serves every park site (dispatch loop, merge arms,
+	// scheduler parks); posting is best-effort inside.
+	approvalCards := bot.NewApprovalHandler(b)
 	if pool != nil {
 		// MAQ-11 approve verbs: Telegram /approve + Pipeline-topic
 		// `approve <ref>` route into the shared pipeline.ApproveRef arm
@@ -630,6 +634,7 @@ func runOrchestratorSupervised(ctx context.Context) error {
 		b.SetApproveFunc(func(ctx context.Context, taskRef, actor string) (bool, string, error) {
 			mCfg := pipeline.MergeConfigFromEnv()
 			mCfg.Gh = gh.New()
+			mCfg.Card = approvalCards // MAQ-333: approve-driven merge parks still card the topic
 			out, err := pipeline.ApproveRef(ctx, pool, mCfg, aProv, aCfg.TeamID, taskRef,
 				fmt.Sprintf("approved via Telegram by %s", actor))
 			if err != nil {
@@ -679,8 +684,9 @@ func runOrchestratorSupervised(ctx context.Context) error {
 				},
 			}
 			dcfg := pipeline.DispatchConfigFromEnv(cfg.TmuxSessionName)
-			dcfg.Gh = gh.New() // MAQ-16: verdict comments + human-comment reads on PRs
-			dcfg.Prov = prov   // MAQ-34: park fan-out comments the mapped issue
+			dcfg.Gh = gh.New()        // MAQ-16: verdict comments + human-comment reads on PRs
+			dcfg.Prov = prov          // MAQ-34: park fan-out comments the mapped issue
+			dcfg.Card = approvalCards // MAQ-333: park fan-out cards the Approvals topic
 			pipeline.RunDispatch(ctx, pool, dcfg, spawner, tmux.KillWindow)
 		}()
 
@@ -706,9 +712,10 @@ func runOrchestratorSupervised(ctx context.Context) error {
 					return git.BranchUpToDate(worktree, "main")
 				},
 				// MAQ-34: needs-human parks fan out to the PR + ticket issue
-				// (same gh + provider instances as the dispatch loop).
+				// (same gh + provider instances as the dispatch loop); MAQ-333
+				// adds the Approvals-topic card as the third leg.
 				ParkFanout: func(ctx context.Context, taskID, summary string) {
-					pipeline.NotifyParkFanout(ctx, pool, gh.New(), prov, taskID, summary)
+					pipeline.NotifyParkFanout(ctx, pool, gh.New(), prov, approvalCards, taskID, summary)
 				},
 				// Restart-cohort sweep grace derives from the monitor's
 				// cadence: the sweep must not run before the monitor's first
@@ -758,6 +765,7 @@ func runOrchestratorSupervised(ctx context.Context) error {
 		if mCfg := pipeline.MergeConfigFromEnv(); mCfg.Mode == pipeline.MergeModeGH {
 			runner := gh.New() // stateless: one runner serves both merge and comment surfaces
 			mCfg.Gh = runner
+			mCfg.Card = approvalCards // MAQ-333: merge-park fan-outs card the Approvals topic
 			// Daemon-native merge executor (MAQ-21): the orchestrator drains
 			// merge_queue in-process, oldest entry first, through the same
 			// guarded ProcessMergeGH arms — merge-watcher.service and its

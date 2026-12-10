@@ -78,7 +78,7 @@ const (
 // the machinery hiccupped, and a re-approve retries.
 func mergeUpAfterConflict(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfig, prov TicketProvider, teamID string, entry *db.MergeQueueEntry, info *taskMergeInfo, wt, base string, pr int, conflictErr *git.ConflictError) error {
 	taskID := entry.TaskID
-	fan := parkFanout{gh: ghPoster(cfg.Gh), prov: prov} // MAQ-34: park/failure arms below
+	fan := parkFanout{gh: ghPoster(cfg.Gh), prov: prov, card: cfg.Card} // MAQ-34: park/failure arms below
 
 	method, upErr := runMergeUp(ctx, cfg, wt, entry, pr, base)
 	if upErr == nil {

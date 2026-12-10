@@ -104,6 +104,10 @@ type MergeConfig struct {
 	// episode is one attempt.
 	MaxAttempts int
 	Gh          GhRunner
+	// Card posts the MAQ-333 Approvals-topic card on every park fan-out
+	// (the bot's ApprovalHandler, wired at the cmd layer). nil skips the
+	// card leg — the merge arms' other fan-out surfaces are unaffected.
+	Card ApprovalCardPoster
 }
 
 // defaultMergeAttempts is the CI retry cap when MAQUINISTA_MERGE_ATTEMPTS_MAX
@@ -372,7 +376,7 @@ func RunMergeDrain(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfig, pro
 func ProcessMergeGH(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfig, prov TicketProvider, teamID string, entry *db.MergeQueueEntry) error {
 	taskID := entry.TaskID
 	// MAQ-34: one fan-out instance serves every park/failure arm below.
-	fan := parkFanout{gh: ghPoster(cfg.Gh), prov: prov}
+	fan := parkFanout{gh: ghPoster(cfg.Gh), prov: prov, card: cfg.Card}
 
 	// Human gate: without auto-merge the entry waits for the approve verb.
 	if !cfg.AutoMerge {

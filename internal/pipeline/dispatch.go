@@ -142,6 +142,10 @@ type DispatchConfig struct {
 	// mapped issue through (nil — or a provider without IssueCommenter —
 	// degrades to the Telegram + PR surfaces only).
 	Prov TicketProvider
+	// Card posts the MAQ-333 Approvals-topic card on every park fan-out
+	// (the bot's ApprovalHandler, wired at the cmd layer). nil skips the
+	// card leg — the fan-out's other surfaces are unaffected.
+	Card ApprovalCardPoster
 }
 
 // DefaultImplementorIdleAfter is the MAQ-14 self-heal bound: an implementor
@@ -242,7 +246,7 @@ func RunDispatch(ctx context.Context, pool *pgxpool.Pool, cfg DispatchConfig, sp
 		cfg.ImplementorIdleAfter = DefaultImplementorIdleAfter
 	}
 	// MAQ-34: one fan-out instance serves every park arm of the loop.
-	fan := parkFanout{gh: ghPoster(cfg.Gh), prov: cfg.Prov}
+	fan := parkFanout{gh: ghPoster(cfg.Gh), prov: cfg.Prov, card: cfg.Card}
 	ticker := time.NewTicker(cfg.Interval)
 	defer ticker.Stop()
 	for {
@@ -1007,9 +1011,9 @@ func applyVerdict(ctx context.Context, pool *pgxpool.Pool, agentID, taskID, verd
 // the ADR-0008 freeze classification (empty outside the watchdog).
 type liveReviewer struct {
 	agentID, session, window, taskID string
-	taskTitle                       string
-	round                           int
-	cause                           string
+	taskTitle                        string
+	round                            int
+	cause                            string
 }
 
 // liveFixersSQL drives the fixer watchdog arm: live fixer agents on
