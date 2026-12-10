@@ -37,6 +37,10 @@ type Config struct {
 	// /tmp (plan gate 8: VM state must survive tmpfiles cleanup).
 	SandboxAssetsDir string
 	SandboxRunDir    string
+	// WorkspaceTmpDir is the root for throwaway pipeline trees (merge-gate
+	// clone, merge-up worktree) — ADR-0022 L2. Empty ⇒ MAQUINISTA_WORKSPACE_TMP_DIR
+	// → os.TempDir(). Created 0700 at Load.
+	WorkspaceTmpDir string
 
 	// Agent settings
 	ClaudeCommand string
@@ -333,6 +337,18 @@ func Load(envFile ...string) (*Config, error) {
 		sandboxRunDir = filepath.Join(home, "sandbox-run")
 	}
 
+	// ADR-0022 L2: throwaway-tree root. Same resolution as the pipeline's
+	// ResolveWorkspaceTmpRoot (per-repo override rides the registry, not
+	// this field): env → os.TempDir(). Created here so the daemon never
+	// starts into a gate that cannot materialize its tree.
+	workspaceTmpDir := expandHome(strings.TrimSpace(os.Getenv("MAQUINISTA_WORKSPACE_TMP_DIR")))
+	if workspaceTmpDir == "" {
+		workspaceTmpDir = os.TempDir()
+	}
+	if err := os.MkdirAll(workspaceTmpDir, 0o700); err != nil {
+		return nil, fmt.Errorf("creating workspace tmp dir %s: %w", workspaceTmpDir, err)
+	}
+
 	maxAgentsPerUser := 2
 	if v := strings.TrimSpace(os.Getenv("MAQUINISTA_MAX_AGENTS_PER_USER")); v != "" {
 		n, err := strconv.Atoi(v)
@@ -353,6 +369,7 @@ func Load(envFile ...string) (*Config, error) {
 		SandboxBackend:        sandboxBackend,
 		SandboxAssetsDir:      sandboxAssetsDir,
 		SandboxRunDir:         sandboxRunDir,
+		WorkspaceTmpDir:       workspaceTmpDir,
 		ClaudeCommand:         claudeCmd,
 		MaquinistaBin:         maquinistaBin,
 		MonitorPollInterval:   pollInterval,

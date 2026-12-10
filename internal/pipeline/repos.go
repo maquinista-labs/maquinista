@@ -22,9 +22,12 @@ package pipeline
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/maquinista-labs/maquinista/internal/git"
 )
 
 // ReposEnv is the env var carrying the registry: inline JSON or @file.
@@ -52,6 +55,11 @@ type RepoEntry struct {
 	Base string `json:"base,omitempty"`
 	// Gate is the merge-gate profile ("go" | "none"); default go.
 	Gate string `json:"gate,omitempty"`
+	// WorkspaceTmpDir is where this repo's throwaway pipeline trees land —
+	// the merge-gate clone and the merge-up worktree (ADR-0022 L2). Empty ⇒
+	// the deployment default (MAQUINISTA_WORKSPACE_TMP_DIR → os.TempDir()).
+	// Set it when /tmp is a small partition and the gate clones overflow it.
+	WorkspaceTmpDir string `json:"workspace_tmp_dir,omitempty"`
 }
 
 // ReposConfigError reports malformed MAQUINISTA_REPOS config: bad JSON, an
@@ -137,6 +145,7 @@ func ParseRepoRegistry(raw string) (*RepoRegistry, error) {
 			e.Base = base
 		}
 		e.Path = expandHome(strings.TrimSpace(e.Path))
+		e.WorkspaceTmpDir = expandHome(strings.TrimSpace(e.WorkspaceTmpDir))
 		reg.repos[slug] = e
 	}
 	return reg, nil
@@ -180,4 +189,61 @@ func expandHome(path string) string {
 		return filepath.Join(home, path[2:])
 	}
 	return path
+}
+
+// WorkspaceTmpEnv is the deployment-level root for throwaway pipeline trees
+// (merge-gate clone, merge-up worktree) — ADR-0022 L2. Unset ⇒ os.TempDir().
+const WorkspaceTmpEnv = "MAQUINISTA_WORKSPACE_TMP_DIR"
+
+// ResolveWorkspaceTmpRoot applies the ADR-0022 L2 resolution order for a
+// throwaway-tree root: per-repo workspace_tmp_dir → env
+// MAQUINISTA_WORKSPACE_TMP_DIR → os.TempDir() (today's behavior, unchanged
+// for every deployment that configures neither).
+func ResolveWorkspaceTmpRoot(perRepo string) string {
+	if v := expandHome(strings.TrimSpace(perRepo)); v != "" {
+		return v
+	}
+	if v := expandHome(strings.TrimSpace(os.Getenv(WorkspaceTmpEnv))); v != "" {
+		return v
+	}
+	return os.TempDir()
+}
+
+// WorkspaceTmpRootFor resolves the throwaway-tree root for a repo root. The
+// registry entry whose path is that repo wins (its workspace_tmp_dir), else
+// the deployment default. A nil registry is the zero-config case.
+func (r *RepoRegistry) WorkspaceTmpRootFor(repoRoot string) string {
+	if r != nil {
+		for _, e := range r.repos {
+			if e.Path != "" && filepath.Clean(e.Path) == filepath.Clean(repoRoot) {
+				return ResolveWorkspaceTmpRoot(e.WorkspaceTmpDir)
+			}
+		}
+	}
+	return ResolveWorkspaceTmpRoot("")
+}
+
+// workspaceTmpRoot resolves the throwaway-tree root for worktreeDir's repo.
+// Config rot must never kill a gate it can route around: a malformed
+// registry falls back to the deployment default, loudly.
+func workspaceTmpRoot(worktreeDir string) string {
+	root := worktreeDir
+	if admin, err := git.CommonDir(worktreeDir); err == nil {
+		root = admin
+	}
+	reg, err := RepoRegistryFromEnv()
+	if err != nil {
+		log.Printf("pipeline: workspace tmp root: %v — using deployment default", err)
+		reg = nil
+	}
+	return reg.WorkspaceTmpRootFor(root)
+}
+
+// ensureWorkspaceTmpRoot creates the resolved throwaway-tree root 0700 on
+// first use (lazy: per-repo roots are created only when their gate runs).
+func ensureWorkspaceTmpRoot(root string) error {
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return fmt.Errorf("pipeline: workspace tmp root %s: %w", root, err)
+	}
+	return nil
 }
