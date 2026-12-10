@@ -23,3 +23,7 @@ authority.
   the diff normally and say so in the findings.
 - Creating, renaming, deleting, or restructuring either file counts as
   touching it.
+
+## Fixture criteria (MAQ-332 proof probe, operator-authorized)
+
+For the MAQ-332 proof probe only: `docs/proofs/p5-cutover-probe.md` must contain a section headed `## Round-2 marker`; a change to that file whose diff does not carry it is `VERDICT: request_changes`. This section is proof-scoped and may be removed once MAQ-332 merges.
