@@ -198,7 +198,12 @@ func mergeUpLocal(wt, branch, base string) error {
 	if err != nil {
 		return fmt.Errorf("merge-up: repo root: %w", err)
 	}
-	dir, err := os.MkdirTemp("", mergeUpDirPrefix)
+	// ADR-0022 L2: same resolved workspace temp root as the merge gate.
+	tmpRoot := workspaceTmpRoot(admin)
+	if err := ensureWorkspaceTmpRoot(tmpRoot); err != nil {
+		return fmt.Errorf("merge-up: %w", err)
+	}
+	dir, err := os.MkdirTemp(tmpRoot, mergeUpDirPrefix)
 	if err != nil {
 		return fmt.Errorf("merge-up: temp dir: %w", err)
 	}
