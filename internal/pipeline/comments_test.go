@@ -93,11 +93,18 @@ func TestParseCommentCommand(t *testing.T) {
 		{"args", "/maquinista approve --force now", "approve", []string{"--force", "now"}, true},
 		{"prose after first line", "/maquinista approve\n\nlooks great, thanks", "approve", nil, true},
 		{"blank lines first", "\n \nmaquinista approve", "approve", nil, true},
+		{"bare approve (MAQ-333: what the SOS advertises, what humans type)", "approve", "approve", nil, true},
+		{"bare slash approve", "/approve", "approve", nil, true},
+		{"bare approve punctuation", "Approve.", "approve", nil, true},
+		{"bare approve ws", "  approve  ", "approve", nil, true},
 		{"future verb parses", "maquinista park t-123", "park", []string{"t-123"}, true},
 		{"prose prefix not a command", "hey maquinista approve", "", nil, false},
 		{"hyphenated word", "maquinista-foo approve", "", nil, false},
 		{"verb required", "maquinista", "", nil, false},
 		{"embedded mid-line", "please maquinista approve", "", nil, false},
+		{"bare past tense is prose", "approved", "", nil, false},
+		{"bare approve with words is prose", "approve this please", "", nil, false},
+		{"bare other word stays prose", "resolve", "", nil, false},
 		{"empty", "", "", nil, false},
 		{"whitespace only", "  \n  ", "", nil, false},
 	}
@@ -457,6 +464,59 @@ func TestApproveComment_MergesWithoutIds(t *testing.T) {
 	}
 	if fGh.mergeCalls != 1 {
 		t.Fatalf("mergeCalls = %d after duplicate, want 1", fGh.mergeCalls)
+	}
+}
+
+// TestApproveComment_ApprovesParkedTask (MAQ-333 AC 3): the SOS text tells
+// the human to comment `approve` on a PARKED task's PR — exactly what
+// otaviocarvalho typed on PR #125 (ingested as prose, rerounded, task stuck).
+// A bare `approve` on a pending_approval task now runs the CLI-equivalent
+// approve: the guarded pending_approval → ready flip, no merge, one ack.
+func TestApproveComment_ApprovesParkedTask(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+
+	fGh := &fakeGh{checks: ChecksGreen}
+	d := CommentDeps{
+		Pool:   pool,
+		Source: &fakeComments{},
+		Auth:   GhCommandsConfig{AllowedLogins: []string{"otaviocarvalho"}},
+		Merge:  MergeConfig{Mode: MergeModeGH, Gh: fGh},
+	}
+
+	taskID := fmt.Sprintf("t-%d", nextTaskNum())
+	execOK(t, pool, `
+		INSERT INTO tasks (id, title, status, pr_url)
+		VALUES ($1, 'parked needs-human', 'pending_approval', 'https://github.com/o/r/pull/125')
+	`, taskID)
+
+	// Bare `approve` — the exact comment shape from the MAQ-333 incident.
+	disp, err := DispatchCommentCommand(ctx, d, nil, 125,
+		PRComment{ID: 701, Author: "otaviocarvalho", Body: "approve"})
+	if err != nil || disp != DispOK {
+		t.Fatalf("disp=%q err=%v, want ok", disp, err)
+	}
+	if fGh.mergeCalls != 0 {
+		t.Fatalf("mergeCalls = %d, want 0 (a parked task unblocks, it does not merge)", fGh.mergeCalls)
+	}
+	var status, approvedBy string
+	if err := pool.QueryRow(ctx,
+		`SELECT status, approved_by FROM tasks WHERE id = $1`, taskID).Scan(&status, &approvedBy); err != nil {
+		t.Fatal(err)
+	}
+	if status != "ready" {
+		t.Errorf("status = %s, want ready (same flip as ./maquinista approve)", status)
+	}
+	if approvedBy != "otaviocarvalho" {
+		t.Errorf("approved_by = %q, want the GitHub commenter", approvedBy)
+	}
+
+	// Exactly-once: a duplicate comment never re-flips (and a flipped task
+	// is no longer pending_approval anyway).
+	disp, err = DispatchCommentCommand(ctx, d, nil, 125,
+		PRComment{ID: 701, Author: "otaviocarvalho", Body: "approve"})
+	if err != nil || disp != "duplicate" {
+		t.Fatalf("duplicate: disp=%q err=%v", disp, err)
 	}
 }
 

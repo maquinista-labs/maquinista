@@ -20,7 +20,9 @@ func NewApprovalHandler(b *Bot) *ApprovalHandler {
 	return &ApprovalHandler{bot: b}
 }
 
-// HandlePendingApproval is called by the EventRouter when a task transitions to pending_approval.
+// HandlePendingApproval is called by the park fan-out's card leg
+// (MAQ-333) — and by the EventRouter, should a deployment ever wire it —
+// when a task transitions to pending_approval.
 func (h *ApprovalHandler) HandlePendingApproval(ev listener.TaskEvent) {
 	topicID := h.bot.config.ApprovalsTopicID
 	if topicID == 0 {
@@ -67,7 +69,18 @@ func (h *ApprovalHandler) HandlePendingApproval(ev listener.TaskEvent) {
 
 	if _, err := h.bot.sendMessageWithKeyboard(chatID, int(topicID), text, kb); err != nil {
 		log.Printf("approval: failed to send approval message for %s: %v", ev.TaskID, err)
+		return
 	}
+	// MAQ-333 AC 4: the journal line proving the card leg fired for a park.
+	log.Printf("approval: card posted for task %s (chat %d, topic %d)", ev.TaskID, chatID, topicID)
+}
+
+// PostApprovalCard posts the Approvals-topic card for one parked task —
+// the park fan-out's third leg (pipeline.ApprovalCardPoster, MAQ-333).
+// Best-effort by contract: HandlePendingApproval logs failures and returns
+// nothing, so a card problem can never fail the park transition it reports.
+func (h *ApprovalHandler) PostApprovalCard(taskID string) {
+	h.HandlePendingApproval(listener.TaskEvent{TaskID: taskID, Status: "pending_approval"})
 }
 
 // processApprovalCallback handles approval inline keyboard callbacks.

@@ -3,9 +3,12 @@
 // pointer back to HOW to approve. This file is the one code path every park
 // site reuses to fan its park out beyond Telegram:
 //
-//   - one comment on the task's open PR (via gh), and
+//   - one comment on the task's open PR (via gh),
 //   - one comment on the mapped Linear issue (when a ticket_issue_map row
-//     exists and the provider can comment),
+//     exists and the provider can comment), and
+//   - one Approve/Revise/Reject card in the Telegram Approvals topic
+//     (MAQ-333 — the card the EventRouter was supposed to post but that
+//     was never wired; the fan-out leg is the live arm).
 //
 // each stating that human review is needed and quoting the exact approval
 // paths (PR-comment verb, CLI approve, Approvals-topic button).
@@ -55,31 +58,42 @@ func ghPoster(g GhRunner) PRCommentPoster {
 // parkFanoutKind is the task_context kind stamping fan-out dedup markers.
 const parkFanoutKind = "parkfanout"
 
-// parkFanout carries the two surfaces a park fans out to (MAQ-34). The zero
-// value is legal: nil gh skips the PR comment, nil prov skips the issue
-// comment — the Telegram 🆘 always fires from the call site as before.
-// Built once per loop (RunDispatch, ProcessMergeGH) from already-wired deps.
+// ApprovalCardPoster posts the Approve/Revise/Reject card for a parked task
+// to the Telegram Approvals topic (MAQ-333). Implemented by the bot's
+// ApprovalHandler; wired at the cmd layer (bot → pipeline direction only —
+// the pipeline never imports bot). Best-effort: the implementation logs
+// failures, it never fails the park transition the fan-out reports.
+type ApprovalCardPoster interface {
+	PostApprovalCard(taskID string)
+}
+
+// parkFanout carries the surfaces a park fans out to (MAQ-34 + MAQ-333).
+// The zero value is legal: nil gh skips the PR comment, nil prov skips the
+// issue comment, nil card skips the Approvals-topic card — the Telegram 🆘
+// always fires from the call site as before. Built once per loop
+// (RunDispatch, ProcessMergeGH) from already-wired deps.
 type parkFanout struct {
 	gh   PRCommentPoster
 	prov TicketProvider
+	card ApprovalCardPoster
 }
 
-// notify fans one park out: PR comment + issue comment, deduped per park
-// episode. summary is the one-line reason (the site's own 🆘 wording,
-// shortened); the approval-paths block is appended here so every surface
-// quotes the same paths.
+// notify fans one park out: Approvals-topic card + PR comment + issue
+// comment, deduped per park episode. summary is the one-line reason (the
+// site's own 🆘 wording, shortened); the approval-paths block is appended
+// here so every surface quotes the same paths.
 func (f parkFanout) notify(ctx context.Context, pool *pgxpool.Pool, taskID, summary string) {
-	if f.gh == nil && f.prov == nil {
+	if f.gh == nil && f.prov == nil && f.card == nil {
 		return // no fan-out surfaces wired — Telegram note only
 	}
-	NotifyParkFanout(ctx, pool, f.gh, f.prov, taskID, summary)
+	NotifyParkFanout(ctx, pool, f.gh, f.prov, f.card, taskID, summary)
 }
 
 // NotifyParkFanout is the exported form (taskscheduler park paths call it
-// through a cmd-wired closure). See the file comment for the dedup and
-// error contracts.
-func NotifyParkFanout(ctx context.Context, pool *pgxpool.Pool, poster PRCommentPoster, prov TicketProvider, taskID, summary string) {
-	if poster == nil && prov == nil {
+// through a cmd-wired closure). card may be nil (no Approvals-topic card
+// that deployment). See the file comment for the dedup and error contracts.
+func NotifyParkFanout(ctx context.Context, pool *pgxpool.Pool, poster PRCommentPoster, prov TicketProvider, card ApprovalCardPoster, taskID, summary string) {
+	if poster == nil && prov == nil && card == nil {
 		return
 	}
 	owner, err := claimParkFanout(ctx, pool, taskID)
@@ -92,6 +106,12 @@ func NotifyParkFanout(ctx context.Context, pool *pgxpool.Pool, poster PRCommentP
 	}
 	body := parkFanoutBody(ctx, pool, taskID, summary)
 
+	if card != nil {
+		// MAQ-333: the Approvals-topic card is the actionable surface (the
+		// buttons run the same approve/reject path as the CLI). Posted
+		// first — it is the leg a human can act on without leaving chat.
+		card.PostApprovalCard(taskID)
+	}
 	if poster != nil {
 		if _, url, err := PostPRComment(ctx, pool, poster, taskID, body); err != nil {
 			if !errors.Is(err, ErrNoOpenPR) {
@@ -101,6 +121,8 @@ func NotifyParkFanout(ctx context.Context, pool *pgxpool.Pool, poster PRCommentP
 			log.Printf("pipeline: park fanout %s: PR comment posted: %s", taskID, url)
 		}
 	}
+	// NOTE: each leg after the claim stays individually nil-guarded — a
+	// deployment may wire any subset of the three surfaces.
 	if prov != nil {
 		commenter, ok := prov.(IssueCommenter)
 		if !ok {

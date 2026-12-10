@@ -1118,9 +1118,13 @@ resolved from the PR alone — no ids in the command (the PR maps 1:1 to the
 task via `tasks.pr_url`).
 
 - **Parser** (`ParseCommentCommand`) — first non-empty line, case-
-  insensitive, tolerant of a leading `/` and whitespace. Anything else is
-  prose — which since MAQ-30 is itself a trigger candidate (see the
-  re-round leg, below), not dead traffic.
+  insensitive, tolerant of a leading `/` and whitespace. A first line that
+  is EXACTLY `approve` also parses as the approve verb (MAQ-333: the park
+  fan-out advertises bare `approve` and humans type it — the ticket-comment
+  surface already accepts the same shape; anything longer — "approved",
+  "approve this please" — stays prose). Anything else is prose — which
+  since MAQ-30 is itself a trigger candidate (see the re-round leg, below),
+  not dead traffic.
 - **Dispatch table** — verb → `CommentVerbHandler` via
   `RegisterCommentVerb`; `approve` and `resolve` ship. Adding a verb is exactly one
   registration call: parser, auth, resolution, idempotency and acks are
@@ -1141,8 +1145,11 @@ task via `tasks.pr_url`).
 - **Target resolution (id-less)** — primary: `tasks.pr_url` ending in
   `/pull/<n>`; fallback: `merge_queue.branch` matching the PR head branch.
   No task, or the verb not applicable to its state (`approve` wants
-  `ready_to_merge`) → one clean `no_op`, no state damage. Handlers re-check
-  state; the merge transitions themselves are status-guarded.
+  `ready_to_merge` — merge — or `pending_approval` — the human-gate flip,
+  MAQ-333: the same guarded `pending_approval → ready` transition the CLI
+  takes, so a parked task unblocks from the PR conversation) → one clean
+  `no_op`, no state damage. Handlers re-check state; the merge transitions
+  themselves are status-guarded.
 - **Auth** — commenter login ∈ `PIPELINE_GH_ALLOWED_LOGINS`; unset →
   repo-collaborator check via gh (cached 10 min per login). Non-allowed
   logins are ignored silently — but claimed, so the silence is remembered.
@@ -1318,13 +1325,16 @@ The verb arms a merge audit observation (`approved via … by <who>`).
 ## Park fan-out (MAQ-34)
 
 A needs-human park no longer lives only in the Telegram group: every park
-site fans its 🆘 out to the two surfaces a reviewer actually reads — **one
-comment on the task's open PR** and **one comment on the mapped ticket
+site fans its 🆘 out to the three surfaces a reviewer actually reads — **one
+comment on the task's open PR**, **one comment on the mapped ticket
 issue** (`ticket_issue_map` row; providers without comment support and
-unmapped tasks degrade to the PR surface alone). Each comment states the
-park reason and quotes the exact approval paths: comment `approve` on the
-PR, `./maquinista approve <task-uuid> --by <approver>` (repo checkout,
-`.env` sourced; the approver handle resolves from
+unmapped tasks degrade to the PR surface alone), and — since MAQ-333 —
+**one Approve/Revise/Reject card in the Telegram Approvals topic** (the
+card the `EventRouter` was designed to post but that was never wired; the
+fan-out leg is the live arm, posted first of the three). Each surface
+states the park reason and quotes the exact approval paths: comment
+`approve` on the PR, `./maquinista approve <task-uuid> --by <approver>`
+(repo checkout, `.env` sourced; the approver handle resolves from
 `MAQUINISTA_TICKETS_APPROVERS`, preferring a non-email entry), or the
 Approve button on the Telegram card in the Approvals topic.
 
@@ -1334,7 +1344,11 @@ of its guarded park transition (round-cap + needs-human verdicts, freeze
 respawn-cap parks, merger stale/frozen/needs-human parks, gate runaway,
 rebase-conflict parks, CI-attempt cap, merge-entry failure, both scheduler
 no-worktree parks via a cmd-wired hook); the zero value or an unwired hook
-degrades to the Telegram note alone.
+degrades to the Telegram note alone. The card poster rides the same
+configs as gh/prov (`DispatchConfig.Card`, `MergeConfig.Card`, the
+scheduler hook's extra arg): the cmd layer wires the bot's
+`ApprovalHandler` (bot → pipeline direction only — pipeline never imports
+bot).
 
 Exactly-once per park EPISODE rides two stacked guards:
 
@@ -1348,11 +1362,14 @@ Exactly-once per park EPISODE rides two stacked guards:
   same anchor and posts nothing; a re-park writes a fresh verdict row, the
   anchor moves, and the new episode fans out again.
 
-Posting is best-effort on both surfaces (the `notifyf` contract): a failed
-comment is logged, never fails the park; a spent claim never retries, so a
-transient gh outage costs that episode's PR comment but cannot double-post.
-No open PR (`ErrNoOpenPR` — no `pr_url`, or merged/closed) is the expected,
-silent degradation.
+Posting is best-effort on all surfaces (the `notifyf` contract): a failed
+comment or card is logged, never fails the park; a spent claim never
+retries, so a transient gh outage costs that episode's PR comment but
+cannot double-post. No open PR (`ErrNoOpenPR` — no `pr_url`, or
+merged/closed) is the expected, silent degradation. The card leg carries
+the AC-4 journal line (`approval: card posted for task …`) and the button
+callbacks (`processApprovalCallback`) run the same approve/reject path as
+the CLI once a card exists.
 
 ## Telegram reply → PR comment (MAQ-24)
 

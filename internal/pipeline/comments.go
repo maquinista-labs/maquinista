@@ -44,6 +44,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/maquinista-labs/maquinista/internal/db"
 	"github.com/maquinista-labs/maquinista/internal/mailbox"
 )
 
@@ -140,10 +141,21 @@ func GhCommandsConfigFromEnv() GhCommandsConfig {
 // it prose, not a command.
 var commentCmdRe = regexp.MustCompile(`(?i)^[ \t]*/?[ \t]*maquinista[ \t]+(\S+)(?:[ \t]+(.+))?$`)
 
+// bareApproveRe matches a first line that is EXACTLY the approve verb —
+// optional leading `/`, optional trailing punctuation, nothing else
+// (case-insensitive). The park fan-out (MAQ-34) advertises bare `approve`
+// and humans type it (MAQ-333: otaviocarvalho's `approve` on PR #125 was
+// ingested as prose and rerounded instead of approving); the ticket-comment
+// surface already accepts the same shape (approve.go IsApproveComment).
+// Anything longer ("approved", "approve this please") stays prose — a
+// comment that merely mentions the word must never approve.
+var bareApproveRe = regexp.MustCompile(`(?i)^/?approve[.!]?$`)
+
 // ParseCommentCommand parses `maquinista <verb> [args...]` out of a comment
 // body — case-insensitive, tolerant of leading `/` and whitespace, first
-// non-empty line only. ok=false for every non-command comment (which the
-// dispatcher then ignores entirely).
+// non-empty line only. A first line that is exactly `approve` also parses
+// (bareApproveRe, MAQ-333). ok=false for every non-command comment (which
+// the dispatcher then ignores entirely).
 func ParseCommentCommand(body string) (verb string, args []string, ok bool) {
 	for _, line := range strings.Split(body, "\n") {
 		trimmed := strings.TrimSpace(line)
@@ -152,6 +164,9 @@ func ParseCommentCommand(body string) (verb string, args []string, ok bool) {
 		}
 		m := commentCmdRe.FindStringSubmatch(trimmed)
 		if m == nil {
+			if bareApproveRe.MatchString(trimmed) {
+				return "approve", nil, true
+			}
 			return "", nil, false
 		}
 		if m[2] != "" {
@@ -225,31 +240,53 @@ func init() {
 	RegisterCommentVerb("resolve", resolveCommentHandler)
 }
 
-// approveCommentHandler is the `approve` verb: merge the resolved task's PR
-// now — the same arm the id-carrying `maquinista approve <task-id>` CLI
-// takes in gh mode, but id-less: the PR context IS the target.
+// approveCommentHandler is the `approve` verb. Two arms, both shared with
+// the CLI (MAQ-333: the park fan-out advertises `approve` on a parked PR —
+// the verb must honor it):
+//
+//   - ready_to_merge (gh mode): merge the PR now — the id-less form of the
+//     `maquinista approve <task-id>` CLI merge arm; the PR context IS the
+//     target.
+//   - pending_approval: the human-gate approve — the same guarded
+//     pending_approval → ready flip the CLI takes (db.ApproveTask), so a
+//     parked task unblocks from the PR conversation without a repo
+//     checkout.
 func approveCommentHandler(ctx context.Context, hc CommentContext) error {
 	var status string
 	if err := hc.Pool.QueryRow(ctx,
 		`SELECT status FROM tasks WHERE id = $1`, hc.TaskID).Scan(&status); err != nil {
 		return fmt.Errorf("pipeline: approve comment: loading task %s: %w", hc.TaskID, err)
 	}
-	if status != "ready_to_merge" {
-		return fmt.Errorf("%w: task %s is %s, want ready_to_merge", ErrNotApplicable, hc.TaskID, status)
+	switch {
+	case status == "ready_to_merge":
+		if hc.Merge.Mode != MergeModeGH {
+			return fmt.Errorf("%w: merge mode is %s, not gh", ErrNotApplicable, hc.Merge.Mode)
+		}
+		if err := RunMergeOnApprove(ctx, hc.Pool, hc.Merge, hc.Prov, hc.TeamID, hc.TaskID); err != nil {
+			return err
+		}
+		// The merge flow posts its own result note; this one attributes the
+		// approval to the GitHub commenter. RunMergeOnApprove has already run
+		// the merge synchronously by the time this posts.
+		notifyTaskf(ctx, hc.Pool, hc.TaskID, "👍 %s: approved via PR #%d comment by @%s — merge completed.",
+			taskTitle(ctx, hc.Pool, hc.TaskID), hc.PR, hc.Actor)
+		hc.ack(ctx)
+		return nil
+	case status == "pending_approval":
+		// db.ApproveTask is the guarded single-winner flip (AND status =
+		// pending_approval): a concurrent CLI approve makes this a no-op
+		// error whose disposition reads clean in gh_comment_commands.
+		if err := db.ApproveTask(hc.Pool, hc.TaskID, hc.Actor); err != nil {
+			return fmt.Errorf("pipeline: approve comment: task %s: %w", hc.TaskID, err)
+		}
+		notifyTaskf(ctx, hc.Pool, hc.TaskID, "👍 %s: human gate cleared via PR #%d comment by @%s — task re-queued.",
+			taskTitle(ctx, hc.Pool, hc.TaskID), hc.PR, hc.Actor)
+		hc.ack(ctx)
+		return nil
+	default:
+		return fmt.Errorf("%w: task %s is %s, want ready_to_merge (merge) or pending_approval (human-gate approve)",
+			ErrNotApplicable, hc.TaskID, status)
 	}
-	if hc.Merge.Mode != MergeModeGH {
-		return fmt.Errorf("%w: merge mode is %s, not gh", ErrNotApplicable, hc.Merge.Mode)
-	}
-	if err := RunMergeOnApprove(ctx, hc.Pool, hc.Merge, hc.Prov, hc.TeamID, hc.TaskID); err != nil {
-		return err
-	}
-	// The merge flow posts its own result note; this one attributes the
-	// approval to the GitHub commenter. RunMergeOnApprove has already run
-	// the merge synchronously by the time this posts.
-	notifyTaskf(ctx, hc.Pool, hc.TaskID, "👍 %s: approved via PR #%d comment by @%s — merge completed.",
-		taskTitle(ctx, hc.Pool, hc.TaskID), hc.PR, hc.Actor)
-	hc.ack(ctx)
-	return nil
 }
 
 // ack reacts +1 to the command comment — a cheap visible "accepted"

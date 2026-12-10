@@ -32,6 +32,12 @@ func (f *fakeIssueCommenter) CommentOnIssue(_ context.Context, issueID, body str
 	return nil
 }
 
+// fakeCards records Approvals-topic card posts (MAQ-333, the fan-out's
+// Telegram leg — the bot's ApprovalHandler shape at the seam).
+type fakeCards struct{ calls []string }
+
+func (f *fakeCards) PostApprovalCard(taskID string) { f.calls = append(f.calls, taskID) }
+
 func TestNotifyParkFanout_PostsBothSurfaces(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
@@ -43,7 +49,7 @@ func TestNotifyParkFanout_PostsBothSurfaces(t *testing.T) {
 	poster := &fakePoster{state: "OPEN", url: "https://github.com/o/r/pull/7#issuecomment-1"}
 	prov := &fakeIssueCommenter{}
 
-	NotifyParkFanout(ctx, pool, poster, prov, taskID, "Review round cap 3 reached (request_changes).")
+	NotifyParkFanout(ctx, pool, poster, prov, nil, taskID, "Review round cap 3 reached (request_changes).")
 
 	// PR surface: one comment carrying the summary + all three approval paths.
 	if len(poster.bodies) != 1 {
@@ -94,15 +100,19 @@ func TestNotifyParkFanout_DedupPerEpisode(t *testing.T) {
 
 	poster := &fakePoster{state: "OPEN", url: "u"}
 	prov := &fakeIssueCommenter{}
+	card := &fakeCards{}
 
 	// The park transition writes its verdict row (what every park site does
 	// inside its guarded tx), then the winner branch fans out.
 	execOK(t, pool, `INSERT INTO task_context (task_id, kind, content) VALUES ($1, 'verdict', 'VERDICT: needs_human (round cap 3 reached)')`, taskID)
-	NotifyParkFanout(ctx, pool, poster, prov, taskID, "parked.")
-	NotifyParkFanout(ctx, pool, poster, prov, taskID, "parked.") // watchdog tick over the SAME parked task
+	NotifyParkFanout(ctx, pool, poster, prov, card, taskID, "parked.")
+	NotifyParkFanout(ctx, pool, poster, prov, card, taskID, "parked.") // watchdog tick over the SAME parked task
 
 	if len(poster.bodies) != 1 || len(prov.comments) != 1 {
 		t.Fatalf("re-post on the same episode: PR=%d issue=%d, want 1/1", len(poster.bodies), len(prov.comments))
+	}
+	if len(card.calls) != 1 {
+		t.Fatalf("approval cards = %d, want 1 (no dupe on a re-claim)", len(card.calls))
 	}
 
 	// A RE-park (episode 2): the state machine left pending_approval and
@@ -111,10 +121,13 @@ func TestNotifyParkFanout_DedupPerEpisode(t *testing.T) {
 	execOK(t, pool, `UPDATE tasks SET status = 'changes_requested' WHERE id = $1`, taskID)
 	execOK(t, pool, `INSERT INTO task_context (task_id, kind, content) VALUES ($1, 'verdict', 'VERDICT: needs_human (round cap 3 reached, again)')`, taskID)
 	execOK(t, pool, `UPDATE tasks SET status = 'pending_approval' WHERE id = $1`, taskID)
-	NotifyParkFanout(ctx, pool, poster, prov, taskID, "parked again.")
+	NotifyParkFanout(ctx, pool, poster, prov, card, taskID, "parked again.")
 
 	if len(poster.bodies) != 2 || len(prov.comments) != 2 {
 		t.Fatalf("new episode must re-fan-out: PR=%d issue=%d, want 2/2", len(poster.bodies), len(prov.comments))
+	}
+	if len(card.calls) != 2 {
+		t.Fatalf("approval cards across episodes = %d, want 2 (one per park)", len(card.calls))
 	}
 }
 
@@ -128,7 +141,7 @@ func TestNotifyParkFanout_GracefulDegradation(t *testing.T) {
 		execOK(t, pool, `INSERT INTO ticket_issue_map (issue_id, issue_key, team_id, task_id) VALUES ('iss-3', 'MAQ-97', 'team-1', $1)`, taskID)
 		poster := &fakePoster{state: "OPEN", url: "u"}
 		prov := &fakeIssueCommenter{}
-		NotifyParkFanout(ctx, pool, poster, prov, taskID, "parked.")
+		NotifyParkFanout(ctx, pool, poster, prov, nil, taskID, "parked.")
 		if len(poster.bodies) != 0 {
 			t.Errorf("nothing must post without a PR, got %v", poster.bodies)
 		}
@@ -143,7 +156,7 @@ func TestNotifyParkFanout_GracefulDegradation(t *testing.T) {
 		execOK(t, pool, `INSERT INTO ticket_issue_map (issue_id, issue_key, team_id, task_id) VALUES ('iss-6', 'MAQ-94', 'team-1', $1)`, taskID)
 		poster := &fakePoster{state: "MERGED", url: "u"}
 		prov := &fakeIssueCommenter{}
-		NotifyParkFanout(ctx, pool, poster, prov, taskID, "parked.")
+		NotifyParkFanout(ctx, pool, poster, prov, nil, taskID, "parked.")
 		if len(poster.bodies) != 0 {
 			t.Errorf("closed PR must not be commented, got %v", poster.bodies)
 		}
@@ -157,7 +170,7 @@ func TestNotifyParkFanout_GracefulDegradation(t *testing.T) {
 		execOK(t, pool, `INSERT INTO tasks (id, title, status, pr_url) VALUES ($1, '[MAQ-x] unmapped', 'pending_approval', 'https://github.com/o/r/pull/10')`, taskID)
 		poster := &fakePoster{state: "OPEN", url: "u"}
 		prov := &fakeIssueCommenter{}
-		NotifyParkFanout(ctx, pool, poster, prov, taskID, "parked.")
+		NotifyParkFanout(ctx, pool, poster, prov, nil, taskID, "parked.")
 		if len(poster.bodies) != 1 {
 			t.Errorf("PR comment = %d, want 1", len(poster.bodies))
 		}
@@ -171,7 +184,7 @@ func TestNotifyParkFanout_GracefulDegradation(t *testing.T) {
 		execOK(t, pool, `INSERT INTO tasks (id, title, status, pr_url) VALUES ($1, '[MAQ-x] plain provider', 'pending_approval', 'https://github.com/o/r/pull/11')`, taskID)
 		execOK(t, pool, `INSERT INTO ticket_issue_map (issue_id, issue_key, team_id, task_id) VALUES ('iss-4', 'MAQ-96', 'team-1', $1)`, taskID)
 		poster := &fakePoster{state: "OPEN", url: "u"}
-		NotifyParkFanout(ctx, pool, poster, &fakeTickets{}, taskID, "parked.")
+		NotifyParkFanout(ctx, pool, poster, &fakeTickets{}, nil, taskID, "parked.")
 		if len(poster.bodies) != 1 {
 			t.Errorf("PR comment = %d, want 1", len(poster.bodies))
 		}
@@ -183,14 +196,29 @@ func TestNotifyParkFanout_GracefulDegradation(t *testing.T) {
 		execOK(t, pool, `INSERT INTO ticket_issue_map (issue_id, issue_key, team_id, task_id) VALUES ('iss-5', 'MAQ-95', 'team-1', $1)`, taskID)
 		poster := &fakePoster{state: "OPEN", postErr: errors.New("gh down")}
 		prov := &fakeIssueCommenter{}
-		NotifyParkFanout(ctx, pool, poster, prov, taskID, "parked.")
+		NotifyParkFanout(ctx, pool, poster, prov, nil, taskID, "parked.")
 		if len(prov.comments) != 1 {
 			t.Errorf("issue comment = %d, want 1 (independent of the PR leg)", len(prov.comments))
 		}
 		// The claim is spent either way: a retry must not double-post the issue.
-		NotifyParkFanout(ctx, pool, poster, prov, taskID, "parked.")
+		NotifyParkFanout(ctx, pool, poster, prov, nil, taskID, "parked.")
 		if len(prov.comments) != 1 {
 			t.Errorf("issue comments after retry = %d, want 1 (episode dedup)", len(prov.comments))
+		}
+	})
+
+	t.Run("card alone: no gh, no provider, card still posts (MAQ-333)", func(t *testing.T) {
+		taskID := fmt.Sprintf("t-%d", nextTaskNum())
+		execOK(t, pool, `INSERT INTO tasks (id, title, status) VALUES ($1, '[MAQ-x] card only', 'pending_approval')`, taskID)
+		card := &fakeCards{}
+		NotifyParkFanout(ctx, pool, nil, nil, card, taskID, "parked.")
+		if len(card.calls) != 1 || card.calls[0] != taskID {
+			t.Errorf("approval cards = %v, want exactly [%s]", card.calls, taskID)
+		}
+		// The spent claim still dedups: a second call posts nothing.
+		NotifyParkFanout(ctx, pool, nil, nil, card, taskID, "parked.")
+		if len(card.calls) != 1 {
+			t.Errorf("approval cards after retry = %d, want 1 (episode dedup)", len(card.calls))
 		}
 	})
 
