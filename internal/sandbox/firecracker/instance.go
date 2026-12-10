@@ -213,8 +213,18 @@ func (i *Instance) SendKeys(text string) error {
 }
 
 // SendKeysWithDelay sends text, waits delayMs, then sends Enter.
+//
+// MAQ-304 (live-found on the box proof): runner TUIs (pi, claude) enable
+// BRACKETED PASTE (?2026h) on their input boxes. A raw text write followed
+// by CR reads to the TUI as an unterminated paste — the CR closes the
+// paste instead of submitting, and the prompt sits forever in the input
+// box (the gate workaround was a second CR; kvm_gate_test.go:567). The
+// terminal-faithful framing is explicit paste markers around the text and
+// a clean CR after: exactly what xterm sends on a real paste+Enter. Guest
+// PTYs serve runner TUIs only (the runner profiles), so unconditional
+// wrapping is safe here; tmux composes the same wrappers itself.
 func (i *Instance) SendKeysWithDelay(text string, delayMs int) error {
-	if err := i.SendKeys(text); err != nil {
+	if err := i.SendKeys("\x1b[200~" + text + "\x1b[201~"); err != nil {
 		return err
 	}
 	time.Sleep(time.Duration(delayMs) * time.Millisecond)
