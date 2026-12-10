@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -528,10 +529,38 @@ func HealMissingInbox(ctx context.Context, pool *pgxpool.Pool) (int, error) {
 }
 
 func enqueueWorkOnTask(ctx context.Context, pool *pgxpool.Pool, agentID, taskID string) error {
+	prompt := fmt.Sprintf("/work-on-task %s", taskID)
+	// envelope — the host resolution path is the operator's pi skill + a
+	// maquinista CLI + DATABASE_URL, none of which exist inside a sandbox
+	// VM (credential wall). Live-found on the box proof: the guest read the
+	// repo's AGENTS.md for context and improvised a task. The brief rides
+	// the prompt instead — title + body, verbatim, plus the guest-specific
+	// completion env (the task id for the done verb). Host agents keep the
+	// thin envelope and their skill flow.
+	var runner string
+	if err := pool.QueryRow(ctx,
+		`SELECT COALESCE(runner_type, '') FROM agents WHERE id = $1`, agentID).Scan(&runner); err == nil && runner == "vm" {
+		var title, body *string
+		if err := pool.QueryRow(ctx,
+			`SELECT title, body FROM tasks WHERE id = $1`, taskID).Scan(&title, &body); err == nil {
+			b := new(strings.Builder)
+			titleStr := ""
+			if title != nil {
+				titleStr = *title
+			}
+			fmt.Fprintf(b, "Work on task %s: %s.\n\n", taskID, titleStr)
+			if body != nil && *body != "" {
+				b.WriteString(*body)
+				b.WriteString("\n\n")
+			}
+			fmt.Fprintf(b, "(You are the task's implementor running inside a sandbox VM: $MAQUINISTA_TASK_ID carries this task id for the completion verbs, $MAQUINISTA_GIT_REMOTE/$MAQUINISTA_GIT_BRANCH the push seam.)")
+			prompt = b.String()
+		}
+	}
 	content, _ := json.Marshal(map[string]any{
 		"type":    "task",
 		"task_id": taskID,
-		"prompt":  fmt.Sprintf("/work-on-task %s", taskID),
+		"prompt":  prompt,
 	})
 	tx, err := pool.Begin(ctx)
 	if err != nil {
