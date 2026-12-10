@@ -50,6 +50,7 @@
 8. **Thin `/work-on-task` envelope poison in guests** — the guest pi improvised a task (editing `internal/config` off AGENTS.md context!). Guest prompts now carry the brief verbatim.
 9. **Markdown-bold verdicts sit unconsumed** — `**VERDICT: merged**` fails a line-anchored strict parse; parsers tolerate emphasis wrappers, vocabulary unchanged.
 10. **Merger episode prompt lacked the push** — the guest merger resolved, verdicted merged, never pushed; the episode re-armed burning attempts. The prompt now carries the push step as a contract violation if skipped.
+11. **The escalation card re-opened the round it reported (fix round 1, this review)** — with `PIPELINE_GH_BOT_TOKEN` unset, every machine PR comment ships under the daemon's human-voiced gh identity, and the MAQ-34 park card carried no MAQ-319 needle: the reviewer starved into the respawn cap → parked → 🆘 card → the comment pass read it as a human reround request → spawned a fixer with the escalation card as its work order → the re-opened review starved again → re-parked → a fresh card. A closed loop between two safety mechanisms (the park escape and the comment reround), each correct alone. `parkCardNeedle` makes the card machine output to every guard (reround trigger + reviewer human-comment feed); the sentence is now a do-not-reword contract constant shared by `parkFanoutBody` and `pickupMarkers`.
 
 ## Honest limitations (recorded, not hidden)
 
@@ -79,6 +80,8 @@ The deployed rootfs was the 1G image (below the ≥1536M pipeline-capable floor 
 ### The review deadlock (why the flip waits for the merge — verified live)
 
 Prod's guest reviewer legs cannot reach their model: the pre-cutover binary never seeds the model-provider egress rule (the p5gate run-log's known follow-up gap). Live diagnosis on `reviewer-73b9c2b5-…-r4` (this task's own review, 05:54): pi submits, the model call dies `403 egress proxy: host "openrouter.ai" is not on the allowlist for this agent`, pi idles at the error screen; the freeze watchdog re-issues rounds indefinitely (r1→r4 at turn end) and MAQ-329's reviewer has churned 11+ stall respawns since 01:59 for the same reason. This PR's `seedGuestModelRule` is the fix — the review leg (and every guest leg after the flip) needs it deployed. The operator unblocks: merge PR #127 → runbook above → the journal should show reviewer legs streaming model output instead of stall churn.
+
+**Fix round 1 (06:25, post-park) — the park card fed on itself.** The park fan-out posted the 🆘 card on this PR, the MAQ-30 comment pass read the card (human-voiced author, no needle) as a human reround request, and armed fix round 1 with the escalation card as the work order — the round the card itself reports. Fixed live (item 11: `parkCardNeedle`); the reviewer starvation root cause was already fixed by this PR's `seedGuestModelRule`, awaiting the merge+flip above. After the fix round: no code critique existed (zero gh reviews / inline comments on the PR), the proofs were re-run green (`go build`, `go vet`, full `go test ./...`), and the branch was pushed.
 
 ## Reproduce
 

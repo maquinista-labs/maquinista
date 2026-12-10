@@ -439,12 +439,19 @@ func TestCommentRound_MachineOutputNeverTriggers(t *testing.T) {
 	sp := &fakeSpawner{t: t, pool: pool}
 
 	daemon := "otaviocarvalho" // the daemon's gh token identity — an allowed human login
+	parkCard := "🆘 [MAQ-304] P5 cutover: guest-capable legs + prod flip\n\n" +
+		"The reviewer hung repeatedly (round 1, respawn cap 3) — the machine gave up and is waiting for you.\n\n" +
+		"This task is parked pending human review. Ways to approve:\n" +
+		"- comment `approve` on the PR, or\n" +
+		"- `./maquinista approve 73b9c2b5 --by otaviocarvalho` (repo checkout, `.env` sourced), or\n" +
+		"- the Approve button on the Telegram card in the Approvals topic."
 	bodies := []string{
 		"[review round 4] VERDICT: approve\n\n(no findings)",                               // MAQ-16 verdict comment
 		"🚀 [MAQ-300] merge gate running",                                                   // merge-leg pickup
 		"🔁 [MAQ-300] review round 4 started",                                               // reviewer pickup
 		"🔧 [MAQ-300] fixer round 2 picked this up - 1) flaky",                              // fixer pickup
 		"🤖 Auto merge-up failed (attempt 1/2): `br` cannot be merged into `main` cleanly.", // merge-up failure
+		parkCard, // MAQ-34 park fan-out card — the daemon's own escalation (live-found reround loop)
 	}
 	for i, body := range bodies {
 		t.Run(fmt.Sprintf("needle %d reopens nothing", i), func(t *testing.T) {
@@ -497,6 +504,35 @@ func TestCommentRound_MachineOutputNeverTriggers(t *testing.T) {
 		}
 		if len(sp.spawns) != 0 {
 			t.Fatalf("spawns = %d, want 0", len(sp.spawns))
+		}
+	})
+
+	// Live regression (MAQ-304 review round 1, 10/12): the reviewer starved
+	// into the respawn cap, the park fan-out posted the 🆘 card under the
+	// daemon's human-voiced PAT identity, and the card re-opened the very
+	// round it reported — a fixer spawned with the escalation card as its
+	// work order, the re-opened review starved again, re-parked, a fresh
+	// card: the loop. The parkCardNeedle makes the card machine output to
+	// every guard, on the exact surface it bit (a parked task).
+	t.Run("park card never re-opens its own round", func(t *testing.T) {
+		taskID := fmt.Sprintf("t-%d", nextTaskNum())
+		seedReroundTaskPR(t, pool, taskID, "pending_approval", "/tmp/wt-rrC", 1, 778)
+		d := reroundDeps(t, pool, &fakeGh{}, sp, daemon)
+		disp, err := DispatchCommentCommand(ctx, d, nil, 778,
+			PRComment{ID: 942, Author: daemon, Body: bodies[5]})
+		if err != nil || disp != DispNoOp {
+			t.Fatalf("disp=%q err=%v, want no-op", disp, err)
+		}
+		if got := taskCol(t, pool, taskID, "status"); got != "pending_approval" {
+			t.Fatalf("status = %q, want untouched pending_approval (no fixer armed)", got)
+		}
+		if len(sp.spawns) != 0 {
+			t.Fatalf("spawns = %d, want 0 — the escalation card is not a work order", len(sp.spawns))
+		}
+		var row string
+		if err := pool.QueryRow(ctx,
+			`SELECT disposition FROM gh_comment_commands WHERE comment_id = 942`).Scan(&row); err != nil || row != DispNoOp {
+			t.Fatalf("claim row=%q err=%v, want claimed no_op", row, err)
 		}
 	})
 

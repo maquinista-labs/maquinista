@@ -74,27 +74,35 @@ func fixerPickupNeedle(round int) string {
 
 // pickupMarkers identifies the pipeline's own PR comments for the
 // human-comment feed and the MAQ-30 reround guard: emoji + structural
-// fragment pairs from the bodies above, plus the merge-up failure note
-// (mergeUpCommentBody). MAQ-323 makes the author the primary identifier —
-// the pipeline posts every machine comment through the bot identity, so
-// IsBot recognizes its output; these needles are defense-in-depth (MAQ-319)
-// for posts made before the cutover or with the bot token unset.
+// fragment pairs from the bodies above, the merge-up failure note
+// (mergeUpCommentBody) and the MAQ-34 park fan-out card (parkCardNeedle —
+// its fixed sentence lives in parkfanout.go). MAQ-323 makes the author the
+// primary identifier — the pipeline posts every machine comment through
+// the bot identity, so IsBot recognizes its output; these needles are
+// defense-in-depth (MAQ-319) for posts made before the cutover or with the
+// bot token unset. The park card is the live-found case of exactly that:
+// on a deployment whose gh token is the owner's PAT, the 🆘 card posted
+// under a human-voiced login and re-opened the very round it reported
+// (parked → card → reround fixer → reviewer starves → re-parked → card…).
 var pickupMarkers = []struct{ emoji, head, tail string }{
 	{"🔁", "review round ", " started"},
 	{"🔧", "fixer round ", " picked this up"},
 	{"🚀", mergePickupNeedle, ""},
 	{"🤖", "Auto merge-up failed", ""},
+	{"🆘", parkCardNeedle, ""},
 }
 
 // isOwnPRComment reports whether body was posted by the pipeline itself:
 // the MAQ-16 verdict comments by their [review round N] marker, the MAQ-25
-// pickup markers by emoji + fragment, and the merge-up failure note by its
-// own fragment. Defense-in-depth for the author-keyed guard (MAQ-323: bot
-// authors are primary now); it keeps needle-carrying bodies out of the
-// reround trigger and the human-comment feed even when they were posted by
-// a human account — before the bot cutover, or with the token unset
-// (MAQ-319: a parked conflict must never spawn a comment-fix episode any
-// more than a verdict may re-open review).
+// pickup markers by emoji + fragment, the merge-up failure note by its
+// own fragment, and the MAQ-34 park fan-out card by its fixed sentence.
+// Defense-in-depth for the author-keyed guard (MAQ-323: bot authors are
+// primary now); it keeps needle-carrying bodies out of the reround trigger
+// and the human-comment feed even when they were posted by a human account
+// — before the bot cutover, or with the token unset (MAQ-319: a parked
+// conflict must never spawn a comment-fix episode any more than a verdict
+// may re-open review, and the machine's own escalation card must never
+// re-open the round it reports).
 func isOwnPRComment(body string) bool {
 	if strings.Contains(body, reviewMarkerPrefix) {
 		return true

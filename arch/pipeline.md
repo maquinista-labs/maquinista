@@ -427,7 +427,12 @@ blocks or fails the spawn/record path. The same emoji+fragment markers
 comments for the MAQ-16 human-comment feed and the MAQ-30 reround guard as
 defense-in-depth — MAQ-323 makes the author primary (machine comments post
 through the bot identity), and the needles cover posts made before the
-cutover or with the token unset (MAQ-319).
+cutover or with the token unset (MAQ-319). The MAQ-34 park fan-out card
+ships its own needle (`parkCardNeedle`, the fixed "This task is parked
+pending human review" sentence): on a deployment whose gh token is the
+owner's PAT the card posts under a human-voiced login, and without the
+needle it re-opened the very round it reported (live-found on MAQ-304's
+review round 1 — parked → card → comment fixer → re-parked → card…).
 
 **Verdict pass.** Scans each live reviewer's newest outbox rows for the
 contract verdict line (`ParseVerdict`, line-anchored, exact three-value
