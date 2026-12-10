@@ -12,6 +12,7 @@ import (
 	"log"
 	"net"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -70,6 +71,12 @@ type Instance struct {
 	killOnce sync.Once
 	exited   chan struct{} // closed exactly once, when dead
 	exitCode int
+
+	// first-drive paint gate (MAQ-304): the first SendKeysWithDelay waits
+	// for the TUI's first paint ("keys sent during terminal setup are
+	// swallowed" — p4-7 gate lesson). painted flips once, first drive wins.
+	firstDriveMu sync.Mutex
+	painted      bool
 }
 
 // ptyAttach dials port 5002, sends the request, and waits for the status
@@ -214,21 +221,63 @@ func (i *Instance) SendKeys(text string) error {
 
 // SendKeysWithDelay sends text, waits delayMs, then sends Enter.
 //
-// MAQ-304 (live-found on the box proof): runner TUIs (pi, claude) enable
-// BRACKETED PASTE (?2026h) on their input boxes. A raw text write followed
-// by CR reads to the TUI as an unterminated paste — the CR closes the
-// paste instead of submitting, and the prompt sits forever in the input
-// box (the gate workaround was a second CR; kvm_gate_test.go:567). The
-// terminal-faithful framing is explicit paste markers around the text and
-// a clean CR after: exactly what xterm sends on a real paste+Enter. Guest
-// PTYs serve runner TUIs only (the runner profiles), so unconditional
-// wrapping is safe here; tmux composes the same wrappers itself.
+// Two box lessons live here (both live-found on real guest pi sessions):
+//
+//  1. MAQ-304: runner TUIs (pi, claude) enable BRACKETED PASTE (?2026h).
+//     A raw text write followed by CR reads to the TUI as an unterminated
+//     paste — the CR closes the paste instead of submitting and the prompt
+//     sits forever in the input box. The terminal-faithful framing is
+//     explicit paste markers around the text and a clean CR after (what a
+//     real terminal sends on paste+Enter). Guest PTYs serve runner TUIs
+//     only, so unconditional wrapping is safe here; tmux composes the same
+//     wrappers itself.
+//
+//  2. MAQ-304 (the p4-7 gate knew it as "keys sent during the TUI's
+//     terminal setup are swallowed"): the FIRST drive races the TUI's
+//     boot. The sidecar drives the moment the inbox row is claimed — on a
+//     fresh VM that can be while pi is still painting. Text may land, but
+//     the submit machinery isn't listening yet. So the first write waits
+//     for the pane to PAINT (any non-blank capture, ≤30s) plus a settle
+//     beat before typing — the spawn paths deliberately skip readiness
+//     for VMs ("checked at first drive"), and this IS that check.
 func (i *Instance) SendKeysWithDelay(text string, delayMs int) error {
+	i.firstDriveMu.Lock()
+	first := !i.painted
+	i.firstDriveMu.Unlock()
+	if first {
+		i.waitForPaint(30 * time.Second)
+	}
 	if err := i.SendKeys("\x1b[200~" + text + "\x1b[201~"); err != nil {
 		return err
 	}
 	time.Sleep(time.Duration(delayMs) * time.Millisecond)
 	return i.SendKeys("\r")
+}
+
+// waitForPaint blocks until the pane shows a painted TUI (any non-blank
+// capture) or the timeout expires — the first-drive readiness the spawn
+// path defers to "first drive". One-second settle after the paint, then a
+// loud note if it never painted (the drive proceeds anyway: the text echo
+// retry machinery upstream handles a swallowed drive).
+func (i *Instance) waitForPaint(timeout time.Duration) {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if !i.alive() {
+			break
+		}
+		if pane, err := i.CapturePane(false); err == nil && strings.TrimSpace(pane) != "" {
+			i.firstDriveMu.Lock()
+			i.painted = true
+			i.firstDriveMu.Unlock()
+			time.Sleep(time.Second) // settle: footer + input painted after the first frame
+			return
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	log.Printf("firecracker: instance %s: TUI never painted within %s — driving anyway (text may need a re-drive)", i.id, timeout)
+	i.firstDriveMu.Lock()
+	i.painted = true
+	i.firstDriveMu.Unlock()
 }
 
 // CapturePane reads the visible pane: the ring tail, ANSI-stripped unless
