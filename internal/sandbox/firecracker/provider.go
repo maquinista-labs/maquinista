@@ -88,13 +88,22 @@ type Provider struct {
 	mu      sync.Mutex
 	vms     map[string]*Instance // live instances by agent id
 	nextCID uint32               // guest CIDs are allocated monotonically
+
+	// MAQ-335 test seams for the Destroyer capability: procScan is the
+	// /proc binding scan (the same authority the orphan sweep uses —
+	// which run dirs have a live FC process), stopBound the enforcement
+	// stop for processes still bound after the graceful paths. Tests swap
+	// both so Destroy/LiveLegs run without a real /proc.
+	procScan  func() (map[string]bool, error)
+	stopBound func(dir string) int
 }
 
 // Compile-time proof this backend satisfies the seam the orchestrator codes
 // against: swapping tmux → firecracker must not need a call-site change.
 var (
-	_ sandbox.Provider = (*Provider)(nil)
-	_ sandbox.Instance = (*Instance)(nil)
+	_ sandbox.Provider  = (*Provider)(nil)
+	_ sandbox.Instance  = (*Instance)(nil)
+	_ sandbox.Destroyer = (*Provider)(nil)
 )
 
 // NewProvider builds a provider. launcher is injectable for tests; nil uses
@@ -104,10 +113,12 @@ func NewProvider(cfg Config, launcher Launcher) *Provider {
 		launcher = &firecrackerLauncher{assetsDir: cfg.AssetsDir}
 	}
 	return &Provider{
-		cfg:      cfg,
-		launcher: launcher,
-		vms:      make(map[string]*Instance),
-		nextCID:  3, // 0 invalid, 1 hypervisor, 2 host — guests start at 3
+		cfg:       cfg,
+		launcher:  launcher,
+		vms:       make(map[string]*Instance),
+		nextCID:   3, // 0 invalid, 1 hypervisor, 2 host — guests start at 3
+		procScan:  liveProcRunDirs,
+		stopBound: stopBoundProcesses,
 	}
 }
 
@@ -279,6 +290,76 @@ func (p *Provider) Spawn(session, id, dir, cmd string, env map[string]string) (s
 	}
 	p.track(inst)
 	return inst, nil
+}
+
+// LiveLegs enumerates this provider's booted legs: the per-VM run dirs a
+// live firecracker process is bound to. The reconcile sweep's substrate
+// half (MAQ-335): boot state lives in processes, not in the registry —
+// the registry forgets every VM a previous daemon process spawned, and
+// those are exactly the legs a retire could leak.
+func (p *Provider) LiveLegs() ([]string, error) {
+	bound, err := p.procScan()
+	if err != nil {
+		return nil, fmt.Errorf("firecracker: live legs: %w", err)
+	}
+	entries, err := os.ReadDir(p.cfg.RunDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil // no VM ever booted — nothing to enumerate
+		}
+		return nil, fmt.Errorf("firecracker: live legs: run dir %s: %w", p.cfg.RunDir, err)
+	}
+	var out []string
+	for _, e := range entries {
+		if !e.IsDir() || !vmIDRe.MatchString(e.Name()) {
+			continue // not ours to touch (same contract as SweepOrphans)
+		}
+		if bound[filepath.Join(p.cfg.RunDir, e.Name())] {
+			out = append(out, e.Name())
+		}
+	}
+	return out, nil
+}
+
+// Destroy hard-stops the leg named id and reclaims its runtime artifacts —
+// the Destroyer capability the retire path and the reconcile sweep call
+// (MAQ-335: retirement is not teardown, so teardown must be callable by
+// id). Three enforcement layers, strongest last:
+//
+//  1. a provider-owned instance (this process Spawn'd it) dies through its
+//     Kill: fcProcess.Stop reaps the FC process group and drops the disk;
+//  2. anything still bound to the runDir after that — an adopted VM whose
+//     Kill could only ask the guest to power off, one a previous daemon
+//     process booted — is SIGTERM'd/SIGKILL'd by the /proc binding scan;
+//  3. the space-heavy runtime artifacts (disk.img, serial.log, sockets,
+//     stage dir) are collected like the orphan sweep does — the durable
+//     record (transcript mirror, config, profile) stays for post-mortem,
+//     and a hibernated leg's snapshot stays restorable.
+//
+// Destroying an id that is not booted is a no-op: the retire path and the
+// sweep race each other by design, and both may fire for the same leg.
+func (p *Provider) Destroy(id string) error {
+	if !vmIDRe.MatchString(id) {
+		return fmt.Errorf("firecracker: bad instance id %q", id)
+	}
+	runDir := filepath.Join(p.cfg.RunDir, id)
+	p.mu.Lock()
+	inst := p.vms[id]
+	delete(p.vms, id) // a destroyed leg never respawns under this id
+	p.mu.Unlock()
+	if inst != nil {
+		_ = inst.Kill()
+	}
+	if p.stopBound(runDir) > 0 {
+		log.Printf("firecracker: destroy %s: FC process still bound after the graceful stop — enforcement kill", id)
+	}
+	if hasSnapshotArtifacts(runDir) {
+		log.Printf("firecracker: destroy %s: snapshot artifacts present — disk kept (restorable hibernation, MAQ-290)", id)
+		return nil
+	}
+	collected := collectArtifacts(runDir)
+	log.Printf("firecracker: destroy %s: leg torn down — %d artifact(s) removed, %d bytes reclaimed", id, len(collected.Files), collected.Bytes)
+	return nil
 }
 
 // daemonSecrets are environment keys that must never reach a guest

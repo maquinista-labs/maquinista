@@ -107,6 +107,27 @@ type Instance interface {
 	Alive() bool
 }
 
+// Destroyer is the optional hard-teardown capability (MAQ-335): stop a
+// booted instance by id — including one this process did not spawn (a VM
+// adopted after a daemon restart) — and reclaim its runtime resources (the
+// per-instance disk copy, serial log, sockets). The seam exists because
+// retirement paths outside a live handle (the freeze watchdog's guarded
+// retire, the reconcile pass that walks the agents table) know only the
+// instance id from the agents row; without it their kill degenerated to a
+// tmux window kill, which for a VM-backed leg is a silent no-op and the
+// microVM booted forever. The tmux backend does not implement it (killing
+// a window IS teardown there); the firecracker backend does.
+type Destroyer interface {
+	// LiveLegs enumerates the instance ids the backend currently sees
+	// booted — the enumeration the reconcile sweep walks.
+	LiveLegs() ([]string, error)
+
+	// Destroy hard-stops the instance named id and reclaims its runtime
+	// artifacts. Destroying an id that is not booted is a no-op (the
+	// sweep and the retire path race each other by design).
+	Destroy(id string) error
+}
+
 // Stats is per-instance resource accounting (P6: dashboard cost feed,
 // admission control). Populated only by backends that can measure it;
 // the tmux backend reports zero values.

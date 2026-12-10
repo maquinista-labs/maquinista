@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/maquinista-labs/maquinista/internal/agentspawn"
@@ -10,6 +11,7 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/pipeline"
 	"github.com/maquinista-labs/maquinista/internal/sandbox"
 	"github.com/maquinista-labs/maquinista/internal/sidecar"
+	"github.com/maquinista-labs/maquinista/internal/tmux"
 )
 
 // pipelineReviewerSpawner adapts agentspawn.SpawnFresh to the dispatch
@@ -35,6 +37,33 @@ type pipelineReviewerSpawner struct {
 // unavailable (panes without inbox goroutines can never receive the
 // review prompt) — the task stays in 'review' and retries next tick.
 var errNoSidecars = errors.New("sidecar manager unavailable, reviewer spawn skipped")
+
+// killLegFunc builds the retire arms' pane-kill seam (MAQ-335): tmux
+// handles ("@N") keep dying the tmux way; a firecracker leg's window id
+// is the VM instance id, and a tmux kill-window against it is a silent
+// no-op ("can't find window" reads as already-gone) — the microVM then
+// booted forever while every respawn added another leg. VM ids die
+// through the provider's Destroyer capability instead: process-group
+// stop + runDir artifact collection, logged so the journal proves
+// teardown, not just retirement.
+func killLegFunc(prov sandbox.Provider) func(session, windowID string) error {
+	return func(session, windowID string) error {
+		if windowID == "" {
+			return nil
+		}
+		if sandbox.IsTmuxHandle(windowID) {
+			return tmux.KillWindow(session, windowID)
+		}
+		if prov == nil {
+			return fmt.Errorf("no sandbox provider — VM leg %s cannot be torn down", windowID)
+		}
+		d, ok := prov.(sandbox.Destroyer)
+		if !ok {
+			return fmt.Errorf("sandbox backend %s lacks Destroyer — VM leg %s cannot be torn down", prov.Backend(), windowID)
+		}
+		return d.Destroy(windowID)
+	}
+}
 
 // SpawnReviewer implements pipeline.ReviewSpawner. Role/SoulTemplateID
 // default to the reviewer pair when empty (EX-03 callers); EX-04's fixer

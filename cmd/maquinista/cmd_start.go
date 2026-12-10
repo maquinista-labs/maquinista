@@ -281,6 +281,9 @@ func runOrchestratorSupervised(ctx context.Context) error {
 				log.Printf("reconcile: respawned %d agent pane(s) after restart", n)
 			}
 			cancel()
+			// MAQ-335: reap VM legs whose agent row died while the daemon was
+			// away — the boot-time half of the leak sweep.
+			sweepRetiredVMLegs(context.Background(), pool, prov)
 		}
 
 		// ADR-0018 D5: the doctor. A live agents row whose session_id stayed
@@ -687,7 +690,10 @@ func runOrchestratorSupervised(ctx context.Context) error {
 			dcfg.Gh = gh.New()        // MAQ-16: verdict comments + human-comment reads on PRs
 			dcfg.Prov = prov          // MAQ-34: park fan-out comments the mapped issue
 			dcfg.Card = approvalCards // MAQ-333: park fan-out cards the Approvals topic
-			pipeline.RunDispatch(ctx, pool, dcfg, spawner, tmux.KillWindow)
+			// MAQ-335: the kill seam is substrate-aware — a retired VM leg's
+			// teardown goes through the provider's Destroyer, tmux panes die
+			// as before.
+			pipeline.RunDispatch(ctx, pool, dcfg, spawner, killLegFunc(sandboxProv))
 		}()
 
 		// Task-scheduler (EX-07): drains 'ready' tasks (created by the
@@ -697,8 +703,9 @@ func runOrchestratorSupervised(ctx context.Context) error {
 			if err := taskscheduler.Run(ctx, pool, taskscheduler.Config{
 				EnsureAgent: ensureTaskWorker(pool, cfg, sidecarMgr, sandboxProv),
 				// MAQ-31 freeze arms: pane cleanup on auto-retires.
+				// MAQ-335: substrate-aware — VM legs tear down via Destroyer.
 				SessionName: cfg.TmuxSessionName,
-				KillWindow:  tmux.KillWindow,
+				KillWindow:  killLegFunc(sandboxProv),
 				// MAQ-38 AC 2: freeze-retire notes state whether a pane
 				// existed for the retired id (name-based probe — panes are
 				// created -n <agentID>, and agent ids are never reused).
@@ -839,6 +846,10 @@ func runDashboardAgentReconcile(ctx context.Context, cfg *config.Config, pool *p
 			} else if n > 0 {
 				log.Printf("dashboard: provisioned %d new agent pane(s)", n)
 			}
+			// MAQ-335: reap VM legs whose row died since the last tick —
+			// the periodic half of the leak sweep (covers retires that
+			// raced the boot sweep and stop-deleted rows between boots).
+			sweepRetiredVMLegs(ctx, pool, prov)
 			// Sync sidecars so newly-online agents get an inbox goroutine.
 			if mgr != nil {
 				if _, err := mgr.Sync(ctx); err != nil {
