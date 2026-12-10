@@ -3,6 +3,7 @@ package pipeline
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -195,6 +196,88 @@ func TestBackoffDelay(t *testing.T) {
 		if got := backoffDelay(failures); got != want {
 			t.Errorf("backoffDelay(%d) = %s, want %s", failures, got, want)
 		}
+	}
+}
+
+// TestLinearProvider_IssueArchived pins the MAQ-329 archival probe: the
+// readback query uses the verified top-level arg type (String!), an archived
+// card (archivedAt set) reads true, a live one (archivedAt null) false, and
+// the probe distinguishes gone (deleted — the same "Entity not found" reject
+// the writeback got) from probe failure (transport/auth: no verdict).
+func TestLinearProvider_IssueArchived(t *testing.T) {
+	t.Run("archived", func(t *testing.T) {
+		var cap captured
+		c := stubLinear(t, http.StatusOK, `{"data": {"issue": {"archivedAt": "2026-12-07T09:00:00Z"}}}`, &cap)
+		archived, err := c.IssueArchived(context.Background(), "u1")
+		if err != nil || !archived {
+			t.Fatalf("IssueArchived = (%v, %v), want (true, nil)", archived, err)
+		}
+		if !strings.Contains(cap.query, "$i: String!") || !strings.Contains(cap.query, "archivedAt") {
+			t.Errorf("query %q must select archivedAt with the String! arg type", cap.query)
+		}
+		if cap.vars["i"] != "u1" {
+			t.Errorf("vars.i = %v, want u1", cap.vars["i"])
+		}
+	})
+
+	t.Run("live", func(t *testing.T) {
+		c := stubLinear(t, http.StatusOK, `{"data": {"issue": {"archivedAt": null}}}`, nil)
+		archived, err := c.IssueArchived(context.Background(), "u1")
+		if err != nil || archived {
+			t.Fatalf("IssueArchived = (%v, %v), want (false, nil)", archived, err)
+		}
+	})
+
+	t.Run("gone", func(t *testing.T) {
+		c := stubLinear(t, http.StatusOK, `{"errors": [{"message": "Entity not found: Issue"}]}`, nil)
+		archived, err := c.IssueArchived(context.Background(), "u1")
+		if archived {
+			t.Error("archived = true for a deleted card, want false")
+		}
+		if !errors.Is(err, ErrIssueGone) {
+			t.Fatalf("err = %v, want ErrIssueGone (deleted card, drained not retried)", err)
+		}
+	})
+
+	t.Run("probe failure is no verdict", func(t *testing.T) {
+		c := stubLinear(t, http.StatusBadGateway, `{"errors": [{"message": "nope"}]}`, nil)
+		archived, err := c.IssueArchived(context.Background(), "u1")
+		if archived {
+			t.Error("archived = true on a 502, want false")
+		}
+		if err == nil || errors.Is(err, ErrIssueGone) {
+			t.Fatalf("err = %v, want a plain probe failure that is NOT ErrIssueGone", err)
+		}
+	})
+}
+
+// TestLinearProvider_EntityNotFoundClassification pins the hard-reject
+// classifier behind the probe: GraphQL-level errors arrive typed so
+// isEntityNotFound can match Linear's stable "Entity not found" text, while
+// transport/HTTP failures stay untyped (transient by construction).
+func TestLinearProvider_EntityNotFoundClassification(t *testing.T) {
+	c := stubLinear(t, http.StatusOK, `{"errors": [{"message": "Entity not found: Issue"}]}`, nil)
+	err := c.CommentOnIssue(context.Background(), "u1", "body") // the MAQ-269 writeback
+	if !isEntityNotFound(err) {
+		t.Fatalf("isEntityNotFound(commentCreate reject) = false, want true (err=%v)", err)
+	}
+	var apiErr *linearAPIError
+	if !errors.As(err, &apiErr) {
+		t.Fatalf("err = %T, want *linearAPIError", err)
+	}
+
+	c2 := stubLinear(t, http.StatusOK, `{"errors": [{"message": "team not found"}]}`, nil)
+	_, err2 := c2.TodoIssues(context.Background(), "nope")
+	if isEntityNotFound(err2) {
+		t.Errorf("isEntityNotFound(%v) = true, want false (different entity, different failure)", err2)
+	}
+
+	c3 := stubLinear(t, http.StatusBadGateway, `{"errors": [{"message": "Entity not found: Issue"}]}`, nil)
+	if isEntityNotFound(c3.CommentOnIssue(context.Background(), "u1", "body")) {
+		t.Errorf("an HTTP-level failure must not classify as a hard reject")
+	}
+	if isEntityNotFound(nil) || isEntityNotFound(context.Canceled) {
+		t.Errorf("nil/context errors must not classify as hard rejects")
 	}
 }
 

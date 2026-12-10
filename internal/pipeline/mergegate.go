@@ -166,7 +166,14 @@ func gateTree(worktreeDir, ref string) (dir string, cleanup func(), err error) {
 	// and its own registry; the clone prefix (gateCloneDirPrefix) is
 	// distinct from mergeGateDirPrefix, so the checks stay meaningful: a
 	// clone the gate failed to clean up still trips them.
-	root, err := os.MkdirTemp("", gateCloneDirPrefix)
+	// ADR-0022 L2: the clone lands in the resolved workspace temp root (per
+	// repo → env → os.TempDir()), never blindly in a 2.7G /tmp that a single
+	// full clone + build cache can overflow.
+	tmpRoot := workspaceTmpRoot(admin)
+	if err := ensureWorkspaceTmpRoot(tmpRoot); err != nil {
+		return "", nil, fmt.Errorf("gate tree: %w", err)
+	}
+	root, err := os.MkdirTemp(tmpRoot, gateCloneDirPrefix)
 	if err != nil {
 		return "", nil, fmt.Errorf("gate tree: temp dir: %w", err)
 	}

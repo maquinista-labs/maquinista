@@ -52,15 +52,22 @@ type linkCall struct {
 }
 
 // fakeTickets is the in-memory TicketProvider used by bridge and sync tests.
+// It implements IssueArchivalProbe (MAQ-329): archived carries the per-issue
+// verdict, probeErr simulates a probe failure (transport/auth), probes
+// records every IssueArchived call. An empty archived map means every card
+// is live — the pre-MAQ-329 retry semantics.
 type fakeTickets struct {
-	todo    []Issue
-	todoErr error
-	cols    map[Column]string // canonical column -> provider column id
-	colsErr error
-	updates []updCall
-	updErr  error
-	links   []linkCall
-	linkErr error
+	todo     []Issue
+	todoErr  error
+	cols     map[Column]string // canonical column -> provider column id
+	colsErr  error
+	updates  []updCall
+	updErr   error
+	links    []linkCall
+	linkErr  error
+	archived map[string]bool
+	probeErr error
+	probes   []string
 }
 
 func (f *fakeTickets) IntakeIssues(ctx context.Context, teamID string) ([]Issue, error) {
@@ -79,6 +86,41 @@ func (f *fakeTickets) SetIssueColumn(ctx context.Context, issueID, columnID stri
 func (f *fakeTickets) AddIssueLink(ctx context.Context, issueID, url string) error {
 	f.links = append(f.links, linkCall{issueID: issueID, url: url})
 	return f.linkErr
+}
+
+func (f *fakeTickets) IssueArchived(ctx context.Context, issueID string) (bool, error) {
+	f.probes = append(f.probes, issueID)
+	if f.probeErr != nil {
+		return false, f.probeErr
+	}
+	return f.archived[issueID], nil
+}
+
+// bareTickets is the pre-MAQ-329 provider shape: TicketProvider without the
+// IssueArchivalProbe capability. Used to pin the sync loop's fallback — no
+// probe, no drain, the retry-on-next-tick contract survives verbatim. A
+// deliberately standalone type: embedding fakeTickets would inherit its
+// probe method and satisfy the capability.
+type bareTickets struct {
+	links   []linkCall
+	linkErr error
+}
+
+func (b *bareTickets) IntakeIssues(ctx context.Context, teamID string) ([]Issue, error) {
+	return nil, nil
+}
+
+func (b *bareTickets) Columns(ctx context.Context, teamID string) (map[Column]string, error) {
+	return nil, nil
+}
+
+func (b *bareTickets) SetIssueColumn(ctx context.Context, issueID, columnID string) error {
+	return nil
+}
+
+func (b *bareTickets) AddIssueLink(ctx context.Context, issueID, url string) error {
+	b.links = append(b.links, linkCall{issueID: issueID, url: url})
+	return b.linkErr
 }
 
 // fullCols is the canonical → provider-id map a working board returns.
