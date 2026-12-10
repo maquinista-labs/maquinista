@@ -29,3 +29,4 @@ Status lifecycle: Proposed → Accepted → Deprecated/Superseded.
 | [0019](0019-monorepo-vertical-slices.md) | Monorepo vertical slices — `maquinista-ui` / `maquinista-router` / `maquinista-agent`; dashboard splits out of the binary, zero DB cred in the UI tier | Proposed |
 | [0020](0020-edge-delivery-topology.md) | Edge & delivery topology — public HTTPS via cloudflared named tunnel, fixed k8s UI tier, movable engine tier | Proposed |
 | [0021](0021-task-worktree-guest-boundary.md) | The task worktree does not cross the guest boundary — pipeline roles stay host-bound through P7; SpawnFresh provider-aware with a default-deny pin | Accepted (2026-12-07) |
+| [0022](0022-sandbox-disk-lifecycle.md) | Bounded sandbox VM lifetime, client-configurable gate workspace root, per-round disk diet | Accepted (2026-12-10) |
