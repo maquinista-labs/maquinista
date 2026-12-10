@@ -31,6 +31,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -166,13 +167,33 @@ func collectArtifacts(dir string) CollectedDir {
 // rejected boot) has no /proc entry and its dir is unbound. Zombie and
 // kernel-thread entries carry no usable cmdline and bind nothing.
 func liveProcRunDirs() (map[string]bool, error) {
+	bindings, err := procRunDirPids()
+	if err != nil {
+		return nil, err
+	}
+	bound := make(map[string]bool, len(bindings))
+	for dir := range bindings {
+		bound[dir] = true
+	}
+	return bound, nil
+}
+
+// procRunDirPids scans /proc once and maps every run dir (absolute,
+// cleaned) to the pids of the live processes bound to it — the same
+// cmdline authority as liveProcRunDirs, plus the pid the Destroy
+// enforcement path needs (MAQ-335).
+func procRunDirPids() (map[string][]int, error) {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
 		return nil, err
 	}
-	bound := make(map[string]bool)
+	bound := make(map[string][]int)
 	for _, e := range entries {
 		if !isPIDName(e.Name()) {
+			continue
+		}
+		pid := atoiSafe(e.Name())
+		if pid <= 0 {
 			continue
 		}
 		b, err := os.ReadFile(filepath.Join("/proc", e.Name(), "cmdline"))
@@ -180,10 +201,76 @@ func liveProcRunDirs() (map[string]bool, error) {
 			continue // vanished mid-scan / not readable — not a binding
 		}
 		if dir, ok := boundRunDir(splitCmdline(b)); ok {
-			bound[dir] = true
+			bound[dir] = append(bound[dir], pid)
 		}
 	}
 	return bound, nil
+}
+
+// boundPIDs returns the pids of the live processes bound to dir.
+func boundPIDs(dir string) ([]int, error) {
+	bindings, err := procRunDirPids()
+	if err != nil {
+		return nil, err
+	}
+	return bindings[filepath.Clean(dir)], nil
+}
+
+// stopBoundProcesses hard-stops every live firecracker process bound to
+// dir and waits for exit: SIGTERM to the process group (the launcher
+// starts each VM in its own group for exactly this), 5 s grace, then
+// SIGKILL. This is Destroy's enforcement half (MAQ-335): the graceful
+// paths — fcProcess.Stop for provider-owned VMs, the adopted instance's
+// best-effort power-off — cover only what the provider lifecycle owns;
+// anything still bound after them (a hand-booted VM, a power-off the
+// guest ignored) dies by the same /proc authority the orphan sweep reads.
+// Returns how many live processes were bound when the stop began; when it
+// returns, none remain.
+func stopBoundProcesses(dir string) int {
+	first, err := boundPIDs(dir)
+	if err != nil || len(first) == 0 {
+		return 0
+	}
+	for _, pid := range first {
+		killProcessGroup(pid, syscall.SIGTERM)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		pids, err := boundPIDs(dir)
+		if err != nil || len(pids) == 0 {
+			break // exited (or /proc unreadable — nothing more to do)
+		}
+		if time.Now().After(deadline) {
+			for _, pid := range pids {
+				killProcessGroup(pid, syscall.SIGKILL)
+			}
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return len(first)
+}
+
+// killProcessGroup signals pid's process group, falling back to the
+// single pid: launcher-booted VMs own their group (Setpgid), hand-booted
+// ones share the booting shell's and only take a direct signal.
+func killProcessGroup(pid int, sig syscall.Signal) {
+	if syscall.Kill(-pid, sig) == nil {
+		return
+	}
+	_ = syscall.Kill(pid, sig)
+}
+
+// atoiSafe parses a decimal pid, 0 on anything else.
+func atoiSafe(s string) int {
+	n := 0
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return 0
+		}
+		n = n*10 + int(r-'0')
+	}
+	return n
 }
 
 // splitCmdline splits a /proc/<pid>/cmdline payload (NUL-separated args).

@@ -499,3 +499,78 @@ func stringOrEmpty(p *string) string {
 	}
 	return *p
 }
+
+// sweepRetiredVMLegs (MAQ-335) destroys every booted firecracker leg whose
+// agent row is gone, terminal (dead/archived), or operator-killed
+// (stop_requested). Retire marks the row dead, but the leg's microVM kept
+// booting — the retire kill only ever spoke tmux, and a kill-window
+// against a VM instance id is a silent no-op — so every watchdog respawn
+// of the same task added one more VM while the old one held its RAM and
+// sandbox-run dir forever. This pass reaps the whole leak class at the
+// substrate level: legs retired before the retire path learned to tear
+// VMs down, rows `maquinista stop` deletes outright, and anything the
+// in-memory registry lost across a daemon restart. Plain 'stopped' rows
+// are never touched: that status is the mid-spawn window and the restart
+// park the reconcile/adoption passes own (a stopped user row with a live
+// VM is exactly what adoptLiveAgent re-binds). Best-effort and idempotent:
+// Destroy on a no-longer-booted id is a no-op, so the sweep races the
+// retire path's own teardown safely.
+func sweepRetiredVMLegs(ctx context.Context, pool *pgxpool.Pool, prov sandbox.Provider) {
+	d, ok := prov.(sandbox.Destroyer)
+	if !ok {
+		return // backend without VM legs (tmux)
+	}
+	legs, err := d.LiveLegs()
+	if err != nil {
+		log.Printf("reconcile: VM sweep: enumerate booted legs: %v", err)
+		return
+	}
+	if len(legs) == 0 {
+		return
+	}
+	rows, err := pool.Query(ctx, `
+		SELECT tmux_window, status, stop_requested
+		FROM agents WHERE tmux_window = ANY($1)
+	`, legs)
+	if err != nil {
+		log.Printf("reconcile: VM sweep: read agent rows: %v", err)
+		return
+	}
+	defer rows.Close()
+	type legRow struct {
+		status        string
+		stopRequested bool
+	}
+	byWindow := make(map[string]legRow, len(legs))
+	for rows.Next() {
+		var w string
+		var r legRow
+		if err := rows.Scan(&w, &r.status, &r.stopRequested); err != nil {
+			log.Printf("reconcile: VM sweep: scan agent rows: %v", err)
+			return
+		}
+		byWindow[w] = r
+	}
+	if err := rows.Err(); err != nil {
+		log.Printf("reconcile: VM sweep: read agent rows: %v", err)
+		return
+	}
+	for _, leg := range legs {
+		r, ok := byWindow[leg]
+		if ok && !r.stopRequested && r.status != "dead" && r.status != "archived" {
+			continue // a live (or spawnable) row owns this leg
+		}
+		reason := "row gone"
+		if ok {
+			reason = "row " + r.status
+			if r.stopRequested {
+				reason += ", stop_requested"
+			}
+		}
+		if err := d.Destroy(leg); err != nil {
+			log.Printf("reconcile: VM sweep: destroy %s (%s): %v", leg, reason, err)
+			continue
+		}
+		log.Printf("reconcile: VM sweep: destroyed leaked leg %s (%s)", leg, reason)
+	}
+}

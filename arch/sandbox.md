@@ -30,6 +30,33 @@ Tmux sessions live on the host — if `maquinista` crashes or gets OOM-killed, p
   (`transcript/`, `config.json`, `profile.txt`) stays; collection is
   logged with reclaimed bytes, never carded. See
   `arch/agent-lifecycle.md` §doctor.
+- **Retirement tears the VM down: the `sandbox.Destroyer` capability (MAQ-335).**
+  The no-orphan rule covers paths that RUN code; retirement paths knew only the
+  agents row — and their pane kill was a tmux `kill-window`, which for a VM leg
+  (window id = the agent id, no `@`) is a silent no-op. Retired legs' microVMs
+  kept booting forever: every watchdog respawn added one more FC process +
+  `sandbox-run/<leg>` dir (~3 GB of RAM for one task with 10 reviewer legs at
+  the 10/12 incident). The close is two layers:
+  - **`sandbox.Destroyer`** (`LiveLegs` + `Destroy`), implemented by the
+    firecracker provider. `Destroy` is teardown by id with three enforcement
+    layers: registry-owned instances die through their `Kill`
+    (`fcProcess.Stop` — process group reaped, disk dropped), anything still
+    bound to the run dir (adopted VMs, previous-daemon boots, a power-off the
+    guest ignored) is SIGTERM'd/SIGKILL'd via the same `/proc` cmdline scan the
+    orphan sweep reads, then the space-heavy runtime artifacts are collected
+    like `SweepOrphans` does (durable record kept; `snapshot-*` hibernation
+    stays restorable). Logged with reclaimed bytes so the journal proves
+    teardown.
+  - **Callers:** the retire arms' kill seam is substrate-aware
+    (`cmd_start` wires `killLegFunc` instead of bare `tmux.KillWindow` —
+    dispatch verdict/freeze/merger passes AND the task-scheduler freeze arms
+    route `@N` to tmux, VM ids to `Destroy`); and the reconcile pass carries
+    `sweepRetiredVMLegs` (boot + every 5 s tick): every booted leg whose agent
+    row is gone, terminal (`dead`/`archived`), or operator-killed
+    (`stop_requested`) is destroyed — rows `maquinista stop` deletes outright,
+    legs retired before the fix, anything the in-memory registry lost across a
+    restart. Plain `stopped` rows are never touched (mid-spawn window and the
+    restart park that `adoptLiveAgent` re-binds).
 - **Boot time gate (P3):** cold boot measured from kick-off to "guest agent ready" frame must be < 3s on barceloneta.
 - **vsock does not survive snapshot.** The host reconnects after restore and replays the scrollback ring.
 - **Snapshots break the vsock connection.** Kill-and-restage is the fallback during resume — the instance becomes a new vsock handle.

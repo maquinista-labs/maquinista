@@ -249,6 +249,15 @@ panes draw and poison the monitor's window→agent attribution (outbox
 rows under stale ids, watchdog freshness feeding dead rows). Live-row
 collisions are notified once on the Pipeline topic at boot.
 
+After each pass, `sweepRetiredVMLegs` (MAQ-335) destroys every booted
+firecracker leg whose agent row is gone, terminal (`dead`/`archived`),
+or operator-killed (`stop_requested`) — retirement marks the row dead,
+but the leg's microVM kept booting until this sweep existed (the retire
+kill only spoke tmux; a VM id there is a silent no-op). Plain `stopped`
+rows are never touched: that is the mid-spawn window and the restart
+park the adoption pass re-binds. Backend without `sandbox.Destroyer`
+(tmux): no-op.
+
 Resume semantics: if `agents.session_id` is set (written by the
 SessionStart hook), the runner is launched with `--resume <session_id>`
 so Claude's conversation history survives restarts.
