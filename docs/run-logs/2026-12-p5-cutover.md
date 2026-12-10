@@ -83,6 +83,8 @@ Prod's guest reviewer legs cannot reach their model: the pre-cutover binary neve
 
 **Fix round 1 (06:25, post-park) — the park card fed on itself.** The park fan-out posted the 🆘 card on this PR, the MAQ-30 comment pass read the card (human-voiced author, no needle) as a human reround request, and armed fix round 1 with the escalation card as the work order — the round the card itself reports. Fixed live (item 11: `parkCardNeedle`); the reviewer starvation root cause was already fixed by this PR's `seedGuestModelRule`, awaiting the merge+flip above. After the fix round: no code critique existed (zero gh reviews / inline comments on the PR), the proofs were re-run green (`go build`, `go vet`, full `go test ./...`), and the branch was pushed.
 
+**Fix round 4 (08:02, post-park) — the loop recurred, as predicted, because prod predates the fixes.** The deployed binary carries neither `seedGuestModelRule` (reviewer legs keep starving on the egress 403 → rounds r2–r4 respawn to cap) nor `parkCardNeedle` (the 08:01 🆘 card shipped needle-less under the human-voiced identity and re-opened fix round 4 with itself as the work order). Both fixes sit in this branch; the loop is structurally unbreakable until merge+flip. Round-4 receipts: fast-forwarded the branch onto the owner's `ADR-0022` push + main merge (park needle, MAQ-319), proofs re-run green (`go build`, `go vet`, 50/50 `go test ./...`), no reviewer findings on the PR (zero reviews/inline comments), pushed.
+
 ## Reproduce
 
 ```bash
