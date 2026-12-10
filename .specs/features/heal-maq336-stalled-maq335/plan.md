@@ -75,7 +75,8 @@ ship in a PR), one code (the class, this PR):
    the typed `maquinista kill` verb after the restart so the dispatch pass
    re-issues round 2 under working credentials — the same
    watchdog-respawn shape the pipeline already ran r1→r2, minus the 25-minute
-   wait for the freeze arm to do it.
+   wait for the freeze arm to do it. Observed: fresh r2 spawn 16:10:25,
+   first allowed openrouter.ai hop 16:10:41 (checks.md C6).
 
 ## Remediation decision
 

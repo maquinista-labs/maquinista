@@ -57,18 +57,24 @@ go test ./...                                  → all packages ok (exit 0)
   (verify: `tr '\0' '\n' < /proc/<new pid>/environ` still shows the scrubbed
   11; the refs live via godotenv — verified by the C6 audit flip instead).
 
-## C6 — end-to-end: the next guest leg reaches its model
+## C6 — end-to-end: the next guest leg reaches its model (OBSERVED)
 
-After restart, r2 (doomed, starved) was retired via typed `maquinista kill`;
-the dispatch pass respawned the round. Expected/observed flip:
+After the restart, r2 (doomed, starved) was retired via typed `maquinista kill`;
+the dispatch pass respawned the round as a fresh r2 at 16:10:25:
 
 ```
-SELECT agent_id, host, reason, allowed FROM sandbox_egress_audit
-WHERE ts > '<restart time>' AND host='openrouter.ai';
-→ 1 row: allowed = t
+SELECT agent_id, host, reason, allowed, ts FROM sandbox_egress_audit
+WHERE ts > '2026-12-10 16:05' ORDER BY ts DESC LIMIT 8;
+ reviewer-059029e4-…-r2 | openrouter.ai | ok | t | 2026-12-10 16:10:51.405995+01
+ reviewer-059029e4-…-r2 | openrouter.ai | ok | t | 2026-12-10 16:10:50.351831+01
+ reviewer-059029e4-…-r2 | openrouter.ai | ok | t | 2026-12-10 16:10:49.831993+01
+ reviewer-059029e4-…-r2 | openrouter.ai | ok | t | 2026-12-10 16:10:45.747544+01
+ … (steady stream from 16:10:41)
 ```
 
-(The row is filled in below once r3's first model call lands.)
+The guest leg is streaming model calls through the proxy — the starvation is
+dead; MAQ-335's round 2 is live under working credentials and the doctor
+card's premise resolves (live agent producing, verdict → open_pr can land).
 
 ## C7 — typed verbs only
 
