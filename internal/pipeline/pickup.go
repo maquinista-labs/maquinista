@@ -130,11 +130,12 @@ func firstSubstantiveLine(text string) string {
 	return ""
 }
 
-// fixPickupReason distills the reviewer's findings into the fixer pickup's
-// one-line reason. Any failure yields "" and the body falls back to the
-// generic reason.
-func fixPickupReason(ctx context.Context, pool *pgxpool.Pool, reviewerAgent string) string {
-	findings, err := latestFindings(ctx, pool, reviewerAgent)
+// fixPickupReason distills the episode's findings (reviewer round, or the
+// merge gate's failure output for merger-authored verdicts — MAQ-331) into
+// the fixer pickup's one-line reason. Any failure yields "" and the body
+// falls back to the generic reason.
+func fixPickupReason(ctx context.Context, pool *pgxpool.Pool, taskID, reviewerAgent string) string {
+	findings, err := fixFindings(ctx, pool, taskID, reviewerAgent)
 	if err != nil {
 		return ""
 	}

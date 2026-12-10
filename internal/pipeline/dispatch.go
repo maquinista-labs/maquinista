@@ -1148,10 +1148,11 @@ func fixerPass(ctx context.Context, pool *pgxpool.Pool, g GhRunner, spawn Review
 			log.Printf("pipeline: dispatch: record fix episode %s: %v", c.taskID, err)
 		}
 		// MAQ-25: the episode's pickup marker on the PR — best effort, with
-		// the one-line reason distilled from the reviewer's findings.
+		// the one-line reason distilled from the findings (reviewer round or
+		// gate failure, whichever the verdict carries).
 		postPickupComment(ctx, pool, g, c.taskID,
 			fixerPickupNeedle(round),
-			fixerPickupBody(taskIssueKey(ctx, pool, c.taskID), round, fixPickupReason(ctx, pool, c.reviewerAgent)))
+			fixerPickupBody(taskIssueKey(ctx, pool, c.taskID), round, fixPickupReason(ctx, pool, c.taskID, c.reviewerAgent)))
 		log.Printf("pipeline: dispatch: spawned fixer %s for task %s (round %d, worktree %s)", agentID, c.taskID, round, c.worktree)
 	}
 	return fixerPromptPass(ctx, pool)
@@ -1224,6 +1225,47 @@ func latestFindings(ctx context.Context, q queryRow, reviewerAgent string) (stri
 	return t, nil
 }
 
+// latestGateFindings returns the newest merge-gate failure observation for
+// the task — parkGateFailure's record (failing step, exact command, trimmed
+// output). This is the findings source for fix episodes whose verdict is
+// merger-authored (MAQ-331): a gate re-open has no reviewer round behind it,
+// so the work order is the gate output itself — the same text
+// merge_queue.error_msg carries, readable here instead of only by a DB
+// query. Tail-capped to maxFindingsChars like latestFindings.
+func latestGateFindings(ctx context.Context, q queryRow, taskID string) (string, error) {
+	var text *string
+	err := q.QueryRow(ctx, `
+		SELECT content FROM task_context
+		WHERE task_id = $1 AND kind = 'observation' AND agent_id = 'merger'
+		  AND content LIKE '%gate failed on branch %'
+		ORDER BY created_at DESC LIMIT 1
+	`, taskID).Scan(&text)
+	if err != nil {
+		return "", err
+	}
+	if text == nil {
+		return "", fmt.Errorf("no gate-failure observation for %s", taskID)
+	}
+	t := *text
+	if len(t) > maxFindingsChars {
+		t = t[len(t)-maxFindingsChars:]
+	}
+	return t, nil
+}
+
+// fixFindings resolves the fix prompt's findings block: the verdict agent's
+// newest outbox text (a reviewer round — the soul contract puts the numbered
+// findings at the top of the final reply), falling back to the newest
+// merge-gate failure observation when that agent never streamed (a merger
+// verdict, MAQ-331). Both sources tail-capped to maxFindingsChars.
+func fixFindings(ctx context.Context, q queryRow, taskID, reviewerAgent string) (string, error) {
+	f, err := latestFindings(ctx, q, reviewerAgent)
+	if err == nil {
+		return f, nil
+	}
+	return latestGateFindings(ctx, q, taskID)
+}
+
 // recordFixEpisode inserts the episode marker (task_context kind 'fix',
 // content 'round <N>' — the dedup key fixerCandidatesSQL reads) and then
 // enqueues the fix prompt. The marker commits FIRST and ALONE: its presence,
@@ -1273,22 +1315,24 @@ func recordFixEpisode(ctx context.Context, pool *pgxpool.Pool, agentID, taskID s
 
 // fixerPromptBody is the per-episode briefing. The fixer soul carries the
 // full method (findings top to bottom, proofs re-run, no scope growth); this
-// carries the findings and the round specifics. The done verb is named by
-// its ABSOLUTE worktree path when resolvable (MAQ-94 — the bare command
+// carries the findings and the round specifics. Findings is source-neutral
+// wording: a reviewer round ships the reviewer's findings, a gate re-open
+// (MAQ-331) ships the gate's failing step + output. The done verb is named
+// by its ABSOLUTE worktree path when resolvable (MAQ-94 — the bare command
 // name stalled the 06/12 fixer when the worktree's scripts/ dir was not on
 // the pane PATH).
 func fixerPromptBody(taskID string, round int, findings, doneVerb string) string {
 	return fmt.Sprintf(
-		"Fix round for task %s (review round %d failed). The reviewer's findings follow. "+
+		"Fix round for task %s (review round %d failed). The findings to resolve follow. "+
 			"Your cwd is the task worktree — same branch, same PR as the rounds before. "+
 			"Resolve every finding, re-run the affected proofs, and push. "+
 			"Finish with: %s %s \"<summary naming the findings resolved>\".\n\n"+
-			"Reviewer findings:\n%s",
+			"Findings:\n%s",
 		taskID, round, doneVerb, taskID, findings)
 }
 
 func enqueueFixPrompt(ctx context.Context, tx pgx.Tx, agentID, taskID string, round int, reviewerAgent string) error {
-	findings, err := latestFindings(ctx, tx, reviewerAgent)
+	findings, err := fixFindings(ctx, tx, taskID, reviewerAgent)
 	if err != nil {
 		return fmt.Errorf("load findings: %w", err)
 	}

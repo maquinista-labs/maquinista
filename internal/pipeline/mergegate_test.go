@@ -19,6 +19,7 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/maquinista-labs/maquinista/internal/db"
 )
 
 // gateGoMod is a stdlib-only module: `go build ./...` never touches the
@@ -606,4 +607,100 @@ func taskContextTexts(t *testing.T, pool *pgxpool.Pool, taskID, agentID string) 
 		t.Fatalf("observation rows: %v", err)
 	}
 	return texts
+}
+
+// TestParkGateFailure_ReopenSpawnsFixer (MAQ-331 regression): the incident
+// shape — a gate failure re-opened the task to changes_requested while the
+// fixer leg saw nothing (the re-open wrote only an observation, never the
+// request_changes verdict row fixerCandidatesSQL LATERAL-joins on), so the
+// task sat unclaimed for hours until a human requeued it by hand (MAQ-275,
+// MAQ-301 ×2, ~9h wall time). Now the re-open records the verdict it is,
+// atomically with the transition, and the fixer pass spawns straight away —
+// with the gate output (the failing step + test names, the
+// merge_queue.error_msg content) as the fix prompt's work order instead of
+// reviewer findings. The runaway budget is unchanged: the guarded UPDATE
+// still counts failed merge_queue entries and parks at maxGateFixRounds
+// (TestRunMergeDrainPass_TestGateLoopsFixerThenParks).
+func TestParkGateFailure_ReopenSpawnsFixer(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	const taskID = "gf1"
+	execOK(t, pool, `
+		INSERT INTO tasks (id, title, status, worktree_path, metadata, review_rounds)
+		VALUES ($1, 'gate fail me', 'ready_to_merge', '/tmp/wt-gf1',
+		        '{"ticket_issue_id":"uuid-gf1"}'::jsonb, 2)
+	`, taskID)
+	execOK(t, pool, `
+		INSERT INTO merge_queue (task_id, agent_id, branch, worktree_dir, base_branch, commit_sha)
+		VALUES ($1, 'merger', 'gf-branch', '/tmp/wt-gf1', 'main', '')
+	`, taskID)
+	entry, err := db.GetPendingMergeEntryByTask(pool, taskID)
+	if err != nil || entry == nil {
+		t.Fatalf("seeding pending entry: %v (entry %v)", err, entry)
+	}
+	// Round 1's consumed fix episode: the gate episode must key to the
+	// CURRENT review round (2), not collide with it.
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, agent_id, kind, content)
+		VALUES ($1, 'fixer-gf1', 'fix', 'round 1')
+	`, taskID)
+
+	gateOut := "=== RUN   TestGateMustNotPass\n--- FAIL: TestGateMustNotPass (0.00s)\nFAIL\n"
+	if err := parkGateFailure(ctx, pool, parkFanout{}, taskID, entry, testGateStep,
+		"go test -p 1 -timeout 25m .", gateOut); err != nil {
+		t.Fatalf("parkGateFailure: %v", err)
+	}
+
+	if got := taskCol(t, pool, taskID, "status"); got != "changes_requested" {
+		t.Fatalf("PASS-check: task = %q, want changes_requested (routed back to the fixer)", got)
+	}
+	var verdict string
+	if err := pool.QueryRow(ctx, `
+		SELECT content FROM task_context
+		WHERE task_id = $1 AND kind = 'verdict'
+		ORDER BY created_at DESC LIMIT 1
+	`, taskID).Scan(&verdict); err != nil {
+		t.Fatalf("verdict row: %v", err)
+	}
+	if !strings.HasPrefix(verdict, "VERDICT: request_changes") {
+		t.Fatalf("PASS-check: gate verdict = %q, want the request_changes verdict the fixer leg keys on", verdict)
+	}
+	if got := entryStatus(t, pool, entry.ID); got != "failed" {
+		t.Errorf("entry = %q, want failed", got)
+	}
+
+	// THE fix: the fixer pass now sees the re-opened task — exactly one
+	// spawn, episode keyed to the current review round, and the fix prompt
+	// carries the gate output (the work order) instead of reviewer findings.
+	sp := &fakeSpawner{t: t, pool: pool, insertRow: true}
+	if err := fixerPass(ctx, pool, nil, sp, DefaultImplementorIdleAfter); err != nil {
+		t.Fatalf("fixerPass: %v", err)
+	}
+	if len(sp.spawns) != 1 || sp.spawns[0].AgentID != "fixer-gf1" || sp.spawns[0].Role != "fixer" {
+		t.Fatalf("PASS-check: spawns = %+v, want exactly one gate-episode fixer", sp.spawns)
+	}
+	var prompt string
+	if err := pool.QueryRow(ctx, `
+		SELECT content->>'prompt' FROM agent_inbox
+		WHERE agent_id = 'fixer-gf1' AND external_msg_id = 'fix:gf1:2'
+	`).Scan(&prompt); err != nil {
+		t.Fatalf("fix prompt row: %v", err)
+	}
+	if !strings.Contains(prompt, "Test gate failed on branch gf-branch") ||
+		!strings.Contains(prompt, "--- FAIL: TestGateMustNotPass") {
+		t.Fatalf("PASS-check: fix prompt missing the gate work order: %q", prompt)
+	}
+	if n := count(t, pool, `SELECT count(*) FROM task_context
+		WHERE task_id='gf1' AND kind='fix' AND content='round 2'`); n != 1 {
+		t.Fatalf("PASS-check: gate fix rows = %d, want exactly 'round 2' (no collision with round 1's episode)", n)
+	}
+
+	// Idempotent: the episode is consumed once — a second pass no-ops.
+	if err := fixerPass(ctx, pool, nil, sp, DefaultImplementorIdleAfter); err != nil {
+		t.Fatalf("fixerPass 2: %v", err)
+	}
+	if len(sp.spawns) != 1 {
+		t.Fatalf("PASS-check: second pass spawned %d extra fixers", len(sp.spawns)-1)
+	}
+	t.Log("PASS TestParkGateFailure_ReopenSpawnsFixer")
 }

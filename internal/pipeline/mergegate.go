@@ -516,6 +516,14 @@ func gateEnv() []string {
 // fixer needs no worktree spelunking — the build leg's first lines (the
 // compiler reports the first error first) or the test leg's last lines
 // (--- FAIL blocks print at the end).
+// MAQ-331: the fixer leg used to never see the re-open — a gate failure
+// moved the task to changes_requested but wrote only an observation row,
+// while fixerCandidatesSQL LATERAL-joins on the task's newest VERDICT
+// being request_changes. The re-open now records the verdict it is,
+// transition + verdict + gate-output observation in ONE tx, so the same
+// crash shape can no longer leave a changes_requested task that no leg
+// will ever claim (the MAQ-275 / MAQ-301 incidents: ~9h unclaimed until a
+// human requeued by hand).
 func parkGateFailure(ctx context.Context, pool *pgxpool.Pool, fan parkFanout, taskID string, entry *db.MergeQueueEntry, step, gateCmd, output string) error {
 	cause, outLabel, stepHead := "does not compile",
 		fmt.Sprintf("Compiler output (first %d lines)", maxBuildErrLines), "Build"
@@ -529,10 +537,19 @@ func parkGateFailure(ctx context.Context, pool *pgxpool.Pool, fan parkFanout, ta
 	// One atomic state-machine transition: the failure count is decided
 	// inside the UPDATE (fixer loop vs needs-human park), guarded on the
 	// task still sitting in ready_to_merge so a human who moved it keeps
-	// custody. The count includes the failure just recorded.
+	// custody. The count includes the failure just recorded. The transition,
+	// the gate-output observation, and — on the fixer-routable landing — the
+	// request_changes verdict row commit TOGETHER: the verdict is what the
+	// fixer leg keys on, and writing it in a separate statement is exactly
+	// the MAQ-331 gap (a re-opened task no leg claims).
 	var landed string
 	var failed int
-	if err := pool.QueryRow(ctx, `
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("pipeline: routing %s after %s gate: %w", taskID, step, err)
+	}
+	defer tx.Rollback(ctx)
+	err = tx.QueryRow(ctx, `
 		WITH failures AS (
 			SELECT count(*)::int AS n FROM merge_queue
 			WHERE task_id = $1 AND status = 'failed')
@@ -542,7 +559,8 @@ func parkGateFailure(ctx context.Context, pool *pgxpool.Pool, fan parkFanout, ta
 		FROM failures
 		WHERE tasks.id = $1 AND tasks.status = 'ready_to_merge'
 		RETURNING tasks.status, failures.n
-	`, taskID, maxGateFixRounds).Scan(&landed, &failed); err != nil {
+	`, taskID, maxGateFixRounds).Scan(&landed, &failed)
+	if err != nil {
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return fmt.Errorf("pipeline: routing %s after %s gate: %w", taskID, step, err)
 		}
@@ -550,8 +568,29 @@ func parkGateFailure(ctx context.Context, pool *pgxpool.Pool, fan parkFanout, ta
 		// the entry still fails, but custody stays where it was put.
 		log.Printf("pipeline: merge %s not in ready_to_merge at %s-gate failure — leaving status untouched", taskID, step)
 	}
-	db.AddObservation(pool, taskID, "merger",
-		fmt.Sprintf("%s gate failed on branch %s — `%s` %s:\n%s", stepHead, entry.Branch, gateCmd, cause, output))
+	obs := fmt.Sprintf("%s gate failed on branch %s — `%s` %s:\n%s", stepHead, entry.Branch, gateCmd, cause, output)
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO task_context (task_id, agent_id, kind, content)
+		VALUES ($1, 'merger', 'observation', $2)
+	`, taskID, obs); err != nil {
+		return fmt.Errorf("pipeline: recording %s gate observation for %s: %w", step, taskID, err)
+	}
+	if landed == "changes_requested" {
+		// The re-open IS a request_changes verdict — record it as one (the
+		// exact selector shape fixerCandidatesSQL / fixerPromptHealSQL /
+		// the freeze re-arm key on). Authored by the merger: no reviewer
+		// round sits behind a gate failure, and the fix prompt carries the
+		// gate output above instead of reviewer findings.
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO task_context (task_id, agent_id, kind, content)
+			VALUES ($1, 'merger', 'verdict', $2)
+		`, taskID, fmt.Sprintf("VERDICT: request_changes (merge gate: %s leg failed on branch %s)", step, entry.Branch)); err != nil {
+			return fmt.Errorf("pipeline: recording %s gate verdict for %s: %w", step, taskID, err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("pipeline: routing %s after %s gate: %w", taskID, step, err)
+	}
 	next := fmt.Sprintf("Sending it back to the fixer (attempt %d of %d): a fix gets pushed, review re-runs, and the gate tries again. No action needed.",
 		failed, maxGateFixRounds)
 	if landed == "pending_approval" {

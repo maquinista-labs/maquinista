@@ -331,6 +331,30 @@ func TestRunMergeDrainPass_TestGateLoopsFixerThenParks(t *testing.T) {
 		t.Errorf("no test-gate observation naming the failing test, got %q", obs)
 	}
 
+	// MAQ-331: the re-open must be CLAIMED — the state machine's "spawns a
+	// fresh fixer" promise, which used to be dead code on this path (the
+	// re-open wrote no request_changes verdict, the only thing the fixer
+	// pass keys on): the task sat unclaimed for hours until a human
+	// requeued it (MAQ-275, MAQ-301 ×2). One fixer spawns, episode keyed to
+	// the current review round, prompt carrying the gate output.
+	sp := &fakeSpawner{t: t, pool: pool, insertRow: true}
+	if err := fixerPass(context.Background(), pool, nil, sp, DefaultImplementorIdleAfter); err != nil {
+		t.Fatalf("fixerPass: %v", err)
+	}
+	if len(sp.spawns) != 1 || sp.spawns[0].Role != "fixer" || sp.spawns[0].TaskID != taskID {
+		t.Fatalf("PASS-check (MAQ-331): gate re-open spawns = %+v, want exactly one fixer for the task", sp.spawns)
+	}
+	var prompt string
+	if err := pool.QueryRow(context.Background(), `
+		SELECT content->>'prompt' FROM agent_inbox
+		WHERE agent_id = $1 AND external_msg_id = 'fix:' || $2 || ':0'
+	`, sp.spawns[0].AgentID, taskID).Scan(&prompt); err != nil {
+		t.Fatalf("gate fix prompt row: %v", err)
+	}
+	if !strings.Contains(prompt, "Test gate failed on branch") || !strings.Contains(prompt, "--- FAIL: TestGateMustNotPass") {
+		t.Errorf("PASS-check (MAQ-331): gate fix prompt missing the work order: %q", prompt)
+	}
+
 	// The rejected work survives for the fix: task worktree + remote branch.
 	if out := gitRun(t, gitRepoRoot(t, worktree), "ls-remote", "--heads", "origin", entry.Branch); out == "" {
 		t.Error("branch vanished from the remote — the gate must not clean up work it rejected")
@@ -366,6 +390,14 @@ func TestRunMergeDrainPass_TestGateLoopsFixerThenParks(t *testing.T) {
 		texts = pipelineNotifyTextsPool(t, pool)
 		if !strings.Contains(texts[len(texts)-1], wantText) {
 			t.Errorf("round %d: note %q missing %q", round, texts[len(texts)-1], wantText)
+		}
+		if round == maxGateFixRounds {
+			// MAQ-331: the park lands NO fixer verdict — a parked task must
+			// not summon the fixer leg (rounds 1..N-1 wrote one each).
+			if n := count(t, pool, `SELECT count(*) FROM task_context
+				WHERE task_id = $1 AND kind = 'verdict' AND agent_id = 'merger'`, taskID); n != maxGateFixRounds-1 {
+				t.Errorf("merger verdict rows after park = %d, want %d (the park itself records none)", n, maxGateFixRounds-1)
+			}
 		}
 	}
 }
