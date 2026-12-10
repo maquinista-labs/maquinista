@@ -910,7 +910,17 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
   spawns a fresh fixer (builder → independent review → merger loop, no
   human in the middle), parking `pending_approval` only on the
   `maxGateFixRounds` (=3)-th failure for the same task — the runaway
-  guard for a break the fixer cannot fix. Both the Pipeline-topic
+  guard for a break the fixer cannot fix. The re-open records the
+  verdict it IS — a merger-authored `VERDICT: request_changes` row,
+  committed in the same tx as the guarded transition together with the
+  gate-output observation (MAQ-331: the fixer pass keys on exactly that
+  verdict row; before it, a re-opened task was claimed by no leg and sat
+  unclaimed until a human requeued it — MAQ-275, MAQ-301 ×2). The fix
+  prompt's findings source falls back to that gate observation when the
+  verdict's author never streamed (the gate output — failing step,
+  command, test names — is the work order; it is the same text
+  `merge_queue.error_msg` carries, readable by the prompt builder
+  instead of only by a DB query). Both the Pipeline-topic
   question and a `merger` observation name the FAILING STEP
   (`go build ./...` or the exact `go test <pkgs>` command, paths capped
   at 8 + count) and carry ~20 output lines — the build leg's FIRST lines

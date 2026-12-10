@@ -400,7 +400,7 @@ func enqueueCommentFixPrompt(ctx context.Context, pool *pgxpool.Pool, agentID, t
 	if vAgent, ok, err := latestVerdictAgent(ctx, pool, taskID); err != nil {
 		log.Printf("pipeline: reround: verdict agent lookup %s: %v (prompt ships without findings)", taskID, err)
 	} else if ok {
-		if f, ferr := latestFindings(ctx, pool, vAgent); ferr != nil {
+		if f, ferr := fixFindings(ctx, pool, taskID, vAgent); ferr != nil {
 			log.Printf("pipeline: reround: findings read %s: %v (prompt ships without them)", taskID, ferr)
 		} else {
 			findings = f

@@ -134,26 +134,26 @@ func TestFixPickupReason(t *testing.T) {
 	}
 
 	seed("r1", "1) tests missing\n2) checks.md claim unproven\nVERDICT: request_changes\n")
-	if got := fixPickupReason(ctx, pool, "r1"); got != "1) tests missing" {
+	if got := fixPickupReason(ctx, pool, "pk-task", "r1"); got != "1) tests missing" {
 		t.Errorf("reason = %q, want the first finding line", got)
 	}
 
 	seed("r2", "\n\nVERDICT: request_changes\nthe diff drops the migration\n")
-	if got := fixPickupReason(ctx, pool, "r2"); got != "the diff drops the migration" {
+	if got := fixPickupReason(ctx, pool, "pk-task", "r2"); got != "the diff drops the migration" {
 		t.Errorf("reason = %q, want first non-VERDICT line (blanks skipped)", got)
 	}
 
 	seed("r3", strings.Repeat("x", 200))
-	got := fixPickupReason(ctx, pool, "r3")
+	got := fixPickupReason(ctx, pool, "pk-task", "r3")
 	if len([]rune(got)) != maxPickupReasonChars+2 || !strings.HasSuffix(got, "…") {
 		t.Errorf("reason len = %d, want capped at %d + separator + ellipsis", len([]rune(got)), maxPickupReasonChars)
 	}
 
 	seed("r4", "VERDICT: request_changes\n")
-	if got := fixPickupReason(ctx, pool, "r4"); got != "" {
+	if got := fixPickupReason(ctx, pool, "pk-task", "r4"); got != "" {
 		t.Errorf("reason = %q, want empty (nothing but the verdict line)", got)
 	}
-	if got := fixPickupReason(ctx, pool, "r-missing"); got != "" {
+	if got := fixPickupReason(ctx, pool, "pk-task", "r-missing"); got != "" {
 		t.Errorf("reason for missing agent = %q, want empty", got)
 	}
 }
