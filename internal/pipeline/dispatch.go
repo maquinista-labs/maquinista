@@ -79,8 +79,11 @@ type queryRow interface {
 }
 
 var (
-	verdictRe    = regexp.MustCompile(`(?m)^[ \t]*VERDICT:[ \t]*(approve|request_changes|needs_human)[ \t]*$`)
-	verdictAnyRe = regexp.MustCompile(`(?m)^[ \t]*VERDICT:`)
+	// MAQ-304 (live-found): models wrap the verdict line in markdown emphasis
+	// (`**VERDICT: merged**`) — the vocabulary stays strict, the LINE may
+	// carry up to two asterisks on each side.
+	verdictRe    = regexp.MustCompile(`(?m)^[ \t]*\*{0,2}[ \t]*VERDICT:[ \t]*(approve|request_changes|needs_human)[ \t]*\*{0,2}[ \t]*$`)
+	verdictAnyRe = regexp.MustCompile(`(?m)^[ \t]*\*{0,2}[ \t]*VERDICT:`)
 )
 
 // ParseVerdict extracts the contract verdict line from reviewer output.

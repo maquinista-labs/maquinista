@@ -1,8 +1,22 @@
 # ADR-0021: The task worktree does not cross the guest boundary — pipeline roles stay host-bound through P7
 
-- **Status:** Accepted (2026-12-07)
+> **AMENDED 2026-12-10 (MAQ-304, P5 cutover).** All four unblock conditions
+> landed: credentialed git relay (MAQ-302), guest→host completion channel
+> (MAQ-303), host-side proof execution (reviewer round + the merge queue's
+> quality gate run the repo gates on the pushed tree — no guest toolchain,
+> by decision), and worktree staging with a push-capable write-back family
+> (MAQ-301 + MAQ-304: thin REAL-SHA pack + `task.meta`, guest branch under
+> the host branch name, shallow at the merge-base). `GuestCapableRoles` now
+> holds reviewer + implementor + fixer + merger; the box proof ran a full
+> ticket (implementor → reviewer → fixer round → merger) with every leg
+> inside a VM (`docs/run-logs/2026-12-p5-cutover.md`), and production was
+> flipped. The host-bound PIN SURVIVES as default-deny for new roles
+> (healer and arbiter remain host-bound); the body below is preserved as
+> the record of the original decision.
+
+- **Status:** Accepted (2026-12-07); Amended (2026-12-10, MAQ-304 — worker roles guest-capable)
 - **Date:** 2026-12-07
-- **Deciders:** repo owner (implementation: MAQ-289)
+- **Deciders:** repo owner (implementation: MAQ-289; amendment: MAQ-304)
 - **Scope:** pipeline role spawn substrate (implementor/reviewer/fixer/merger/healer), `agentspawn.SpawnFresh` backend routing, sandbox guest workload contract
 - **Depends on:** ADR-0010 (sandbox.Provider seam), ADR-0014 (microVM sandbox; egress proxy + no-credentials-in-guests), ADR-0008 (turn-end completion contract; `maquinista-done` is the only accepted completion verb), MAQ-288 (per-handle substrate dispatch; mixed fleet as steady state), migration 035 (pipeline souls; the PR is the deliverable)
 - **Amends:** none — narrows the P7 cutover claim in `plans/draft/sandbox-deployment.md` for pipeline roles specifically
@@ -43,7 +57,7 @@ Secondary: sibling worktrees carry `.git` as a *file* pointing into the host rep
 2. **Default-deny host-bound pin.** `GuestCapableRoles` (empty) names the roles that may leave the host; everything else spawns tmux-native under any fleet backend, with a log line naming the pin. A role becomes guest-capable by adding it to the map — the cutover is a table edit, not a call-site change. Default-deny, like the egress allowlist: new roles are host-bound until proven otherwise.
 3. **Guest env hygiene.** `guestEnvFrom` strips host-shaped values before a VM spawn (`DATABASE_URL`, the tmux-only `$PATH` literal, `MAQUINISTA_DONE`), keeps `AGENT_ID`, `RUNNER_TYPE` (set to the *resolved* runner so role-soul overrides reach the profile lookup), and `MAQUINISTA_PI_MODEL`.
 4. **`ResolveRunnerCmd` keys the DATABASE_URL decision off the target substrate, not the fleet backend.** Since MAQ-288 a firecracker fleet legitimately mints tmux-native panes (host-bound roles, tier-3 topics); those panes need the DB as much as ever. Tier-3 (`spawn_topic_agent`) and `SpawnFresh` pass `"tmux"` explicitly; reconcile passes `prov.Backend()`.
-5. **Pipeline roles stay host-bound through P7.** The flip's inertness for the pipeline is *correct behavior until the unblock conditions land*, not a bug to force. tmux remains the sanctioned fallback through P7 for exactly this class.
+5. **Pipeline roles stay host-bound through P7.** ~~The flip's inertness for the pipeline is *correct behavior until the unblock conditions land*, not a bug to force. tmux remains the sanctioned fallback through P7 for exactly this class.~~ **Amended (MAQ-304, 10/12):** the unblock conditions below have all landed; implementor/fixer/merger joined `GuestCapableRoles` and the cutover proof + production flip are recorded in `docs/run-logs/2026-12-p5-cutover.md`. The pin remains default-deny for every role NOT in the map (healer, arbiter, future roles) — tmux stays their sanctioned substrate through P7 (ADR-0010).
 
 ### Unblock conditions (all required before any role enters the map)
 
@@ -51,9 +65,18 @@ Secondary: sibling worktrees carry `.git` as a *file* pointing into the host rep
 > completion channel exists — guest-initiated vsock to CID 2 port 5005
 > (protocol.PortDone), one JSON envelope, host-side guarded transition
 > (db.MarkDone) via internal/completion; the durable `guest_open_pr` intent
-> covers host-side PR delivery; ADR-0008 amended accordingly. Conditions 1
-> (credentialed git), 3 (guest proofs) and 4 (staging + write-back) remain
-> open — the pin stays until all four hold.
+> covers host-side PR delivery; ADR-0008 amended accordingly.
+>
+> **Update (2026-12-10, MAQ-304) — ALL CONDITIONS CLOSED.** Condition 1
+> landed (MAQ-302: git relay). Condition 3 resolved BY DECISION: proofs run
+> host-side on the pushed tree — the reviewer round plus the merge queue's
+> quality gate (build + test on origin/<branch>) are the red-proof
+> detectors; the rootfs gains no toolchain. Condition 4 landed: MAQ-301's
+> stage-in plus the MAQ-304 write-back family (thin REAL-SHA pack +
+> `task.meta`, guest branch under the host branch name, shallow boundary at
+> the merge-base; the authoritative-tip rule and the merge queue's
+> fast-forward sync close the stale-worktree hazard). Worker roles joined
+> `GuestCapableRoles`; the pin stays default-deny for everyone else.
 
 - **Credentialed git delivery**: a host-side git relay (smart-HTTP over the egress channel with host-held tokens) or a push surrogate — new ADR, never raw credentials in the guest.
 - **Guest→host completion channel**: an exec-channel relay or gateway `/inbox` leg plus a STATE TRANSITION the pipeline parses (AGENTS.md rule: add the transition, not a one-off). ADR-0008 would be amended to admit it.

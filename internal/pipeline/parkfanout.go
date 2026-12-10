@@ -175,11 +175,22 @@ func claimParkFanout(ctx context.Context, pool *pgxpool.Pool, taskID string) (bo
 	return claimed > 0, nil
 }
 
+// parkCardNeedle is the MAQ-319 needle isOwnPRComment keys on for the 🆘
+// park card. On a deployment whose gh token is the owner's PAT (no
+// PIPELINE_GH_BOT_TOKEN), every machine comment ships under a human-voiced
+// login, and without this needle the card re-opened the very round it
+// reported: parked → card → comment-triggered fixer → the re-opened review
+// starved again → re-parked → a fresh card (live-found on MAQ-304's review
+// round 1, 10/12). Do NOT reword the sentence below without changing the
+// needle — the two must stay byte-identical up to the period.
+const parkCardNeedle = "This task is parked pending human review"
+
 // parkFanoutBody renders the comment both surfaces carry: the park reason
 // plus the exact approval paths (MAQ-34 body: "comment `approve` on the PR,
 // or ./maquinista approve <task-uuid> --by <approver> (repo checkout, .env
 // sourced), or the Approve button on the Telegram card in the Approvals
-// topic").
+// topic"). The fixed "This task is parked pending human review." sentence
+// is the reround-guard needle (parkCardNeedle) — keep it verbatim.
 func parkFanoutBody(ctx context.Context, pool *pgxpool.Pool, taskID, summary string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "🆘 %s\n\n", TaskTitle(ctx, pool, taskID))
@@ -187,7 +198,7 @@ func parkFanoutBody(ctx context.Context, pool *pgxpool.Pool, taskID, summary str
 		b.WriteString(strings.TrimSpace(summary))
 		b.WriteString("\n\n")
 	}
-	b.WriteString("This task is parked pending human review. Ways to approve:\n")
+	b.WriteString(parkCardNeedle + ". Ways to approve:\n")
 	fmt.Fprintf(&b, "- comment `approve` on the PR, or\n")
 	fmt.Fprintf(&b, "- `./maquinista approve %s --by %s` (repo checkout, `.env` sourced), or\n",
 		taskID, parkApproverHint())

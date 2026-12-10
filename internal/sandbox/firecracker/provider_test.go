@@ -236,7 +236,12 @@ func (g *fakeGuest) pumpStdin(c net.Conn, br *bufio.Reader, child *fakeChild) {
 		}
 		child.writeFrame(protocol.FrameOutput, payload) // echo, like a tty
 		line = append(line, payload...)
-		if strings.Contains(string(line), "exit\r") {
+		// MAQ-304: SendKeysWithDelay frames text in BRACKETED PASTE markers
+		// (\x1b[200~ … \x1b[201~) before the CR — strip them for the exit
+		// match, mirroring what a paste-aware TUI does with the stream.
+		cleaned := strings.ReplaceAll(string(line), "\x1b[200~", "")
+		cleaned = strings.ReplaceAll(cleaned, "\x1b[201~", "")
+		if strings.Contains(cleaned, "exit\r") {
 			child.writeMu.Lock()
 			child.dead = true
 			child.writeMu.Unlock()

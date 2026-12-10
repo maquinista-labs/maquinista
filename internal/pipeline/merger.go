@@ -96,7 +96,11 @@ func (m mergeConflictMarker) episodeLabel() string {
 }
 
 // mergeVerdictRe is the merger's line-anchored verdict vocabulary.
-var mergeVerdictRe = regexp.MustCompile(`(?m)^[ \t]*VERDICT:[ \t]*(merged|needs_human)[ \t]*$`)
+// mergeVerdictRe is the merger's line-anchored verdict vocabulary.
+// MAQ-304: markdown-bold wrappers (**VERDICT: merged**) are tolerated —
+// live-found when a guest merger's verdict sat unconsumed because the
+// model emphasized the line.
+var mergeVerdictRe = regexp.MustCompile(`(?m)^[ \t]*\*{0,2}[ \t]*VERDICT:[ \t]*(merged|needs_human)[ \t]*\*{0,2}[ \t]*$`)
 
 // ParseMergeVerdict extracts the merger verdict line (same contract shape
 // as ParseVerdict, merger vocabulary).
@@ -435,13 +439,18 @@ func mergePromptBody(marker mergeConflictMarker, taskID string) string {
 		"Rebase-conflict episode (attempt %d) for task %s. Your cwd is the task worktree on branch %s. "+
 			"Run `git fetch origin && git rebase origin/%s`, then resolve every conflicted file PRESERVING BOTH SIDES' "+
 			"semantics — never drop a feature or change from either side to make a conflict disappear. "+
-			"After resolving, `git add` the files and `git rebase --continue`, then prove the resolution: "+
-			"`go build ./...` plus `go test` on the touched packages. If the proof fails, fix only what the resolution broke. "+
+			"After resolving, `git add` the files and `git rebase --continue`. "+
+			"Then PUBLISH the resolution: `git push --force-with-lease origin %s`. This step is NOT optional — "+
+			"the merge queue reads the PUSHED branch; a resolution that was never pushed does not exist for it, "+
+			"and answering VERDICT: merged without a successful push is a contract violation (the episode re-arms and burns attempts). "+
+			"Prove the resolution: `go build ./...` plus `go test` on the touched packages where a Go toolchain exists; "+
+			"inside a sandbox VM (no toolchain) the queue's quality gate verifies the pushed resolution — say so in your proof. "+
+			"If the proof fails, fix only what the resolution broke. "+
 			"A semantic conflict you cannot resolve mechanically (both sides changed the same logic incompatibly) is a stop: "+
 			"run `git rebase --abort`, leave the worktree clean, and end with VERDICT: needs_human. "+
 			"End your reply with exactly one line: VERDICT: merged | VERDICT: needs_human.\n\n"+
 			"Conflicting files:\n%s",
-		marker.Attempt, taskID, marker.Branch, marker.Base, strings.Join(marker.Files, "\n"))
+		marker.Attempt, taskID, marker.Branch, marker.Base, marker.Branch, strings.Join(marker.Files, "\n"))
 }
 
 func enqueueMergerPrompt(ctx context.Context, pool *pgxpool.Pool, agentID, taskID string, marker mergeConflictMarker) error {

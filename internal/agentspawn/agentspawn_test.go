@@ -242,13 +242,18 @@ func (f *fakeBackend) Attach(session, id string) (sandbox.Instance, error) { ret
 func TestBackendFor_HostBoundPin(t *testing.T) {
 	fc := &fakeBackend{name: "firecracker"}
 	tmuxProv := &fakeBackend{name: "tmux"}
-	for _, role := range []string{"implementor", "fixer", "merger", "healer", "user", ""} {
+	// MAQ-304 cutover: implementor/fixer/merger JOINED the guest-capable set
+	// (unblocks 1–4 landed); the pin survives for healer (scheduler role,
+	// repo checkout + gh + DB verbs), bare users and unknown roles.
+	for _, role := range []string{"healer", "arbiter", "user", "", "never-heard-of-it"} {
 		if got := backendFor(role, fc); got != nil {
 			t.Errorf("backendFor(%q, firecracker) routed to a provider — role must stay host-bound (ADR-0021)", role)
 		}
 	}
-	if got := backendFor("reviewer", fc); got == nil {
-		t.Error("reviewer is guest-capable since MAQ-301 — must route to the provider")
+	for _, role := range []string{"reviewer", "implementor", "fixer", "merger"} {
+		if got := backendFor(role, fc); got == nil {
+			t.Errorf("backendFor(%q, firecracker) stayed host-bound — guest-capable since the P5 cutover, must route to the provider", role)
+		}
 	}
 	if got := backendFor("reviewer", tmuxProv); got != nil {
 		t.Error("a tmux provider must resolve to the tmux-native path (nil)")

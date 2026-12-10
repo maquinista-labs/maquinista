@@ -321,7 +321,19 @@ func respawnAgent(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, b
 			if wt == "" {
 				return fmt.Errorf("reconcile: guest-capable %s (role %s) has no task worktree to stage — refusing an empty-/work respawn", agentID, role)
 			}
-			if err := agentspawn.StageWorktreeInto(stager, agentID, wt); err != nil {
+			// MAQ-304: mirror the fresh-spawn flow exactly — write-back roles
+			// arm the git relay FIRST (fatal: a respawned implementor without
+			// the seam is a half-capable VM) and stage with the role so the
+			// artifact family matches (RO replay bundle vs RW real-SHA pack).
+			remote := ""
+			if agentspawn.GuestWritebackRoles(role) {
+				r, _, aerr := agentspawn.ArmGitRelay(ctx, pool, agentID, wt)
+				if aerr != nil {
+					return fmt.Errorf("reconcile: write-back %s (role %s) requires the git relay armed: %w", agentID, role, aerr)
+				}
+				remote = r
+			}
+			if err := agentspawn.StageWorktreeInto(stager, agentID, wt, role, remote); err != nil {
 				return err
 			}
 		}

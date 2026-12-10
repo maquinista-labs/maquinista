@@ -323,10 +323,13 @@ func TestPipelineMergerContract(t *testing.T) {
 		}
 	}
 
-	// The merge itself stays with the queue — the agent never pushes/merges,
-	// and a semantic conflict aborts instead of being forced.
-	if !strings.Contains(tpl.Goal, "never push, never merge") {
-		t.Error("merger goal missing the never-push/merge rule")
+	// The merge itself stays with the queue — never merge (MAQ-15). Since
+	// MAQ-304 the RESOLUTION travels by push: the guest merger's write-back
+	// is the rebased-branch push through the task remote, so the queue's
+	// fetch → rebase → lease push sees it. Pin the amended rule, not 038's
+	// blanket push prohibition.
+	if !strings.Contains(tpl.Goal, "never merge") || !strings.Contains(tpl.Goal, "push the resolved branch") {
+		t.Error("merger goal missing the amended never-merge/push-the-resolution rule (MAQ-304)")
 	}
 	if !strings.Contains(tpl.Boundaries, "rebase --abort") {
 		t.Error("merger boundaries missing the semantic-conflict abort rule")

@@ -60,6 +60,14 @@ func stageFixture(t *testing.T) string {
 	return dir
 }
 
+// writeFile drops a file into dir (the fixtures' way of saying `echo > f`).
+func writeFile(t *testing.T, dir, name, content string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // guestBootstrap simulates the guest init (scripts/mkrootfs.sh rc.sandbox)
 // on the host: expand the tar into a fresh dir, init git, fetch the bundle
 // from its file path (the exact command rc.sandbox runs — no extra flags;
@@ -97,7 +105,7 @@ func guestBootstrap(t *testing.T, files map[string][]byte) string {
 
 func TestBuildStageBundle(t *testing.T) {
 	wt := stageFixture(t)
-	files, err := BuildStageBundle(wt)
+	files, err := BuildStageBundle(wt, "reviewer", "")
 	if err != nil {
 		t.Fatalf("BuildStageBundle: %v", err)
 	}
@@ -142,11 +150,346 @@ func TestBuildStageBundle(t *testing.T) {
 }
 
 func TestBuildStageBundleRejectsNonWorktree(t *testing.T) {
-	if _, err := BuildStageBundle(t.TempDir()); err == nil {
+	if _, err := BuildStageBundle(t.TempDir(), "reviewer", ""); err == nil {
 		t.Error("non-git dir accepted")
 	}
-	if _, err := BuildStageBundle(""); err == nil {
+	if _, err := BuildStageBundle("", "reviewer", ""); err == nil {
 		t.Error("empty worktree accepted")
+	}
+}
+
+// ------------------------------------------------------- write-back stage
+
+// writebackFixture is a task worktree whose branch carries real upstream
+// history: a bare "origin" plus a clone-based worktree on branch maq304
+// (the pipeline's sibling-worktree convention: branch = ticket slug,
+// base = origin/main). Two commits ride the branch; origin/main stays one
+// behind. Returns the worktree, the origin bare dir and the branch name.
+func writebackFixture(t *testing.T) (wt, origin, branch string) {
+	t.Helper()
+	root := t.TempDir()
+	origin = filepath.Join(root, "up.git")
+	g := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t",
+			"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %s: %v: %s", strings.Join(args, " "), err, out)
+		}
+	}
+	g(root, "init", "-q", "--bare", "-b", "main", origin)
+	seed := filepath.Join(root, "seed")
+	g(root, "clone", "-q", origin, seed)
+	g(seed, "config", "user.email", "t@t")
+	g(seed, "config", "user.name", "t")
+	writeFile(t, seed, "main.txt", "main content\n")
+	g(seed, "add", ".")
+	g(seed, "commit", "-q", "-m", "main base")
+	g(seed, "push", "-q", "origin", "main")
+	// Second commit on main so the merge-base has a PARENT — the boundary
+	// below it must stay absent from the pack (a traversal regression packs
+	// full history and blows the stage cap; asserted in the roundtrip test).
+	writeFile(t, seed, "main2.txt", "main second\n")
+	g(seed, "add", ".")
+	g(seed, "commit", "-q", "-m", "main second")
+	g(seed, "push", "-q", "origin", "main")
+
+	branch = "maq304"
+	wt = filepath.Join(root, "maquinista."+branch)
+	g(root, "clone", "-q", origin, wt)
+	g(wt, "switch", "-q", "-c", branch) // the pipeline convention: branch exists LOCALLY only (worktree add -b)
+	g(wt, "config", "user.email", "worker@maquinista")
+	g(wt, "config", "user.name", "pipeline worker")
+	g(wt, "fetch", "-q", "origin")
+	g(wt, "reset", "-q", "--hard", "origin/main")
+	writeFile(t, wt, "feature.txt", "the feature\n")
+	g(wt, "add", ".")
+	g(wt, "commit", "-q", "-m", "add the feature")
+	writeFile(t, wt, "feature.txt", "the feature, v2\n")
+	g(wt, "add", ".")
+	g(wt, "commit", "-q", "-m", "refine the feature")
+	return wt, origin, branch
+}
+
+// guestWritebackBootstrap mirrors rc.sandbox's write-back branch on the
+// host: pack + meta into a fresh dir, git init, unpack-objects, refs,
+// shallow boundary, remote, identity, reset --hard (NO tar — the pack is
+// the content; reset --hard materializes the tree). Returns the dir.
+func guestWritebackBootstrap(t *testing.T, files map[string][]byte, stageDir string) string {
+	t.Helper()
+	writeStage := func(name string, data []byte) string {
+		t.Helper()
+		p := filepath.Join(stageDir, name)
+		if err := os.WriteFile(p, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	writeStage(StagePackName, files[StagePackName])
+	writeStage(StageMetaName, files[StageMetaName])
+	return writebackGuestGit(t, t.TempDir(), stageDir)
+}
+
+// writebackGuestGit runs the exact git command chain the rc.sandbox
+// write-back block will run, sourcing the staged meta like the script does.
+// Split out so the box script and the test exercise the same sequence.
+func writebackGuestGit(t *testing.T, dir, stageDir string) string {
+	t.Helper()
+	meta := parseStageMeta(t, filepath.Join(stageDir, StageMetaName))
+	g := func(args ...string) {
+		t.Helper()
+		c := exec.Command("git", args...)
+		c.Dir = dir
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("git %s: %v: %s", strings.Join(args, " "), err, out)
+		}
+	}
+	unpack, err := os.Open(filepath.Join(stageDir, StagePackName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unpack.Close()
+	c := exec.Command("git", "-C", dir, "init", "-q")
+	if out, err := c.CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v: %s", err, out)
+	}
+	c = exec.Command("git", "unpack-objects", "-q")
+	c.Dir = dir
+	c.Stdin = unpack
+	if out, err := c.CombinedOutput(); err != nil {
+		t.Fatalf("git unpack-objects: %v: %s", err, out)
+	}
+	g("-C", dir, "update-ref", "refs/heads/"+meta["stage_branch"], meta["stage_head"])
+	g("-C", dir, "symbolic-ref", "HEAD", "refs/heads/"+meta["stage_branch"])
+	shallow := filepath.Join(dir, ".git", "shallow")
+	if err := os.WriteFile(shallow, []byte(meta["stage_base"]+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if meta["stage_remote"] != "" {
+		g("-C", dir, "remote", "add", "origin", meta["stage_remote"])
+		g("-C", dir, "config", "remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/main")
+	}
+	g("-C", dir, "config", "user.name", meta["stage_ident_name"])
+	g("-C", dir, "config", "user.email", meta["stage_ident_email"])
+	g("-C", dir, "reset", "-q", "--hard")
+	return dir
+}
+
+func parseStageMeta(t *testing.T, path string) map[string]string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := map[string]string{}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			t.Fatalf("bad meta line %q", line)
+		}
+		v = strings.TrimPrefix(v, "'")
+		v = strings.TrimSuffix(v, "'")
+		m[k] = v
+	}
+	return m
+}
+
+func TestBuildWritebackStage(t *testing.T) {
+	wt, origin, branch := writebackFixture(t)
+	files, err := BuildStageBundle(wt, "implementor", origin) // remoteURL = what ArmGitRelay returns in production
+	if err != nil {
+		t.Fatalf("BuildStageBundle: %v", err)
+	}
+	if len(files[StagePackName]) == 0 || len(files[StageMetaName]) == 0 {
+		t.Fatalf("missing writeback artifacts: pack=%d meta=%d",
+			len(files[StagePackName]), len(files[StageMetaName]))
+	}
+	if _, polluted := files[StageTarName]; polluted {
+		t.Error("worktree.tar shipped in a write-back stage — the pack is the content (ENOSPC lesson)")
+	}
+	meta := parseStageMeta(t, func() string {
+		p := filepath.Join(t.TempDir(), StageMetaName)
+		os.WriteFile(p, files[StageMetaName], 0o644)
+		return p
+	}())
+	if meta["stage_branch"] != branch {
+		t.Errorf("meta stage_branch = %q, want %q", meta["stage_branch"], branch)
+	}
+	wantHead, _ := gitOut(wt, "rev-parse", "HEAD")
+	if meta["stage_head"] != wantHead {
+		t.Errorf("meta stage_head = %q, want the real tip %q (SHA parity is the whole point)", meta["stage_head"], wantHead)
+	}
+	wantBase, _ := gitOut(wt, "merge-base", "HEAD", "origin/main")
+	if meta["stage_base"] != wantBase {
+		t.Errorf("meta stage_base = %q, want %q", meta["stage_base"], wantBase)
+	}
+	if meta["stage_remote"] != origin {
+		t.Errorf("meta stage_remote = %q, want %q", meta["stage_remote"], origin)
+	}
+	if meta["stage_ident_name"] != "pipeline worker" || meta["stage_ident_email"] != "worker@maquinista" {
+		t.Errorf("meta identity = %q <%q>, want the worktree's resolved config", meta["stage_ident_name"], meta["stage_ident_email"])
+	}
+
+	// Guest bootstrap: real SHAs, shallow boundary, then a COMMIT ON TOP and
+	// a PUSH to the origin — the push-capable contract, end to end.
+	stage := t.TempDir()
+	guest := guestWritebackBootstrap(t, files, stage)
+	g := func(args ...string) string {
+		t.Helper()
+		c := exec.Command("git", args...)
+		c.Dir = guest
+		out, err := c.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %s: %v: %s", strings.Join(args, " "), err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	if b, err := os.ReadFile(filepath.Join(guest, "feature.txt")); err != nil || string(b) != "the feature, v2\n" {
+		t.Errorf("guest feature.txt = %q (err %v)", b, err)
+	}
+	if s := g("log", "-1", "--format=%s", branch); s != "refine the feature" {
+		t.Errorf("guest tip subject = %q", s)
+	}
+	// Base-relative chain check (origin/main does not exist in-guest until
+	// a fetch — the meta's stage_base is the offline boundary).
+	if s := g("log", "--format=%s", meta["stage_base"]+".."+branch); !strings.Contains(s, "add the feature") {
+		t.Errorf("guest base..branch log = %q — the real commit chain must survive", s)
+	}
+	writeFile(t, guest, "guest.txt", "guest change\n")
+	g("add", "guest.txt")
+	g("commit", "-q", "-m", "guest commit on real history")
+	g("push", "-q", "origin", branch+":refs/heads/"+branch)
+	// The upstream carries the guest commit ON TOP of the real host history.
+	up, _ := gitOut(origin, "log", "-1", "--format=%s", branch)
+	if up != "guest commit on real history" {
+		t.Errorf("upstream %s tip = %q — shallow guest push failed", branch, up)
+	}
+	parent, _ := gitOut(origin, "rev-parse", branch+"^")
+	if parent != wantHead {
+		t.Errorf("upstream parent = %q, want the real staged tip %q", parent, wantHead)
+	}
+	// Traversal regression guard: the pack must NOT carry anything below the
+	// shallow boundary. The base commit's parent ("main base") stays
+	// host-side; if the guest repo HAS it, the pack walked past the boundary
+	// (the --revs bug class — 402 MB full-history pack live on the box).
+	baseParent, _ := gitOut(wt, "rev-parse", wantBase+"^")
+	probe := exec.Command("git", "-C", guest, "cat-file", "-t", baseParent)
+	if probe.Run() == nil {
+		t.Error("guest repo holds an object BELOW the shallow boundary — the pack traversed past it (full-history regression)")
+	}
+}
+
+func TestBuildWritebackStageSnapshotsOriginWhenAhead(t *testing.T) {
+	wt, origin, branch := writebackFixture(t)
+	// Simulate a guest implementor's push: the guest CONTINUED the worktree
+	// branch (staged tip + 1) and the push landed on origin — the host
+	// worktree never received it.
+	simGuest := t.TempDir()
+	g := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=g", "GIT_AUTHOR_EMAIL=g@g", "GIT_COMMITTER_NAME=g", "GIT_COMMITTER_EMAIL=g@g")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %s: %v: %s", strings.Join(args, " "), err, out)
+		}
+	}
+	g(simGuest, "clone", "-q", wt, simGuest)           // the guest's staged tip = the worktree HEAD
+	g(simGuest, "remote", "set-url", "origin", origin) // its push target is the bare upstream
+	writeFile(t, simGuest, "pushed.txt", "landed via the relay\n")
+	g(simGuest, "add", ".")
+	g(simGuest, "commit", "-q", "-m", "guest pushed commit")
+	g(simGuest, "push", "-q", "origin", branch)
+
+	files, err := BuildStageBundle(wt, "fixer", "")
+	if err != nil {
+		t.Fatalf("BuildStageBundle: %v", err)
+	}
+	meta := parseStageMeta(t, func() string {
+		p := filepath.Join(t.TempDir(), StageMetaName)
+		os.WriteFile(p, files[StageMetaName], 0o644)
+		return p
+	}())
+	localHead, _ := gitOut(wt, "rev-parse", "HEAD")
+	if meta["stage_head"] == localHead {
+		t.Error("stage snapshotted the stale worktree HEAD — the next leg must continue the pushed work")
+	}
+	remoteTip, _ := gitOut(wt, "rev-parse", "origin/"+branch)
+	if meta["stage_head"] != remoteTip {
+		t.Errorf("stage_head = %q, want origin/%s (%q)", meta["stage_head"], branch, remoteTip)
+	}
+	// The staged tree carries the pushed content, not the stale copy.
+	stage := t.TempDir()
+	guest := guestWritebackBootstrap(t, files, stage)
+	b, err := os.ReadFile(filepath.Join(guest, "pushed.txt"))
+	if err != nil || string(b) != "landed via the relay\n" {
+		t.Errorf("guest pushed.txt = %q (err %v) — authoritative tip not materialized", b, err)
+	}
+}
+
+func TestBuildWritebackStageKeepsLocalWhenDiverged(t *testing.T) {
+	wt, origin, branch := writebackFixture(t)
+	// origin/<branch> DIVERGES from the worktree (a foreign force-push).
+	g := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = wt
+		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=f", "GIT_AUTHOR_EMAIL=f@f", "GIT_COMMITTER_NAME=f", "GIT_COMMITTER_EMAIL=f@f")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %s: %v: %s", strings.Join(args, " "), err, out)
+		}
+	}
+	g("fetch", "-q", "origin")
+	foreignSHA, _ := gitOut(wt, "rev-parse", "HEAD")
+	g("push", "-q", "--force", "origin", "HEAD^:refs/heads/"+branch)
+	_ = foreignSHA
+
+	files, err := BuildStageBundle(wt, "implementor", "")
+	if err != nil {
+		t.Fatalf("BuildStageBundle: %v", err)
+	}
+	meta := parseStageMeta(t, func() string {
+		p := filepath.Join(t.TempDir(), StageMetaName)
+		os.WriteFile(p, files[StageMetaName], 0o644)
+		return p
+	}())
+	localHead, _ := gitOut(wt, "rev-parse", "HEAD")
+	if meta["stage_head"] != localHead {
+		t.Errorf("stage_head = %q, want local HEAD %q (diverged: host truth wins, never silently adopt a foreign rewrite)", meta["stage_head"], localHead)
+	}
+	_ = origin
+}
+
+func TestWritebackRoleRequiresRemoteArmed(t *testing.T) {
+	// The spawn gate refuses a write-back role whose relay arm failed; the
+	// stage builder itself still produces artifacts (meta remote empty), so
+	// the REFUSAL lives in the spawn path — pinned here via the map + the
+	// builder contract.
+	for role := range guestWritebackRoles {
+		if !GuestCapableRoles[role] {
+			t.Errorf("write-back role %q is not guest-capable — artifact family unreachable", role)
+		}
+	}
+	wt, _, _ := writebackFixture(t)
+	files, err := BuildStageBundle(wt, "implementor", "")
+	if err != nil {
+		t.Fatalf("BuildStageBundle: %v", err)
+	}
+	meta := parseStageMeta(t, func() string {
+		p := filepath.Join(t.TempDir(), StageMetaName)
+		os.WriteFile(p, files[StageMetaName], 0o644)
+		return p
+	}())
+	if meta["stage_remote"] != "" {
+		t.Errorf("stage_remote = %q, want empty when no relay armed", meta["stage_remote"])
 	}
 }
 
@@ -171,7 +514,7 @@ func (r *recordingStager) StageIn(id string, files map[string][]byte) error {
 func TestStageWorktreeInto(t *testing.T) {
 	wt := stageFixture(t)
 	rec := &recordingStager{}
-	if err := StageWorktreeInto(rec, "reviewer-agent-1", wt); err != nil {
+	if err := StageWorktreeInto(rec, "reviewer-agent-1", wt, "reviewer", ""); err != nil {
 		t.Fatalf("StageWorktreeInto: %v", err)
 	}
 	if rec.id != "reviewer-agent-1" {
@@ -185,7 +528,7 @@ func TestStageWorktreeInto(t *testing.T) {
 	}
 	// Failure propagates loud.
 	wantErr := &recordingStager{err: os.ErrPermission}
-	if err := StageWorktreeInto(wantErr, "a", wt); err == nil {
+	if err := StageWorktreeInto(wantErr, "a", wt, "reviewer", ""); err == nil {
 		t.Error("StageIn failure swallowed — must fail loud (no empty-VM spawn)")
 	}
 }
@@ -197,8 +540,9 @@ func TestStageWorktreeInto(t *testing.T) {
 // real pool (dbtest).
 type fakeStagedBackend struct {
 	fakeBackend
-	stager *recordingStager
+	stager   *recordingStager
 	spawnCwd string
+	spawnEnv map[string]string
 }
 
 func (f *fakeStagedBackend) StageIn(id string, files map[string][]byte) error {
@@ -216,6 +560,7 @@ func (f *fakeInstance) Alive() bool                         { return true }
 
 func (f *fakeStagedBackend) Spawn(session, id, dir, cmd string, env map[string]string) (sandbox.Instance, error) {
 	f.spawnCwd = dir
+	f.spawnEnv = env
 	return &fakeInstance{id: "vm-" + id}, nil
 }
 
@@ -304,8 +649,126 @@ func TestSpawnFreshGuestRoleWithoutStagerFailsLoud(t *testing.T) {
 	}
 }
 
-// ---- shared test helpers (pool + spawner) ----
+// ---- write-back spawn wiring (MAQ-304) ----
 
+// TestSpawnFreshImplementorWritebackStage: the implementor (write-back
+// role, P5 cutover) rides the provider branch with the RW artifact family,
+// the git relay ARMED (fatal when not), and the completion + git env.
+func TestSpawnFreshImplementorWritebackStage(t *testing.T) {
+	pool := testPoolMigrated(t)
+	wt, _, branch := writebackFixture(t)
+	// ArmGitRelay resolves the slug off the origin URL — point the fixture's
+	// origin at a slug-shaped URL like a real checkout carries.
+	url := "https://github.com/acme/widget.git"
+	g := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = wt
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %s: %v: %s", strings.Join(args, " "), err, out)
+		}
+	}
+	g("remote", "set-url", "origin", url)
+
+	cfg := baseConfig()
+	be := &fakeStagedBackend{stager: &recordingStager{}}
+	spawner := &fakeAgentSpawner{}
+	taskID := "33333333-3333-3333-3333-333333333333"
+	if _, err := pool.Exec(context.Background(),
+		`INSERT INTO tasks (id, title, status, worktree_path) VALUES ($1, 'writeback fixture', 'claimed', $2)`,
+		taskID, wt); err != nil {
+		t.Fatalf("seed task: %v", err)
+	}
+
+	id, err := SpawnFresh(context.Background(), pool, cfg, FreshParams{
+		AgentID: "implementor-vm-1",
+		CWD:     wt,
+		Role:    "implementor",
+		TaskID:  taskID,
+		Prov:    be,
+	}, spawner)
+	if err != nil {
+		t.Fatalf("SpawnFresh: %v", err)
+	}
+	if id != "vm-implementor-vm-1" {
+		t.Errorf("windowID = %q", id)
+	}
+	// RW artifact family — pack + meta, NO replay bundle.
+	if _, ok := be.stager.files[StagePackName]; !ok {
+		t.Error("task.pack not staged (write-back family missing)")
+	}
+	if _, ok := be.stager.files[StageMetaName]; !ok {
+		t.Error("task.meta not staged")
+	}
+	if _, polluted := be.stager.files[StageBundleName]; polluted {
+		t.Error("replay bundle staged for a write-back role")
+	}
+	// Env contract: task id + git seam, never DB/HOST pointers.
+	if be.spawnEnv["MAQUINISTA_TASK_ID"] != taskID {
+		t.Errorf("MAQUINISTA_TASK_ID = %q, want %q", be.spawnEnv["MAQUINISTA_TASK_ID"], taskID)
+	}
+	if want := "http://git.relay/acme/widget.git"; be.spawnEnv["MAQUINISTA_GIT_REMOTE"] != want {
+		t.Errorf("MAQUINISTA_GIT_REMOTE = %q, want %q", be.spawnEnv["MAQUINISTA_GIT_REMOTE"], want)
+	}
+	if be.spawnEnv["MAQUINISTA_GIT_BRANCH"] != branch {
+		t.Errorf("MAQUINISTA_GIT_BRANCH = %q, want %q", be.spawnEnv["MAQUINISTA_GIT_BRANCH"], branch)
+	}
+	for _, poison := range []string{"DATABASE_URL", "MAQUINISTA_DONE"} {
+		if v, ok := be.spawnEnv[poison]; ok {
+			t.Errorf("guest env carries %s=%q", poison, v)
+		}
+	}
+	// The arm's rule row landed (the egress factory serves the relay only
+	// when the agent has one).
+	var n int
+	if err := pool.QueryRow(context.Background(),
+		`SELECT count(*) FROM sandbox_egress_rules WHERE agent_id='implementor-vm-1' AND host='git.relay'`).Scan(&n); err != nil {
+		t.Fatalf("rule row: %v", err)
+	}
+	if n != 1 {
+		t.Errorf("git.relay rule rows = %d, want 1", n)
+	}
+	// The model-provider rule seeded at spawn (p5gate gap): the guest's pi
+	// runs the BAKED default (openrouter/nemotron) — the rule must match or
+	// the leg starves at its first model call.
+	if err := pool.QueryRow(context.Background(),
+		`SELECT count(*) FROM sandbox_egress_rules WHERE agent_id='implementor-vm-1' AND host='openrouter.ai' AND credential_ref='openrouter'`).Scan(&n); err != nil {
+		t.Fatalf("model rule row: %v", err)
+	}
+	if n != 1 {
+		t.Errorf("api.z.ai rule rows = %d, want 1 (guest leg starves without it)", n)
+	}
+}
+
+// TestSpawnFreshImplementorWithoutGitSeamFailsLoud: a write-back guest
+// whose origin is unresolvable (no remote) must NOT spawn — no half-capable
+// VM, no tmux fallback.
+func TestSpawnFreshImplementorWithoutGitSeamFailsLoud(t *testing.T) {
+	pool := testPoolMigrated(t)
+	wt := stageFixture(t) // no origin remote at all
+	cfg := baseConfig()
+	taskID := "44444444-4444-4444-4444-444444444444"
+	if _, err := pool.Exec(context.Background(),
+		`INSERT INTO tasks (id, title, status, worktree_path) VALUES ($1, 'noseam fixture', 'claimed', $2)`,
+		taskID, wt); err != nil {
+		t.Fatalf("seed task: %v", err)
+	}
+	_, err := SpawnFresh(context.Background(), pool, cfg, FreshParams{
+		AgentID: "implementor-noseam-1",
+		CWD:     wt,
+		Role:    "implementor",
+		TaskID:  taskID,
+		Prov:    &fakeStagedBackend{stager: &recordingStager{}},
+	}, &fakeAgentSpawner{})
+	if err == nil {
+		t.Fatal("SpawnFresh succeeded without a git seam for a write-back role — must fail loud (MAQ-304)")
+	}
+	if !strings.Contains(err.Error(), "git relay") {
+		t.Errorf("error should name the git relay: %v", err)
+	}
+}
+
+// ---- shared test helpers (pool + spawner) ----
 func testPoolMigrated(t *testing.T) *pgxpool.Pool {
 	t.Helper()
 	pool, _ := dbtest.PgContainer(t)

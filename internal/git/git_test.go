@@ -110,7 +110,7 @@ func initRemoteRepo(t *testing.T) (origin, clone string) {
 	t.Helper()
 	origin = t.TempDir()
 	clone = t.TempDir()
-	run(t, origin, "git", "init", "--bare", ".")
+	run(t, origin, "git", "init", "--bare", "-b", "main", ".")
 	run(t, clone, "git", "clone", origin, ".")
 	run(t, clone, "git", "config", "user.email", "test@test.com")
 	run(t, clone, "git", "config", "user.name", "Test")
@@ -226,5 +226,68 @@ func TestPushForceWithLease(t *testing.T) {
 	}
 	if out := gitOutput(t, origin, "branch", "--list", "feature"); out != "" {
 		t.Errorf("remote branch should be gone, got %q", out)
+	}
+}
+
+// MAQ-304: guest write-back materialization. The local branch is strictly
+// behind origin/<branch> (a guest pushed through the relay) → merge
+// --ff-only moves it. Diverged / never-pushed / current branches stay
+// untouched (synced=false, nil error).
+func TestSyncBranchFastForward(t *testing.T) {
+	origin, clone := initRemoteRepo(t)
+
+	// A second clone plays the guest: branch off the same base, commit,
+	// push — the host clone is never synced by hand.
+	guest := t.TempDir()
+	run(t, guest, "git", "clone", origin, ".")
+	run(t, guest, "git", "config", "user.email", "g@t")
+	run(t, guest, "git", "config", "user.name", "Guest")
+	run(t, guest, "git", "checkout", "-B", "feature")
+	addCommit(t, guest, "guest.txt", "guest work\n")
+	run(t, guest, "git", "push", "origin", "feature")
+	run(t, clone, "git", "fetch", "origin")
+	run(t, clone, "git", "branch", "feature", "main") // branched off the base — the worktree never saw the guest push
+	run(t, clone, "git", "checkout", "-q", "feature") // the task worktree always has its branch checked out
+
+	synced, err := SyncBranchFastForward(clone, "feature")
+	if err != nil {
+		t.Fatalf("SyncBranchFastForward: %v", err)
+	}
+	if !synced {
+		t.Fatal("behind branch not fast-forwarded")
+	}
+	local := gitOutput(t, clone, "rev-parse", "feature")
+	remote := gitOutput(t, clone, "rev-parse", "origin/feature")
+	if local != remote {
+		t.Errorf("local feature %s != origin/feature %s after sync", local, remote)
+	}
+
+	// Current branch: no-op.
+	synced, err = SyncBranchFastForward(clone, "feature")
+	if err != nil || synced {
+		t.Errorf("second sync = (%v, %v), want (false, nil)", synced, err)
+	}
+
+	// Diverged: local moves on its own, then the remote advances — host
+	// truth wins, no merge, no rewrite.
+	addCommit(t, clone, "host.txt", "host-only work\n")
+	run(t, guest, "git", "push", "--force", "origin", "feature:feature")
+	run(t, clone, "git", "fetch", "origin")
+	synced, err = SyncBranchFastForward(clone, "feature")
+	if err != nil {
+		t.Fatalf("diverged sync returned an error: %v", err)
+	}
+	if synced {
+		t.Error("diverged branch must NOT be fast-forwarded")
+	}
+	if msg := gitOutput(t, clone, "log", "-1", "--format=%s", "feature"); msg != "update host.txt" {
+		t.Errorf("local branch moved during a diverged sync: %s", msg)
+	}
+
+	// Never-pushed branch: tracking ref missing → no-op.
+	run(t, clone, "git", "checkout", "-B", "local-only")
+	synced, err = SyncBranchFastForward(clone, "local-only")
+	if err != nil || synced {
+		t.Errorf("never-pushed sync = (%v, %v), want (false, nil)", synced, err)
 	}
 }

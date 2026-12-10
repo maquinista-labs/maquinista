@@ -450,6 +450,22 @@ func ProcessMergeGH(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfig, pr
 	if err := git.Fetch(wt, "origin"); err != nil {
 		return failMerge(ctx, pool, fan, entry.ID, taskID, fmt.Sprintf("git fetch failed: %v", err))
 	}
+	// MAQ-304: guest write-back materialization. Guest agents push through
+	// the git relay; this worktree's local branch did NOT advance with
+	// them. Before anything worktree-local runs (the up-to-date check's
+	// ancestors are remote refs — fine — but the rebase leg and the lease
+	// push are LOCAL branch operations), fast-forward the branch to the
+	// fetched truth. Skipping the rebase via the fast path afterwards is
+	// then genuinely safe, and a rebase that does run replays the guest's
+	// pushed commits instead of silently rewriting the branch to the stale
+	// local tip (the lease would pass — the tracking ref is fresh — and
+	// the force push would erase the guest's work). Fail-forward pushes
+	// from red-CI rounds materialize through the same leg.
+	if synced, serr := git.SyncBranchFastForward(wt, entry.Branch); serr != nil {
+		log.Printf("pipeline: merge %s: fast-forward sync of %s failed (continuing — the rebase leg will surface the state): %v", taskID, entry.Branch, serr)
+	} else if synced {
+		log.Printf("pipeline: merge %s: branch %s fast-forwarded to origin/<branch> (guest push materialized)", taskID, entry.Branch)
+	}
 	// Up-to-date fast path (MAQ-26): the remote branch already contains the
 	// base — a prior pass's clean rebase-push, or an auto merge-up waiting
 	// out its CI. Skip the rebase: it could only re-conflict (or silently

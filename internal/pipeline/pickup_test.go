@@ -66,6 +66,12 @@ func TestPickupNeedles_NoCrossRoundCollision(t *testing.T) {
 }
 
 func TestIsOwnPRComment(t *testing.T) {
+	parkCard := "🆘 [MAQ-304] P5 cutover: guest-capable legs + prod flip\n\n" +
+		"The reviewer hung repeatedly (round 1, respawn cap 3) — the machine gave up and is waiting for you.\n\n" +
+		"This task is parked pending human review. Ways to approve:\n" +
+		"- comment `approve` on the PR, or\n" +
+		"- `./maquinista approve 73b9c2b5 --by otaviocarvalho` (repo checkout, `.env` sourced), or\n" +
+		"- the Approve button on the Telegram card in the Approvals topic."
 	own := []string{
 		"[review round 1] VERDICT: approve",                                               // MAQ-16 verdict
 		"🔁 [MAQ-25] review round 2 started",                                               // reviewer pickup
@@ -74,6 +80,7 @@ func TestIsOwnPRComment(t *testing.T) {
 		"🚀 [MAQ-25] merge gate running",                                                   // merge leg
 		"🚀 merge gate running",                                                            // keyless
 		"🤖 Auto merge-up failed (attempt 1/2): `b` cannot be merged into `main` cleanly.", // merge-up failure (MAQ-319)
+		parkCard, // MAQ-34 park fan-out card (live-found: it re-opened its own round under a PAT identity)
 	}
 	for _, b := range own {
 		if !isOwnPRComment(b) {
@@ -85,6 +92,7 @@ func TestIsOwnPRComment(t *testing.T) {
 		"the review round yesterday looked fine to me",
 		"LGTM except the 🔧 tooling nit",
 		"[review roundly] nice work",
+		"this task is parked pending human review? — paraphrased, no 🆘, still a human question", // needle is case+emoji scoped
 	}
 	for _, b := range human {
 		if isOwnPRComment(b) {
@@ -100,12 +108,13 @@ func TestRenderHumanComments_FiltersPickups(t *testing.T) {
 		{Author: "gh-human", Body: "🔧 [MAQ-25] fixer round 1 picked this up - 1) tests missing"},
 		{Author: "gh-human", Body: "🔁 [MAQ-25] review round 2 started"},
 		{Author: "gh-human", Body: "🤖 Auto merge-up failed (attempt 1/2): `b` cannot be merged into `main` cleanly."},
+		{Author: "gh-human", Body: "🆘 [MAQ-304] title\n\nThe reviewer hung repeatedly — the machine gave up.\n\nThis task is parked pending human review. Ways to approve:\n- comment `approve` on the PR."},
 	}
 	out := renderHumanComments(comments, nil)
 	if !strings.Contains(out, "alice") {
 		t.Errorf("human comment dropped: %q", out)
 	}
-	for _, own := range []string{"picked this up", "review round 2 started", "merge gate running", "Auto merge-up failed"} {
+	for _, own := range []string{"picked this up", "review round 2 started", "merge gate running", "Auto merge-up failed", "parked pending human review"} {
 		if strings.Contains(out, own) {
 			t.Errorf("our own pickup leaked into the human feed: %q", out)
 		}
