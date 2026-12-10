@@ -348,3 +348,147 @@ func TestSync_IssueLinkRetriesAfterFailure(t *testing.T) {
 		t.Fatalf("links = %+v, want 2 attempts total", fake.links)
 	}
 }
+
+// drainedPR reads ticket_issue_map.pr_url_sync_failed for the issue.
+func drainedPR(t *testing.T, pool *pgxpool.Pool, issueID string) *string {
+	t.Helper()
+	var failed *string
+	if err := pool.QueryRow(context.Background(),
+		`SELECT pr_url_sync_failed FROM ticket_issue_map WHERE issue_id = $1`, issueID,
+	).Scan(&failed); err != nil {
+		t.Fatalf("pr_url_sync_failed %s: %v", issueID, err)
+	}
+	return failed
+}
+
+// TestSync_IssueLinkDrainsArchivedCard (MAQ-329): an archived card hard-
+// rejects commentCreate ("Entity not found: Issue") while issue(id:) still
+// resolves it. The probe confirms archived → the row drains for this URL and
+// the 10 s tick never re-charges the failure (MAQ-269's ~2-day storm); a
+// DIFFERENT pr_url later still gets a fresh attempt.
+func TestSync_IssueLinkDrainsArchivedCard(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	const pr = "https://github.com/maquinista-labs/maquinista/pull/13"
+	fake := &fakeTickets{
+		linkErr:  errors.New("pipeline: linear api error: Entity not found: Issue"),
+		archived: map[string]bool{"uuid-drain": true},
+	}
+	seedMappedTask(t, pool, "tsk-drain", "done", "uuid-drain", "", "", 0, -5)
+	execOK(t, pool, `UPDATE tasks SET pr_url = $2 WHERE id = $1`, "tsk-drain", pr)
+
+	// Tick 1: write fails, the probe verdict is archived, the row drains.
+	if n, err := SyncIssueLinks(ctx, pool, fake); err != nil || n != 0 {
+		t.Fatalf("tick 1: pushed=%d err=%v, want 0/nil", n, err)
+	}
+	if len(fake.probes) != 1 || fake.probes[0] != "uuid-drain" {
+		t.Fatalf("probes = %v, want exactly one archival probe", fake.probes)
+	}
+	if got := syncedPR(t, pool, "uuid-drain"); got != nil {
+		t.Errorf("pr_url_synced = %v, want NULL (the write never landed)", got)
+	}
+	if got := drainedPR(t, pool, "uuid-drain"); got == nil || *got != pr {
+		t.Fatalf("pr_url_sync_failed = %v, want %q", got, pr)
+	}
+
+	// Tick 2: drained — no re-attempt, no re-probe. The storm is gone.
+	if n, err := SyncIssueLinks(ctx, pool, fake); err != nil || n != 0 {
+		t.Fatalf("tick 2: pushed=%d err=%v, want 0/nil", n, err)
+	}
+	if len(fake.links) != 1 || len(fake.probes) != 1 {
+		t.Errorf("tick 2 re-charged a drained row: links=%d probes=%d, want 1/1", len(fake.links), len(fake.probes))
+	}
+
+	// A NEW pr_url on the same task selects fresh — the drain is per-URL.
+	const pr2 = pr + "x"
+	execOK(t, pool, `UPDATE tasks SET pr_url = $2 WHERE id = $1`, "tsk-drain", pr2)
+	fake.linkErr = nil
+	if n, err := SyncIssueLinks(ctx, pool, fake); err != nil || n != 1 {
+		t.Fatalf("tick 3: pushed=%d err=%v, want 1/nil (new URL must not inherit the drain)", n, err)
+	}
+	if got := syncedPR(t, pool, "uuid-drain"); got == nil || *got != pr2 {
+		t.Errorf("pr_url_synced = %v, want %q", got, pr2)
+	}
+}
+
+// TestSync_IssueLinkDrainsGoneCard: a deleted card (probe reports
+// ErrIssueGone) is equally unwritable — drained, not retried.
+func TestSync_IssueLinkDrainsGoneCard(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	const pr = "https://github.com/maquinista-labs/maquinista/pull/14"
+	fake := &fakeTickets{
+		linkErr:  errors.New("pipeline: linear api error: Entity not found: Issue"),
+		probeErr: ErrIssueGone,
+	}
+	seedMappedTask(t, pool, "tsk-gone", "done", "uuid-gone", "", "", 0, -5)
+	execOK(t, pool, `UPDATE tasks SET pr_url = $2 WHERE id = $1`, "tsk-gone", pr)
+
+	if n, err := SyncIssueLinks(ctx, pool, fake); err != nil || n != 0 {
+		t.Fatalf("tick 1: pushed=%d err=%v, want 0/nil", n, err)
+	}
+	if got := drainedPR(t, pool, "uuid-gone"); got == nil || *got != pr {
+		t.Fatalf("pr_url_sync_failed = %v, want %q (gone card drains)", got, pr)
+	}
+	if n, err := SyncIssueLinks(ctx, pool, fake); err != nil || n != 0 {
+		t.Fatalf("tick 2: pushed=%d err=%v, want 0/nil", n, err)
+	}
+	if len(fake.links) != 1 {
+		t.Errorf("links = %+v, want no re-attempt after the drain", fake.links)
+	}
+}
+
+// TestSync_IssueLinkProbeUncertainKeepsRetrying: a probe failure (transport,
+// auth) is no verdict — the row stays transient-retryable, and once the
+// provider recovers the link lands normally.
+func TestSync_IssueLinkProbeUncertainKeepsRetrying(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	const pr = "https://github.com/maquinista-labs/maquinista/pull/15"
+	fake := &fakeTickets{
+		linkErr:  errors.New("pipeline: linear api error: Entity not found: Issue"),
+		probeErr: errors.New("linear 502"),
+	}
+	seedMappedTask(t, pool, "tsk-uncertain", "review", "uuid-uncertain", "", "", 0, -5)
+	execOK(t, pool, `UPDATE tasks SET pr_url = $2 WHERE id = $1`, "tsk-uncertain", pr)
+
+	if n, err := SyncIssueLinks(ctx, pool, fake); err != nil || n != 0 {
+		t.Fatalf("tick 1: pushed=%d err=%v, want 0/nil", n, err)
+	}
+	if got := drainedPR(t, pool, "uuid-uncertain"); got != nil {
+		t.Fatalf("pr_url_sync_failed = %v, want NULL (probe failure drains nothing)", got)
+	}
+	fake.linkErr, fake.probeErr = nil, nil
+	if n, err := SyncIssueLinks(ctx, pool, fake); err != nil || n != 1 {
+		t.Fatalf("tick 2: pushed=%d err=%v, want 1/nil (still retryable)", n, err)
+	}
+	if got := syncedPR(t, pool, "uuid-uncertain"); got == nil || *got != pr {
+		t.Errorf("pr_url_synced = %v, want %q", got, pr)
+	}
+}
+
+// TestSync_IssueLinkNoProbeKeepsRetrying pins the fallback for providers
+// without the IssueArchivalProbe capability (the pre-MAQ-329 shape): the
+// retry-on-next-tick contract survives verbatim, nothing drains.
+func TestSync_IssueLinkNoProbeKeepsRetrying(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	const pr = "https://github.com/maquinista-labs/maquinista/pull/16"
+	bare := &bareTickets{linkErr: errors.New("pipeline: linear api error: Entity not found: Issue")}
+	seedMappedTask(t, pool, "tsk-bare", "review", "uuid-bare", "", "", 0, -5)
+	execOK(t, pool, `UPDATE tasks SET pr_url = $2 WHERE id = $1`, "tsk-bare", pr)
+
+	if n, err := SyncIssueLinks(ctx, pool, bare); err != nil || n != 0 {
+		t.Fatalf("tick 1: pushed=%d err=%v, want 0/nil", n, err)
+	}
+	if got := drainedPR(t, pool, "uuid-bare"); got != nil {
+		t.Fatalf("pr_url_sync_failed = %v, want NULL (no probe capability, no drain)", got)
+	}
+	bare.linkErr = nil
+	if n, err := SyncIssueLinks(ctx, pool, bare); err != nil || n != 1 {
+		t.Fatalf("tick 2: pushed=%d err=%v, want 1/nil", n, err)
+	}
+	if got := syncedPR(t, pool, "uuid-bare"); got == nil || *got != pr {
+		t.Errorf("pr_url_synced = %v, want %q", got, pr)
+	}
+}

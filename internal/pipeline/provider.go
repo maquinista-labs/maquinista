@@ -9,6 +9,7 @@ package pipeline
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -108,6 +109,29 @@ type TicketProvider interface {
 	// sync loop dedups on ticket_issue_map.pr_url_synced, so the provider
 	// implementation must be safe to call again after a failure.
 	AddIssueLink(ctx context.Context, issueID, url string) error
+}
+
+// ErrIssueGone is reported by IssueArchivalProbe implementations when the
+// issue no longer exists (deleted) — a permanent, unfixable state for any
+// writeback targeting it (MAQ-329: drain, never retry).
+var ErrIssueGone = errors.New("pipeline: issue gone")
+
+// IssueArchivalProbe is the optional TicketProvider extension powering
+// writeback hard-reject classification (MAQ-329). After a writeback failure
+// (AddIssueLink), the sync loop asks whether the mapped card can ever accept
+// the write, so a permanent rejection is drained instead of retried on every
+// tick. The motivating shape: an ARCHIVED Linear card answers "Entity not
+// found: Issue" on every mutation while issue(id:) still resolves — readable
+// but not writable (MAQ-269: one row retried every 10 s for ~2 days).
+// Providers that cannot probe simply don't implement it; the sync loop keeps
+// its retry-on-next-tick contract for them.
+type IssueArchivalProbe interface {
+	// IssueArchived reports whether the issue is archived. ErrIssueGone
+	// means the issue does not exist (deleted) — equally unwritable. Any
+	// other error is a probe failure (transport, auth) and must NOT be read
+	// as an archival verdict: the caller then treats the original write
+	// failure as transient and retries.
+	IssueArchived(ctx context.Context, issueID string) (bool, error)
 }
 
 // IssueCommenter is the optional TicketProvider extension powering the park
