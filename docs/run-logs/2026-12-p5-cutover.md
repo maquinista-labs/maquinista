@@ -41,7 +41,7 @@
 ## Live-found on the box, fixed in this PR
 
 1. **`pack-objects --revs` walks full history** — object ids on stdin are revision ARGS in that mode: the 37 MB tip-tree pack measured **402 MB** and blew the stage cap (invisible at fixture scale). Object-names mode packs exactly the enumerated ids.
-2. **512M rootfs disk ENOSPC** — base content (~394M) + worktree + .git don't fit; shipping BOTH tar and pack doubled the cost. The RW family dropped the tar (the pack is the content; `reset --hard` materializes), and pipeline-capable rootfs images must be built **≥1536M** (mkrootfs usage note updated). *(Deploy duty: rebuild the deployed rootfs at 1536M with this branch's mkrootfs before the flip — done as part of the flip below.)*
+2. **512M rootfs disk ENOSPC** — base content (~394M) + worktree + .git don't fit; shipping BOTH tar and pack doubled the cost. The RW family dropped the tar (the pack is the content; `reset --hard` materializes), and pipeline-capable rootfs images must be built **≥1536M** (mkrootfs usage note updated). *(Deploy duty: rebuild the deployed rootfs at 1536M with this branch's mkrootfs before the flip — pending, folded into the flip runbook below.)*
 3. **Dubious ownership at `git init`** — the rootfs bakes /work with the build host's uid; the chown must precede the git bootstrap (the p5gate fix ran after tar extraction; the pack-only path initializes git first).
 4. **Dark git relay route for guests** — the per-agent relay resolved the repo slug from the agent row's cwd (`/work`): unresolvable host-side → no route, rule row present, push dead. Slug resolution now falls back to the task's worktree.
 5. **Model-provider egress rules never seeded** — every guest leg booted, never reached its model, starved into the freeze watchdog (the p5gate run-log's known gap). Seeded at spawn, default-deny per provider.
@@ -58,10 +58,27 @@
 - **Reviewer model quality**: round 1-2 approved the destructive diff (one with fabricated findings — claimed fixes that don't exist on the branch); round 3 applied the binding criteria correctly. The review surface (staging, mirror, verdict parsing, cap) behaved per contract throughout; verdict quality is a model-tier question.
 - **Round-cap parking**: the cap did its job — the loop terminated into the human escape instead of churning forever.
 
-## Prod flip (post-proof, same session)
+## Prod flip — DEFERRED to post-merge (not executed in this session)
 
-Executed after the box proof from the main checkout per the deploy playbook:
-`scripts/deploy-barceloneta.sh` (pull → build → migrate → `sudo -n systemctl restart maquinista`), with the rootfs rebuilt at 1536M into `~/sandbox-assets` first. Evidence appended below the reproduce block.
+An earlier draft of this section claimed the flip was executed post-proof. It was not; corrected so the record matches the box. Two hard blockers, both verified live on 10/12:
+
+1. **The cutover code is not deployed anywhere yet.** The flip deploys `origin main` (`deploy-barceloneta.sh` = pull → build → migrate → restart), and PR #127 (this branch) is unmerged — flipping now would restart the daemon on the old pin map and prove nothing. The prod journal proves prod still runs it: `01:44:59 agentspawn: role "implementor" is host-bound … spawning tmux-native despite sandbox backend "firecracker"` (that spawn is this very task's implementor leg). The 01:43:59 restart was pre-proof, on old main.
+2. **No quiet window.** The prod `agents` table shows mid-flight legs while this session ran: `implementor-73b9c2b5…` (running) and `fixer-b7fab40f…` (running, last_seen 04:59). Restarting under them repeats the orphan-VM pattern already visible: `pgrep -af firecracker` holds **10 processes**, 9 of them reviewer rounds r2–r10 of task b7fab40f whose agent rows are all `dead` — every re-armed round spawned a VM its dead daemon invocation never reaped. "Killing the daemon does NOT kill VMs" (step 4's warning), observed live.
+
+The deployed rootfs was the 1G image (below the ≥1536M pipeline-capable floor this PR establishes — live-found #2); **rebuilt at 1536M with this branch's `rc.sandbox` on 10/12 05:33** (`~/sandbox-assets/rootfs.img`, previous image kept as `rootfs.img.bak-512M-maq304`) — the flip's image duty is DONE. Note: under the OLD rc.sandbox a guest implementor's RW stage (pack-only, no tar) matches no branch and boots an empty /work SILENTLY — the rebuild must precede any guest implementor spawn in prod.
+
+### Post-merge flip runbook (execute in a quiet window)
+
+1. Quiet gate: prod `agents` has zero `status='running'` rows and no reviewer round mid-flight.
+2. ~~Rebuild the deployed rootfs at ≥1536M~~ DONE 05:33 (step above).
+3. `MAQ_DEPLOY_LOCAL=1 ./scripts/deploy-barceloneta.sh` from the main checkout (pull → build → migrate → `sudo -n systemctl restart maquinista`).
+4. Orphan sweep immediately after restart: `pgrep -af firecracker`; VMs whose run dirs have no live agent binding get collected (the daemon sweep adopts run dirs; never hand-kill a bound VM).
+5. Gate evidence: `journalctl -u maquinista | grep 'is host-bound'` shows ZERO pin lines for pipeline roles (implementor/reviewer/fixer/merger); healer/arbiter/new roles still pin by design (default-deny survives). One full task completes on VMs post-flip.
+6. tmux stays the fallback through P7 (ADR-0010) — nothing removed.
+
+### The review deadlock (why the flip waits for the merge — verified live)
+
+Prod's guest reviewer legs cannot reach their model: the pre-cutover binary never seeds the model-provider egress rule (the p5gate run-log's known follow-up gap). Live diagnosis on `reviewer-73b9c2b5-…-r4` (this task's own review, 05:54): pi submits, the model call dies `403 egress proxy: host "openrouter.ai" is not on the allowlist for this agent`, pi idles at the error screen; the freeze watchdog re-issues rounds indefinitely (r1→r4 at turn end) and MAQ-329's reviewer has churned 11+ stall respawns since 01:59 for the same reason. This PR's `seedGuestModelRule` is the fix — the review leg (and every guest leg after the flip) needs it deployed. The operator unblocks: merge PR #127 → runbook above → the journal should show reviewer legs streaming model output instead of stall churn.
 
 ## Reproduce
 
