@@ -8,10 +8,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 )
 
@@ -120,7 +122,7 @@ func (c *LinearClient) gql(ctx context.Context, doc string, vars map[string]any,
 		return fmt.Errorf("pipeline: decoding linear response: %w", err)
 	}
 	if len(env.Errors) > 0 {
-		return fmt.Errorf("pipeline: linear api error: %s", env.Errors[0].Message)
+		return &linearAPIError{msg: env.Errors[0].Message}
 	}
 	if out != nil && len(env.Data) > 0 {
 		if err := json.Unmarshal(env.Data, out); err != nil {
@@ -195,6 +197,52 @@ func (c *LinearClient) Comments(ctx context.Context, issueIDs []string, since ti
 		return nil, err
 	}
 	return out.Comments.Nodes, nil
+}
+
+// linearAPIError is a GraphQL-level rejection: Linear answered HTTP 200 but
+// the resolver returned errors. msg carries Linear's own text, stable enough
+// to classify hard rejects (MAQ-329) without re-parsing response envelopes —
+// everything else (HTTP status, transport) stays an untyped transient error.
+type linearAPIError struct {
+	msg string
+}
+
+func (e *linearAPIError) Error() string {
+	return "pipeline: linear api error: " + e.msg
+}
+
+// isEntityNotFound reports whether err is Linear's "Entity not found" hard
+// reject — the archived/deleted-card signature (MAQ-269/MAQ-329: a card that
+// every mutation refuses, though issue(id:) may still resolve it).
+func isEntityNotFound(err error) bool {
+	var apiErr *linearAPIError
+	return errors.As(err, &apiErr) && strings.Contains(apiErr.msg, "Entity not found")
+}
+
+// IssueArchived probes whether the issue is archived (MAQ-329): an archived
+// card still resolves through issue(id:) — readable — but every mutation
+// hard-rejects with "Entity not found: Issue", so writeback loops must
+// classify before treating the rejection as transient. Returns ErrIssueGone
+// when the issue is deleted outright; any other error is a probe failure
+// (transport, auth) that says nothing about archival state.
+func (c *LinearClient) IssueArchived(ctx context.Context, issueID string) (bool, error) {
+	var out struct {
+		Issue struct {
+			ArchivedAt *string `json:"archivedAt"`
+		} `json:"issue"`
+	}
+	// Top-level args are String! (same live-verified strictness as
+	// issueUpdate/commentCreate above).
+	doc := `query($i: String!) { issue(id: $i) { archivedAt } }`
+	if err := c.gql(ctx, doc, map[string]any{"i": issueID}, &out); err != nil {
+		if isEntityNotFound(err) {
+			// The probe tripped the same reject the writeback did: the card
+			// is gone for good (deleted) rather than archived.
+			return false, ErrIssueGone
+		}
+		return false, err
+	}
+	return out.Issue.ArchivedAt != nil, nil
 }
 
 // WorkflowStates returns the team's workflow states as name → id.
@@ -313,6 +361,12 @@ func (p *linearProvider) SetIssueColumn(ctx context.Context, issueID, columnID s
 // one atomic write per call, deduped upstream by pr_url_synced.
 func (p *linearProvider) AddIssueLink(ctx context.Context, issueID, url string) error {
 	return p.client.CommentOnIssue(ctx, issueID, "🔗 PR: "+url)
+}
+
+// IssueArchived implements IssueArchivalProbe (MAQ-329): lets the sync loop
+// tell a hard reject (archived/deleted card) from a transient failure.
+func (p *linearProvider) IssueArchived(ctx context.Context, issueID string) (bool, error) {
+	return p.client.IssueArchived(ctx, issueID)
 }
 
 // CommentOnIssue implements IssueCommenter (MAQ-34): the park fan-out posts

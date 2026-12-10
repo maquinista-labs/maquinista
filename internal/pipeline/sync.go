@@ -9,6 +9,7 @@ package pipeline
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"time"
@@ -217,11 +218,17 @@ func ReconcileOnce(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider,
 }
 
 // SyncIssueLinks pushes every mapped task's pr_url to its ticket issue —
-// exactly once per URL (MAQ-10). The dedup key is
-// ticket_issue_map.pr_url_synced, the last URL successfully written:
-// a task with no PR (or an unchanged one) selects nothing, so repeated
-// 10 s ticks never re-write. A failed provider call is only logged — the
-// row stays unsynced and the next tick retries. Returns the number of
+// exactly once per URL (MAQ-10). Two dedup keys make the 10 s ticks
+// idempotent: ticket_issue_map.pr_url_synced (the last URL successfully
+// written) and pr_url_sync_failed (a URL the provider permanently refused —
+// MAQ-329). A task with no PR (or an unchanged one) selects nothing. A
+// failed provider call is retried on the next tick — UNLESS the failure is a
+// hard reject (the card is archived or deleted, MAQ-329): Linear answers
+// "Entity not found: Issue" on every mutation of an archived card while
+// issue(id:) still resolves it, so retrying would re-charge the rejection
+// forever (MAQ-269: one row storming every 10 s for ~2 days). Such rows are
+// drained into pr_url_sync_failed and never re-selected for that URL — a
+// DIFFERENT pr_url later still gets a fresh attempt. Returns the number of
 // links pushed.
 func SyncIssueLinks(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider) (int, error) {
 	rows, err := pool.Query(ctx, `
@@ -229,12 +236,12 @@ func SyncIssueLinks(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider
 		FROM   ticket_issue_map m
 		JOIN   tasks t ON t.id = m.task_id
 		WHERE  t.pr_url IS NOT NULL AND t.pr_url <> ''
-		       AND (m.pr_url_synced IS NULL OR m.pr_url_synced <> t.pr_url)`)
+		       AND (m.pr_url_synced IS NULL OR m.pr_url_synced <> t.pr_url)
+		       AND (m.pr_url_sync_failed IS NULL OR m.pr_url_sync_failed <> t.pr_url)`)
 	if err != nil {
 		return 0, fmt.Errorf("pipeline: pr-link select: %w", err)
 	}
 	defer rows.Close()
-	type link struct{ issueID, url string }
 	var links []link
 	for rows.Next() {
 		var l link
@@ -251,6 +258,9 @@ func SyncIssueLinks(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider
 	pushed := 0
 	for _, l := range links {
 		if err := prov.AddIssueLink(ctx, l.issueID, l.url); err != nil {
+			if drainIfCardUnwritable(ctx, pool, prov, l, err) {
+				continue
+			}
 			log.Printf("pipeline: pr-link %s: push %s: %v (retry next tick)", l.issueID, l.url, err)
 			continue
 		}
@@ -262,4 +272,48 @@ func SyncIssueLinks(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider
 		pushed++
 	}
 	return pushed, nil
+}
+
+// link is one pending pr-link writeback selected out of ticket_issue_map.
+type link struct{ issueID, url string }
+
+// drainIfCardUnwritable classifies a failed AddIssueLink writeback and, when
+// the card is provably unable to ever accept it (MAQ-329), drains the row:
+// pr_url_sync_failed records the refused URL so the next 10 s tick stops
+// re-selecting it. Hard-reject evidence (either the probe's verdict):
+//   - the card is archived — Linear hard-rejects every mutation with
+//     "Entity not found: Issue" while issue(id:) still resolves (readable,
+//     not writable), the exact MAQ-269 storm shape;
+//   - the card is gone (deleted) — nothing left to write to.
+//
+// Everything else keeps the transient contract: no probe capability,
+// probe failure (transport/auth), or a live card → retry on the next tick.
+// A failed drain bookkeeping also returns false — the row retries and
+// re-probes next tick, losing nothing.
+func drainIfCardUnwritable(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider, l link, writeErr error) bool {
+	probe, ok := prov.(IssueArchivalProbe)
+	if !ok {
+		return false // pre-MAQ-329 providers keep the retry-on-next-tick contract
+	}
+	archived, err := probe.IssueArchived(ctx, l.issueID)
+	var why string
+	switch {
+	case errors.Is(err, ErrIssueGone):
+		why = "card deleted"
+	case err != nil:
+		log.Printf("pipeline: pr-link %s: archival probe failed (%v) — treating %v as transient", l.issueID, err, writeErr)
+		return false
+	case archived:
+		why = "card archived"
+	default:
+		return false // live card: the write failure was a fluke, retry next tick
+	}
+	if _, err := pool.Exec(ctx, `
+		UPDATE ticket_issue_map SET pr_url_sync_failed = $2, updated_at = NOW()
+		WHERE issue_id = $1`, l.issueID, l.url); err != nil {
+		log.Printf("pipeline: pr-link %s: drain bookkeeping: %v", l.issueID, err)
+		return false
+	}
+	log.Printf("pipeline: pr-link %s: drained %s — %s, write hard-rejected (%v); never retried (MAQ-329)", l.issueID, l.url, why, writeErr)
+	return true
 }
