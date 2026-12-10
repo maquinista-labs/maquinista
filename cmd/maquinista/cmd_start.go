@@ -913,14 +913,22 @@ func egressFactory(pool *pgxpool.Pool) firecracker.EgressFactory {
 // factory construction); here only the SCOPE is resolved.
 func agentGitRelay(ctx context.Context, pool *pgxpool.Pool, agentID string, creds egress.CredentialSource, logger *log.Logger) http.Handler {
 	var root, cwd string
+	var taskWt *string
 	if err := pool.QueryRow(ctx, `
-		SELECT COALESCE(workspace_repo_root, ''), COALESCE(cwd, '')
-		FROM agents WHERE id = $1`, agentID).Scan(&root, &cwd); err != nil {
+		SELECT COALESCE(workspace_repo_root, ''), COALESCE(cwd, ''), t.worktree_path
+		FROM agents a LEFT JOIN tasks t ON t.id = a.task_id
+		WHERE a.id = $1`, agentID).Scan(&root, &cwd, &taskWt); err != nil {
 		log.Printf("gitrelay: agent row %s: %v — no git.relay route (fail closed)", agentID, err)
 		return nil
 	}
 	slug := ""
-	for _, dir := range []string{root, cwd} {
+	// MAQ-304: guest pipeline agents carry cwd=/work — a guest path the
+	// HOST cannot read — so the task's worktree is the authoritative slug
+	// source for them (checked before the guest cwd, after any workspace
+	// root). Without this leg the egress factory built no route for every
+	// guest implementor/fixer/merger: rule row present, relay dark, the
+	// guest push dying at the dial.
+	for _, dir := range []string{root, stringOrEmpty(taskWt), cwd} {
 		if dir == "" {
 			continue
 		}
@@ -931,7 +939,7 @@ func agentGitRelay(ctx context.Context, pool *pgxpool.Pool, agentID string, cred
 		}
 	}
 	if slug == "" {
-		log.Printf("gitrelay: agent %s: no origin slug under %q/%q — git.relay rule present but no route (fail closed)", agentID, root, cwd)
+		log.Printf("gitrelay: agent %s: no origin slug under %q/%q/task worktree — git.relay rule present but no route (fail closed)", agentID, root, cwd)
 		return nil
 	}
 	r, err := gitrelay.New(gitrelay.Config{

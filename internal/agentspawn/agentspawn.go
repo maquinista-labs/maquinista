@@ -92,20 +92,34 @@ type FreshParams struct {
 
 // GuestCapableRoles names the roles that may run inside a sandbox VM.
 //
-// ADR-0021's default-deny pin, with the first cutover entry (MAQ-301,
-// unblock condition 4 — pre-boot stage-in): reviewer. The review surface
-// ships into the VM as a READ-ONLY stage snapshot (agentspawn stage.go:
-// `git archive` tar + a replayed seed bundle written into the per-VM disk
-// via debugfs before boot); the reviewer never writes (no write-back
-// channel exists) and its VERDICT is already parsed host-side from the
-// transcript mirror, so neither the credential wall (1), the completion
-// wall (2) nor the proof wall (3) applies to this role.
+// ADR-0021's default-deny pin, amended by MAQ-304 (P5 cutover): reviewer
+// (MAQ-301, read-only stage snapshot, VERDICT parsed host-side from the
+// transcript mirror) PLUS the write-back trio — implementor, fixer, merger
+// — whose unblock conditions all landed:
 //
-// Everything else stays host-bound: implementor/fixer/merger need RW
-// worktrees plus credentialed git/gh (the PR is the deliverable — the
-// egress proxy refuses credentialed CONNECT by design) and DB completion
-// verbs (maquinista-done writes Postgres; guests hold no credentials).
-// Adding a role here requires its unblock condition landed AND the guest
+//  1. Credential wall  → the credentialed git relay (MAQ-302): guest git
+//     fetches/pushes http://git.relay/<org>/<repo>.git through the egress
+//     channel; the host injects the token, the guest holds nothing.
+//  2. Completion wall  → the vsock completion channel (MAQ-303): the
+//     rootfs `maquinista-done` shim envelopes to CID 2 port 5005; the
+//     guarded transition (db.MarkDone) stays host-side; `--pr-create`
+//     queues the durable guest_open_pr intent the drainer executes with
+//     the host-held gh token.
+//  3. Proof wall       → resolved by design (MAQ-303's shim comment): the
+//     guest signals done with its claimed result and the PROOF stays
+//     host-side — the reviewer round plus the merge queue's quality gate
+//     (build + test on origin/<branch>) execute the repo gates on the
+//     pushed tree. No Go toolchain in the rootfs, by choice.
+//  4. Staging+write-back → stage-in (MAQ-301) for the worktree plus the
+//     MAQ-304 write-back family: RW roles stage a REAL-SHA thin pack and
+//     push through the relay; the next leg stages the authoritative tip
+//     (origin/<branch> when guest pushes are ahead of the worktree).
+//
+// A write-back role (see stage.go guestWritebackRoles) additionally
+// REQUIRES its git seam armed at spawn — a write-back guest without the
+// relay is a half-capable VM (spawn refuses, loud).
+//
+// Adding a role here requires its unblock conditions landed AND the guest
 // bootstrap that consumes /stage (scripts/mkrootfs.sh rc.sandbox) baked
 // into the deployed rootfs — an image without the rc.sandbox stage-in
 // block would boot guest reviewers into an empty /work.
@@ -113,8 +127,13 @@ type FreshParams struct {
 // The map stays the cutover seam: a new entry flips that role's spawns to
 // the provider branch with no call-site change. Default-deny, like the
 // egress allowlist: a new role is host-bound until proven otherwise.
+// healer stays host-bound (scheduler-spawned, repo checkout + gh + DB
+// completion verbs); arbiter stays host-bound pending its own proof.
 var GuestCapableRoles = map[string]bool{
-	"reviewer": true,
+	"reviewer":    true,
+	"implementor": true,
+	"fixer":       true,
+	"merger":      true,
 }
 
 // backendFor resolves the substrate a SpawnFresh session runs on: nil means
@@ -131,6 +150,32 @@ func backendFor(role string, prov sandbox.Provider) sandbox.Provider {
 		return nil
 	}
 	return prov
+}
+
+// ArmGitRelay arms the credentialed git seam for a write-back guest agent
+// (MAQ-304): resolves the worktree's origin slug, inserts the idempotent
+// sandbox_egress_rules row (host=git.relay, credential_ref NULL — the
+// token never enters the DB) and returns the guest-facing relay remote URL
+// plus the worktree's branch name (the upstream ref the guest must push
+// to, exported as MAQUINISTA_GIT_BRANCH). Any failure is returned —
+// write-back callers treat it as fatal (no half-capable VM), best-effort
+// callers log it.
+func ArmGitRelay(ctx context.Context, pool *pgxpool.Pool, agentID, worktree string) (remoteURL, branch string, err error) {
+	slug, serr := gitrelay.OriginSlug(ctx, worktree)
+	if serr != nil || slug == "" {
+		return "", "", fmt.Errorf("origin slug of %q unresolvable (%v) — the relay would have no repo to serve", worktree, serr)
+	}
+	if _, ierr := pool.Exec(ctx, `
+		INSERT INTO sandbox_egress_rules (agent_id, host, scheme)
+		VALUES ($1, $2, 'https') ON CONFLICT DO NOTHING
+	`, agentID, gitrelay.Host); ierr != nil {
+		return "", "", fmt.Errorf("egress rule insert (host=%s): %w", gitrelay.Host, ierr)
+	}
+	b, berr := gitOut(worktree, "branch", "--show-current")
+	if berr != nil || b == "" {
+		return "", "", fmt.Errorf("worktree %s has no checked-out branch (detached HEAD?) — the guest cannot know which upstream ref to push", worktree)
+	}
+	return gitrelay.RemoteURL(slug), b, nil
 }
 
 // guestEnvFrom shapes the spawn environment for a VM guest. The guest PTY
@@ -175,11 +220,13 @@ func spawnFreshVM(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config, p
 	if err := prov.EnsureSession(cfg.TmuxSessionName); err != nil {
 		return "", fmt.Errorf("ensure sandbox session: %w", err)
 	}
-	// Pre-boot stage-in (ADR-0021 unblock 4, MAQ-301): a task-scoped
-	// guest-capable role enters the VM WITH its worktree — committed tar +
-	// replayed bundle, written into the fresh per-VM disk before boot. A
-	// backend without the Stager capability must never silently boot an
-	// empty /work for a guest-capable role: fail loud, no tmux fallback.
+	// Pre-boot stage-in (ADR-0021 unblock 4, MAQ-301; write-back variant
+	// MAQ-304): a task-scoped guest-capable role enters the VM WITH its
+	// worktree — committed tar + (per role family) the git bootstrap
+	// artifacts, written into the fresh per-VM disk before boot. A backend
+	// without the Stager capability must never silently boot an empty /work
+	// for a guest-capable role: fail loud, no tmux fallback.
+	var gitRemote, gitBranch string
 	if pipelineTaskScopedRoles[role] {
 		stager, ok := prov.(sandbox.Stager)
 		if !ok {
@@ -188,24 +235,47 @@ func spawnFreshVM(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config, p
 		if p.CWD == "" {
 			return "", fmt.Errorf("agentspawn: guest-capable role %q for %s has no worktree — nothing to stage into the VM (ADR-0021: fails loud, no tmux fallback)", role, p.AgentID)
 		}
-		if err := StageWorktreeInto(stager, p.AgentID, p.CWD); err != nil {
+		if guestWritebackRoles[role] {
+			// MAQ-304: the write-back arm FIRST — the stage meta carries the
+			// relay remote, and a write-back guest without the git seam is a
+			// half-capable VM (no push, no PR, a leg that can only stall).
+			// Fatal on any arm failure: refuse the spawn.
+			r, b, aerr := ArmGitRelay(ctx, pool, p.AgentID, p.CWD)
+			if aerr != nil {
+				return "", fmt.Errorf("agentspawn: write-back role %q for %s requires the git relay armed (worktree %s): %w", role, p.AgentID, p.CWD, aerr)
+			}
+			gitRemote, gitBranch = r, b
+		}
+		if err := StageWorktreeInto(stager, p.AgentID, p.CWD, role, gitRemote); err != nil {
 			return "", err
 		}
 	}
 	_, env := ResolveRunnerCmd(cfg, p.AgentID, p.CWD, true, "", "firecracker")
 	genv := guestEnvFrom(env, runnerType, p.ModelOverride)
-	// MAQ-302: arm the credentialed git seam BEFORE the spawn — the egress
-	// factory runs inside prov.Spawn and only serves a proxy when the agent
-	// has at least one sandbox_egress_rules row, so the rule insert must
-	// land first. The rule row is the EXISTING seam (host=git.relay,
-	// credential_ref NULL — the token never enters the DB); the slug scopes
-	// the host-side relay and names the guest remote. Task-unbound or
-	// origin-less spawns get neither (loud log): an anonymous git.relay rule
-	// would advertise a service the relay refuses anyway. Best-effort by
-	// decision: today every VM spawn is host-bound for git purposes
-	// (ADR-0021 pin), so a failed arm must not kill the spawn — the log
-	// line is the audit trail until the pin opens.
+	// MAQ-304 completion env: the guest's done verb is the rootfs shim
+	// (vsockdone — no DB, no host script), so the envelope's task id must
+	// reach the agent as data: MAQUINISTA_TASK_ID is the deterministic arg
+	// (`maquinista-done "$MAQUINISTA_TASK_ID" "…"`), never a host PATH or
+	// a script pointer. The git seam exports MAQUINISTA_GIT_REMOTE (the
+	// relay URL) and MAQUINISTA_GIT_BRANCH (the upstream ref name — the
+	// guest branch is renamed to it at bootstrap so `git push origin
+	// <branch>` lands on the exact ref the drainer's PR create and the
+	// merge queue address).
 	if p.TaskID != "" {
+		genv["MAQUINISTA_TASK_ID"] = p.TaskID
+	}
+	if gitRemote != "" {
+		genv["MAQUINISTA_GIT_REMOTE"] = gitRemote
+		genv["MAQUINISTA_GIT_BRANCH"] = gitBranch
+	}
+	// MAQ-302: arm the credentialed git seam for the REMAINING task-scoped
+	// guest roles (reviewer — read-only, best-effort by decision: a
+	// reviewer without the relay can still complete its diff review; the
+	// log line is the audit trail). Write-back roles were armed above,
+	// fatally. Task-unbound or origin-less spawns get neither (loud log):
+	// an anonymous git.relay rule would advertise a service the relay
+	// refuses anyway.
+	if p.TaskID != "" && !guestWritebackRoles[role] {
 		if slug, serr := gitrelay.OriginSlug(ctx, p.CWD); serr != nil || slug == "" {
 			log.Printf("agentspawn: git relay not armed for %s: origin slug of %q unresolvable (%v)", p.AgentID, p.CWD, serr)
 		} else if _, ierr := pool.Exec(ctx, `

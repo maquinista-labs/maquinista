@@ -391,6 +391,58 @@ func PushForceWithLease(dir, branch, remote string) error {
 	return nil
 }
 
+// SyncBranchFastForward moves the local branch to its remote-tracking ref
+// when the local branch is STRICTLY BEHIND (fast-forward, never a merge,
+// never a rewrite). MAQ-304: guest pipeline agents push through the git
+// relay from their staged VM copies — the host task worktree does not
+// advance on its own. Every worktree-local git operation after a guest leg
+// (the merge queue's rebase leg, its lease push) must run against the
+// PUSHED truth or it rebases a stale branch and force-pushes over the
+// guest's commits (the lease passes because the tracking ref was just
+// fetched — exactly the clobber this function prevents).
+//
+// Returns synced=true when a fast-forward was applied; synced=false when
+// the branch was already current, the tracking ref does not exist (never
+// pushed), or local and remote diverged (the caller keeps its legacy
+// behavior — a diverged local branch is host truth the caller must
+// reconcile itself). A dirty worktree fails the merge loudly and returns
+// the error — callers log it and proceed, the rebase leg then surfaces the
+// same dirt through its own path.
+func SyncBranchFastForward(dir, branch string) (bool, error) {
+	remoteRef := "refs/remotes/origin/" + branch
+	if !RefExistsQuiet(dir, remoteRef) {
+		return false, nil
+	}
+	if !RefExistsQuiet(dir, "refs/heads/"+branch) {
+		return false, nil // no local branch to move (the merge queue always has one; other callers skip)
+	}
+	// merge --ff-only operates on the CURRENT branch — refuse anything but
+	// an exact match (the task worktree always has its task branch checked
+	// out; a mismatch means the caller passed the wrong entry).
+	current, err := CurrentBranch(dir)
+	if err != nil || current != branch {
+		return false, nil
+	}
+	remote := "origin/" + branch
+	behind, err := IsAncestor(dir, branch, remote)
+	if err != nil {
+		return false, fmt.Errorf("merge-base --is-ancestor %s %s in %s: %w", branch, remote, dir, err)
+	}
+	if !behind {
+		return false, nil // current, or diverged: not a fast-forward
+	}
+	if local, lerr := revParse(dir, branch); lerr == nil {
+		if rsha, rerr := revParse(dir, remote); rerr == nil && local == rsha {
+			return false, nil // identical tips: nothing to move
+		}
+	}
+	cmd := exec.Command("git", "-C", dir, "merge", "--ff-only", remote)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return false, fmt.Errorf("git merge --ff-only %s in %s: %s: %w", remote, dir, string(out), err)
+	}
+	return true, nil
+}
+
 // DeleteRemoteBranch deletes a branch on the remote.
 func DeleteRemoteBranch(dir, branch, remote string) error {
 	cmd := exec.Command("git", "-C", dir, "push", remote, "--delete", branch)
