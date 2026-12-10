@@ -259,7 +259,12 @@ func (m *Manager) driveVM(ctx context.Context, agentID, vmID, text string) error
 	if attErr != nil {
 		return fmt.Errorf("sidecar %s: attach vm %s: %w", agentID, vmID, attErr)
 	}
-	return inst.SendKeysWithDelay(text, 500)
+	if err := inst.SendKeysWithDelay(text, 500); err != nil {
+		return err
+	}
+	// MAQ-338: the Enter that rides the drive is easy to lose on a TUI that
+	// is still painting its boot banner. Confirm the runner took the prompt.
+	return m.ensureSubmitted(inst, text)
 }
 
 func (m *Manager) spawnLocked(agentID string) {
@@ -300,6 +305,14 @@ func (m *Manager) driveTmux(ctx context.Context, agentID, tmuxWindow, text strin
 		return fmt.Errorf("sidecar %s: attach %s: %w", agentID, tmuxWindow, attErr)
 	}
 	driveErr := inst.SendKeysWithDelay(text, 500)
+	if driveErr == nil {
+		// MAQ-338: one lost Enter parks the prompt in the input box and the
+		// model is never called (looks exactly like a first-token stall).
+		if serr := m.ensureSubmitted(inst, text); serr != nil {
+			log.Printf("sidecar %s: %v", agentID, serr)
+			return serr
+		}
+	}
 	if driveErr != nil && isTmuxWindowMissing(driveErr) {
 		// Guarded on status <> 'dead': a watchdog-retired row (MAQ-31
 		// freeze arms kill the pane while the sidecar may still be
