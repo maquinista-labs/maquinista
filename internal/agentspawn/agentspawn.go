@@ -187,20 +187,30 @@ func modelProvider(modelOverride string) string {
 	return ""
 }
 
-// seedGuestModelRule inserts the model-provider egress rule for a guest
-// spawn. The agents row must exist (FK) — SpawnFresh pre-registers before
-// the provider branch runs. ON CONFLICT DO NOTHING keeps it idempotent.
+// seedGuestModelRule inserts the model-provider egress rules for a guest
+// spawn: the override's provider (MAQUINISTA_PI_MODEL, when set) AND the
+// BAKED default (openrouter — the profile launches bare `pi`, which reads
+// the rootfs's settings.json; MAQUINISTA_PI_MODEL is a host-runner chain
+// variable, not pi-native, so until a guest-side model wiring exists the
+// default provider rule is what actually carries the session). The agents
+// row must exist (FK) — SpawnFresh pre-registers before the provider
+// branch runs. ON CONFLICT DO NOTHING keeps it idempotent.
 func seedGuestModelRule(ctx context.Context, pool *pgxpool.Pool, agentID, modelOverride string) error {
-	prefix := modelProvider(modelOverride)
-	rule, ok := guestModelRules[prefix]
-	if !ok {
-		return fmt.Errorf("no egress rule for model provider %q (model %q) — add it to guestModelRules or the guest cannot reach its model", prefix, modelOverride)
+	prefixes := []string{"openrouter"} // baked default first
+	if p := modelProvider(modelOverride); p != "openrouter" {
+		prefixes = append(prefixes, p)
 	}
-	if _, err := pool.Exec(ctx, `
-		INSERT INTO sandbox_egress_rules (agent_id, host, scheme, credential_ref)
-		VALUES ($1, $2, 'https', $3) ON CONFLICT DO NOTHING
-	`, agentID, rule.host, rule.credRef); err != nil {
-		return fmt.Errorf("model egress rule insert (%s): %w", rule.host, err)
+	for _, prefix := range prefixes {
+		rule, ok := guestModelRules[prefix]
+		if !ok {
+			return fmt.Errorf("no egress rule for model provider %q (model %q) — add it to guestModelRules or the guest cannot reach its model", prefix, modelOverride)
+		}
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO sandbox_egress_rules (agent_id, host, scheme, credential_ref)
+			VALUES ($1, $2, 'https', $3) ON CONFLICT DO NOTHING
+		`, agentID, rule.host, rule.credRef); err != nil {
+			return fmt.Errorf("model egress rule insert (%s): %w", rule.host, err)
+		}
 	}
 	return nil
 }
