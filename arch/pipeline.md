@@ -267,6 +267,19 @@ column ids via `TicketProvider.Columns` before pushing (`SetIssueColumn`).
   successful push, so ticks are idempotent (exactly one write per URL) and
   a failed push retries on the next tick. Tasks without a PR select
   nothing — no empty-link writes.
+- **Hard-reject drain (MAQ-329)** — a writeback the board can never accept
+  is not transient: an ARCHIVED Linear card answers "Entity not found:
+  Issue" on every mutation while `issue(id:)` still resolves it (readable,
+  not writable), so the MAQ-10 retry contract would re-charge the rejection
+  every 10 s forever (MAQ-269: one row storming for ~2 days). After a failed
+  push, `SyncIssueLinks` asks the provider's optional `IssueArchivalProbe`
+  capability (`IssueArchived` → archived / `ErrIssueGone` / probe failure);
+  archived or gone cards drain into `ticket_issue_map.pr_url_sync_failed`
+  (migration 052) and are never re-selected for that URL — a different
+  `pr_url` later still gets a fresh attempt. Probe failures (transport,
+  auth) and providers without the capability keep the retry-on-next-tick
+  contract unchanged. The board is never unarchived automatically: an
+  operator's archive decision wins over a missing comment.
 
 ## Review dispatch (EX-03)
 
