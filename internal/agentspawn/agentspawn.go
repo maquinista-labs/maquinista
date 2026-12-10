@@ -153,18 +153,20 @@ func backendFor(role string, prov sandbox.Provider) sandbox.Provider {
 }
 
 // guestModelRules maps a pi provider prefix to the egress rule a guest
-// session needs to reach its model. The rootfs bakes the zai config as the
-// default provider (P4-7: pi + z.ai GLM); MAQUINISTA_PI_MODEL can override
-// to another provider ("openrouter/…"). The p5gate box proof exposed the
-// gap: egress rules are per agent id with an FK to agents and NOTHING
-// seeded the model rule on spawn — every guest pipeline leg would boot,
-// never reach its model, and starve into the freeze watchdog. Seeding is
-// part of the spawn now, default-deny like everything egress: a provider
+// session needs to reach its model. mkrootfs bakes openrouter/nemotron as
+// the box's default provider (z.ai out of balance; the zai entry stays for
+// the recharge switch) — so an empty MAQUINISTA_PI_MODEL means OPENROUTER,
+// and the api-key convention follows the same egress cred refs the proxy
+// injects host-side (MAQUINISTA_EGRESS_CRED_<REF>). The p5gate box proof
+// exposed the gap: egress rules are per agent id with an FK to agents and
+// NOTHING seeded the model rule on spawn — every guest pipeline leg would
+// boot, never reach its model, and starve into the freeze watchdog. Seeding
+// is part of the spawn now, default-deny like everything egress: a provider
 // with no entry REFUSES the spawn loudly rather than booting a guest that
 // cannot speak.
 var guestModelRules = map[string]guestModelRule{
-	"zai":        {host: "api.z.ai", credRef: "zai"},
 	"openrouter": {host: "openrouter.ai", credRef: "openrouter"},
+	"zai":        {host: "api.z.ai", credRef: "zai"},
 }
 
 type guestModelRule struct {
@@ -173,10 +175,11 @@ type guestModelRule struct {
 }
 
 // modelProvider extracts the provider prefix of a pi model reference
-// ("zai/glm-5.3-flash" → "zai"); empty override = the baked default (zai).
+// ("zai/glm-5.3-flash" → "zai"); empty override = the baked default
+// (openrouter/nemotron — see guestModelRules).
 func modelProvider(modelOverride string) string {
 	if modelOverride == "" {
-		return "zai"
+		return "openrouter"
 	}
 	if i := strings.Index(modelOverride, "/"); i > 0 {
 		return modelOverride[:i]

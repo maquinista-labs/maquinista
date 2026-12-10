@@ -216,17 +216,11 @@ func writebackFixture(t *testing.T) (wt, origin, branch string) {
 }
 
 // guestWritebackBootstrap mirrors rc.sandbox's write-back branch on the
-// host: tar + pack + meta into a fresh dir, git init, unpack-objects, refs,
-// shallow boundary, remote, identity, reset --hard. Returns the dir.
+// host: pack + meta into a fresh dir, git init, unpack-objects, refs,
+// shallow boundary, remote, identity, reset --hard (NO tar — the pack is
+// the content; reset --hard materializes the tree). Returns the dir.
 func guestWritebackBootstrap(t *testing.T, files map[string][]byte, stageDir string) string {
 	t.Helper()
-	dir := t.TempDir()
-	cmd := exec.Command("tar", "-xf", "-")
-	cmd.Dir = dir
-	cmd.Stdin = strings.NewReader(string(files[StageTarName]))
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("tar expand: %v: %s", err, out)
-	}
 	writeStage := func(name string, data []byte) string {
 		t.Helper()
 		p := filepath.Join(stageDir, name)
@@ -237,7 +231,7 @@ func guestWritebackBootstrap(t *testing.T, files map[string][]byte, stageDir str
 	}
 	writeStage(StagePackName, files[StagePackName])
 	writeStage(StageMetaName, files[StageMetaName])
-	return writebackGuestGit(t, dir, stageDir)
+	return writebackGuestGit(t, t.TempDir(), stageDir)
 }
 
 // writebackGuestGit runs the exact git command chain the rc.sandbox
@@ -314,12 +308,12 @@ func TestBuildWritebackStage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildStageBundle: %v", err)
 	}
-	if len(files[StageTarName]) == 0 || len(files[StagePackName]) == 0 || len(files[StageMetaName]) == 0 {
-		t.Fatalf("missing writeback artifacts: tar=%d pack=%d meta=%d",
-			len(files[StageTarName]), len(files[StagePackName]), len(files[StageMetaName]))
+	if len(files[StagePackName]) == 0 || len(files[StageMetaName]) == 0 {
+		t.Fatalf("missing writeback artifacts: pack=%d meta=%d",
+			len(files[StagePackName]), len(files[StageMetaName]))
 	}
-	if _, polluted := files[StageBundleName]; polluted {
-		t.Error("replay bundle shipped in a write-back stage")
+	if _, polluted := files[StageTarName]; polluted {
+		t.Error("worktree.tar shipped in a write-back stage — the pack is the content (ENOSPC lesson)")
 	}
 	meta := parseStageMeta(t, func() string {
 		p := filepath.Join(t.TempDir(), StageMetaName)
@@ -735,9 +729,10 @@ func TestSpawnFreshImplementorWritebackStage(t *testing.T) {
 		t.Errorf("git.relay rule rows = %d, want 1", n)
 	}
 	// The model-provider rule seeded at spawn (p5gate gap): the guest's pi
-	// must reach api.z.ai through the proxy with the zai credential ref.
+	// runs the BAKED default (openrouter/nemotron) — the rule must match or
+	// the leg starves at its first model call.
 	if err := pool.QueryRow(context.Background(),
-		`SELECT count(*) FROM sandbox_egress_rules WHERE agent_id='implementor-vm-1' AND host='api.z.ai' AND credential_ref='zai'`).Scan(&n); err != nil {
+		`SELECT count(*) FROM sandbox_egress_rules WHERE agent_id='implementor-vm-1' AND host='openrouter.ai' AND credential_ref='openrouter'`).Scan(&n); err != nil {
 		t.Fatalf("model rule row: %v", err)
 	}
 	if n != 1 {

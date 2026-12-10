@@ -101,13 +101,15 @@ ip link set lo up 2>/dev/null || true
 #   RO (reviewer): worktree.tar + task.bundle (replayed seed bundle,
 #     refs/heads/task + refs/heads/origin/main) — offline browse + review
 #     diff, no network, no pushes.
-#   RW (implementor/fixer/merger): worktree.tar + task.pack (thin pack with
-#     REAL SHAs: tip tree + commit chain down to the merge-base) + task.meta
-#     (KEY=VALUE sourced below: branch/head/base/remote/identity). The
-#     guest repo is created SHALLOW at the merge-base so fetch/push
-#     negotiation through the git relay only ever moves the slice above
-#     the boundary. Pushes land on the SAME branch name the pipeline's
-#     drainer and merge queue address.
+#   RW (implementor/fixer/merger): task.pack (thin pack with REAL SHAs:
+#     tip tree + commit chain down to the merge-base — NO tar, the pack is
+#     the content) + task.meta (KEY=VALUE sourced below: branch/head/base/
+#     remote/identity). git unpack → refs → shallow → remote → identity →
+#     reset --hard materializes /work from the packed tip tree. The guest
+#     repo is created SHALLOW at the merge-base so fetch/push negotiation
+#     through the git relay only ever moves the slice above the boundary.
+#     Pushes land on the SAME branch name the pipeline's drainer and merge
+#     queue address.
 # Failure must be LOUD on the serial console: an empty-/work reviewer would
 # fabricate a verdict; a write-back agent without git cannot deliver. On
 # success /stage is removed — its ~90 MB are dead weight for the rest of
@@ -115,32 +117,28 @@ ip link set lo up 2>/dev/null || true
 if [ -f /stage/task.meta ]; then
   . /stage/task.meta
   mkdir -p /work
-  if tar -xf /stage/worktree.tar -C /work; then
-    # The rootfs bakes /work with the BUILD host's uid (mkrootfs runs
-    # unprivileged; mke2fs -d preserves the staging dir's ownership), and
-    # busybox tar as root restores the tar's uid fields — barceloneta's.
-    # git then refuses the repo ("detected dubious ownership"). The guest
-    # is single-user root: reclaim the tree (observed live on the p5gate
-    # box proof 09/12).
-    chown -R 0:0 /work 2>/dev/null || true
-    if git -C /work init -q \
-       && git -C /work unpack-objects -q < /stage/task.pack \
-       && git -C /work update-ref "refs/heads/$stage_branch" "$stage_head" \
-       && git -C /work symbolic-ref HEAD "refs/heads/$stage_branch" \
-       && printf '%s\n' "$stage_base" > /work/.git/shallow \
-       && { [ -z "$stage_remote" ] \
-            || { git -C /work remote add origin "$stage_remote" \
-                 && git -C /work config remote.origin.fetch \
-                      '+refs/heads/main:refs/remotes/origin/main'; }; } \
-       && git -C /work config user.name "$stage_ident_name" \
-       && git -C /work config user.email "$stage_ident_email" \
-       && git -C /work reset -q --hard; then
-      rm -rf /stage
-    else
-      echo "STAGE-IN-FAILED: write-back git bootstrap (pack/refs/shallow/remote)" >&2
-    fi
+  # The rootfs bakes /work with the BUILD host's uid (mkrootfs runs
+  # unprivileged; mke2fs -d preserves the staging dir's ownership) — git
+  # refuses the repo ("detected dubious ownership") BEFORE anything else
+  # can run. The guest is single-user root: reclaim FIRST (observed live
+  # on the p5gate box proof 09/12 and again on the MAQ-304 pack-only
+  # bootstrap).
+  chown -R 0:0 /work 2>/dev/null || true
+  if git -C /work init -q \
+     && git -C /work unpack-objects -q < /stage/task.pack \
+     && git -C /work update-ref "refs/heads/$stage_branch" "$stage_head" \
+     && git -C /work symbolic-ref HEAD "refs/heads/$stage_branch" \
+     && printf '%s\n' "$stage_base" > /work/.git/shallow \
+     && { [ -z "$stage_remote" ] \
+          || { git -C /work remote add origin "$stage_remote" \
+               && git -C /work config remote.origin.fetch \
+                    '+refs/heads/main:refs/remotes/origin/main'; }; } \
+     && git -C /work config user.name "$stage_ident_name" \
+     && git -C /work config user.email "$stage_ident_email" \
+     && git -C /work reset -q --hard; then
+    rm -rf /stage
   else
-    echo "STAGE-IN-FAILED: tar extract /stage/worktree.tar" >&2
+    echo "STAGE-IN-FAILED: write-back git bootstrap (pack/refs/shallow/remote)" >&2
   fi
 elif [ -f /stage/worktree.tar ]; then
   mkdir -p /work

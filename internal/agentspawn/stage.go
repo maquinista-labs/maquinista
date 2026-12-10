@@ -33,14 +33,10 @@
 // RW (implementor/fixer/merger — the push-capable set, MAQ-304): these
 // roles deliver through the credentialed git relay (MAQ-302), so their git
 // state MUST carry REAL SHAs — a push of replayed commits would diverge the
-// upstream branch and poison the PR. Artifacts:
-//
-//	worktree.tar — same committed-tree tar, taken at the AUTHORITATIVE
-//	  tip: when the branch already has guest pushes the host worktree never
-//	  received, origin/<branch> is strictly ahead and the stage snapshots
-//	  THAT tip (the next leg must continue the pushed work, not the stale
-//	  host copy). Local HEAD stays the source when the remote is not ahead
-//	  (never-pushed branch, or a host-side push the worktree already has).
+// upstream branch and poison the PR. Artifacts (NO tar: the pack carries
+// the tip's complete tree and the guest's `git reset --hard` materializes
+// /work from it — shipping both doubled the cost and blew the 512M rootfs
+// disk ENOSPC-tight on the box, live-found in the MAQ-304 proof):
 //
 //	task.pack — a thin git pack with REAL SHAs: the tip's FULL tree plus
 //	  every commit from the tip back to the merge-base (inclusive), and
@@ -384,15 +380,11 @@ func buildWritebackStage(worktree, remoteURL string) (map[string][]byte, error) 
 		revs = append(revs, "^"+base+"^")
 	}
 
-	// 1. Committed tree tar at the authoritative tip.
-	tarBuf, err := gitBytes(worktree, "archive", "--format=tar", tip)
-	if err != nil {
-		return nil, fmt.Errorf("stage: archive %s: %w", tip, err)
-	}
-
-	// 2. Thin pack: full tip tree (explicit ls-tree — rev-list's
-	// reachability exclusion would silently drop tree objects shared with
-	// the base's ancestry) + the commit chain tip..base + the base commit
+	// 1. Thin pack (the ONLY bulk artifact — no tar: the tip tree inside the
+	// pack is the content; the guest's reset --hard materializes /work from
+	// it). Full tip tree via explicit ls-tree — rev-list's reachability
+	// exclusion would silently drop tree objects shared with the base's
+	// ancestry — unioned with the commit chain tip..base + the base commit
 	// itself (the shallow root must EXIST so refs resolve; its parent stays
 	// absent and .git/shallow names the boundary).
 	objs, err := gitOut(worktree, revs...)
@@ -467,7 +459,6 @@ func buildWritebackStage(worktree, remoteURL string) (map[string][]byte, error) 
 		"stage_ident_email=" + shellQuote(email) + "\n"
 
 	return map[string][]byte{
-		StageTarName:  tarBuf,
 		StagePackName: packBuf,
 		StageMetaName: []byte(meta),
 	}, nil
