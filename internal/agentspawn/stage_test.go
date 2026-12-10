@@ -716,6 +716,15 @@ func TestSpawnFreshImplementorWritebackStage(t *testing.T) {
 	if n != 1 {
 		t.Errorf("git.relay rule rows = %d, want 1", n)
 	}
+	// The model-provider rule seeded at spawn (p5gate gap): the guest's pi
+	// must reach api.z.ai through the proxy with the zai credential ref.
+	if err := pool.QueryRow(context.Background(),
+		`SELECT count(*) FROM sandbox_egress_rules WHERE agent_id='implementor-vm-1' AND host='api.z.ai' AND credential_ref='zai'`).Scan(&n); err != nil {
+		t.Fatalf("model rule row: %v", err)
+	}
+	if n != 1 {
+		t.Errorf("api.z.ai rule rows = %d, want 1 (guest leg starves without it)", n)
+	}
 }
 
 // TestSpawnFreshImplementorWithoutGitSeamFailsLoud: a write-back guest

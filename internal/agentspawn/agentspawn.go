@@ -152,6 +152,56 @@ func backendFor(role string, prov sandbox.Provider) sandbox.Provider {
 	return prov
 }
 
+// guestModelRules maps a pi provider prefix to the egress rule a guest
+// session needs to reach its model. The rootfs bakes the zai config as the
+// default provider (P4-7: pi + z.ai GLM); MAQUINISTA_PI_MODEL can override
+// to another provider ("openrouter/…"). The p5gate box proof exposed the
+// gap: egress rules are per agent id with an FK to agents and NOTHING
+// seeded the model rule on spawn — every guest pipeline leg would boot,
+// never reach its model, and starve into the freeze watchdog. Seeding is
+// part of the spawn now, default-deny like everything egress: a provider
+// with no entry REFUSES the spawn loudly rather than booting a guest that
+// cannot speak.
+var guestModelRules = map[string]guestModelRule{
+	"zai":        {host: "api.z.ai", credRef: "zai"},
+	"openrouter": {host: "openrouter.ai", credRef: "openrouter"},
+}
+
+type guestModelRule struct {
+	host    string
+	credRef string
+}
+
+// modelProvider extracts the provider prefix of a pi model reference
+// ("zai/glm-5.3-flash" → "zai"); empty override = the baked default (zai).
+func modelProvider(modelOverride string) string {
+	if modelOverride == "" {
+		return "zai"
+	}
+	if i := strings.Index(modelOverride, "/"); i > 0 {
+		return modelOverride[:i]
+	}
+	return ""
+}
+
+// seedGuestModelRule inserts the model-provider egress rule for a guest
+// spawn. The agents row must exist (FK) — SpawnFresh pre-registers before
+// the provider branch runs. ON CONFLICT DO NOTHING keeps it idempotent.
+func seedGuestModelRule(ctx context.Context, pool *pgxpool.Pool, agentID, modelOverride string) error {
+	prefix := modelProvider(modelOverride)
+	rule, ok := guestModelRules[prefix]
+	if !ok {
+		return fmt.Errorf("no egress rule for model provider %q (model %q) — add it to guestModelRules or the guest cannot reach its model", prefix, modelOverride)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO sandbox_egress_rules (agent_id, host, scheme, credential_ref)
+		VALUES ($1, $2, 'https', $3) ON CONFLICT DO NOTHING
+	`, agentID, rule.host, rule.credRef); err != nil {
+		return fmt.Errorf("model egress rule insert (%s): %w", rule.host, err)
+	}
+	return nil
+}
+
 // ArmGitRelay arms the credentialed git seam for a write-back guest agent
 // (MAQ-304): resolves the worktree's origin slug, inserts the idempotent
 // sandbox_egress_rules row (host=git.relay, credential_ref NULL — the
@@ -219,6 +269,12 @@ func guestEnvFrom(env map[string]string, runnerType, modelOverride string) map[s
 func spawnFreshVM(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config, p FreshParams, runnerType string, role string, prov sandbox.Provider) (string, error) {
 	if err := prov.EnsureSession(cfg.TmuxSessionName); err != nil {
 		return "", fmt.Errorf("ensure sandbox session: %w", err)
+	}
+	// Model-provider egress rule (p5gate follow-up): without it the guest
+	// boots but never reaches its model — the leg starves into the freeze
+	// watchdog. Fatal: a spawn without its model rule is a dead session.
+	if err := seedGuestModelRule(ctx, pool, p.AgentID, p.ModelOverride); err != nil {
+		return "", fmt.Errorf("agentspawn: %s model egress seed: %w", p.AgentID, err)
 	}
 	// Pre-boot stage-in (ADR-0021 unblock 4, MAQ-301; write-back variant
 	// MAQ-304): a task-scoped guest-capable role enters the VM WITH its
