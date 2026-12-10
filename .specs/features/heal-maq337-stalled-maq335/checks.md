@@ -137,3 +137,31 @@ $ psql "$DATABASE_URL" -c "SELECT id, role, status FROM agents WHERE task_id='05
 `tasks release` on 059029e4 was deliberately skipped: Release retires every
 non-dead row for the task and would have killed the healthy mid-round r2
 (maq334 precedent).
+
+## C9 — Proof-run flake: TestEnsureAgent_Concurrency_UniqueLive (load-sensitive, pre-existing)
+
+```
+$ ./scripts/maquinista-done 7b3565b5-… "<summary>"        # full suite, ~16:20, box loaded (reviewer r2 round + healer fleet)
+--- FAIL: TestEnsureAgent_Concurrency_UniqueLive (2.94s)
+    ensure_agent_test.go:166: unexpected error: ensure_agent: insert agents:
+      ERROR: duplicate key value violates unique constraint "agents_pkey" (SQLSTATE 23505)
+    ensure_agent_test.go:170: success=1 alreadyLive=0, want 1 and 1
+FAIL	github.com/maquinista-labs/maquinista/internal/orchestrator	10.685s
+ok  	github.com/maquinista-labs/maquinista/internal/pipeline	370.905s   # every other package green
+
+$ cd /home/barceloneta/code/maquinista.maq337
+$ go test ./internal/orchestrator/ -run TestEnsureAgent_Concurrency_UniqueLive -count=3
+--- PASS: TestEnsureAgent_Concurrency_UniqueLive (1.32s)   # x3
+ok  	github.com/maquinista-labs/maquinista/internal/orchestrator	4.121s
+```
+
+Mechanism (internal/orchestrator/ensure_agent.go): `mintAgentID` runs before
+the INSERT, outside the transaction — two concurrent callers can mint the
+same id; the loser violates `agents_pkey`, which the handler only maps to the
+already-live sentinel for `uq_agents_task_live`, so it surfaces as an
+unexpected error. Branch under proof is markdown-only (this dossier); the
+race exists on `main`. Filed as class observation #3 in plan.md — fix belongs
+to a dedicated orchestrator ticket, not this heal (evidence-only precedent).
+The fail branch reset the task to `ready` (attempt 0/3, claim cleared) —
+scheduler re-dispatch is the sanctioned retry transition; the next leg only
+re-runs the done verb.

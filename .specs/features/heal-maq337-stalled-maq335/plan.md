@@ -82,6 +82,16 @@ on main, and the first-token amplifier is owned by
    the auto-resolution arms, but it is the third card of this family filed
    into a transient window (328, 334, 337); a sweep-side grace window or a
    faster respawn re-drive would cut the noise at the source.
+3. **`TestEnsureAgent_Concurrency_UniqueLive` flakes under box load** (hit by
+   this heal's own proof run, checks.md C9): `mintAgentID` runs outside the
+   insert transaction, so two concurrent `EnsureAgent` callers can mint the
+   SAME id before either row exists; the loser violates `agents_pkey`
+   (23505), which the error handler does not map to the
+   `ErrAgentAlreadyLive` sentinel (it only matches `uq_agents_task_live`),
+   so the test's `want 1 and 1` sees an unexpected error. Isolation proof:
+   `-count=3` green at this commit. Fix sketch for a dedicated ticket: on a
+   pkey-duplicate insert error, take the same `lookupLiveAgent` fallback as
+   the unique-live arm (or mint+insert inside one transaction with a retry).
 
 What this PR carries instead is this dossier (`plan.md` + `checks.md` with
 command-exit proofs), so the review pipeline validates the heal — the
@@ -95,3 +105,15 @@ stalled work, `pr_url`/`pr_state` are stamped, and live reviewer r2 continues
 the round on its own — its verdict now lands in a mergeable state. This
 dossier's PR exists so the heal task itself (7b3565b5 / MAQ-337) completes
 through the PR route (`set-pr` + `release` + done verb).
+
+## Proof note for this PR's reviewer (added post-flake)
+
+This heal's first done-verb proof run failed on the C9 flake (single test,
+load-sensitive, markdown-only branch). Re-dispatch is the sanctioned
+transition: the next implementor leg should find this PR open + stamped and
+only needs to re-run the done verb — no new PR, no re-diagnosis. When
+reviewing, if the full suite trips `TestEnsureAgent_Concurrency_UniqueLive`,
+re-run that package in isolation (`go test ./internal/orchestrator/ -run
+TestEnsureAgent_Concurrency_UniqueLive -count=3`) — green isolation runs at
+this commit are the acceptance signal; the race itself is observation #3
+above, owned separately.
