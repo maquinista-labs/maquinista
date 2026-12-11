@@ -44,6 +44,10 @@ MAQUINISTA_DEFAULT_PROJECT=myproject
 MAQUINISTA_DEFAULT_AGENT=maquinista
 # Working directory for the default agent (defaults to $HOME).
 # MAQUINISTA_DEFAULT_CWD=~/code/maquinista
+# Root for throwaway pipeline trees (merge-gate clones) and the gate's
+# TMPDIR/GOTMPDIR. On boxes where /tmp is a small partition, point this at
+# the same large partition as the workspaces (defaults to os.TempDir()).
+# MAQUINISTA_WORKSPACE_TMP_DIR=~/maquinista/tmp
 # MAQUINISTA_QUEUE_TOPIC_ID=123       # topic ID for queue status notifications
 # MAQUINISTA_APPROVALS_TOPIC_ID=456   # topic ID for approval requests
 

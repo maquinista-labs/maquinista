@@ -231,6 +231,15 @@ type Config struct {
 	// DefaultStallGrace) — deliberately wider than the freeze watchdog's
 	// spawn bound so the sweep never races a leg still working the task.
 	StallGrace time.Duration
+	// DiskWatchPath is the mount/path whose free space the doctor watches
+	// (MAQ-298: /tmp, a small separate partition the merge gate used to
+	// fill with clones + go-build work dirs). Empty disables the disk arm —
+	// ConfigFromEnv supplies the default for production; hand-built test
+	// configs opt in explicitly.
+	DiskWatchPath string
+	// DiskFreeMin is the free-space floor that opens the low-disk card
+	// (default DefaultDiskFreeMin = 500 MiB).
+	DiskFreeMin int64
 }
 
 // EffectiveMaxAutoHeals applies the tier-1 budget default.
@@ -255,6 +264,8 @@ func ConfigFromEnv() Config {
 		Grace:          DefaultGrace,
 		Interval:       DefaultSweepInterval,
 		SandboxBackend: strings.TrimSpace(os.Getenv("MAQUINISTA_SANDBOX_BACKEND")),
+		DiskWatchPath:  DefaultDiskWatchPath,
+		DiskFreeMin:    DefaultDiskFreeMin,
 	}
 	if v := os.Getenv(GraceEnv); v != "" {
 		if d, err := time.ParseDuration(v); err == nil && d > 0 {
@@ -448,6 +459,9 @@ type Result struct {
 	TaskOpened   int // task cards newly claimed this sweep
 	TaskHealed   int // open task cards resolved (premise healed)
 	TaskGone     int // open task cards resolved (task row deleted)
+	// MAQ-298 low-disk arm.
+	DiskOpened int // low-disk cards newly claimed this sweep
+	DiskHealed int // low-disk cards auto-resolved (free space recovered)
 }
 
 // claimCard inserts the open card; the partial unique index
@@ -484,6 +498,12 @@ func claimCard(ctx context.Context, pool *pgxpool.Pool, a UnregisteredAgent, det
 // so one check covers both.
 func SweepOnce(ctx context.Context, pool *pgxpool.Pool, cfg Config) (Result, error) {
 	var res Result
+	// MAQ-298 disk arm: warn before a small temp partition fills and the
+	// merge gate dies with ENOSPC. Best-effort — a stat failure must not
+	// block the other sweeps.
+	if err := sweepDisk(ctx, pool, cfg, &res); err != nil {
+		log.Printf("doctor: disk sweep: %v", err)
+	}
 	// MAQ-321 state-vs-artifact sweep — runs for EVERY backend, before the
 	// firecracker gate: tasks and their PR artifacts are host-side state
 	// (set-pr, the merge enqueue pass, the review dispatch all run on the

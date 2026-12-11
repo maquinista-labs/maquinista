@@ -71,6 +71,19 @@ const (
 	// tree with no marker or a dead owner is abandoned and still trips the
 	// check.
 	gateOwnerMarker = "owner.pid"
+	// goBuildDirPrefix is the Go toolchain's per-run work-directory prefix
+	// (TMPDIR/GOTMPDIR/go-buildNNN). The gate sets both TMPDIR and GOTMPDIR
+	// to its own clone root, so its work dirs die with the clone; this
+	// prefix exists for the stale leftovers older binaries (and unrelated
+	// `go` invocations) leave in /tmp.
+	goBuildDirPrefix = "go-build"
+	// staleGateTempAge bounds the best-effort /tmp go-build sweep: only work
+	// dirs whose mtime is older than this are removed. The box runs sibling
+	// suites/gates concurrently (healer fleet), so a blind `rm -rf
+	// /tmp/go-build*` would kill a live compile — age is the conservative
+	// discriminator, and the configured workspace root (below) means new
+	// gates no longer deposit work there.
+	staleGateTempAge = time.Hour
 	// buildGateTimeout caps a single gate build. The box compiles this repo
 	// in ~60-90s warm (the added-latency budget); 10m is runaway insurance,
 	// not a latency target. A timed-out build is infrastructure trouble
@@ -173,6 +186,13 @@ func gateTree(worktreeDir, ref string) (dir string, cleanup func(), err error) {
 	if err := ensureWorkspaceTmpRoot(tmpRoot); err != nil {
 		return "", nil, fmt.Errorf("gate tree: %w", err)
 	}
+	// MAQ-298: reclaim abandoned gate clones and old Go work dirs before
+	// materializing. A gate killed mid-build leaves a full clone + go-build
+	// tree behind; on a small /tmp partition the next gate then dies with
+	// ENOSPC while materializing (2026-12-07 21:08-21:16). Best-effort and
+	// live-safe: gate clones stamped with a live owner are skipped, and only
+	// go-build dirs older than staleGateTempAge are removed.
+	cleanupGateLeftovers(tmpRoot)
 	root, err := os.MkdirTemp(tmpRoot, gateCloneDirPrefix)
 	if err != nil {
 		return "", nil, fmt.Errorf("gate tree: temp dir: %w", err)
@@ -206,6 +226,64 @@ func gateTree(worktreeDir, ref string) (dir string, cleanup func(), err error) {
 		return "", nil, fmt.Errorf("gate tree: materialize %s: %w", ref, err)
 	}
 	return dir, cleanup, nil
+}
+
+// cleanupGateLeftovers removes abandoned gate trees and stale Go work dirs
+// before a gate materializes (MAQ-298). It sweeps the resolved workspace
+// root, os.TempDir() and the legacy /tmp partition (deduped): deployments
+// that configured MAQUINISTA_WORKSPACE_TMP_DIR off /tmp still carry leftovers
+// from pre-MAQ-298 binaries and from unrelated `go` runs. All errors and
+// races are non-fatal — this is best-effort reclamation, never a gate
+// blocker.
+func cleanupGateLeftovers(tmpRoot string) {
+	cwd, _ := os.Getwd()
+	now := time.Now()
+	seen := map[string]bool{}
+	for _, root := range []string{tmpRoot, os.TempDir(), "/tmp"} {
+		root = filepath.Clean(root)
+		if seen[root] {
+			continue
+		}
+		seen[root] = true
+		cleanupGateRoot(root, cwd, now)
+	}
+}
+
+// cleanupGateRoot is one root's reclamation pass (split from
+// cleanupGateLeftovers so tests exercise it against a private tree without
+// touching the shared /tmp).
+func cleanupGateRoot(root, cwd string, now time.Time) {
+	leaks, _ := gateLeaks(root, cwd, mergeGateDirPrefix, gateCloneDirPrefix)
+	for _, leak := range leaks {
+		if err := os.RemoveAll(leak); err != nil {
+			log.Printf("pipeline: gate cleanup: remove %s: %v (continuing)", leak, err)
+			continue
+		}
+		log.Printf("pipeline: gate cleanup: removed abandoned %s", leak)
+	}
+	cleanupStaleGoBuildDirs(root, now)
+}
+
+// cleanupStaleGoBuildDirs removes go-build* work dirs under root whose mtime
+// is older than staleGateTempAge. Live (recent) dirs belong to a concurrent
+// compile and are left alone — the age window is deliberately wider than any
+// gate leg.
+func cleanupStaleGoBuildDirs(root string, now time.Time) {
+	leftovers, _ := filepath.Glob(filepath.Join(root, goBuildDirPrefix+"*"))
+	for _, dir := range leftovers {
+		fi, err := os.Stat(dir)
+		if err != nil || !fi.IsDir() {
+			continue
+		}
+		if now.Sub(fi.ModTime()) < staleGateTempAge {
+			continue
+		}
+		if err := os.RemoveAll(dir); err != nil {
+			log.Printf("pipeline: gate cleanup: remove stale %s: %v (continuing)", dir, err)
+			continue
+		}
+		log.Printf("pipeline: gate cleanup: removed stale %s", dir)
+	}
 }
 
 // gateLeaks reports gate-tree leftovers under root for the given prefixes,
@@ -296,7 +374,7 @@ func runBuildGate(ctx context.Context, worktreeDir, ref string) (passed bool, ou
 	defer cancel()
 	cmd := exec.CommandContext(buildCtx, buildGateCmd[0], buildGateCmd[1:]...)
 	cmd.Dir = dir
-	cmd.Env = gateEnv()
+	cmd.Env = gateEnv(filepath.Dir(dir))
 	out, err := cmd.CombinedOutput()
 	if err == nil {
 		return true, "", nil
@@ -352,7 +430,7 @@ func runTestGate(ctx context.Context, worktreeDir, ref, baseRef string) (passed 
 	args := append(append([]string{}, testGateCmd[1:]...), pkgs...)
 	cmd := exec.CommandContext(testCtx, testGateCmd[0], args...)
 	cmd.Dir = dir
-	cmd.Env = gateEnv()
+	cmd.Env = gateEnv(filepath.Dir(dir))
 	out, err := cmd.CombinedOutput()
 	if err == nil {
 		return true, gateCmd, "", nil
@@ -484,18 +562,33 @@ func trimTailLines(s string, n int) string {
 // different inputs than every developer shell and CI — e.g. a DB-backed
 // test reading DATABASE_URL quietly runs against prod inside the gate while
 // passing everywhere else. An env-dependent gate gates nothing. Keep only
-// toolchain plumbing (PATH/HOME, GO*/SSH agent, locale, tmpdir); a test
-// that legitimately needs a variable sets it itself (t.Setenv), it does
-// not inherit the daemon's runtime config.
-func gateEnv() []string {
+// toolchain plumbing (PATH/HOME, GO*/SSH agent, locale); a test that
+// legitimately needs a variable sets it itself (t.Setenv), it does not
+// inherit the daemon's runtime config.
+//
+// TMPDIR/GOTMPDIR are NOT inherited (MAQ-298): the daemon's ambient TMPDIR
+// may point at the 2.7G /tmp partition, and `go test` spills its build/test
+// work there — every gate added pressure until the clone itself died with
+// ENOSPC. The gate instead receives tmpDir, the configured workspace
+// root's per-gate clone root, so temp lives on the same large partition as
+// the tree and disappears with it. This is config-resolved, not ambient.
+func gateEnv(tmpDir string) []string {
 	keepExact := map[string]bool{
 		"PATH": true, "HOME": true, "USER": true, "SHELL": true,
-		"LOGNAME": true, "TMPDIR": true, "LANG": true,
+		"LOGNAME": true, "LANG": true,
 	}
 	keepPrefix := []string{"GO", "SSH_", "LC_"}
-	env := make([]string, 0, 16)
+	forced := map[string]bool{}
+	if tmpDir != "" {
+		forced["TMPDIR"] = true
+		forced["GOTMPDIR"] = true
+	}
+	env := make([]string, 0, 18)
 	for _, kv := range os.Environ() {
 		k, _, _ := strings.Cut(kv, "=")
+		if forced[k] {
+			continue
+		}
 		if keepExact[k] {
 			env = append(env, kv)
 			continue
@@ -506,6 +599,9 @@ func gateEnv() []string {
 				break
 			}
 		}
+	}
+	if tmpDir != "" {
+		env = append(env, "TMPDIR="+tmpDir, "GOTMPDIR="+tmpDir)
 	}
 	return env
 }
