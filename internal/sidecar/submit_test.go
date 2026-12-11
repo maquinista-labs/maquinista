@@ -8,6 +8,7 @@ package sidecar
 // box; one manual `tmux send-keys … Enter` started the same leg instantly.
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
@@ -17,13 +18,15 @@ import (
 )
 
 // paneInstance models a TUI pane: CapturePane returns the queued frames and
-// SendKeysWithDelay("", 0) is the submit keystroke that empties the box.
+// Submit (falling back to SendKeysWithDelay("", 0)) is the keystroke that
+// empties the box.
 type paneInstance struct {
-	frames   []string // frames[0] is what the pane shows right after the drive
-	enters   int
-	sendErr  error
-	capErr   error
-	submitsA int // how many Enter presses it takes before the box clears
+	frames      []string // frames[0] is what the pane shows right after the drive
+	enters      int
+	cleanSubmit int // Submit() calls (the MAQ-342 bare-Enter retry path)
+	sendErr     error
+	capErr      error
+	submitsA    int // how many Enter presses it takes before the box clears
 }
 
 func (p *paneInstance) ID() string            { return "@1" }
@@ -34,9 +37,19 @@ func (p *paneInstance) SendKeysWithDelay(text string, _ int) error {
 	if p.sendErr != nil {
 		return p.sendErr
 	}
-	if text == "" { // the re-send submit path
+	if text == "" { // the fallback re-send submit path
 		p.enters++
 	}
+	return nil
+}
+
+// Submit is the clean MAQ-342 retry: a bare Enter, never an empty paste.
+func (p *paneInstance) Submit() error {
+	if p.sendErr != nil {
+		return p.sendErr
+	}
+	p.enters++
+	p.cleanSubmit++
 	return nil
 }
 func (p *paneInstance) CapturePane(bool) (string, error) {
@@ -119,6 +132,9 @@ func TestEnsureSubmittedResendsEnterUntilTaken(t *testing.T) {
 	if inst.enters == 0 {
 		t.Fatal("a parked prompt must trigger at least one re-sent Enter")
 	}
+	if inst.cleanSubmit == 0 {
+		t.Fatal("the retry must use the clean Submit path (bare Enter, no empty paste framing)")
+	}
 }
 
 func TestEnsureSubmittedNoopWhenTaken(t *testing.T) {
@@ -152,5 +168,44 @@ func TestEnsureSubmittedBlindBackendIsBestEffort(t *testing.T) {
 	m := &Manager{}
 	if err := m.ensureSubmitted(inst, driveText); err != nil {
 		t.Fatalf("a backend that cannot capture must not fail the drive: %v", err)
+	}
+}
+
+// TestParkedSubmitFailsLoudAtDrive is the MAQ-342 regression: a driven guest
+// leg whose submit is swallowed must not sit silent until the freeze bound.
+// The drive returns the typed parked error, the inbox row fails immediately,
+// and a named prompt_parked observation lands on the task ledger.
+func TestParkedSubmitFailsLoudAtDrive(t *testing.T) {
+	pool := setupWatch(t)
+	ctx := context.Background()
+	const inboxID = "11111111-1111-1111-1111-111111111111"
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO agent_inbox (id, agent_id, from_kind, content, status, attempts, max_attempts)
+		VALUES ($1, 'impl-tw', 'user', '{"type":"text","text":"prompt"}'::jsonb, 'pending', 0, 1)
+	`, inboxID); err != nil {
+		t.Fatalf("seed inbox: %v", err)
+	}
+	cfg := watchConfig("impl-tw")
+	cfg.SubmitConfirmTimeout = 0
+	s := New(pool, cfg, PtyDriverFunc(func(ctx context.Context, text string) error {
+		return &SubmitParkedError{Attempts: 4}
+	}), noopTailer{})
+
+	processed, err := s.processOneInbox(ctx)
+	if err != nil {
+		t.Fatalf("processOneInbox: %v", err)
+	}
+	if !processed {
+		t.Fatal("the inbox row must be claimed and driven")
+	}
+	if n := countRows(t, pool, `SELECT COUNT(*) FROM task_context WHERE cause = 'prompt_parked'`); n != 1 {
+		t.Fatalf("prompt_parked observations = %d, want 1", n)
+	}
+	var lastError string
+	if err := pool.QueryRow(ctx, `SELECT COALESCE(last_error,'') FROM agent_inbox WHERE id=$1`, inboxID).Scan(&lastError); err != nil {
+		t.Fatalf("read inbox: %v", err)
+	}
+	if !strings.Contains(lastError, "never submitted") {
+		t.Fatalf("inbox last_error = %q, want the parked submit error", lastError)
 	}
 }

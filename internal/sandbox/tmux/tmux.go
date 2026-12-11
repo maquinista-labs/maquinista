@@ -67,7 +67,10 @@ type Instance struct {
 }
 
 // compile-time interface conformance.
-var _ sandbox.Instance = Instance{}
+var (
+	_ sandbox.Instance  = Instance{}
+	_ sandbox.Submitter = Instance{}
+)
 
 // ID implements sandbox.Instance: the tmux window ID.
 func (i Instance) ID() string { return i.id }
@@ -80,6 +83,13 @@ func (i Instance) SendKeys(text string) error {
 // SendKeysWithDelay implements sandbox.Instance.
 func (i Instance) SendKeysWithDelay(text string, delayMs int) error {
 	return basetmux.SendKeysWithDelay(i.session, i.id, text, delayMs)
+}
+
+// Submit implements sandbox.Submitter: the tmux-native Enter key name, never
+// a literal CR inside a send-keys -l text write. Used by the sidecar's
+// parked-prompt retry (MAQ-342).
+func (i Instance) Submit() error {
+	return basetmux.SendEnter(i.session, i.id)
 }
 
 // CapturePane implements sandbox.Instance.

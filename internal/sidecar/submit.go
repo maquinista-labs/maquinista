@@ -15,12 +15,14 @@ package sidecar
 // to the model.
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"regexp"
 	"strings"
 	"time"
 
+	"github.com/maquinista-labs/maquinista/internal/pipeline"
 	"github.com/maquinista-labs/maquinista/internal/sandbox"
 )
 
@@ -79,12 +81,37 @@ func promptParked(pane, text string) bool {
 	return strings.Contains(strings.Join(strings.Fields(strings.Join(box, "")), ""), tail)
 }
 
+// SubmitParkedError is the typed loud failure of the drive's submit phase:
+// the text is still in the input box after every Enter attempt. The sidecar
+// detects it immediately and writes a named prompt_parked event instead of
+// leaving the leg to the 30-minute freeze watchdog (MAQ-342).
+type SubmitParkedError struct {
+	Attempts int
+}
+
+func (e *SubmitParkedError) Error() string {
+	return fmt.Sprintf("prompt never submitted: the input box still holds the drive text after %d Enters", e.Attempts)
+}
+
+// submitEnter sends the bare submit keystroke through the backend's clean
+// path when it has one. On the VM backend the historical retry
+// (SendKeysWithDelay("", 0)) frames an EMPTY bracketed paste before the CR —
+// the exact framing that can lose the first Enter — so a parked prompt never
+// clears. tmux maps the same request to its native Enter key name.
+func submitEnter(inst sandbox.Instance) error {
+	if s, ok := inst.(sandbox.Submitter); ok {
+		return s.Submit()
+	}
+	return inst.SendKeysWithDelay("", 0)
+}
+
 // ensureSubmitted re-sends Enter until the prompt leaves the input box. The
 // first Enter already went out with SendKeysWithDelay; this only pays the
 // extra keystrokes when the runner clearly did not take the prompt, so a
-// healthy drive costs one CapturePane. A pane that never clears returns an
-// error: the inbox row then fails with its own retry instead of hanging
-// until the two-minute stall watch calls it a model stall.
+// healthy drive costs one CapturePane. A pane that never clears returns a
+// SubmitParkedError: the inbox row then fails with its own retry AND the
+// sidecar records the named event immediately, instead of hanging until the
+// two-minute stall watch (or the 30-minute freeze bound) notices.
 func (m *Manager) ensureSubmitted(inst sandbox.Instance, text string) error {
 	for attempt := 1; attempt <= submitAttempts; attempt++ {
 		pane, err := inst.CapturePane(false)
@@ -96,11 +123,9 @@ func (m *Manager) ensureSubmitted(inst sandbox.Instance, text string) error {
 		if !promptParked(pane, text) {
 			return nil
 		}
-		// Re-send the submit keystroke through the proven path: empty text
-		// then Enter (`tmux send-keys Enter` on the tmux side, a bare "\r"
-		// on the guest PTY). SendKeysWithDelay("", 0) is that pair, so the
-		// retry needs no new seam method.
-		if err := inst.SendKeysWithDelay("", 0); err != nil {
+		// Re-send the submit keystroke through the clean path: tmux `Enter`,
+		// the guest PTY's bare "\r" — never an empty bracketed paste.
+		if err := submitEnter(inst); err != nil {
 			return fmt.Errorf("re-send submit (attempt %d): %w", attempt, err)
 		}
 		log.Printf("sidecar: prompt still parked in the input box after the drive — re-sent Enter (attempt %d/%d)", attempt, submitAttempts)
@@ -110,5 +135,32 @@ func (m *Manager) ensureSubmitted(inst sandbox.Instance, text string) error {
 	if err == nil && !promptParked(pane, text) {
 		return nil
 	}
-	return fmt.Errorf("prompt never submitted: the input box still holds the drive text after %d Enters", submitAttempts)
+	return &SubmitParkedError{Attempts: submitAttempts}
+}
+
+// recordSubmitParked writes the named MAQ-342 event the moment the drive
+// gives up on the input box. It lands on the pipeline's task_context ledger
+// (cause prompt_parked) and — on the first inbox attempt — as one Pipeline
+// note, so a stuck leg is visible immediately instead of only as a freeze
+// 30 minutes later. The inbox row is failed separately and keeps its normal
+// retry/dead-row lifecycle.
+func (s *SidecarRunner) recordSubmitParked(ctx context.Context, parked *SubmitParkedError, inboxAttempt int) {
+	li, ok := s.legInfo(ctx)
+	if !ok || li.taskID == "" {
+		log.Printf("sidecar %s: PROMPT PARKED after %d Enters (no task row — journal only)", s.cfg.AgentID, parked.Attempts)
+		return
+	}
+	content := fmt.Sprintf("prompt parked (MAQ-342): the drive text stayed in the input box after %d clean Enters; the runner never took the prompt and the transcript never grew. The inbox row fails with its own retry instead of waiting for the freeze watchdog.", parked.Attempts)
+	log.Printf("sidecar %s: PROMPT PARKED — %s", s.cfg.AgentID, content)
+	if _, err := s.pool.Exec(ctx, `
+		INSERT INTO task_context (task_id, agent_id, kind, content, cause)
+		VALUES ($1, $2, 'observation', $3, $4)
+	`, li.taskID, s.cfg.AgentID, content, pipeline.CausePromptParked); err != nil {
+		log.Printf("sidecar %s: prompt-parked observation row: %v", s.cfg.AgentID, err)
+	}
+	if inboxAttempt <= 1 {
+		pipeline.NotifyTaskf(ctx, s.pool, li.taskID,
+			"🆘 %s: the runner never took its prompt — the text stayed in the input box after %d clean Enters and no transcript was produced. The message will retry; if it keeps failing the freeze watchdog re-dispatches the leg.",
+			pipeline.TaskTitle(ctx, s.pool, li.taskID), parked.Attempts)
+	}
 }

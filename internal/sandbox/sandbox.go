@@ -107,6 +107,19 @@ type Instance interface {
 	Alive() bool
 }
 
+// Submitter is the optional clean-submit capability (MAQ-342). A present
+// Enter is not enough on a TUI: a CR sent inside (or too soon after) a
+// bracketed-paste sequence, or a retry framed as an empty paste, can be
+// swallowed while the text visibly sits in the input box. Submit sends the
+// bare submit keystroke through the backend's native path — tmux's `Enter`
+// key name, the guest PTY's raw CR — with no paste framing, so the sidecar's
+// parked-prompt retry never re-enters the framing that lost the first Enter.
+// Backends that do not implement it keep the historical
+// SendKeysWithDelay("", 0) fallback.
+type Submitter interface {
+	Submit() error
+}
+
 // Destroyer is the optional hard-teardown capability (MAQ-335): stop a
 // booted instance by id — including one this process did not spawn (a VM
 // adopted after a daemon restart) — and reclaim its runtime resources (the

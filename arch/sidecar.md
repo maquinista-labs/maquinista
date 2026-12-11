@@ -114,6 +114,32 @@ leaves the pane silently un-prompted, the spawn failure the doctor's
 `doctor_unregistered_session` card surfaces; the dispatch above is what
 keeps that card from firing on mixed fleets.
 
+### Prompt-submit verification (MAQ-342)
+
+A VM leg can show the prompt text in the guest pi input box while the
+submit Enter never takes: the first CR can race the TUI's paste/input setup,
+and the MAQ-338 retry re-sent the key through `SendKeysWithDelay("", 0)` —
+which on the firecracker backend frames an EMPTY bracketed paste before the
+CR, reproducing the very framing that lost the first submit. The drive path
+now has two layers:
+
+1. **Clean submit retry.** The optional `sandbox.Submitter` capability sends
+the backend's native bare Enter (tmux `Enter`, guest PTY raw `\r`, no paste
+markers). `ensureSubmitted` uses it after the pane-still-parked check; a
+backend without the capability keeps the historical empty-text fallback.
+Each retry is followed by the normal settle, so the first attempt that lands
+clears the box.
+2. **Loud parked event + growth measurement.** After the last Enter still
+leaves the prompt parked, the driver returns the typed `SubmitParkedError`;
+the sidecar writes a `task_context` observation with cause `prompt_parked`
+(plus one Pipeline note on the first inbox attempt) and fails the row into
+its normal retry/`dead` lifecycle — not a silent wait for the freeze
+watchdog. On a successful drive the sidecar also logs the submit
+confirmation: the transcript watermark (`agents.last_transcript_at`) must
+advance within `MAQUINISTA_SUBMIT_CONFIRM_TIMEOUT` (default 20s) of the
+drive's submit phase, otherwise the journal carries a loud `submit
+UNCONFIRMED` line and the first-token watch continues the recovery.
+
 ## Migration path
 
 Per `plans/active/per-agent-sidecar.md`:

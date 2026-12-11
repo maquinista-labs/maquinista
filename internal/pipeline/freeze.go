@@ -139,6 +139,12 @@ const (
 	// in-place stall observations, so one value labels the whole
 	// hang-before-first-token class everywhere.
 	CauseFirstTokenStall = "first_token_stall"
+	// CausePromptParked: the drive never got the prompt out of the input
+	// box — text visibly parked, every submit Enter (including the clean
+	// MAQ-342 retries) swallowed. Unlike first_token_stall this failure is
+	// known at drive time, not after a transcript window, so the sidecar
+	// writes the observation immediately and the inbox row owns the retry.
+	CausePromptParked = "prompt_parked"
 )
 
 // FreezeCauseOf classifies a frozen agent from its monitor-written
