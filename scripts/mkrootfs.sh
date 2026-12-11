@@ -224,9 +224,16 @@ fi
 #   2. Custom providers need an apiKey in models.json (pi throws without
 #      one); the value baked here is the shared egress placeholder — the
 #      proxy replaces Authorization host-side from MAQUINISTA_EGRESS_CRED_<REF>,
-#      so nothing secret is baked into the image. 05/12: default flipped to
-#      the openrouter provider (z.ai out of balance; zai entry kept for the
-#      recharge switch — flipping settings.json + the egress rule is enough).
+#      so nothing secret is baked into the image.
+# 11/12: the baked default is deepseek/deepseek-v4.1-flash-1017 — the same
+# model the house runners use (1M ctx, tool calls, $0.045/M in, $0.25/M out).
+# History: 05/12 default moved from z.ai (out of balance) to
+# nvidia/nemotron-3.5-lightning:free; the free tier then hit
+# 429 free-models-per-day-high-balance and left every guest leg alive with no
+# brain. Same openrouter provider, so the egress rule
+# (guestModelRules["openrouter"]) is unchanged — this is a model swap only.
+# The zai entry stays for the recharge switch: flipping settings.json + the
+# egress rule is enough.
 mkdir -p "$STAGE/root/.pi/agent"
 cat > "$STAGE/root/.pi/agent/models.json" <<'EOF'
 {
@@ -237,11 +244,11 @@ cat > "$STAGE/root/.pi/agent/models.json" <<'EOF'
       "apiKey": "sandbox-egress-placeholder",
       "models": [
         {
-          "id": "nvidia/nemotron-3.5-lightning:free",
-          "name": "Gemini 2.5 Flash Lite (OpenRouter)",
-          "reasoning": false,
+          "id": "deepseek/deepseek-v4.1-flash-1017",
+          "name": "DeepSeek V4.1 Flash 1017 (OpenRouter)",
+          "reasoning": true,
           "input": ["text"],
-          "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+          "cost": {"input": 0.000000045, "output": 0.00000025, "cacheRead": 0.0000000025, "cacheWrite": 0},
           "contextWindow": 1048576,
           "maxTokens": 65536
         }
@@ -274,7 +281,7 @@ cat > "$STAGE/root/.pi/agent/settings.json" <<'EOF'
 {
   "lastChangelogVersion": "0.73.1",
   "defaultProvider": "openrouter",
-  "defaultModel": "nvidia/nemotron-3.5-lightning:free"
+  "defaultModel": "deepseek/deepseek-v4.1-flash-1017"
 }
 EOF
 
