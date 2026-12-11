@@ -158,6 +158,49 @@ func TestBuildStageBundleRejectsNonWorktree(t *testing.T) {
 	}
 }
 
+// TestBuildReplayStageSnapshotsOriginWhenAhead is the review-surface
+// regression: the implementor/fixer pushes through the relay and the host
+// worktree stays at the base. The reviewer's RO stage must snapshot
+// origin/<branch>, not local HEAD — otherwise the guest sees an empty
+// origin/main..HEAD diff and cannot review the pushed change.
+func TestBuildReplayStageSnapshotsOriginWhenAhead(t *testing.T) {
+	wt, origin, branch := writebackFixture(t)
+	simGuest := t.TempDir()
+	g := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=g", "GIT_AUTHOR_EMAIL=g@g", "GIT_COMMITTER_NAME=g", "GIT_COMMITTER_EMAIL=g@g")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %s: %v: %s", strings.Join(args, " "), err, out)
+		}
+	}
+	g(simGuest, "clone", "-q", wt, simGuest)
+	g(simGuest, "remote", "set-url", "origin", origin)
+	writeFile(t, simGuest, "pushed.txt", "landed via the relay\n")
+	g(simGuest, "add", ".")
+	g(simGuest, "commit", "-q", "-m", "guest pushed commit")
+	g(simGuest, "push", "-q", "origin", branch)
+
+	files, err := BuildStageBundle(wt, "reviewer", "")
+	if err != nil {
+		t.Fatalf("BuildStageBundle(reviewer): %v", err)
+	}
+	guest := guestBootstrap(t, files)
+	b, err := os.ReadFile(filepath.Join(guest, "pushed.txt"))
+	if err != nil || string(b) != "landed via the relay\n" {
+		t.Errorf("guest pushed.txt = %q (err %v) — reviewer stage missed the pushed tip", b, err)
+	}
+	cmd := exec.Command("git", "-C", guest, "log", "--format=%s", "origin/main..task")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("guest log: %v: %s", err, out)
+	}
+	if !strings.Contains(string(out), "guest pushed commit") {
+		t.Errorf("guest log origin/main..task = %q, want the pushed commit", out)
+	}
+}
+
 // ------------------------------------------------------- write-back stage
 
 // writebackFixture is a task worktree whose branch carries real upstream
