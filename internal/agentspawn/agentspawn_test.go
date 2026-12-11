@@ -427,9 +427,9 @@ func TestRunnerAliveCommand(t *testing.T) {
 	}{
 		{"pi", "pi", true},
 		{"pi", " pi ", true},
-		{"pi", "node", true},   // pi is a node script; the exec'd identity
+		{"pi", "node", true}, // pi is a node script; the exec'd identity
 		{"claude", "claude", true},
-		{"pi", "bash", false},  // runner exited, shell owns the pane
+		{"pi", "bash", false}, // runner exited, shell owns the pane
 		{"pi", "", false},
 		{"pi", "vim", false},
 		{"", "pi", false}, // conservative: unattributable
@@ -486,5 +486,44 @@ func TestPiSessionCreated(t *testing.T) {
 	}
 	if piSessionCreated(cwd, time.Now().Add(time.Minute)) {
 		t.Error("non-jsonl files must not count as session creation")
+	}
+}
+
+// TestGuestModelRules_BareDeepseekSeedsOpenRouter locks the 11/12 regression:
+// the box sets MAQUINISTA_PI_MODEL=deepseek/deepseek-v4.1-flash-1017, so
+// ensure_agent derives the prefix "deepseek". That prefix is an alias for the
+// OpenRouter endpoint (same host, same key), and with no entry in
+// guestModelRules every guest spawn was refused ("no egress rule for model
+// provider") and ensure_agent re-spawned in a tight loop.
+func TestGuestModelRules_BareDeepseekSeedsOpenRouter(t *testing.T) {
+	if got := modelProvider("deepseek/deepseek-v4.1-flash-1017"); got != "deepseek" {
+		t.Fatalf("modelProvider = %q, want deepseek", got)
+	}
+	rule, ok := guestModelRules["deepseek"]
+	if !ok {
+		t.Fatal("guestModelRules has no deepseek entry: a bare deepseek/<model> override refuses every guest spawn")
+	}
+	if rule.host != "openrouter.ai" {
+		t.Errorf("deepseek egress host = %q, want openrouter.ai (pi routes deepseek/ through the openrouter client)", rule.host)
+	}
+	if rule.credRef != "openrouter" {
+		t.Errorf("deepseek credRef = %q, want openrouter (same OPENROUTER_API_KEY the proxy injects)", rule.credRef)
+	}
+	// The baked default must keep working — the guest launches bare `pi`.
+	if def, ok := guestModelRules["openrouter"]; !ok || def.host != "openrouter.ai" {
+		t.Fatalf("baked openrouter default rule missing or wrong host: %+v ok=%v", def, ok)
+	}
+}
+
+// TestGuestModelRules_UnknownProviderStaysDenied guards the default-deny
+// contract: adding the deepseek alias must not turn unknown prefixes into a
+// silent openrouter fallback (a guest booting unable to speak is worse than a
+// refused spawn).
+func TestGuestModelRules_UnknownProviderStaysDenied(t *testing.T) {
+	if _, ok := guestModelRules["anthropic"]; ok {
+		t.Error("anthropic unexpectedly has an egress rule")
+	}
+	if got := modelProvider("anthropic/claude-sonnet-4"); got != "anthropic" {
+		t.Fatalf("modelProvider = %q, want anthropic", got)
 	}
 }

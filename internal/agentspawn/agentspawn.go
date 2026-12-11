@@ -165,8 +165,18 @@ func backendFor(role string, prov sandbox.Provider) sandbox.Provider {
 // is part of the spawn now, default-deny like everything egress: a provider
 // with no entry REFUSES the spawn loudly rather than booting a guest that
 // cannot speak.
+//
+// deepseek is an ALIAS, not a separate provider: pi resolves a bare
+// "deepseek/<model>" through the openrouter endpoint (same host, same key —
+// verified on the box with `pi --model deepseek/...` and `--model
+// openrouter/deepseek/...`, both authenticated by OPENROUTER_API_KEY). It
+// needs its own map entry because MAQUINISTA_PI_MODEL on the box is
+// deepseek/deepseek-v4.1-flash-1017 and ensure_agent derives the prefix
+// from it (11/12: the missing entry refused every guest spawn in a loop,
+// r88..r99 in one second).
 var guestModelRules = map[string]guestModelRule{
 	"openrouter": {host: "openrouter.ai", credRef: "openrouter"},
+	"deepseek":   {host: "openrouter.ai", credRef: "openrouter"},
 	"zai":        {host: "api.z.ai", credRef: "zai"},
 }
 
