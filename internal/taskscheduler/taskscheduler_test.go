@@ -3,6 +3,7 @@ package taskscheduler
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -700,55 +701,113 @@ func TestDispatchOne_RunnerNotReadyParks(t *testing.T) {
 	}
 }
 
-func TestRecordSpawnFailureChargesAttempt(t *testing.T) {
+// MAQ-339 regression: a spawn that fails must not come straight back on the
+// next wake. The old path reverted the task to 'ready', and that revert fires
+// task_events — so the scheduler woke on its own write and re-claimed the same
+// task at database round-trip speed (~33.5k attempts in 7 minutes). The task
+// now sits behind a backoff window the claim pass respects.
+func TestDispatchOne_BacksOffAfterSpawnFailure(t *testing.T) {
 	pool := setup(t)
 	ctx := context.Background()
 
-	if _, err := pool.Exec(ctx, `
-		INSERT INTO tasks (id, title, status, attempt, max_attempts, claimed_by, claimed_at)
-		VALUES ('T-FAIL', 'fails on spawn', 'claimed', 0, 3, '@impl-T-FAIL', NOW())
-	`); err != nil {
-		t.Fatal(err)
+	dir := t.TempDir()
+	pool.Exec(ctx, `INSERT INTO tasks (id, title, status, worktree_path) VALUES ('T', 'x', 'ready', $1)`, dir)
+
+	calls := 0
+	cfg := Config{EnsureAgent: func(_ context.Context, _, _ string) (string, error) {
+		calls++
+		return "", errors.New("mintAgentID: exhausted retries")
+	}}
+
+	if ok, err := DispatchOne(ctx, pool, cfg); err != nil || !ok {
+		t.Fatalf("first dispatch ok=%v err=%v", ok, err)
 	}
 
-	// Attempt 1 and 2 hand the task back to the queue, charged.
-	for want := 1; want <= 2; want++ {
-		status, err := recordSpawnFailure(ctx, pool, "T-FAIL")
-		if err != nil {
-			t.Fatalf("recordSpawnFailure: %v", err)
-		}
-		if status != "ready" {
-			t.Fatalf("status after failure %d = %q, want ready", want, status)
-		}
-		var attempt int
-		if err := pool.QueryRow(ctx, `SELECT attempt FROM tasks WHERE id='T-FAIL'`).Scan(&attempt); err != nil {
-			t.Fatal(err)
-		}
-		if attempt != want {
-			t.Fatalf("attempt = %d, want %d", attempt, want)
-		}
-		// Re-claim for the next round, as the scheduler would.
-		if _, err := pool.Exec(ctx, `UPDATE tasks SET status='claimed', claimed_by='@impl-T-FAIL', claimed_at=NOW() WHERE id='T-FAIL'`); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	// The third failure exhausts the budget: no more silent requeue.
-	status, err := recordSpawnFailure(ctx, pool, "T-FAIL")
-	if err != nil {
-		t.Fatalf("recordSpawnFailure: %v", err)
-	}
-	if status != "failed" {
-		t.Fatalf("status after budget = %q, want failed", status)
-	}
+	var status string
+	var failures int
 	var attempt int
-	if err := pool.QueryRow(ctx, `SELECT attempt FROM tasks WHERE id='T-FAIL'`).Scan(&attempt); err != nil {
-		t.Fatal(err)
+	var backoff *time.Time
+	pool.QueryRow(ctx, `SELECT status, spawn_failures, attempt, spawn_backoff_until FROM tasks WHERE id='T'`).
+		Scan(&status, &failures, &attempt, &backoff)
+	if status != "ready" {
+		t.Errorf("status = %q, want ready (reverted for a later attempt)", status)
 	}
-	if attempt != 3 {
-		t.Fatalf("attempt = %d, want 3", attempt)
+	if failures != 1 {
+		t.Errorf("spawn_failures = %d, want 1", failures)
 	}
-	if status, err := recordSpawnFailure(ctx, pool, "T-FAIL"); err != nil || status != "" {
-		t.Fatalf("terminal task must not be charged again: status=%q err=%v", status, err)
+	// MAQ-294: the failure is charged to the attempt budget, otherwise a dead
+	// spawn loops forever with attempt pinned at 0/max.
+	if attempt != 1 {
+		t.Errorf("attempt = %d, want 1 (a failed spawn must consume the budget)", attempt)
+	}
+	if backoff == nil || !backoff.After(time.Now()) {
+		t.Fatalf("spawn_backoff_until = %v, want a future instant", backoff)
+	}
+
+	// The next wake must skip the task: that is the whole point.
+	if ok, err := DispatchOne(ctx, pool, cfg); err != nil || ok {
+		t.Fatalf("task re-dispatched inside its backoff window: ok=%v err=%v", ok, err)
+	}
+	if calls != 1 {
+		t.Fatalf("EnsureAgent called %d times, want 1", calls)
+	}
+}
+
+// MAQ-339: once a spawn has failed spawnFailureParkThreshold times in a row,
+// the task parks needs-human with a verdict note instead of looping forever.
+// An id space or worktree that stays broken is a human problem.
+func TestDispatchOne_ParksAfterRepeatedSpawnFailures(t *testing.T) {
+	pool := setup(t)
+	ctx := context.Background()
+
+	dir := t.TempDir()
+	pool.Exec(ctx, `INSERT INTO tasks (id, title, status, worktree_path) VALUES ('T', 'x', 'ready', $1)`, dir)
+
+	cfg := Config{EnsureAgent: func(_ context.Context, _, _ string) (string, error) {
+		return "", errors.New("spawn exploded")
+	}}
+
+	for i := 1; i <= spawnFailureParkThreshold; i++ {
+		if ok, err := DispatchOne(ctx, pool, cfg); err != nil || !ok {
+			t.Fatalf("attempt %d: ok=%v err=%v", i, ok, err)
+		}
+		if i < spawnFailureParkThreshold {
+			// Compress the ladder: the test asserts the threshold, not the clock.
+			if _, err := pool.Exec(ctx, `UPDATE tasks SET spawn_backoff_until=NULL WHERE id='T'`); err != nil {
+				t.Fatalf("clear backoff: %v", err)
+			}
+		}
+	}
+
+	var status string
+	var failures int
+	var backoff *time.Time
+	pool.QueryRow(ctx, `SELECT status, spawn_failures, spawn_backoff_until FROM tasks WHERE id='T'`).
+		Scan(&status, &failures, &backoff)
+	if status != "pending_approval" {
+		t.Errorf("status = %q, want pending_approval (parked)", status)
+	}
+	if failures != spawnFailureParkThreshold {
+		t.Errorf("spawn_failures = %d, want %d", failures, spawnFailureParkThreshold)
+	}
+	if backoff != nil {
+		t.Errorf("spawn_backoff_until = %v, want NULL after parking (requeue must be claimable)", backoff)
+	}
+
+	var note string
+	if err := pool.QueryRow(ctx, `
+		SELECT content FROM task_context
+		WHERE task_id='T' AND kind='verdict'
+		ORDER BY id DESC LIMIT 1
+	`).Scan(&note); err != nil {
+		t.Fatalf("verdict note: %v", err)
+	}
+	if !strings.Contains(note, "consecutive spawn failures") {
+		t.Errorf("verdict note = %q, want the spawn-failure explanation", note)
+	}
+
+	// And it stays parked.
+	if ok, err := DispatchOne(ctx, pool, cfg); err != nil || ok {
+		t.Fatalf("parked task claimed again: ok=%v err=%v", ok, err)
 	}
 }

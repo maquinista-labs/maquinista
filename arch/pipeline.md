@@ -137,7 +137,8 @@ implementor:
 
 - worktree guard: the task must have a usable `worktree_path` — SpawnFresh
   does not stat; a bad path fails the spawn with a readable error and
-  DispatchOne reverts the task to `ready` for the next tick
+  DispatchOne reverts the task to `ready` behind a backoff window (below)
+  for a later tick
 - **worktree-less park (MAQ-13):** a `ready` task with no `worktree_path` is
   never claimed at all — DispatchOne parks it `pending_approval` inside the
   claim tx with a `task_context` verdict note and ONE Pipeline-topic ping.
@@ -157,12 +158,33 @@ implementor:
   fanout) instead of reverting to `ready`. The old revert loop is what
   minted `-r4/-r5/-r7/-r8` on fake pi deaths; a dead runner now costs
   exactly two panes and one human ping, never another round
-- id mint: `<role>-<taskID>[-rN]` via `pipeline.MintWorkerID` (same shape as
-  the reviewer mint; role default `implementor`, overridable via
-  `tasks.metadata->>'role'`). The `-rN` scan has no artificial ceiling: dead
-  agent rows are historical evidence and are never deleted, so a task that
-  burned 99 legs in a retry loop still mints `-r100` instead of parking on
-  "exhausted retries" (MAQ-344)
+- **spawn-failure backoff + park (MAQ-339):** any other `EnsureAgent` failure
+  (mint/insert error, instant spawn error) no longer reverts to `ready` and
+  waits to be re-claimed on the next wake — that revert fires `task_events`,
+  so the scheduler woke on its own write and re-claimed the same task at
+  database round-trip speed (MAQ-342: ~33.5k attempts / 7 min, log storm,
+  zero progress). Migration `055` adds `tasks.spawn_failures` +
+  `tasks.spawn_backoff_until`; the claim pass skips tasks inside their
+  window, the failure path bumps the counter and sets
+  `NOW() + LEAST(30s * 2^n, 15m)`, and a successful dispatch resets both.
+  After `spawnFailureParkThreshold` (5) consecutive failures — ~8 min of a
+  broken ladder — the task parks `pending_approval` with a verdict note and
+  ONE Pipeline ping: a spawn substrate that stays broken is human work, not
+  a reason to churn. Both fields are also cleared on requeue, so an operator
+  un-park starts with a fresh budget.
+- **id mint always yields (MAQ-339/MAQ-344):** `<role>-<taskID>[-rN]` via
+  `pipeline.MintWorkerID` (role default `implementor`, overridable via
+  `tasks.metadata->>'role'`; same shape as the reviewer mint). The mint walks
+  the readable `-rN` ladder to `mintSequentialLimit` (1000) and then mints
+  `<role>-<taskID>-r<limit>-<tag>` from `crypto/rand` instead of answering
+  "exhausted". Dead agent rows are historical evidence and are never deleted,
+  so a task that burned 99 legs in a retry loop still mints — the old `n < 100`
+  ceiling had no case in the scheduler, and a churn event that burned r1..r94
+  (the nemotron 429 loop) walked the ladder into a hard mint failure, which
+  *was* the wedge. Exhaustion of an id space is no longer a reachable failure
+  mode; the agents primary key remains the only uniqueness authority (a lost
+  race surfaces as an insert error and takes the backoff path above). The
+  scan is one query over `<base>` + `<base>-r%`, not one probe per candidate.
 - exec contract: `pipeline.ResolveWorkerExec` reads the pipeline-worker
   soul's frozen extras (`default_runner` + `reasoning_class`); on read
   failure the spawn falls back to `cfg.DefaultRunner` (workers are cheap and

@@ -353,6 +353,7 @@ func DispatchOne(ctx context.Context, pool *pgxpool.Pool, cfg Config) (bool, err
 		SELECT id, metadata->>'role', worktree_path
 		FROM tasks t
 		WHERE status = 'ready'
+		  AND (t.spawn_backoff_until IS NULL OR t.spawn_backoff_until <= NOW())
 		  AND NOT EXISTS (
 		        SELECT 1 FROM agents a
 		        WHERE a.task_id = t.id AND a.status IN (`+liveAgentStatusSQL+`)
@@ -446,21 +447,16 @@ func DispatchOne(ctx context.Context, pool *pgxpool.Pool, cfg Config) (bool, err
 			}
 			return true, nil
 		}
-		// MAQ-294: the failure consumes the attempt budget. Requeueing without
-		// attempt++ is what let a dead spawn loop forever with attempt pinned at
-		// 0/3 (no card, no exhaustion, no verdict).
-		newStatus, rerr := recordSpawnFailure(ctx, pool, taskID)
-		if rerr != nil {
-			return true, fmt.Errorf("record spawn failure %s: %v (underlying: %v)", taskID, rerr, err)
+		// MAQ-294 + MAQ-339: the failure consumes the attempt budget AND books
+		// a backoff window. Requeueing without either is what let a dead spawn
+		// loop forever: attempt pinned at 0/3 (no card, no exhaustion, no
+		// verdict), and the 'ready' revert firing task_events so the scheduler
+		// woke on its own write (MAQ-342: ~33.5k attempts / 7 min). After
+		// spawnFailureParkThreshold the task parks needs-human instead.
+		if berr := recordSpawnFailure(ctx, pool, cfg, taskID, err); berr != nil {
+			return true, fmt.Errorf("spawn backoff %s: %v (underlying: %v)", taskID, berr, err)
 		}
-		if newStatus == "failed" {
-			pipeline.NotifyTaskf(ctx, pool, taskID, "💀 %s: implementor spawn failed on every attempt — task marked FAILED (attempt budget exhausted). Last error: %v",
-				pipeline.TaskTitle(ctx, pool, taskID), err)
-			if cfg.ParkFanout != nil {
-				cfg.ParkFanout(ctx, taskID, fmt.Sprintf("Spawn failed on every attempt — task failed. Last error: %v", err))
-			}
-		}
-		return true, fmt.Errorf("ensure_agent %s: %w", taskID, err)
+		return true, nil
 	}
 	// MAQ-22: the claim announces itself. The exactly-once guard is the
 	// guarded claim above (FOR UPDATE SKIP LOCKED + 'ready'→'claimed'
@@ -482,10 +478,85 @@ func DispatchOne(ctx context.Context, pool *pgxpool.Pool, cfg Config) (bool, err
 	if err := enqueueWorkOnTask(ctx, pool, agentID, taskID); err != nil {
 		return true, fmt.Errorf("enqueue inbox: %w", err)
 	}
-	if _, err := pool.Exec(ctx, `UPDATE tasks SET claimed_by=$2 WHERE id=$1`, taskID, "@"+agentID); err != nil {
+	if _, err := pool.Exec(ctx, `UPDATE tasks SET claimed_by=$2, spawn_failures=0, spawn_backoff_until=NULL WHERE id=$1`, taskID, "@"+agentID); err != nil {
 		return true, fmt.Errorf("set claimed_by: %w", err)
 	}
 	return true, nil
+}
+
+// Spawn-failure backoff (MAQ-339). A spawn that fails before a worker exists
+// is retried on a doubling ladder; after spawnFailureParkThreshold consecutive
+// failures the task parks needs-human instead of churning. Values are vars so
+// tests can compress the ladder without sleeping.
+const spawnFailureParkThreshold = 5
+
+var (
+	spawnBackoffBase = 30 * time.Second
+	spawnBackoffCap  = 15 * time.Minute
+)
+
+// recordSpawnFailure books one failed spawn attempt on a claimed task: it
+// bumps tasks.spawn_failures, reverts the task to 'ready' behind an
+// exponential backoff window (so the claim pass skips it), and — once the
+// threshold is reached — parks it needs-human. The revert stays guarded on
+// status='claimed' so an operator requeue or a parking elsewhere wins.
+func recordSpawnFailure(ctx context.Context, pool *pgxpool.Pool, cfg Config, taskID string, cause error) error {
+	var failures int
+	err := pool.QueryRow(ctx, `
+		UPDATE tasks
+		SET spawn_failures       = spawn_failures + 1,
+		    attempt              = attempt + 1,
+		    spawn_backoff_until  = NOW() + LEAST($2::interval * POWER(2, spawn_failures), $3::interval),
+		    status               = 'ready',
+		    claimed_by           = NULL,
+		    claimed_at           = NULL
+		WHERE id = $1 AND status = 'claimed'
+		RETURNING spawn_failures
+	`, taskID, spawnBackoffBase, spawnBackoffCap).Scan(&failures)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// Raced (requeued/parked by an operator) — nothing to book.
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if failures < spawnFailureParkThreshold {
+		log.Printf("taskscheduler: spawn of %s failed (%v); attempt %d/%d — backing off before the next claim",
+			taskID, cause, failures, spawnFailureParkThreshold)
+		return nil
+	}
+	return parkSpawnFailed(ctx, pool, cfg, taskID, failures, cause)
+}
+
+// parkSpawnFailed parks a task needs-human after spawnFailureParkThreshold
+// consecutive spawn failures. Mirrors parkSpawnNotReady: guarded
+// ready→pending_approval flip, verdict note, Pipeline ping, park fanout.
+// Clearing the backoff keeps the operator's requeue immediately claimable.
+func parkSpawnFailed(ctx context.Context, pool *pgxpool.Pool, cfg Config, taskID string, failures int, cause error) error {
+	tag, err := pool.Exec(ctx, `
+		UPDATE tasks SET status='pending_approval', spawn_backoff_until=NULL
+		WHERE id=$1 AND status='ready'
+	`, taskID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		// Raced — the note would be an orphan.
+		return nil
+	}
+	note := fmt.Sprintf("%d consecutive spawn failures (%v) — parked needs-human instead of re-claiming the task in a loop (MAQ-339). Fix the cause (agents id space, worktree, runner/model), then `maquinista requeue`.",
+		failures, cause)
+	if _, err := pool.Exec(ctx, `INSERT INTO task_context (task_id, kind, content) VALUES ($1, 'verdict', $2)`,
+		taskID, note); err != nil {
+		return err
+	}
+	log.Printf("taskscheduler: task %s parked needs-human after %d spawn failures: %v", taskID, failures, cause)
+	pipeline.NotifyTaskf(ctx, pool, taskID, "🆘 %s: spawn failed %d times in a row (%v). Parked needs-human instead of looping. Fix the cause, then `maquinista requeue`.",
+		pipeline.TaskTitle(ctx, pool, taskID), failures, cause)
+	if cfg.ParkFanout != nil {
+		cfg.ParkFanout(ctx, taskID, fmt.Sprintf("Spawn failed %d times in a row (%v). Parked needs-human; fix the cause, then requeue.", failures, cause))
+	}
+	return nil
 }
 
 // parkSpawnNotReady parks a claimed task needs-human after its implementor
@@ -513,29 +584,6 @@ func parkSpawnNotReady(ctx context.Context, pool *pgxpool.Pool, cfg Config, task
 		cfg.ParkFanout(ctx, taskID, "Implementor spawn failed — runner never became ready after one retry. Parked needs-human; fix the runner env, then requeue.")
 	}
 	return nil
-}
-
-// recordSpawnFailure charges one attempt to a claimed task after its
-// ensure_agent failed, and flips it to 'failed' when the budget is gone.
-// Returns the resulting status so the caller can surface the terminal case.
-func recordSpawnFailure(ctx context.Context, pool *pgxpool.Pool, taskID string) (string, error) {
-	var status string
-	err := pool.QueryRow(ctx, `
-		UPDATE tasks
-		SET    attempt    = attempt + 1,
-		       status     = CASE WHEN attempt + 1 >= max_attempts THEN 'failed' ELSE 'ready' END,
-		       claimed_by = NULL,
-		       claimed_at = NULL
-		WHERE  id = $1 AND status = 'claimed'
-		RETURNING status
-	`, taskID).Scan(&status)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return "", nil // raced: requeued/parked elsewhere, nothing to charge
-	}
-	if err != nil {
-		return "", err
-	}
-	return status, nil
 }
 
 // HealMissingInbox is the heal path from the 1.4-style "crash mid-dispatch"

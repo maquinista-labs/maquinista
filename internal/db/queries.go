@@ -1195,7 +1195,12 @@ func RequeueTask(pool *pgxpool.Pool, taskID, requeuedBy string) error {
 		UPDATE tasks
 		SET    status     = 'ready',
 		       claimed_by = NULL,
-		       claimed_at = NULL
+		       claimed_at = NULL,
+		       -- MAQ-339: the spawn-failure ladder is an automated budget; a
+		       -- sanctioned human requeue starts over rather than inheriting a
+		       -- counter and a backoff window from the parked episode.
+		       spawn_failures      = 0,
+		       spawn_backoff_until = NULL
 		WHERE  id     = $1
 		  AND  status = 'pending_approval'
 	`, taskID)
