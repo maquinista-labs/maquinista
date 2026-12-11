@@ -323,6 +323,46 @@ func TestTaskSweep_StalledArmAndExclusions(t *testing.T) {
 	}
 }
 
+// MAQ-343 AC 2: the stalled card names the stall class explicitly. A
+// pending_approval chain that ended in a never-streamed retire must read
+// first_token_stall on the card (body + title + announce), not a generic
+// "stalled without artifact".
+func TestTaskSweep_StalledCardNamesFreezeClass(t *testing.T) {
+	p := testPool(t)
+	ctx := context.Background()
+	old := time.Now().Add(-45 * time.Minute)
+	const id = "34334343-3434-4343-8343-343434343434"
+	seedTask(t, p, id, "[MAQ-343] never started", "pending_approval", nil, pipelineMD(), old)
+	if _, err := p.Exec(ctx, `
+		INSERT INTO task_context (task_id, agent_id, kind, content, cause)
+		VALUES ($1, 'impl-343', 'observation',
+		        'watchdog: implementor impl-343 frozen — never streamed any output', 'first_token_stall')
+	`, id); err != nil {
+		t.Fatalf("seed observation: %v", err)
+	}
+
+	if _, err := SweepOnce(ctx, p, Config{Grace: DefaultGrace}); err != nil {
+		t.Fatalf("SweepOnce: %v", err)
+	}
+	var detail string
+	if err := p.QueryRow(ctx, `
+		SELECT detail FROM operator_cards
+		WHERE kind = $1 AND dedup_key = $2 AND status = 'open'
+	`, KindStalledNoArtifact, id).Scan(&detail); err != nil {
+		t.Fatalf("read card: %v", err)
+	}
+	if !strings.Contains(detail, "first_token_stall") {
+		t.Errorf("card detail does not name the stall class: %q", detail)
+	}
+
+	task := StalledTask{ID: id, Title: "[MAQ-343] never started", Status: "pending_approval", StatusSince: old, Cause: "first_token_stall"}
+	for _, rendered := range []string{taskCardTitle(task), taskCardBody(task), taskAnnounce(task, classStalled)} {
+		if !strings.Contains(rendered, "first_token_stall") {
+			t.Errorf("rendered card text does not name first_token_stall: %q", rendered)
+		}
+	}
+}
+
 // Stalled heal arms: pr_url lands, the state moves, OR a live agent picks
 // the task up — each closes the card.
 func TestTaskSweep_StalledHealArms(t *testing.T) {

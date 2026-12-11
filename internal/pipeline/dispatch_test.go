@@ -670,7 +670,12 @@ func TestWatchdog_RespawnCapParks(t *testing.T) {
 	ctx := context.Background()
 	seedReviewTask(t, pool, "tc", "uuid-c", "/tmp/wt")
 	seedReviewer(t, pool, "reviewer-tc", "tc")
+	// This arm exercises the TRUE-freeze circuit breaker: the ledger below is
+	// full AND the next retire is a silent worker (it streamed), so the cap
+	// parks. A never-streamed (first_token_stall) retire is the MAQ-343
+	// exception and requeues even past the cap (TestWatchdog_StallClassifiedAndReissued).
 	execOK(t, pool, `UPDATE agents SET started_at = NOW() - interval '31 minutes' WHERE id='reviewer-tc'`)
+	execOK(t, pool, `INSERT INTO agent_outbox (agent_id, content, created_at) VALUES ('reviewer-tc', '{"text":"streamed before the freeze"}', NOW() - interval '31 minutes')`)
 	execOK(t, pool, `UPDATE tasks SET review_rounds = 1 WHERE id = 'tc'`)
 	// Three freeze cycles already spent this round — the observation rows
 	// each guarded retire writes are the budget ledger.

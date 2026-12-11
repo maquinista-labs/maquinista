@@ -109,6 +109,11 @@ type StalledTask struct {
 	Status      string
 	StatusSince time.Time
 	Worktree    string // '' when NULL — a missing worktree is itself diagnosis for the stalled class
+	// Cause is the newest classified freeze observation for this task
+	// (task_context.cause), or '' when no freeze has been recorded. It is
+	// what makes the card name the stall class (MAQ-343): first_token_stall
+	// means the leg never started, true_freeze means it streamed then hung.
+	Cause string
 }
 
 // taskCardClass is what the sweep concluded the state-vs-artifact mismatch
@@ -163,8 +168,18 @@ func taskClass(t StalledTask) taskCardClass {
 // manual PR-less park is the designed exception; see the file comment. The
 // live-agent check uses the canonical live set, same as the session sweep.
 const (
+	// latestFreezeCauseSQL is the newest classified freeze cause on the task
+	// (task_context.cause), '' when none was ever recorded. The doctor card
+	// renders it so the stall class (never streamed vs silent worker) is
+	// explicit without journal archaeology (MAQ-343).
+	latestFreezeCauseSQL = `COALESCE((
+		SELECT tc.cause FROM task_context tc
+		WHERE tc.task_id = t.id AND tc.kind = 'observation' AND tc.cause IS NOT NULL
+		ORDER BY tc.created_at DESC LIMIT 1), '')`
+
 	detectNoPRSQL = `
-SELECT t.id, t.title, t.status, t.status_since, COALESCE(t.worktree_path, '')
+SELECT t.id, t.title, t.status, t.status_since, COALESCE(t.worktree_path, ''),
+       ` + latestFreezeCauseSQL + `
 FROM tasks t
 WHERE t.status = 'ready_to_merge'
   AND t.pr_url IS NULL
@@ -172,7 +187,8 @@ WHERE t.status = 'ready_to_merge'
 ORDER BY t.status_since ASC`
 
 	detectStalledSQL = `
-SELECT t.id, t.title, t.status, t.status_since, COALESCE(t.worktree_path, '')
+SELECT t.id, t.title, t.status, t.status_since, COALESCE(t.worktree_path, ''),
+       ` + latestFreezeCauseSQL + `
 FROM tasks t
 WHERE t.status IN ('review','pending_approval')
   AND t.pr_url IS NULL
@@ -269,7 +285,7 @@ func detectStalledTasks(ctx context.Context, pool *pgxpool.Pool, cfg Config) ([]
 		}
 		for rows.Next() {
 			var t StalledTask
-			if err := rows.Scan(&t.ID, &t.Title, &t.Status, &t.StatusSince, &t.Worktree); err != nil {
+			if err := rows.Scan(&t.ID, &t.Title, &t.Status, &t.StatusSince, &t.Worktree, &t.Cause); err != nil {
 				rows.Close()
 				return nil, fmt.Errorf("doctor: task scan: %w", err)
 			}
@@ -364,9 +380,10 @@ func filePendingTaskCards(ctx context.Context, pool *pgxpool.Pool, filer Filer, 
 		// resolveTaskCards closes the card in this sweep's tail.
 		var cur StalledTask
 		err := pool.QueryRow(ctx, `
-			SELECT id, title, status, status_since, COALESCE(worktree_path, '')
-			FROM tasks WHERE id = $1`, c.taskID).
-			Scan(&cur.ID, &cur.Title, &cur.Status, &cur.StatusSince, &cur.Worktree)
+			SELECT id, title, status, status_since, COALESCE(worktree_path, ''),
+			       `+latestFreezeCauseSQL+`
+			FROM tasks t WHERE id = $1`, c.taskID).
+			Scan(&cur.ID, &cur.Title, &cur.Status, &cur.StatusSince, &cur.Worktree, &cur.Cause)
 		if err != nil {
 			log.Printf("doctor: file task card %q: task row unreadable (%v) — leaving the filing to a later sweep", c.taskID, err)
 			continue
@@ -495,6 +512,24 @@ func sincePhrase(since time.Time) string {
 	return time.Since(since).Round(time.Second).String()
 }
 
+// stallClassLabel renders the explicit freeze class for the doctor card
+// (MAQ-343): an operator must be able to tell a guest that never started
+// (first_token_stall) from a silent worker (true_freeze) at a glance.
+func stallClassLabel(cause string) string {
+	switch cause {
+	case pipeline.CauseFirstTokenStall:
+		return "first_token_stall (never streamed; infrastructure retry — no lost work)"
+	case pipeline.CauseTrueFreeze:
+		return "true_freeze (streamed then went silent; silent-worker retire)"
+	case pipeline.CauseSilentSuccess:
+		return "silent_success (turn ended without done)"
+	case "":
+		return "unclassified (no freeze observation on record)"
+	default:
+		return cause
+	}
+}
+
 // taskCardTitle renders the board headline. The task title carries the
 // [MAQ-n] prefix on pipeline tasks — the board sees the same headline
 // humans already know; the task id rides the body.
@@ -502,7 +537,11 @@ func taskCardTitle(t StalledTask) string {
 	if t.Status == "ready_to_merge" {
 		return fmt.Sprintf("Doctor: ready_to_merge task %q has no PR URL (silent merge skip)", t.Title)
 	}
-	return fmt.Sprintf("Doctor: pipeline task %q is %s with no PR and no live agent (stalled without artifact)", t.Title, t.Status)
+	cause := t.Cause
+	if cause == "" {
+		cause = "unclassified"
+	}
+	return fmt.Sprintf("Doctor: pipeline task %q is %s with no PR and no live agent (stalled without artifact; last freeze: %s)", t.Title, t.Status, cause)
 }
 
 // taskCardBody renders the operator card body (stored on the row, filed to
@@ -520,8 +559,13 @@ func taskCardBody(t StalledTask) string {
 		diagnosis = fmt.Sprintf("The task is `ready_to_merge` — a state whose whole premise is a queued merge — but `tasks.pr_url` is NULL. The merge enqueue pass (`internal/pipeline/merge.go` `RunMergeEnqueuePass`) requires `pr_url` AND `worktree_path`, so every pass skips this task with zero log: the board keeps counting it as Ready to Merge while `merge_queue` has no row, and nothing will ever advance it (bug tracker P-02: every silent skip deserves a mirrored doctor card; evidence 08/12 G-2, MAQ-319).")
 		action = fmt.Sprintf("re-record the artifact — `maquinista tasks set-pr --id %s --url <pr>` when the PR exists but was never linked — or send the task back through review (a PR-comment objection re-opens the round). The card auto-resolves when `pr_url` lands or the task leaves `ready_to_merge`.", t.ID)
 	} else {
-		diagnosis = fmt.Sprintf("Pipeline task is `%s` but `tasks.pr_url` is NULL and no live `agents` row works on it: a state that expects a PR artifact with nothing alive producing it. No leg watches the pair — the dispatch pass spawns reviewers only for `review` tasks WITH a worktree, `pending_approval` is watched by no leg at all, and a pr_url never materializes on its own. (Non-pipeline tasks parked in review via MarkReview are the designed PR-less exception and are excluded from this check.)", t.Status)
+		diagnosis = fmt.Sprintf("Pipeline task is `%s` but `tasks.pr_url` is NULL and no live `agents` row works on it: a state that expects a PR artifact with nothing alive producing it. No leg watches the pair — the dispatch pass spawns reviewers only for `review` tasks WITH a worktree, `pending_approval` is watched by no leg at all, and a pr_url never materializes on its own. (Non-pipeline tasks parked in review via MarkReview are the designed PR-less exception and are excluded from this check.) Latest freeze observation: %s.", t.Status, stallClassLabel(t.Cause))
 		action = fmt.Sprintf("re-open the round (a PR-comment objection re-dispatches the work) when it should continue, or close the task out if the PR was abandoned. The card auto-resolves when `pr_url` lands, the task leaves `%s`, or a live agent picks it up.", t.Status)
+	}
+
+	stallLine := ""
+	if taskClass(t) == classStalled {
+		stallLine = fmt.Sprintf("\n- **last freeze class**: %s", stallClassLabel(t.Cause))
 	}
 
 	return fmt.Sprintf(`**ADR-0017 operator card — filed automatically by the daemon doctor (state-vs-artifact check, MAQ-321).**
@@ -530,14 +574,14 @@ func taskCardBody(t StalledTask) string {
 
 - **task**: %s (id %s)
 - **state**: %s since %s (in state for %s)
-- **worktree**: %s
+- **worktree**: %s%s
 
 **Action (human):** %s
 
 **Doctor must NOT auto-repair this** — the fix leg is the merger-phase state transition (P-01); this card's whole job is to make the silent skip loud.`,
 		diagnosis, t.Title, t.ID, t.Status,
 		t.StatusSince.Format(time.RFC3339), sincePhrase(t.StatusSince),
-		worktree, action)
+		worktree, stallLine, action)
 }
 
 // taskAnnounce renders the Pipeline-topic sentence for a fresh card — the
@@ -547,6 +591,6 @@ func taskAnnounce(t StalledTask, class taskCardClass) string {
 		return fmt.Sprintf(": task %q (%s) sits ready_to_merge with no PR URL (in state for %s) — the merge enqueue pass skips it silently every tick (pr_url required): the board says Ready to Merge, merge_queue has no row. Re-record the artifact (set-pr) or re-open the round; the card auto-resolves when the state heals.",
 			t.Title, t.ID, sincePhrase(t.StatusSince))
 	}
-	return fmt.Sprintf(": pipeline task %q (%s) sits %s with no PR URL and no live agent (in state for %s) — stalled without artifact: nothing is producing the PR and no leg will advance the task. Re-open the round or close it out; the card auto-resolves when the state heals.",
-		t.Title, t.ID, t.Status, sincePhrase(t.StatusSince))
+	return fmt.Sprintf(": pipeline task %q (%s) sits %s with no PR URL and no live agent (in state for %s) — stalled without artifact: nothing is producing the PR and no leg will advance the task (last freeze: %s). Re-open the round or close it out; the card auto-resolves when the state heals.",
+		t.Title, t.ID, t.Status, sincePhrase(t.StatusSince), stallClassLabel(t.Cause))
 }

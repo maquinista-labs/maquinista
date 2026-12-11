@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 
 import { getPool } from "@/lib/db";
 import type { SystemHealth } from "@/lib/types";
+import { watchdogBoundsFromEnv } from "@/lib/watchdog";
 
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
@@ -18,6 +19,7 @@ export async function GET() {
         waiting: pool.waitingCount,
       },
       uptime_ms: Date.now() - startedAt,
+      watchdog: watchdogBoundsFromEnv(),
       pid: process.pid,
       node_version: process.version,
       platform: `${process.platform}/${process.arch}`,

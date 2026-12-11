@@ -54,6 +54,7 @@ points directly at a pre-built `.next/standalone` directory.
 
 | Method | Route | What it does |
 |--------|-------|--------------|
+| GET | `/api/health` | Process + pg pool health, plus the freeze-watchdog bounds in force (`idle_ms` / `spawn_ms` / `respawn_cap`) shown on the agents page (MAQ-343) |
 | GET | `/api/agents` | List agents with status |
 | POST | `/api/agents` | Spawn new agent (calls `spawnAgentFromDashboard`) |
 | GET | `/api/agents/:id` | Single agent detail |

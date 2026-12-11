@@ -193,7 +193,10 @@ no other table carried):
   pr_url never materializes on its own. Non-pipeline tasks parked in
   review via `MarkReview` are the DESIGNED PR-less exception (no ticket
   mapping = excluded) — carding them was the storm-class false positive
-  this doctor just went through.
+  this doctor just went through. The card names the task's newest freeze
+  class (`first_token_stall` / `true_freeze` / `silent_success`/
+  unclassified) in its title, body and Pipeline announce (MAQ-343), so
+  "why was my leg killed" is answerable from the card itself.
 
 Cards dedup on `(kind, task_id)` (the `operator_cards.task_id` column,
 migration 051 — agent columns stay empty), announce on the Pipeline

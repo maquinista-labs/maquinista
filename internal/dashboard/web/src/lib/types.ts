@@ -239,12 +239,17 @@ export type JobsList = {
   webhooks: WebhookHandler[];
 };
 
+import type { WatchdogBounds } from "@/lib/watchdog";
+
 export type SystemHealth = {
   pg: {
     total: number;
     idle: number;
     waiting: number;
   };
+  /** Freeze-watchdog bounds in force (MAQ-343): answers "why was my leg
+   * killed" directly on the health card. */
+  watchdog: WatchdogBounds;
   uptime_ms: number;
   pid: number;
   node_version: string;

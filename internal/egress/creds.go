@@ -31,6 +31,13 @@ type CredentialSource = interface {
 // i.e. "basic:x-access-token:<token>" already covers it — a second form would
 // only duplicate a bug surface.
 //
+// One canonical ref has aliases because the box convention predates it: the
+// git relay asks for "github" (MAQUINISTA_EGRESS_CRED_GITHUB), while the
+// production .env ships the PAT as MAQUINISTA_EGRESS_CRED_GH. Resolving only
+// the canonical key refused every guest push (502 host credential
+// unavailable) even though the token was present. Both spellings are the
+// same credential — the alias list keeps either environment naming working.
+//
 // Values are cached for ttl (default 5m) so a hot proxy does not re-stat the
 // environment on every request; env vars do not change under a running
 // process, but a future file-backed source may rotate, hence the TTL instead
@@ -48,6 +55,14 @@ type EnvCredentialSource struct {
 type credEntry struct {
 	value string
 	at    time.Time
+}
+
+// credentialEnvAliases maps a canonical ref to its accepted environment
+// spellings. The canonical MAQUINISTA_EGRESS_CRED_<REF> key is always tried
+// first; aliases are fallbacks, never overrides.
+var credentialEnvAliases = map[string][]string{
+	"github": {"GH"},
+	"gh":     {"GITHUB"},
 }
 
 // NewEnvCredentialSource returns an env-backed source with the default TTL.
@@ -74,10 +89,20 @@ func (e *EnvCredentialSource) Credential(_ context.Context, ref string) (string,
 	}
 	e.mu.Unlock()
 
-	key := "MAQUINISTA_EGRESS_CRED_" + strings.ToUpper(ref)
-	val, ok := os.LookupEnv(key)
-	if !ok || val == "" {
-		return "", fmt.Errorf("egress: credential %q not present in environment (%s)", ref, key)
+	keys := []string{"MAQUINISTA_EGRESS_CRED_" + strings.ToUpper(ref)}
+	for _, alias := range credentialEnvAliases[strings.ToLower(ref)] {
+		keys = append(keys, "MAQUINISTA_EGRESS_CRED_"+alias)
+	}
+	var val string
+	found := false
+	for _, key := range keys {
+		if v, ok := os.LookupEnv(key); ok && v != "" {
+			val, found = v, true
+			break
+		}
+	}
+	if !found {
+		return "", fmt.Errorf("egress: credential %q not present in environment (tried %s)", ref, strings.Join(keys, ", "))
 	}
 	header, err := authHeaderFromValue(val)
 	if err != nil {

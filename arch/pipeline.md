@@ -639,9 +639,8 @@ false needs-human park):
   transcript growth) — vs `true_freeze` — transcript growth after the
   last turn end (a later turn started and died mid-way) or no turn end
   ever. `silent_success` retires WITHOUT burning respawn budget:
-  `CountFreezeRetires` counts `true_freeze` AND `first_token_stall` rows
-  (MAQ-324 — the circuit breaker must stay armed for infra stalls);
-  `silent_success` rows stay free. For the
+  `CountFreezeRetires` counts only `true_freeze` rows; `silent_success`
+  and `first_token_stall` rows stay free. For the
   implementor phase, when the artifacts allow (PR `pr_state='open'`,
   branch clean and current with base — `git.BranchUpToDate` — and the
   task ticket-mapped), the retire tx flips the task straight to `review`
@@ -667,9 +666,11 @@ false needs-human park):
   place (see arch/sidecar.md). Its retire carries cause
   `first_token_stall`, and the two budget/round semantics follow the
   "is there lost work?" question:
-  - **Budget:** stall rows COUNT (`CountFreezeRetires` includes the
-    cause) — a poisoned model endpoint still reaches the cap and parks
-    instead of looping freeze→respawn forever.
+  - **Budget:** stall rows do NOT count (`CountFreezeRetires` excludes
+    the cause, MAQ-343): a leg that never streamed did no work, so
+    infrastructure retries requeue rather than parking a task
+    needs-human with zero work. `true_freeze` (streamed, then hung)
+    remains the only budget-burning class.
   - **Review rounds:** a reviewer respawn whose predecessor was a stall
     RE-ISSUES the same round (`dispatchReviewerRound` →
     `reviewerStallReuseRound`: newest reviewer-freeze observation is a
@@ -739,17 +740,18 @@ The reviewer arm additionally salvages its victim's undelivered write-up
 round verifies + delivers instead of re-reviewing from scratch.
 
 **Respawn cap (MAQ-31, round-2 review).** The in-round re-dispatch is a
-loop, and a systemic outage (model API down, undeliverable prompt) would
-spin it forever — freeze→respawn→freeze every ~31m, one 🆘 per cycle. So
-each episode has a respawn budget: `MAQUINISTA_WATCHDOG_RESPAWN_CAP`
-(default 3) freeze retires per task+round for the reviewer/fixer arms,
-per task for the implementor arm — the `watchdog:` observation rows each
-guarded retire writes are the ledger. Once spent, the next freeze parks
-the task needs-human in the same retire tx (guarded `pending_approval`
-transition + verdict row, exactly once with the 🆘; the fixer's episode is
-released too, so a human flip back re-arms clean). At the default bounds
-that spans ~2h — the old stall watchdog's accidental circuit-breaker
-window, now deliberate.
+loop, and a systemic silent-worker outage would spin it forever —
+freeze→respawn→freeze every ~31m, one 🆘 per cycle. So each episode has a
+respawn budget: `MAQUINISTA_WATCHDOG_RESPAWN_CAP` (default 3)
+`true_freeze` retires per task+round for the reviewer/fixer arms, per task
+for the implementor arm — the `watchdog:` observation rows each guarded
+retire writes are the ledger. `first_token_stall` retires never spend it
+(MAQ-343): three infrastructure retries must requeue, not park. Once the
+true-freeze budget is spent, the next freeze parks the task needs-human in
+the same retire tx (guarded `pending_approval` transition + verdict row,
+exactly once with the 🆘; the fixer's episode is released too, so a human
+flip back re-arms clean). At the default bounds that spans ~2h — the old
+stall watchdog's accidental circuit-breaker window, now deliberate.
 
 **Dispatch-liveness belt (MAQ-54).** Every retire/verdict transition ends
 at a spawn leg owned by another pass — fixerPass mints fixers,
@@ -815,9 +817,9 @@ error — the guarded UPDATE's rowcount is the exactly-once guard.
 | `MAQUINISTA_WORKTREE_GRACE` | how long an unspawnable claimed task (no worktree, no live agent) sits before the scheduler parks it needs-human | `10m` |
 | `MAQUINISTA_TICKETS_APPROVERS` | ticket-system identities (email or display name, comma-separated) allowed to drive comment verbs; empty = fail-closed | (nobody) |
 | `MAQUINISTA_TICKETS_POLL` | claim-loop interval; also the heartbeat's stall-bound unit (bound = 3× interval, floor 10m — MAQ-93) | `60s` |
-| `MAQUINISTA_WATCHDOG_IDLE` | freeze silence bound: a live pipeline agent with no outbox row AND no transcript growth this long (past the spawn grace) is auto-retired and its work re-dispatched (MAQ-31) | `30m` |
+| `MAQUINISTA_WATCHDOG_IDLE` | freeze silence bound: a live pipeline agent with no outbox row AND no transcript growth this long (past the spawn grace) is auto-retired and its work re-dispatched (MAQ-31); the effective value is shown on the dashboard health card (MAQ-343) | `30m` |
 | `MAQUINISTA_WATCHDOG_SPAWN` | freeze newborn grace: agents younger than this are never frozen (pi cold boot); also the dispatch-liveness bound (MAQ-54) — a spawn-expecting task with no live agent past this fires its one needs-human note | `10m` |
-| `MAQUINISTA_WATCHDOG_RESPAWN_CAP` | freeze→respawn circuit breaker: after this many watchdog retires of one episode (task+round for reviewer/fixer, task for implementor; both `true_freeze` and `first_token_stall` rows count) the next freeze parks needs-human instead of re-dispatching | `3` |
+| `MAQUINISTA_WATCHDOG_RESPAWN_CAP` | freeze→respawn circuit breaker: after this many `true_freeze` watchdog retires of one episode (task+round for reviewer/fixer, task for implementor) the next freeze parks needs-human instead of re-dispatching; `first_token_stall` (never-streamed) retires do not spend it (MAQ-343) | `3` |
 | `MAQUINISTA_FIRST_TOKEN_TIMEOUT` | first-token bound at the LLM boundary (MAQ-324): a task leg whose transcript shows no growth this long after a drive is stalling pre-first-token; the sidecar interrupts (ESC) and re-drives the same prompt in place | `2m` |
 | `MAQUINISTA_FIRST_TOKEN_RETRIES` | consecutive stalled windows the sidecar repairs in place before giving up to the freeze watchdog (and filing the stall events) | `2` |
 | `MAQUINISTA_IMPLEMENTOR_IDLE_AFTER` | stuck-worker self-heal bound: outbox idleness past this retires a `uq_agents_task_live`-blocking worker row (implementor or healer) | `10m` |

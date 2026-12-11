@@ -1,11 +1,12 @@
-// MAQ-324 tests: the first-token stall class at the pipeline boundary.
+// MAQ-324/MAQ-343 tests: the first-token stall class at the pipeline boundary.
 //
 // AC 1 (retry without consuming a round) is the sidecar watch's job
 // (internal/sidecar/firsttoken_test.go); these pin the pipeline half of the
 // contract — the watchdog classifies never-streamed freezes
-// cause=first_token_stall, the respawn budget counts them (the circuit
-// breaker stays armed), and the reviewer respawn RE-ISSUES the round instead
-// of burning one (review_rounds moves only on genuine dispatches — AC 2).
+// cause=first_token_stall, the respawn budget does NOT count them (MAQ-343:
+// infrastructure retries must requeue, never park), and the reviewer respawn
+// RE-ISSUES the round instead of burning one (review_rounds moves only on
+// genuine dispatches — AC 2).
 
 package pipeline
 
@@ -80,10 +81,11 @@ func TestAgentProducedOutput(t *testing.T) {
 	}
 }
 
-// TestCountFreezeRetires_CountsStallRows: the respawn budget counts
-// true_freeze AND first_token_stall rows (a poisoned endpoint must still
-// reach the cap and park); silent_success and NULL stay free.
-func TestCountFreezeRetires_CountsStallRows(t *testing.T) {
+// TestCountFreezeRetires_OnlyTrueFreezeBurnsBudget: only true_freeze rows
+// spend the respawn budget. first_token_stall (infrastructure retry),
+// silent_success and NULL stay free, so three never-streamed retries cannot
+// park a task needs-human with zero work (MAQ-343).
+func TestCountFreezeRetires_OnlyTrueFreezeBurnsBudget(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
 	seedReviewTask(t, pool, "cr", "uuid-cr", "/tmp/wt")
@@ -104,8 +106,8 @@ func TestCountFreezeRetires_CountsStallRows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n != 3 {
-		t.Fatalf("budget = %d, want 3 (true_freeze + 2 stalls; silent_success/NULL/round-2 excluded)", n)
+	if n != 1 {
+		t.Fatalf("budget = %d, want 1 (only true_freeze; stalls/silent_success/NULL/round-2 excluded)", n)
 	}
 }
 
@@ -154,8 +156,8 @@ func TestReviewerStallReuseRound(t *testing.T) {
 // TestWatchdog_StallClassifiedAndReissued is the AC 1 + AC 2 core: a frozen
 // never-streamed reviewer retires with cause=first_token_stall, the respawn
 // re-issues the SAME round (review_rounds untouched, prompt re-enqueued on
-// the same dedup key), repeated stalls accumulate in ONE round budget, and
-// the cap parks instead of churning — with the round never having moved.
+// the same dedup key), and repeated stalls never spend the respawn budget —
+// they keep re-issuing rather than parking needs-human (MAQ-343).
 func TestWatchdog_StallClassifiedAndReissued(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
@@ -199,8 +201,9 @@ func TestWatchdog_StallClassifiedAndReissued(t *testing.T) {
 		t.Fatalf("re-dispatch notes = %d, want 1", n)
 	}
 
-	// Respawns 2 and 3: same round, budget accruing on the round-1 prefix.
-	for i := 2; i <= 3; i++ {
+	// More stalls keep re-issuing the same round. Infrastructure retries do
+	// not spend the budget, so the cap cannot park a task that never started.
+	for i := 2; i <= 5; i++ {
 		// The respawned reviewer freezes the same way (never streamed).
 		execOK(t, pool, `UPDATE agents SET started_at = NOW() - interval '31 minutes' WHERE id = $1`, "reviewer-sr-r"+strconv.Itoa(i))
 		if err := watchdogPass(ctx, pool, 30*time.Minute, 10*time.Minute, 3, "sess", nil, parkFanout{}); err != nil {
@@ -212,27 +215,23 @@ func TestWatchdog_StallClassifiedAndReissued(t *testing.T) {
 		if got := taskCol(t, pool, "sr", "review_rounds"); got != "1" {
 			t.Fatalf("review_rounds after respawn %d = %q, want 1", i, got)
 		}
+		if got := taskCol(t, pool, "sr", "status"); got != "review" {
+			t.Fatalf("status after respawn %d = %q, want review (never parked)", i, got)
+		}
 	}
-	// All three stalls sit in ONE round budget.
+	// All stalls sit on the round-1 prefix but none spend the budget.
 	n, err := CountFreezeRetires(ctx, pool, "sr", "watchdog: reviewer frozen (round 1)")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n != 3 {
-		t.Fatalf("round-1 budget = %d, want 3 (all stalls on one prefix)", n)
+	if n != 0 {
+		t.Fatalf("round-1 budget = %d, want 0 (first_token_stall never spends it)", n)
 	}
-
-	// Stall 4: budget spent — the circuit breaker parks needs-human, with
-	// review_rounds STILL at 1 (MAQ-318 could not burn rounds anymore).
-	execOK(t, pool, `UPDATE agents SET started_at = NOW() - interval '31 minutes' WHERE id = 'reviewer-sr-r4'`)
-	if err := watchdogPass(ctx, pool, 30*time.Minute, 10*time.Minute, 3, "sess", nil, parkFanout{}); err != nil {
-		t.Fatalf("watchdogPass 4: %v", err)
-	}
-	if got := taskCol(t, pool, "sr", "status"); got != "pending_approval" {
-		t.Fatalf("status after cap = %q, want pending_approval", got)
+	if got := taskCol(t, pool, "sr", "status"); got != "review" {
+		t.Fatalf("status after repeated stalls = %q, want review", got)
 	}
 	if got := taskCol(t, pool, "sr", "review_rounds"); got != "1" {
-		t.Fatalf("review_rounds after park = %q, want 1 (rounds were never infra currency)", got)
+		t.Fatalf("review_rounds after repeated stalls = %q, want 1 (rounds were never infra currency)", got)
 	}
 }
 

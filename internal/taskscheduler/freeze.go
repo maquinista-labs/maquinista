@@ -13,10 +13,11 @@
 //     requeueing inline keeps one writer per transition (the reaper's
 //     guarded UPDATE + its 🔄 note). The respawn budget is capped per task
 //     (no rounds in the implementor phase): past pipeline's
-//     FreezeRespawnCapFromEnv freeze retires, the next freeze parks the
+//     FreezeRespawnCapFromEnv TRUE-freeze retires, the next freeze parks the
 //     task needs-human in the same retire tx instead of requeueing — the
 //     circuit breaker against a systemic outage looping
-//     freeze→requeue→claim→freeze forever.
+//     freeze→requeue→claim→freeze forever. A first_token_stall retire does
+//     not consume that budget (MAQ-343): infrastructure retries requeue.
 //
 //     Every retire note states whether a tmux pane existed for the retired
 //     id (MAQ-38 AC 2): the probe is name-based (panes are created
@@ -124,13 +125,14 @@ func RetireFrozenClaims(ctx context.Context, pool *pgxpool.Pool, idle, spawn tim
 			continue
 		}
 		// true_freeze: unchanged MAQ-31 behavior — budget burns, cap parks.
-		// MAQ-324: the stall split within true freezes — a leg that NEVER
-		// streamed (no outbox row ever, no transcript growth during its life)
-		// hung before the model's first token. Its retire carries
+		// MAQ-324/MAQ-343: the stall split within true freezes — a leg that
+		// NEVER streamed (no outbox row ever, no transcript growth during its
+		// life) hung before the model's first token. Its retire carries
 		// cause=first_token_stall (the ledger names the infra class; the
 		// sidecar's first-token watch already retried it in place and failed)
-		// but the respawn budget is UNCHANGED: CountFreezeRetires counts stall
-		// rows, so the cap still parks a systemic endpoint outage.
+		// and does NOT consume the respawn budget: CountFreezeRetires counts
+		// only true_freeze rows, so three infrastructure retries requeue
+		// instead of parking needs-human with zero work.
 		output, oerr := pipeline.AgentProducedOutput(ctx, pool, f.agentID)
 		stalled := oerr == nil && !output
 		stallNote := ""
@@ -153,7 +155,7 @@ func RetireFrozenClaims(ctx context.Context, pool *pgxpool.Pool, idle, spawn tim
 			human = fmt.Sprintf("the implementor went silent (~%s with no activity) even though its terminal pane was still open — retired it; the task requeues for a fresh attempt. No action needed.", pipeline.DurHuman(idle))
 		}
 		var cleanup func(pgx.Tx) error
-		if spent >= respawnCap {
+		if spent >= respawnCap && cause == pipeline.CauseTrueFreeze {
 			// Respawn budget spent — a fresh implementor would freeze the
 			// same way. Park needs-human atomically with the retire (the
 			// guarded retire is still the exactly-once dedup).
