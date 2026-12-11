@@ -729,8 +729,8 @@ func TestSpawnFreshImplementorWritebackStage(t *testing.T) {
 		t.Errorf("git.relay rule rows = %d, want 1", n)
 	}
 	// The model-provider rule seeded at spawn (p5gate gap): the guest's pi
-	// runs the BAKED default (openrouter/nemotron) — the rule must match or
-	// the leg starves at its first model call.
+	// runs the BAKED default (openrouter/deepseek-v4.1-flash) — the rule must
+	// match or the leg starves at its first model call.
 	if err := pool.QueryRow(context.Background(),
 		`SELECT count(*) FROM sandbox_egress_rules WHERE agent_id='implementor-vm-1' AND host='openrouter.ai' AND credential_ref='openrouter'`).Scan(&n); err != nil {
 		t.Fatalf("model rule row: %v", err)
