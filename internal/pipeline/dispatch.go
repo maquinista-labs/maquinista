@@ -23,6 +23,8 @@ package pipeline
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -521,30 +523,78 @@ func taskAuthor(ctx context.Context, pool *pgxpool.Pool, taskID string) (string,
 	return *author, nil
 }
 
-// mintAgentID picks the first <role>-<taskID>[-rN] id not present in agents
-// (same shape as orchestrator.mintAgentID, kept local to avoid the
-// cross-package dependency).
+// mintAgentID mints <role>-<taskID>[-rN] ids for pipeline workers. The id
+// space is bounded only by the agents table itself: rows are per-attempt
+// (-rN), and a churn event can burn hundreds of rounds — MAQ-339's nemotron
+// 429 loop reached -r94 in 70 minutes. Exhaustion therefore must never be the
+// failure mode: the scheduler has no case for it, and used to answer "mint
+// exhausted" by re-claiming the same task at database round-trip speed.
+// Past mintSequentialLimit the id gains a random tag, so the shape stays
+// readable (<role>-<taskID>-r<N>-<hex>) and mints remain total. This is the
+// MAQ-344 wedge (a fixed n<100 ceiling turning leg history into a permanent
+// dispatch failure) closed with a bounded ladder instead of an unbounded
+// per-candidate scan — the scan costs one query, not one per candidate.
 //
-// The suffix scan is deliberately unbounded: agents rows are historical
-// evidence, not reusable slots, so a task that burned legs in a retry loop can
-// own base + r2..r99. A fixed ceiling turns that history into a permanent
-// dispatch wedge (MAQ-344). The first free id wins and every DB call honours
-// ctx; only an impossible infinite id set could keep the loop running.
+// mintSequentialLimit bounds how far the readable -rN ladder is walked before
+// the mint switches to tagged ids. A var, not a const, so the regression test
+// can shrink it instead of inserting a thousand rows.
+var mintSequentialLimit = 1000
+
+// mintTaggedAttempts is how many random suffixes to try past the ladder. Four
+// hex chars per try; ten collisions in a row means something is very wrong.
+const mintTaggedAttempts = 10
+
 func mintAgentID(ctx context.Context, pool *pgxpool.Pool, role, taskID string) (string, error) {
 	base := role + "-" + taskID
-	for n := 1; ; n++ {
+	// One pass over the id space of this task (role and task ids carry no
+	// LIKE metacharacters) instead of one EXISTS probe per candidate.
+	rows, err := pool.Query(ctx, `SELECT id FROM agents WHERE id = $1 OR id LIKE $1 || '-r%'`, base)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	taken := make(map[string]struct{}, 8)
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return "", err
+		}
+		taken[id] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	for n := 1; n <= mintSequentialLimit; n++ {
 		candidate := base
 		if n > 1 {
 			candidate = fmt.Sprintf("%s-r%d", base, n)
 		}
-		var exists bool
-		if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM agents WHERE id=$1)`, candidate).Scan(&exists); err != nil {
-			return "", err
-		}
-		if !exists {
+		if _, exists := taken[candidate]; !exists {
 			return candidate, nil
 		}
 	}
+	for i := 0; i < mintTaggedAttempts; i++ {
+		tag, err := mintTag()
+		if err != nil {
+			return "", err
+		}
+		candidate := fmt.Sprintf("%s-r%d-%s", base, mintSequentialLimit, tag)
+		if _, exists := taken[candidate]; !exists {
+			return candidate, nil
+		}
+	}
+	return "", fmt.Errorf("mintAgentID: no free id for %s after %d sequential + %d tagged candidates",
+		base, mintSequentialLimit, mintTaggedAttempts)
+}
+
+// mintTag returns 4 hex chars from crypto/rand — the disambiguator that keeps
+// minting total once the sequential ladder is spent.
+func mintTag() (string, error) {
+	var b [2]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
 }
 
 func mintReviewerID(ctx context.Context, pool *pgxpool.Pool, taskID string) (string, error) {

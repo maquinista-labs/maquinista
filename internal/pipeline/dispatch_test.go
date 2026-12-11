@@ -1295,3 +1295,77 @@ func TestApplyVerdict_RaceNoIntent(t *testing.T) {
 		t.Fatalf("intents on raced row = %d, want 0", n)
 	}
 }
+
+// seedAgentID inserts a dead agents row occupying a given id, the way every
+// completed round of a task does.
+func seedAgentID(t *testing.T, pool *pgxpool.Pool, id, taskID string) {
+	t.Helper()
+	execOK(t, pool, `
+		INSERT INTO agents (id, tmux_session, tmux_window, role, task_id, status,
+		                    runner_type, cwd, window_name, started_at, last_seen, stop_requested)
+		VALUES ($1, 'sess', $1, 'implementor', $2, 'dead',
+		        'pi', '/tmp/wt', $1, NOW(), NOW(), FALSE)
+	`, id, taskID)
+}
+
+// MAQ-339: the -rN ladder must be a readability convention, never a ceiling.
+// The nemotron 429 churn burned r1..r94 in 70 minutes and the old mint
+// answered "exhausted retries" at n<100 — a failure the scheduler had no case
+// for, so it re-claimed the same task at database round-trip speed. Past the
+// ladder the mint must keep producing readable, distinct ids.
+func TestMintAgentID_PastSequentialLadder(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+
+	saved := mintSequentialLimit
+	mintSequentialLimit = 3
+	defer func() { mintSequentialLimit = saved }()
+
+	execOK(t, pool, `INSERT INTO tasks (id, title, status, worktree_path) VALUES ('t10', 'x', 'claimed', '/tmp/wt-t10')`)
+	base := "implementor-t10"
+	seedAgentID(t, pool, base, "t10")
+	seedAgentID(t, pool, base+"-r2", "t10")
+	seedAgentID(t, pool, base+"-r3", "t10")
+
+	id, err := mintAgentID(ctx, pool, "implementor", "t10")
+	if err != nil {
+		t.Fatalf("mint past the ladder failed: %v", err)
+	}
+	if !strings.HasPrefix(id, base+"-r3-") || len(id) != len(base+"-r3-")+4 {
+		t.Fatalf("mint = %q, want %s-r3-<4 hex chars>", id, base)
+	}
+
+	second, err := mintAgentID(ctx, pool, "implementor", "t10")
+	if err != nil {
+		t.Fatalf("second mint past the ladder failed: %v", err)
+	}
+	if second == id {
+		t.Fatalf("two mints returned the same id %q", id)
+	}
+}
+
+// MAQ-339: the ladder is actually walked. A churn event that consumed 24
+// rounds must yield -r26, not a collision.
+func TestMintAgentID_WalksDeepLadder(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+
+	saved := mintSequentialLimit
+	mintSequentialLimit = 40
+	defer func() { mintSequentialLimit = saved }()
+
+	execOK(t, pool, `INSERT INTO tasks (id, title, status, worktree_path) VALUES ('t11', 'x', 'claimed', '/tmp/wt-t11')`)
+	base := "implementor-t11"
+	seedAgentID(t, pool, base, "t11")
+	for n := 2; n <= 25; n++ {
+		seedAgentID(t, pool, fmt.Sprintf("%s-r%d", base, n), "t11")
+	}
+
+	id, err := mintAgentID(ctx, pool, "implementor", "t11")
+	if err != nil {
+		t.Fatalf("deep-ladder mint failed: %v", err)
+	}
+	if want := base + "-r26"; id != want {
+		t.Fatalf("mint = %q, want %q", id, want)
+	}
+}
