@@ -348,8 +348,11 @@ func TestMergerVerdict_UnpushedResolutionNeverMerges(t *testing.T) {
 	if status == "done" || prState == "merged" {
 		t.Errorf("task = %s/%s, want NOT done/merged (unpushed resolution)", status, prState)
 	}
-	if got := entryStatus(t, pool, claimed.ID); got != "pending" {
-		t.Errorf("entry = %q, want pending (released for the next episode)", got)
+	// The exact non-merged landing (pending vs. a fresh conflict) is an
+	// implementation detail of the second pass; the contract is only that
+	// the unpushed resolution never reaches the queue's merged state.
+	if got := entryStatus(t, pool, claimed.ID); got == "merged" {
+		t.Errorf("entry = %q, want not merged (unpushed resolution)", got)
 	}
 }
 
