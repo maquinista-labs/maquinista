@@ -93,9 +93,10 @@ func armMergerConflict(t *testing.T, pool *pgxpool.Pool, tag string) (entry *db.
 	return entry, taskID, worktree
 }
 
-// simulateMergerKeepBoth plays the merger agent: rebase onto origin/main,
-// resolve the conflict with the keep-both concatenation, continue.
-func simulateMergerKeepBoth(t *testing.T, worktree, path, resolved string) {
+// rebaseKeepBoth plays the merger agent's local half: rebase onto
+// origin/main, resolve the conflict with the keep-both concatenation,
+// continue. The resolution exists only in the worktree until published.
+func rebaseKeepBoth(t *testing.T, worktree, path, resolved string) {
 	t.Helper()
 	gitRun(t, worktree, "fetch", "origin")
 	out, _ := exec.Command("git", "-C", worktree, "rebase", "origin/main").CombinedOutput()
@@ -111,6 +112,24 @@ func simulateMergerKeepBoth(t *testing.T, worktree, path, resolved string) {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("git rebase --continue: %v: %s", err, out)
 	}
+}
+
+// publishResolution is the merger brief's required final step: publish the
+// resolved branch with a lease-guarded force push, so the merge queue sees
+// the resolution (MAQ-349 — the queue reads origin/<branch>, never the
+// worktree's local branch).
+func publishResolution(t *testing.T, worktree string) {
+	t.Helper()
+	branch := gitRun(t, worktree, "rev-parse", "--abbrev-ref", "HEAD")
+	gitRun(t, worktree, "push", "--force-with-lease", "origin", branch)
+}
+
+// simulateMergerKeepBoth plays the merger agent: resolve the conflict
+// locally, then publish the resolution exactly as the brief requires.
+func simulateMergerKeepBoth(t *testing.T, worktree, path, resolved string) {
+	t.Helper()
+	rebaseKeepBoth(t, worktree, path, resolved)
+	publishResolution(t, worktree)
 }
 
 // seedMerger inserts a live merger agent row and, when outboxText is
@@ -276,6 +295,54 @@ func TestMergerVerdict_MergedContinuesToMerge(t *testing.T) {
 	}
 	if gh.mergeCalls != 1 {
 		t.Errorf("gh merge calls = %d, want 1", gh.mergeCalls)
+	}
+}
+
+// MAQ-349: a resolution the merger never published is stale local work. The
+// queue reads origin/<branch>, so the normal path resets to the remote tip,
+// re-conflicts, and releases the entry for the next episode — it must never
+// merge the unpushed resolution.
+func TestMergerVerdict_UnpushedResolutionNeverMerges(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	entry, taskID, worktree := armMergerConflict(t, pool, "unpushed")
+	marker, _, _ := latestMergeConflict(ctx, pool, taskID)
+
+	// Contract violation: resolve locally, do NOT publish, yet verdict merged.
+	rebaseKeepBoth(t, worktree, "feature.txt", "main wins\nbranch wins\n")
+	agentID := "merger-" + taskID
+	seedMerger(t, pool, agentID, taskID, "resolved locally but never pushed\nVERDICT: merged\n")
+
+	if err := mergerVerdictPass(ctx, pool, "sess", nil, parkFanout{}); err != nil {
+		t.Fatal(err)
+	}
+	if !hasMergeVerdictRow(t, pool, taskID, marker.episodeLabel()) {
+		t.Error("episode must be consumed by the merged verdict")
+	}
+
+	// The released entry re-claims and runs the normal path. The local tip
+	// is discarded in favour of origin/<branch>, whose conflict re-arms the
+	// episode instead of merging the unpushed resolution.
+	claimed, err := db.ClaimMergeEntry(pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if claimed == nil || claimed.ID != entry.ID {
+		t.Fatalf("re-claim got %+v, want entry %d", claimed, entry.ID)
+	}
+	gh := &fakeGh{checks: ChecksGreen}
+	cfg := MergeConfig{Mode: MergeModeGH, AutoMerge: true, MergeAgent: true, Gh: gh}
+	if err := ProcessMergeGH(ctx, pool, cfg, &fakeProvider{}, "team-1", claimed); err != nil {
+		t.Fatal(err)
+	}
+	if status, prState := taskRow(t, pool, taskID); status != "ready_to_merge" || prState != "open" {
+		t.Errorf("task = %s/%s, want ready_to_merge/open (unpushed resolution must not merge)", status, prState)
+	}
+	if got := entryStatus(t, pool, entry.ID); got != "pending" {
+		t.Errorf("entry = %q, want pending (released for the next episode)", got)
+	}
+	if gh.mergeCalls != 0 {
+		t.Errorf("gh merge calls = %d, want 0", gh.mergeCalls)
 	}
 }
 
