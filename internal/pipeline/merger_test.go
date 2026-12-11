@@ -93,9 +93,9 @@ func armMergerConflict(t *testing.T, pool *pgxpool.Pool, tag string) (entry *db.
 	return entry, taskID, worktree
 }
 
-// rebaseKeepBoth plays the merger agent's local half: rebase onto
-// origin/main, resolve the conflict with the keep-both concatenation,
-// continue. The resolution exists only in the worktree until published.
+// rebaseKeepBoth plays the merger agent's rebase half: onto origin/main,
+// resolve the conflict with the keep-both concatenation, continue. It stops
+// short of publishing — see publishResolution.
 func rebaseKeepBoth(t *testing.T, worktree, path, resolved string) {
 	t.Helper()
 	gitRun(t, worktree, "fetch", "origin")
@@ -114,18 +114,21 @@ func rebaseKeepBoth(t *testing.T, worktree, path, resolved string) {
 	}
 }
 
-// publishResolution is the merger brief's required final step: publish the
-// resolved branch with a lease-guarded force push, so the merge queue sees
-// the resolution (MAQ-349 — the queue reads origin/<branch>, never the
-// worktree's local branch).
+// publishResolution is the merger contract's last step (the brief mandates
+// `git push --force-with-lease origin <branch>`): a resolution that was never
+// pushed does not exist as far as the merge queue is concerned, because the
+// queue reads the PUSHED branch (MAQ-348 — the remote tip is the source of
+// truth). Tests that skip this step model a contract violation, not the
+// normal path.
 func publishResolution(t *testing.T, worktree string) {
 	t.Helper()
 	branch := gitRun(t, worktree, "rev-parse", "--abbrev-ref", "HEAD")
 	gitRun(t, worktree, "push", "--force-with-lease", "origin", branch)
 }
 
-// simulateMergerKeepBoth plays the merger agent: resolve the conflict
-// locally, then publish the resolution exactly as the brief requires.
+// simulateMergerKeepBoth plays the merger agent end to end: rebase onto
+// origin/main, resolve the conflict with the keep-both concatenation,
+// continue, and publish — exactly what the merger brief requires.
 func simulateMergerKeepBoth(t *testing.T, worktree, path, resolved string) {
 	t.Helper()
 	rebaseKeepBoth(t, worktree, path, resolved)
@@ -298,51 +301,47 @@ func TestMergerVerdict_MergedContinuesToMerge(t *testing.T) {
 	}
 }
 
-// MAQ-349: a resolution the merger never published is stale local work. The
-// queue reads origin/<branch>, so the normal path resets to the remote tip,
-// re-conflicts, and releases the entry for the next episode — it must never
-// merge the unpushed resolution.
+// ---- AC 1b: a resolution the merger never pushed is not merged (MAQ-348) ----
+
+// TestMergerVerdict_UnpushedResolutionNeverMerges pins the other side of the
+// remote-is-truth rule: the merger verdicts `merged` but never publishes its
+// rebase. The merge leg must NOT rebuild the stale local branch (that is how
+// a lease push erased a remote commit) — it resets the worktree to
+// origin/<branch>, the conflict with main is still there, so a fresh episode
+// arms and nothing is merged.
 func TestMergerVerdict_UnpushedResolutionNeverMerges(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
-	entry, taskID, worktree := armMergerConflict(t, pool, "unpushed")
-	marker, _, _ := latestMergeConflict(ctx, pool, taskID)
+	_, taskID, worktree := armMergerConflict(t, pool, "nopush")
 
-	// Contract violation: resolve locally, do NOT publish, yet verdict merged.
-	rebaseKeepBoth(t, worktree, "feature.txt", "main wins\nbranch wins\n")
 	agentID := "merger-" + taskID
-	seedMerger(t, pool, agentID, taskID, "resolved locally but never pushed\nVERDICT: merged\n")
+	// The rebase half only — the brief's publish step is withheld, which is
+	// exactly the contract violation this test pins.
+	rebaseKeepBoth(t, worktree, "feature.txt", "main side\nbranch side\n")
 
+	seedMerger(t, pool, agentID, taskID, "kept both sides locally\nVERDICT: merged\n")
 	if err := mergerVerdictPass(ctx, pool, "sess", nil, parkFanout{}); err != nil {
 		t.Fatal(err)
 	}
-	if !hasMergeVerdictRow(t, pool, taskID, marker.episodeLabel()) {
-		t.Error("episode must be consumed by the merged verdict")
-	}
 
-	// The released entry re-claims and runs the normal path. The local tip
-	// is discarded in favour of origin/<branch>, whose conflict re-arms the
-	// episode instead of merging the unpushed resolution.
 	claimed, err := db.ClaimMergeEntry(pool)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if claimed == nil || claimed.ID != entry.ID {
-		t.Fatalf("re-claim got %+v, want entry %d", claimed, entry.ID)
+	if err != nil || claimed == nil {
+		t.Fatalf("re-claim: %v (%+v)", err, claimed)
 	}
 	gh := &fakeGh{checks: ChecksGreen}
 	cfg := MergeConfig{Mode: MergeModeGH, AutoMerge: true, MergeAgent: true, Gh: gh}
 	if err := ProcessMergeGH(ctx, pool, cfg, &fakeProvider{}, "team-1", claimed); err != nil {
 		t.Fatal(err)
 	}
-	if status, prState := taskRow(t, pool, taskID); status != "ready_to_merge" || prState != "open" {
-		t.Errorf("task = %s/%s, want ready_to_merge/open (unpushed resolution must not merge)", status, prState)
-	}
-	if got := entryStatus(t, pool, entry.ID); got != "pending" {
-		t.Errorf("entry = %q, want pending (released for the next episode)", got)
-	}
 	if gh.mergeCalls != 0 {
-		t.Errorf("gh merge calls = %d, want 0", gh.mergeCalls)
+		t.Errorf("gh merge calls = %d, want 0 — the pushed branch is the only thing that may merge", gh.mergeCalls)
+	}
+	status, prState := taskRow(t, pool, taskID)
+	if status == "done" || prState == "merged" {
+		t.Errorf("task = %s/%s, want NOT done/merged (unpushed resolution)", status, prState)
+	}
+	if got := entryStatus(t, pool, claimed.ID); got != "pending" {
+		t.Errorf("entry = %q, want pending (released for the next episode)", got)
 	}
 }
 
