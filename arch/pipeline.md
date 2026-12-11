@@ -332,7 +332,16 @@ live reviewer agent:
   latest `task_context` result; a minted id equal to that author is
   pathological — the task parks in `pending_approval` instead of spawning
   (structural: fresh mints can't collide; the explicit check catches
-  identity corruption)
+  identity corruption). A review entered without a result row (a
+  silent-success retire, manual `MarkReview`, a PR-comment round) falls
+  back to the newest history row carrying an agent id, then to no author
+  — absence is not an error and never blocks the dispatch.
+- **dispatch retry cap (MAQ-297)**: consecutive reviewer spawn failures
+  for one review episode are recorded as `dispatch_failure` context rows;
+  at `MAQUINISTA_DISPATCH_ATTEMPTS_MAX` (default 6) the task parks
+  `pending_approval` with an observation and a park fan-out instead of
+  looping the 10 s tick forever. A successful spawn clears the markers;
+  the park clears them too so a human requeue gets a fresh budget.
 - resolves runner + model from the `pipeline-reviewer` template's frozen
   extras (`default_runner`, `reasoning_class`) — `ResolveExec`: class
   `high` → `MAQUINISTA_PI_MODEL_HIGH`, else `MAQUINISTA_PI_MODEL`, empty
@@ -847,6 +856,7 @@ error — the guarded UPDATE's rowcount is the exactly-once guard.
 | `MAQUINISTA_FIRST_TOKEN_RETRIES` | consecutive stalled windows the sidecar repairs in place before giving up to the freeze watchdog (and filing the stall events) | `2` |
 | `MAQUINISTA_IMPLEMENTOR_IDLE_AFTER` | stuck-worker self-heal bound: outbox idleness past this retires a `uq_agents_task_live`-blocking worker row (implementor or healer) | `10m` |
 | `MAQUINISTA_REVIEW_ROUNDS_MAX` | fixer-loop cap: the request_changes landing at/after this review round parks the task | `3` |
+| `MAQUINISTA_DISPATCH_ATTEMPTS_MAX` | reviewer-dispatch retry cap (MAQ-297): consecutive spawn failures for one review episode park the task pending_approval instead of looping forever | `6` |
 | `MAQUINISTA_PI_MODEL_HIGH` | model for `reasoning_class: high` reviewers | falls back to `MAQUINISTA_PI_MODEL` |
 | `PIPELINE_MERGE_MODE` | merge driver: `local` (MergeNoFF in repo) or `gh` (remote PR flow) | `local` |
 | `PIPELINE_AUTO_MERGE` | gh mode only: truthy (`1`/`true`/`yes`/`t`/`y`) lets the queue merge without the approve verb | `0` |

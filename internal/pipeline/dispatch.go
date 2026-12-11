@@ -124,6 +124,11 @@ type DispatchConfig struct {
 	// MaxReviewRounds is the fixer-loop cap (default 3,
 	// MAQUINISTA_REVIEW_ROUNDS_MAX).
 	MaxReviewRounds int
+	// MaxDispatchAttempts is the reviewer-dispatch retry cap (MAQ-297):
+	// consecutive spawn failures for the same review episode park the task
+	// pending_approval instead of looping the dispatch pass forever
+	// (default 6, MAQUINISTA_DISPATCH_ATTEMPTS_MAX).
+	MaxDispatchAttempts int
 	// RespawnCap bounds the freeze→respawn circuit (MAQ-31): after this
 	// many watchdog retires of the same episode — task+round for the
 	// reviewer/fixer arms, task for the implementor arm — the next freeze
@@ -158,6 +163,12 @@ type DispatchConfig struct {
 // has ended its turn without retiring.
 const DefaultImplementorIdleAfter = 10 * time.Minute
 
+// DefaultMaxDispatchAttempts bounds consecutive reviewer spawn failures for
+// one review episode (MAQ-297). At the cap the task parks pending_approval:
+// the failure is not transient, and an endless 10 s log loop is not a state
+// transition. Six ticks is one minute at the default cadence.
+const DefaultMaxDispatchAttempts = 6
+
 // DefaultDispatchConfig returns the documented defaults.
 func DefaultDispatchConfig(sessionName string) DispatchConfig {
 	idle, spawn := DefaultFreezeIdle, DefaultFreezeSpawn
@@ -166,6 +177,7 @@ func DefaultDispatchConfig(sessionName string) DispatchConfig {
 		IdleAfter:            idle,
 		SpawnGrace:           spawn,
 		MaxReviewRounds:      DefaultMaxReviewRounds,
+		MaxDispatchAttempts:  DefaultMaxDispatchAttempts,
 		RespawnCap:           DefaultFreezeRespawnCap,
 		SessionName:          sessionName,
 		ImplementorIdleAfter: DefaultImplementorIdleAfter,
@@ -174,8 +186,8 @@ func DefaultDispatchConfig(sessionName string) DispatchConfig {
 
 // DispatchConfigFromEnv applies MAQUINISTA_WATCHDOG_IDLE,
 // MAQUINISTA_WATCHDOG_SPAWN, MAQUINISTA_WATCHDOG_RESPAWN_CAP,
-// MAQUINISTA_REVIEW_ROUNDS_MAX and MAQUINISTA_IMPLEMENTOR_IDLE_AFTER over
-// the defaults.
+// MAQUINISTA_REVIEW_ROUNDS_MAX, MAQUINISTA_DISPATCH_ATTEMPTS_MAX and
+// MAQUINISTA_IMPLEMENTOR_IDLE_AFTER over the defaults.
 func DispatchConfigFromEnv(sessionName string) DispatchConfig {
 	cfg := DefaultDispatchConfig(sessionName)
 	cfg.IdleAfter, cfg.SpawnGrace = FreezeBoundsFromEnv()
@@ -191,6 +203,13 @@ func DispatchConfigFromEnv(sessionName string) DispatchConfig {
 			cfg.MaxReviewRounds = n
 		} else {
 			log.Printf("pipeline: dispatch: invalid MAQUINISTA_REVIEW_ROUNDS_MAX %q, using %d", v, cfg.MaxReviewRounds)
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("MAQUINISTA_DISPATCH_ATTEMPTS_MAX")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			cfg.MaxDispatchAttempts = n
+		} else {
+			log.Printf("pipeline: dispatch: invalid MAQUINISTA_DISPATCH_ATTEMPTS_MAX %q, using %d", v, cfg.MaxDispatchAttempts)
 		}
 	}
 	if v := strings.TrimSpace(os.Getenv(FreezeRespawnCapEnv)); v != "" {
@@ -247,6 +266,9 @@ func RunDispatch(ctx context.Context, pool *pgxpool.Pool, cfg DispatchConfig, sp
 	if cfg.MaxReviewRounds <= 0 {
 		cfg.MaxReviewRounds = DefaultMaxReviewRounds
 	}
+	if cfg.MaxDispatchAttempts <= 0 {
+		cfg.MaxDispatchAttempts = DefaultMaxDispatchAttempts
+	}
 	if cfg.ImplementorIdleAfter <= 0 {
 		cfg.ImplementorIdleAfter = DefaultImplementorIdleAfter
 	}
@@ -263,7 +285,7 @@ func RunDispatch(ctx context.Context, pool *pgxpool.Pool, cfg DispatchConfig, sp
 		if err := orphanSweepPass(ctx, pool); err != nil {
 			log.Printf("pipeline: dispatch: orphan sweep pass: %v", err)
 		}
-		if err := dispatchPass(ctx, pool, cfg.Gh, spawn, cfg.ImplementorIdleAfter); err != nil {
+		if err := dispatchPassWith(ctx, pool, cfg.Gh, spawn, cfg.ImplementorIdleAfter, cfg.MaxDispatchAttempts, fan); err != nil {
 			log.Printf("pipeline: dispatch: spawn pass: %v", err)
 		}
 		if err := promptPass(ctx, pool, cfg.Gh); err != nil {
@@ -342,6 +364,16 @@ WHERE t.status = 'review'
         WHERE a.task_id = t.id AND a.status <> 'dead' AND a.role = '` + reviewerRole + `')`
 
 func dispatchPass(ctx context.Context, pool *pgxpool.Pool, g GhRunner, spawn ReviewSpawner, idleAfter time.Duration) error {
+	return dispatchPassWith(ctx, pool, g, spawn, idleAfter, DefaultMaxDispatchAttempts, parkFanout{})
+}
+
+// dispatchPassWith is the configured form used by RunDispatch. dispatchPass
+// keeps the old signature for the existing test seams; both share one body so
+// the retry cap cannot drift between production and tests.
+func dispatchPassWith(ctx context.Context, pool *pgxpool.Pool, g GhRunner, spawn ReviewSpawner, idleAfter time.Duration, maxAttempts int, fan parkFanout) error {
+	if maxAttempts <= 0 {
+		maxAttempts = DefaultMaxDispatchAttempts
+	}
 	rows, err := pool.Query(ctx, reviewCandidatesSQL)
 	if err != nil {
 		return err
@@ -364,6 +396,9 @@ func dispatchPass(ctx context.Context, pool *pgxpool.Pool, g GhRunner, spawn Rev
 	for _, c := range cands {
 		author, err := taskAuthor(ctx, pool, c.taskID)
 		if err != nil {
+			// A real lookup failure is transient DB trouble, not a review
+			// verdict: log it and keep the spawn path moving. An absent
+			// author is not an error at all (taskAuthor returns "").
 			log.Printf("pipeline: dispatch: author lookup %s: %v", c.taskID, err)
 		}
 		agentID, err := mintReviewerID(ctx, pool, c.taskID)
@@ -395,10 +430,17 @@ func dispatchPass(ctx context.Context, pool *pgxpool.Pool, g GhRunner, spawn Rev
 			if handleUniqueLiveBlocker(ctx, pool, c.taskID, err, idleAfter, "reviewer") {
 				continue
 			}
-			// Includes the cross-process unique-live loss; next tick no-ops.
+			// Includes the cross-process unique-live loss; next tick retries.
 			log.Printf("pipeline: dispatch: spawn reviewer %s for %s: %v", agentID, c.taskID, err)
+			parked, ferr := recordDispatchFailure(ctx, pool, c.taskID, agentID, err, maxAttempts, fan)
+			if ferr != nil {
+				log.Printf("pipeline: dispatch: record dispatch failure %s: %v", c.taskID, ferr)
+			} else if parked {
+				log.Printf("pipeline: dispatch: reviewer dispatch failed %d times on %s — parked pending_approval", maxAttempts, c.taskID)
+			}
 			continue
 		}
+		clearDispatchFailures(ctx, pool, c.taskID)
 		round, err := dispatchReviewerRound(ctx, pool, g, agentID, c.taskID)
 		if err != nil {
 			log.Printf("pipeline: dispatch: record round %s: %v", c.taskID, err)
@@ -411,6 +453,86 @@ func dispatchPass(ctx context.Context, pool *pgxpool.Pool, g GhRunner, spawn Rev
 		log.Printf("pipeline: dispatch: spawned reviewer %s for task %s (worktree %s)", agentID, c.taskID, c.worktree)
 	}
 	return nil
+}
+
+const dispatchFailureKind = "dispatch_failure"
+
+// recordDispatchFailure records one reviewer spawn failure and, once the
+// task's consecutive failures reach maxAttempts, parks it pending_approval
+// in the same tx (MAQ-297). The marker rows are anchored on the task's
+// review episode (the latest done_at): a task re-entering review through the
+// done path starts with a fresh budget, and a successful spawn clears them.
+// The park row is an observation (the ledger keeps the spawn error), and the
+// guarded status UPDATE is the exactly-once gate for the notification and
+// fan-out. Returns parked=true only for the call that performed the park.
+func recordDispatchFailure(ctx context.Context, pool *pgxpool.Pool, taskID, agentID string, cause error, maxAttempts int, fan parkFanout) (bool, error) {
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback(ctx)
+
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO task_context (task_id, agent_id, kind, content)
+		VALUES ($1, NULL, $2, $3)
+	`, taskID, dispatchFailureKind,
+		fmt.Sprintf("reviewer dispatch attempt %s failed: %v", agentID, cause)); err != nil {
+		return false, err
+	}
+
+	var failures int
+	if err := tx.QueryRow(ctx, `
+		SELECT count(*)
+		FROM task_context f
+		JOIN tasks t ON t.id = f.task_id
+		WHERE f.task_id = $1 AND f.kind = $2
+		  AND f.created_at >= COALESCE(t.done_at, t.created_at)
+	`, taskID, dispatchFailureKind).Scan(&failures); err != nil {
+		return false, err
+	}
+	if failures < maxAttempts {
+		return false, tx.Commit(ctx)
+	}
+
+	tag, err := tx.Exec(ctx,
+		`UPDATE tasks SET status = 'pending_approval' WHERE id = $1 AND status = 'review'`, taskID)
+	if err != nil {
+		return false, err
+	}
+	if tag.RowsAffected() == 0 {
+		return false, tx.Commit(ctx) // raced out of review — leave the marker as evidence
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO task_context (task_id, agent_id, kind, content)
+		VALUES ($1, NULL, 'observation', $2)
+	`, taskID,
+		fmt.Sprintf("dispatch_failure: %d consecutive reviewer spawn failures (last agent %s) — parked pending_approval (last error: %v)", failures, agentID, cause)); err != nil {
+		return false, err
+	}
+	// Clear the failure markers: a human requeue after fixing the cause must
+	// get a full fresh budget, not an immediate re-park on stale attempts.
+	if _, err := tx.Exec(ctx,
+		`DELETE FROM task_context WHERE task_id = $1 AND kind = $2`, taskID, dispatchFailureKind); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+
+	label := TaskTitle(ctx, pool, taskID)
+	notifyTaskf(ctx, pool, taskID,
+		"🆘 %s: reviewer dispatch failed %d times in a row — parked for a human instead of looping. The task is still in review shape; fix the spawn failure shown in the journal and requeue it (flip it back to review), or approve/reject it as appropriate.",
+		label, failures)
+	fan.notify(ctx, pool, taskID, fmt.Sprintf("Reviewer dispatch failed %d times in a row — parked needs-human.", failures))
+	return true, nil
+}
+
+// clearDispatchFailures resets the retry budget after a successful spawn.
+func clearDispatchFailures(ctx context.Context, pool *pgxpool.Pool, taskID string) {
+	if _, err := pool.Exec(ctx,
+		`DELETE FROM task_context WHERE task_id = $1 AND kind = $2`, taskID, dispatchFailureKind); err != nil {
+		log.Printf("pipeline: dispatch: clear dispatch failures %s: %v", taskID, err)
+	}
 }
 
 // ---- stuck-implementor self-heal (MAQ-14) -------------------------------
@@ -505,8 +627,14 @@ func handleUniqueLiveBlocker(ctx context.Context, pool *pgxpool.Pool, taskID str
 	return true
 }
 
-// taskAuthor returns the agent that recorded the task's latest result —
-// the worker whose output is under review.
+// taskAuthor returns the agent whose output is under review. The canonical
+// row is the latest task_context 'result' written by the done path. Reviews
+// can also be entered without one (a silent-success retire, a manual
+// MarkReview, a PR-comment round, or a purge that removed the row), so an
+// absent result is NOT an error: fall back to the newest task_context row
+// carrying any agent identity (history-driven), then to "" (no author to
+// compare against — the fresh-mint zero-author guard is vacuous). MAQ-297:
+// the old ErrNoRows propagation made every tick log the same lookup failure.
 func taskAuthor(ctx context.Context, pool *pgxpool.Pool, taskID string) (string, error) {
 	var author *string
 	err := pool.QueryRow(ctx, `
@@ -514,6 +642,18 @@ func taskAuthor(ctx context.Context, pool *pgxpool.Pool, taskID string) (string,
 		WHERE task_id = $1 AND kind = 'result'
 		ORDER BY created_at DESC LIMIT 1
 	`, taskID).Scan(&author)
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = pool.QueryRow(ctx, `
+			SELECT agent_id FROM task_context
+			WHERE task_id = $1 AND agent_id IS NOT NULL AND agent_id <> ''
+			  AND kind NOT IN ('dispatch_failure', 'liveness', 'parkfanout')
+			  AND agent_id NOT LIKE 'reviewer-%'
+			ORDER BY created_at DESC LIMIT 1
+		`, taskID).Scan(&author)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", nil
+		}
+	}
 	if err != nil {
 		return "", err
 	}
