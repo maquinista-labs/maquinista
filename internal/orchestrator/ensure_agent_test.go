@@ -218,6 +218,45 @@ func TestEnsureAgent_MintPastLegacyCap(t *testing.T) {
 	}
 }
 
+// TestMintAgentID_BaseAndPastLegacyCap is the MAQ-346 mint regression for
+// the orchestrator path: a free base stays `base`, while base + r2..r99
+// resolves to r100 in one query (no cap, no "exhausted retries").
+func TestMintAgentID_BaseAndPastLegacyCap(t *testing.T) {
+	pool := setup(t)
+	ctx := context.Background()
+
+	if _, err := pool.Exec(ctx, `INSERT INTO tasks (id, title) VALUES ('T-M346', 'mint')`); err != nil {
+		t.Fatal(err)
+	}
+
+	id, err := mintAgentID(ctx, pool, "implementor", "T-M346")
+	if err != nil {
+		t.Fatalf("fresh mint: %v", err)
+	}
+	if id != "impl-T-M346" {
+		t.Fatalf("fresh mint = %q, want impl-T-M346", id)
+	}
+
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO agents (id, tmux_session, tmux_window, task_id, status, role, runner_type, started_at, last_seen)
+		SELECT CASE WHEN g = 1 THEN 'impl-T-M346' ELSE 'impl-T-M346-r' || g END,
+		       'maquinista',
+		       CASE WHEN g = 1 THEN 'impl-T-M346' ELSE 'impl-T-M346-r' || g END,
+		       'T-M346', 'dead', 'implementor', 'pi', NOW(), NOW()
+		FROM generate_series(1, 99) AS g
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	id, err = mintAgentID(ctx, pool, "implementor", "T-M346")
+	if err != nil {
+		t.Fatalf("mint past 99 legs: %v", err)
+	}
+	if id != "impl-T-M346-r100" {
+		t.Fatalf("mint = %q, want impl-T-M346-r100", id)
+	}
+}
+
 func TestEnsureAgent_SpawnerFailureMarksDead(t *testing.T) {
 	pool := setup(t)
 	ctx := context.Background()

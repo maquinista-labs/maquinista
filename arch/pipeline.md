@@ -172,10 +172,13 @@ implementor:
   ONE Pipeline ping: a spawn substrate that stays broken is human work, not
   a reason to churn. Both fields are also cleared on requeue, so an operator
   un-park starts with a fresh budget.
-- **id mint always yields (MAQ-339/MAQ-344):** `<role>-<taskID>[-rN]` via
-  `pipeline.MintWorkerID` (role default `implementor`, overridable via
-  `tasks.metadata->>'role'`; same shape as the reviewer mint). The mint walks
-  the readable `-rN` ladder to `mintSequentialLimit` (1000) and then mints
+- **id mint always yields (MAQ-339/MAQ-344/MAQ-346):** `<role>-<taskID>[-rN]`
+  via `pipeline.MintWorkerID` (role default `implementor`, overridable via
+  `tasks.metadata->>'role'`; same shape as the reviewer mint). The next suffix
+  is resolved in one `MAX(suffix)` query over `<base>` + `<base>-r%` (the base
+  counts as suffix 1, `-rN` rows as N), so the whole readable space costs one
+  query and `max+1` is the next free id. The mint walks the readable `-rN`
+  ladder to `mintSequentialLimit` (1000) and then mints
   `<role>-<taskID>-r<limit>-<tag>` from `crypto/rand` instead of answering
   "exhausted". Dead agent rows are historical evidence and are never deleted,
   so a task that burned 99 legs in a retry loop still mints — the old `n < 100`
@@ -183,8 +186,15 @@ implementor:
   (the nemotron 429 loop) walked the ladder into a hard mint failure, which
   *was* the wedge. Exhaustion of an id space is no longer a reachable failure
   mode; the agents primary key remains the only uniqueness authority (a lost
-  race surfaces as an insert error and takes the backoff path above). The
-  scan is one query over `<base>` + `<base>-r%`, not one probe per candidate.
+  race surfaces as an insert error and takes the backoff path above).
+- **mint/non-retryable park (MAQ-346):** an exhausted mint is immutable
+  (older builds emitted `mintAgentID: exhausted retries`; the single-query
+  mint above cannot hit the old 99-id ceiling) and DispatchOne parks
+  `pending_approval` instead of bouncing back to `ready` and hot-looping the
+  queue. Every park returns `(true, nil)`, so the next tick picks the next
+  `ready` task instead of re-claiming the same one; other unclassified spawn
+  failures keep the MAQ-339 backoff/park ladder rather than leaving a
+  terminal `failed` row.
 - exec contract: `pipeline.ResolveWorkerExec` reads the pipeline-worker
   soul's frozen extras (`default_runner` + `reasoning_class`); on read
   failure the spawn falls back to `cfg.DefaultRunner` (workers are cheap and
