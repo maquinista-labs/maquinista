@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -77,6 +78,16 @@ func EnsureAgent(ctx context.Context, p EnsureAgentParams) (string, error) {
 		return "", fmt.Errorf("ensure_agent: worktree %q unusable: %w", *worktree, statErr)
 	}
 
+	// Churn cord: refuse to mint when this task already burned its leg budget.
+	// A spawn/readiness failure leaves a dead agents row and no artifact; the
+	// scheduler used to requeue and mint -r(N+1) every tick, forever.
+	if dead, err := countRecentDeadLegs(ctx, p.Pool, p.TaskID, p.Role); err != nil {
+		return "", fmt.Errorf("ensure_agent: count churn legs: %w", err)
+	} else if dead >= spawnChurnMaxLegs {
+		return "", fmt.Errorf("%w: %d dead %s legs for task %s inside %s",
+			ErrSpawnChurn, dead, p.Role, p.TaskID, spawnChurnWindow)
+	}
+
 	// Mint a unique agent id. Retries use -r2, -r3 etc.
 	agentID, err := mintAgentID(ctx, p.Pool, p.Role, p.TaskID)
 	if err != nil {
@@ -145,6 +156,22 @@ var ErrAgentAlreadyLive = errAgentAlreadyLive
 
 var errAgentAlreadyLive = errors.New("ensure_agent: another agent is already live for this task")
 
+// ErrSpawnChurn reports that this task has burned its leg budget: too many
+// agents rows for it died inside spawnChurnWindow. Callers park the task for
+// a human instead of requeueing, which is what turned a failing spawn into an
+// unbounded -rN loop (MAQ-294 recycled r2..r13 in 12 minutes; MAQ-342 reached
+// 99 legs). The mint ceiling removal (PR #139) stopped the log storm but left
+// the churn unbounded, so the cord lives here, in front of the mint.
+var ErrSpawnChurn = errors.New("ensure_agent: spawn churn")
+
+const (
+	// spawnChurnWindow is how far back dead legs are counted.
+	spawnChurnWindow = 10 * time.Minute
+	// spawnChurnMaxLegs is the number of dead legs a single task+role may
+	// leave in that window before EnsureAgent refuses to mint another one.
+	spawnChurnMaxLegs = 5
+)
+
 func lookupLiveAgent(ctx context.Context, pool *pgxpool.Pool, taskID string) (string, error) {
 	var id string
 	err := pool.QueryRow(ctx, `
@@ -157,6 +184,22 @@ func lookupLiveAgent(ctx context.Context, pool *pgxpool.Pool, taskID string) (st
 		return "", err
 	}
 	return id, nil
+}
+
+// countRecentDeadLegs counts this task+role's legs that died inside
+// spawnChurnWindow. Live and stopped rows do not count: the cord is about
+// legs that never produced work, not about normal rotations.
+func countRecentDeadLegs(ctx context.Context, pool *pgxpool.Pool, taskID, role string) (int, error) {
+	var n int
+	err := pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM agents
+		WHERE task_id = $1 AND role = $2 AND status = 'dead'
+		  AND started_at > NOW() - make_interval(secs => $3)
+	`, taskID, role, spawnChurnWindow.Seconds()).Scan(&n)
+	if err != nil {
+		return 0, err
+	}
+	return n, nil
 }
 
 // mintAgentID picks the first @<alias>-<task_id>[-rN] variant not already

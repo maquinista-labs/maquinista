@@ -258,3 +258,83 @@ func TestEnsureAgent_RequiresExistingWorktreeDir(t *testing.T) {
 }
 
 func ptrInt64(v int64) *int64 { return &v }
+
+func TestEnsureAgent_SpawnChurnCordTrips(t *testing.T) {
+	pool := setup(t)
+	ctx := context.Background()
+
+	dir := t.TempDir()
+	if _, err := pool.Exec(ctx, `INSERT INTO tasks (id, title, worktree_path) VALUES ('T-CHURN', 'churn', $1)`, dir); err != nil {
+		t.Fatal(err)
+	}
+	// The MAQ-294 signature: legs that die on spawn/readiness, all inside the window.
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO agents (id, tmux_session, tmux_window, task_id, status, role, runner_type, started_at, last_seen)
+		SELECT 'impl-T-CHURN-r' || g, 'maquinista', 'impl-T-CHURN-r' || g, 'T-CHURN', 'dead', 'implementor', 'pi', NOW(), NOW()
+		FROM generate_series(1, 5) AS g
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	spawned := false
+	spawner := AgentSpawnerFunc(func(_ context.Context, _, _, _ string) error {
+		spawned = true
+		return nil
+	})
+	_, err := EnsureAgent(ctx, EnsureAgentParams{Pool: pool, Spawner: spawner, Role: "implementor", TaskID: "T-CHURN"})
+	if !errors.Is(err, ErrSpawnChurn) {
+		t.Fatalf("err = %v, want ErrSpawnChurn", err)
+	}
+	if spawned {
+		t.Fatal("spawner ran: the cord must refuse before minting a leg")
+	}
+	var n int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM agents WHERE task_id='T-CHURN'`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 5 {
+		t.Fatalf("agents rows = %d, want 5 (no new leg minted)", n)
+	}
+}
+
+func TestEnsureAgent_OldDeadLegsAndOtherRolesDontTripCord(t *testing.T) {
+	pool := setup(t)
+	ctx := context.Background()
+
+	dir := t.TempDir()
+	if _, err := pool.Exec(ctx, `INSERT INTO tasks (id, title, worktree_path) VALUES ('T-OLD', 'old legs', $1)`, dir); err != nil {
+		t.Fatal(err)
+	}
+	// Six dead implementor legs, all older than the window: a slow-moving task
+	// that rotates legs over hours is not churn.
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO agents (id, tmux_session, tmux_window, task_id, status, role, runner_type, started_at, last_seen)
+		SELECT 'impl-T-OLD-r' || g, 'maquinista', 'impl-T-OLD-r' || g, 'T-OLD', 'dead', 'implementor', 'pi',
+		       NOW() - INTERVAL '30 minutes', NOW() - INTERVAL '30 minutes'
+		FROM generate_series(1, 6) AS g
+	`); err != nil {
+		t.Fatal(err)
+	}
+	// Five fresh dead legs for another role on the same task: the cord is per
+	// task+role, so the implementor budget is untouched.
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO agents (id, tmux_session, tmux_window, task_id, status, role, runner_type, started_at, last_seen)
+		SELECT 'healer-T-OLD-r' || g, 'maquinista', 'healer-T-OLD-r' || g, 'T-OLD', 'dead', 'healer', 'pi', NOW(), NOW()
+		FROM generate_series(1, 5) AS g
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	spawned := ""
+	spawner := AgentSpawnerFunc(func(_ context.Context, id, _, _ string) error {
+		spawned = id
+		return nil
+	})
+	id, err := EnsureAgent(ctx, EnsureAgentParams{Pool: pool, Spawner: spawner, Role: "implementor", TaskID: "T-OLD"})
+	if err != nil {
+		t.Fatalf("EnsureAgent: %v", err)
+	}
+	if spawned != id || id == "" {
+		t.Fatalf("spawned=%q id=%q, want a fresh leg", spawned, id)
+	}
+}

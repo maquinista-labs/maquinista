@@ -38,6 +38,12 @@ const parkNoWorktreeNote = "no worktree_path — implementor can never spawn (En
 // no session — requeueing would only mint the next -rN round.
 const parkRunnerNotReadyNote = "runner never became ready after spawn + one in-place retry (no pane process, no session store growth) — parked needs-human instead of requeueing into the -rN churn loop (MAQ-299)"
 
+// parkSpawnChurnNote is the task_context verdict row recorded when a task
+// burned its leg budget: N legs died inside the churn window, all of them
+// after spawn or during readiness. Parking is the only safe exit — requeueing
+// just mints leg N+1 (MAQ-294 r2..r13, MAQ-342 99 legs).
+const parkSpawnChurnNote = "spawn churn cord tripped: the task burned its dead-leg budget inside the window (legs died on spawn/readiness, no artifact) — parked needs-human instead of minting another -rN leg (MAQ-294/MAQ-342)"
+
 // Config bundles scheduler knobs.
 type Config struct {
 	PollInterval time.Duration
@@ -426,13 +432,34 @@ func DispatchOne(ctx context.Context, pool *pgxpool.Pool, cfg Config) (bool, err
 		// -r4/-r5/-r7/-r8 on fake pi deaths. Park needs-human instead; a
 		// human (or an operator fixing the runner config) requeues.
 		if errors.Is(err, agentspawn.ErrRunnerNotReady) {
-			if perr := parkSpawnNotReady(ctx, pool, cfg, taskID, err); perr != nil {
+			if perr := parkSpawnNotReady(ctx, pool, cfg, taskID, parkRunnerNotReadyNote, err); perr != nil {
 				return true, fmt.Errorf("park spawn-not-ready %s: %v (underlying: %v)", taskID, perr, err)
 			}
 			return true, nil
 		}
-		// Attempt to revert the task so it can be retried.
-		_, _ = pool.Exec(ctx, `UPDATE tasks SET status='ready' WHERE id=$1 AND status='claimed'`, taskID)
+		// MAQ-294: a task that already burned its leg budget (legs dying on
+		// spawn/readiness, no artifact) never gets another mint. Same park as
+		// the dead-runner path: unrecoverable without a human decision.
+		if errors.Is(err, orchestrator.ErrSpawnChurn) {
+			if perr := parkSpawnNotReady(ctx, pool, cfg, taskID, parkSpawnChurnNote, err); perr != nil {
+				return true, fmt.Errorf("park spawn-churn %s: %v (underlying: %v)", taskID, perr, err)
+			}
+			return true, nil
+		}
+		// MAQ-294: the failure consumes the attempt budget. Requeueing without
+		// attempt++ is what let a dead spawn loop forever with attempt pinned at
+		// 0/3 (no card, no exhaustion, no verdict).
+		newStatus, rerr := recordSpawnFailure(ctx, pool, taskID)
+		if rerr != nil {
+			return true, fmt.Errorf("record spawn failure %s: %v (underlying: %v)", taskID, rerr, err)
+		}
+		if newStatus == "failed" {
+			pipeline.NotifyTaskf(ctx, pool, taskID, "💀 %s: implementor spawn failed on every attempt — task marked FAILED (attempt budget exhausted). Last error: %v",
+				pipeline.TaskTitle(ctx, pool, taskID), err)
+			if cfg.ParkFanout != nil {
+				cfg.ParkFanout(ctx, taskID, fmt.Sprintf("Spawn failed on every attempt — task failed. Last error: %v", err))
+			}
+		}
 		return true, fmt.Errorf("ensure_agent %s: %w", taskID, err)
 	}
 	// MAQ-22: the claim announces itself. The exactly-once guard is the
@@ -466,7 +493,7 @@ func DispatchOne(ctx context.Context, pool *pgxpool.Pool, cfg Config) (bool, err
 // session store growth. Mirrors the no-worktree park: guarded
 // claimed→pending_approval flip, verdict note, Pipeline ping, park fanout.
 // The user requeues via `maquinista requeue` once the runner env is fixed.
-func parkSpawnNotReady(ctx context.Context, pool *pgxpool.Pool, cfg Config, taskID string, cause error) error {
+func parkSpawnNotReady(ctx context.Context, pool *pgxpool.Pool, cfg Config, taskID, note string, cause error) error {
 	tag, err := pool.Exec(ctx, `UPDATE tasks SET status='pending_approval' WHERE id=$1 AND status='claimed'`, taskID)
 	if err != nil {
 		return err
@@ -476,7 +503,7 @@ func parkSpawnNotReady(ctx context.Context, pool *pgxpool.Pool, cfg Config, task
 		return nil
 	}
 	if _, err := pool.Exec(ctx, `INSERT INTO task_context (task_id, kind, content) VALUES ($1, 'verdict', $2)`,
-		taskID, parkRunnerNotReadyNote); err != nil {
+		taskID, note); err != nil {
 		return err
 	}
 	log.Printf("taskscheduler: task %s parked needs-human: %v", taskID, cause)
@@ -486,6 +513,29 @@ func parkSpawnNotReady(ctx context.Context, pool *pgxpool.Pool, cfg Config, task
 		cfg.ParkFanout(ctx, taskID, "Implementor spawn failed — runner never became ready after one retry. Parked needs-human; fix the runner env, then requeue.")
 	}
 	return nil
+}
+
+// recordSpawnFailure charges one attempt to a claimed task after its
+// ensure_agent failed, and flips it to 'failed' when the budget is gone.
+// Returns the resulting status so the caller can surface the terminal case.
+func recordSpawnFailure(ctx context.Context, pool *pgxpool.Pool, taskID string) (string, error) {
+	var status string
+	err := pool.QueryRow(ctx, `
+		UPDATE tasks
+		SET    attempt    = attempt + 1,
+		       status     = CASE WHEN attempt + 1 >= max_attempts THEN 'failed' ELSE 'ready' END,
+		       claimed_by = NULL,
+		       claimed_at = NULL
+		WHERE  id = $1 AND status = 'claimed'
+		RETURNING status
+	`, taskID).Scan(&status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil // raced: requeued/parked elsewhere, nothing to charge
+	}
+	if err != nil {
+		return "", err
+	}
+	return status, nil
 }
 
 // HealMissingInbox is the heal path from the 1.4-style "crash mid-dispatch"
