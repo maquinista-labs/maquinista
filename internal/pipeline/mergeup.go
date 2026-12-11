@@ -198,6 +198,18 @@ func mergeUpLocal(wt, branch, base string) error {
 	if err != nil {
 		return fmt.Errorf("merge-up: repo root: %w", err)
 	}
+	// MAQ-348: pin the refs to SHAs in the source repo before creating the
+	// worktree. The detach below runs in the admin repo, but resolving both
+	// sides once makes the merge-up build/merge exactly the tips the caller
+	// observed, immune to a ref moving between materialization and merge.
+	tip, err := git.RevParse(admin, "origin/"+branch)
+	if err != nil {
+		return fmt.Errorf("merge-up: resolve origin/%s: %w", branch, err)
+	}
+	baseTip, err := git.RevParse(admin, "origin/"+base)
+	if err != nil {
+		return fmt.Errorf("merge-up: resolve origin/%s: %w", base, err)
+	}
 	// ADR-0022 L2: same resolved workspace temp root as the merge gate.
 	tmpRoot := workspaceTmpRoot(admin)
 	if err := ensureWorkspaceTmpRoot(tmpRoot); err != nil {
@@ -221,10 +233,10 @@ func mergeUpLocal(wt, branch, base string) error {
 		}
 	}()
 
-	if err := git.WorktreeAddDetached(admin, dir, "origin/"+branch); err != nil {
-		return fmt.Errorf("merge-up: materialize origin/%s: %w", branch, err)
+	if err := git.WorktreeAddDetached(admin, dir, tip); err != nil {
+		return fmt.Errorf("merge-up: materialize origin/%s (%s): %w", branch, tip, err)
 	}
-	if _, err := git.MergeRefs(dir, "origin/"+base,
+	if _, err := git.MergeRefs(dir, baseTip,
 		fmt.Sprintf("Merge %s into %s (auto merge-up)", base, branch)); err != nil {
 		return err // ConflictError (already aborted) or infrastructure
 	}

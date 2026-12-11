@@ -291,3 +291,85 @@ func TestSyncBranchFastForward(t *testing.T) {
 		t.Errorf("never-pushed sync = (%v, %v), want (false, nil)", synced, err)
 	}
 }
+
+// TestSyncBranchToRemote pins the explicit action model (MAQ-348): the
+// merge leg must know whether the local branch is current, behind (guest
+// write-back), ahead (unpushed fixer work), cleanly diverged (take the
+// remote) or diverged-with-dirt (defer — never rebase a live tree).
+func TestSyncBranchToRemote(t *testing.T) {
+	origin, clone := initRemoteRepo(t)
+
+	// Feature branch with one pushed commit.
+	run(t, clone, "git", "checkout", "-B", "feature")
+	addCommit(t, clone, "feature.txt", "feature\n")
+	run(t, clone, "git", "push", "origin", "feature")
+
+	action, err := SyncBranchToRemote(clone, "feature")
+	if err != nil || action != SyncActionCurrent {
+		t.Fatalf("current: action = (%q, %v), want (current, nil)", action, err)
+	}
+
+	// A guest clone advances the remote while the host stays behind.
+	guest := t.TempDir()
+	run(t, guest, "git", "clone", origin, ".")
+	run(t, guest, "git", "config", "user.email", "g@t")
+	run(t, guest, "git", "config", "user.name", "Guest")
+	run(t, guest, "git", "checkout", "feature")
+	addCommit(t, guest, "guest.txt", "guest work\n")
+	run(t, guest, "git", "push", "origin", "feature")
+	run(t, clone, "git", "fetch", "origin")
+
+	action, err = SyncBranchToRemote(clone, "feature")
+	if err != nil || action != SyncActionFastForward {
+		t.Fatalf("behind: action = (%q, %v), want (fast-forward, nil)", action, err)
+	}
+	if local, remote := gitOutput(t, clone, "rev-parse", "feature"), gitOutput(t, clone, "rev-parse", "origin/feature"); local != remote {
+		t.Errorf("local feature %s != origin/feature %s after fast-forward", local, remote)
+	}
+
+	// A local commit (fixer work not pushed yet) must be kept.
+	hostTip := addCommit(t, clone, "host.txt", "host-only work\n")
+	action, err = SyncBranchToRemote(clone, "feature")
+	if err != nil || action != SyncActionUnpushed {
+		t.Fatalf("ahead: action = (%q, %v), want (unpushed, nil)", action, err)
+	}
+	if got := gitOutput(t, clone, "rev-parse", "feature"); got != hostTip {
+		t.Errorf("local branch moved during unpushed sync: %s, want %s", got, hostTip)
+	}
+
+	// Divergence: the guest advances the remote from the previous tip while
+	// the host keeps its own commit.
+	addCommit(t, guest, "guest2.txt", "guest work 2\n")
+	run(t, guest, "git", "push", "origin", "feature")
+	run(t, clone, "git", "fetch", "origin")
+
+	// Dirty tracked change + divergence: do not touch the tree.
+	os.WriteFile(filepath.Join(clone, "README.md"), []byte("dirty\n"), 0644)
+	action, err = SyncBranchToRemote(clone, "feature")
+	if err != nil || action != SyncActionDirty {
+		t.Fatalf("diverged dirty: action = (%q, %v), want (dirty, nil)", action, err)
+	}
+	if got := gitOutput(t, clone, "rev-parse", "feature"); got != hostTip {
+		t.Errorf("dirty diverged sync moved local branch: %s, want %s", got, hostTip)
+	}
+	if body, _ := os.ReadFile(filepath.Join(clone, "README.md")); string(body) != "dirty\n" {
+		t.Errorf("dirty diverged sync discarded the working tree change: %q", body)
+	}
+
+	// Clean divergence: reset to the remote tip.
+	run(t, clone, "git", "checkout", "--", "README.md")
+	action, err = SyncBranchToRemote(clone, "feature")
+	if err != nil || action != SyncActionReset {
+		t.Fatalf("diverged clean: action = (%q, %v), want (reset, nil)", action, err)
+	}
+	if local, remote := gitOutput(t, clone, "rev-parse", "feature"), gitOutput(t, clone, "rev-parse", "origin/feature"); local != remote {
+		t.Errorf("local feature %s != origin/feature %s after reset", local, remote)
+	}
+
+	// Never-pushed branch: nothing to reconcile.
+	run(t, clone, "git", "checkout", "-B", "local-only")
+	action, err = SyncBranchToRemote(clone, "local-only")
+	if err != nil || action != SyncActionSkip {
+		t.Fatalf("never pushed: action = (%q, %v), want (skip, nil)", action, err)
+	}
+}
