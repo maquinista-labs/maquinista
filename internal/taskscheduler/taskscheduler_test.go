@@ -758,7 +758,10 @@ func TestDispatchOne_BacksOffAfterSpawnFailure(t *testing.T) {
 	calls := 0
 	cfg := Config{EnsureAgent: func(_ context.Context, _, _ string) (string, error) {
 		calls++
-		return "", errors.New("mintAgentID: exhausted retries")
+		// A generic (non-mint) failure exercises the MAQ-339 backoff path; an
+		// exhausted mint is immutable and parks immediately
+		// (TestDispatchOne_MintExhaustedParks, MAQ-346).
+		return "", errors.New("spawn crashed before the pane came up")
 	}}
 
 	if ok, err := DispatchOne(ctx, pool, cfg); err != nil || !ok {
