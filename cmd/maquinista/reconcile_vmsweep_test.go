@@ -45,12 +45,50 @@ var (
 
 func seedVMLegRow(t *testing.T, pool *pgxpool.Pool, id, status string, stopRequested bool) {
 	t.Helper()
+	// Firecracker shape (MAQ-339): the leg instance id is agents.id, while
+	// tmux_window is left empty because it is a tmux-backend concept.
 	if _, err := pool.Exec(context.Background(), `
-		INSERT INTO agents (id, tmux_session, tmux_window, role, status, stop_requested, started_at, last_seen)
-		VALUES ($1, 'maquinista', $1, 'reviewer', $2, $3, NOW(), NOW())
+		INSERT INTO agents (id, tmux_session, tmux_window, role, status, stop_requested, window_name, started_at, last_seen)
+		VALUES ($1, 'maquinista', '', 'reviewer', $2, $3, $1, NOW(), NOW())
 		ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, stop_requested = EXCLUDED.stop_requested
 	`, id, status, stopRequested); err != nil {
 		t.Fatalf("seed agent row %s: %v", id, err)
+	}
+}
+
+// TestSweepRetiredVMLegsMatchesFirecrackerRowsByID is the MAQ-339
+// regression: a live Firecracker leg (empty tmux_window, id == leg name)
+// must survive a sweep pass instead of being destroyed as "row gone".
+func TestSweepRetiredVMLegsMatchesFirecrackerRowsByID(t *testing.T) {
+	pool, _ := dbtest.PgContainer(t)
+	if _, err := db.RunMigrations(pool); err != nil {
+		t.Fatalf("migrations: %v", err)
+	}
+	ctx := context.Background()
+	leg := "implementor-84ec719a-r93"
+	seedVMLegRow(t, pool, leg, "running", false)
+
+	var tmuxWindow string
+	if err := pool.QueryRow(ctx, `SELECT COALESCE(tmux_window,'') FROM agents WHERE id = $1`, leg).Scan(&tmuxWindow); err != nil {
+		t.Fatalf("read seeded row: %v", err)
+	}
+	if tmuxWindow != "" {
+		t.Fatalf("seed tmux_window = %q, want empty (Firecracker shape)", tmuxWindow)
+	}
+
+	prov := &fakeDestroyer{legs: []string{leg}}
+	sweepRetiredVMLegs(ctx, pool, prov)
+	if len(prov.destroyed) != 0 {
+		t.Fatalf("live Firecracker leg destroyed by sweep: %v", prov.destroyed)
+	}
+
+	// The same row, once retired, is still reaped by the id-keyed sweep.
+	if _, err := pool.Exec(ctx, `UPDATE agents SET status = 'dead' WHERE id = $1`, leg); err != nil {
+		t.Fatalf("retire row: %v", err)
+	}
+	sweepRetiredVMLegs(ctx, pool, prov)
+	if len(prov.destroyed) != 1 || prov.destroyed[0] != leg {
+		t.Fatalf("destroyed = %v, want [%s] after the row retired", prov.destroyed, leg)
 	}
 }
 

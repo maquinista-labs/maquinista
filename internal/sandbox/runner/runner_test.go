@@ -29,9 +29,12 @@ func TestProfileTable(t *testing.T) {
 			name:       "pi",
 			wantBinary: "pi",
 			wantGlob:   "~/.pi/agent/sessions/*/*.jsonl",
-			// P4-7: placeholder z.ai key — the egress proxy replaces the
-			// Authorization header host-side (credential_ref ZAI).
-			wantEnv:     map[string]string{"ZAI_API_KEY": "sandbox-egress-placeholder"},
+			// P4-7: placeholder provider keys — the egress proxy replaces the
+			// Authorization header host-side (credential_ref ZAI / OPENROUTER).
+			wantEnv: map[string]string{
+				"ZAI_API_KEY":        "sandbox-egress-placeholder",
+				"OPENROUTER_API_KEY": "sandbox-egress-placeholder",
+			},
 			wantCommand: "pi",
 		},
 		{

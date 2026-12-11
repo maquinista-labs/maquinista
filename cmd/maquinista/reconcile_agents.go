@@ -515,6 +515,13 @@ func stringOrEmpty(p *string) string {
 // VM is exactly what adoptLiveAgent re-binds). Best-effort and idempotent:
 // Destroy on a no-longer-booted id is a no-op, so the sweep races the
 // retire path's own teardown safely.
+//
+// A leg is joined to its row by agents.id, never by agents.tmux_window
+// (MAQ-339). The provider instance id is the agent id on every backend
+// (agentspawn passes p.AgentID to Spawn), while tmux_window is a
+// tmux-backend concept that the Firecracker path leaves empty. Keying the
+// sweep on tmux_window missed every VM row and tore down newborn legs as
+// "row gone", causing an infinite respawn churn.
 func sweepRetiredVMLegs(ctx context.Context, pool *pgxpool.Pool, prov sandbox.Provider) {
 	d, ok := prov.(sandbox.Destroyer)
 	if !ok {
@@ -529,8 +536,8 @@ func sweepRetiredVMLegs(ctx context.Context, pool *pgxpool.Pool, prov sandbox.Pr
 		return
 	}
 	rows, err := pool.Query(ctx, `
-		SELECT tmux_window, status, stop_requested
-		FROM agents WHERE tmux_window = ANY($1)
+		SELECT id, status, stop_requested
+		FROM agents WHERE id = ANY($1)
 	`, legs)
 	if err != nil {
 		log.Printf("reconcile: VM sweep: read agent rows: %v", err)
@@ -541,22 +548,22 @@ func sweepRetiredVMLegs(ctx context.Context, pool *pgxpool.Pool, prov sandbox.Pr
 		status        string
 		stopRequested bool
 	}
-	byWindow := make(map[string]legRow, len(legs))
+	byID := make(map[string]legRow, len(legs))
 	for rows.Next() {
-		var w string
+		var id string
 		var r legRow
-		if err := rows.Scan(&w, &r.status, &r.stopRequested); err != nil {
+		if err := rows.Scan(&id, &r.status, &r.stopRequested); err != nil {
 			log.Printf("reconcile: VM sweep: scan agent rows: %v", err)
 			return
 		}
-		byWindow[w] = r
+		byID[id] = r
 	}
 	if err := rows.Err(); err != nil {
 		log.Printf("reconcile: VM sweep: read agent rows: %v", err)
 		return
 	}
 	for _, leg := range legs {
-		r, ok := byWindow[leg]
+		r, ok := byID[leg]
 		if ok && !r.stopRequested && r.status != "dead" && r.status != "archived" {
 			continue // a live (or spawnable) row owns this leg
 		}
