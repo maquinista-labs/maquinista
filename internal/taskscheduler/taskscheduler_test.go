@@ -699,3 +699,56 @@ func TestDispatchOne_RunnerNotReadyParks(t *testing.T) {
 		t.Errorf("verdict notes = %d, want 1 (park reason recorded)", notes)
 	}
 }
+
+func TestRecordSpawnFailureChargesAttempt(t *testing.T) {
+	pool := setup(t)
+	ctx := context.Background()
+
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO tasks (id, title, status, attempt, max_attempts, claimed_by, claimed_at)
+		VALUES ('T-FAIL', 'fails on spawn', 'claimed', 0, 3, '@impl-T-FAIL', NOW())
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Attempt 1 and 2 hand the task back to the queue, charged.
+	for want := 1; want <= 2; want++ {
+		status, err := recordSpawnFailure(ctx, pool, "T-FAIL")
+		if err != nil {
+			t.Fatalf("recordSpawnFailure: %v", err)
+		}
+		if status != "ready" {
+			t.Fatalf("status after failure %d = %q, want ready", want, status)
+		}
+		var attempt int
+		if err := pool.QueryRow(ctx, `SELECT attempt FROM tasks WHERE id='T-FAIL'`).Scan(&attempt); err != nil {
+			t.Fatal(err)
+		}
+		if attempt != want {
+			t.Fatalf("attempt = %d, want %d", attempt, want)
+		}
+		// Re-claim for the next round, as the scheduler would.
+		if _, err := pool.Exec(ctx, `UPDATE tasks SET status='claimed', claimed_by='@impl-T-FAIL', claimed_at=NOW() WHERE id='T-FAIL'`); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The third failure exhausts the budget: no more silent requeue.
+	status, err := recordSpawnFailure(ctx, pool, "T-FAIL")
+	if err != nil {
+		t.Fatalf("recordSpawnFailure: %v", err)
+	}
+	if status != "failed" {
+		t.Fatalf("status after budget = %q, want failed", status)
+	}
+	var attempt int
+	if err := pool.QueryRow(ctx, `SELECT attempt FROM tasks WHERE id='T-FAIL'`).Scan(&attempt); err != nil {
+		t.Fatal(err)
+	}
+	if attempt != 3 {
+		t.Fatalf("attempt = %d, want 3", attempt)
+	}
+	if status, err := recordSpawnFailure(ctx, pool, "T-FAIL"); err != nil || status != "" {
+		t.Fatalf("terminal task must not be charged again: status=%q err=%v", status, err)
+	}
+}
