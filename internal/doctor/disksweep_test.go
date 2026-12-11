@@ -40,7 +40,7 @@ func TestSweepDisk_LowFreeOpensCardThenHeals(t *testing.T) {
 		KindDiskLow).Scan(&detail); err != nil {
 		t.Fatalf("read disk card: %v", err)
 	}
-	for _, want := range []string{"100.0MiB", "500MiB", "ENOSPC", "MAQUINISTA_WORKSPACE_TMP_DIR"} {
+	for _, want := range []string{"100MiB", "500MiB", "ENOSPC", "MAQUINISTA_WORKSPACE_TMP_DIR"} {
 		if !strings.Contains(detail, want) {
 			t.Errorf("disk card body missing %q: %q", want, detail)
 		}
