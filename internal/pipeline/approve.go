@@ -70,7 +70,7 @@ func approveRef(ctx context.Context, pool *pgxpool.Pool, mCfg MergeConfig, prov 
 	}
 	out := &ApproveOutcome{TaskID: taskID, Status: t.Status}
 	if force && t.Status == "changes_requested" {
-		forced, err := forceChangesRequestedToReady(ctx, pool, taskID, note)
+		forced, err := forceChangesRequestedToReady(ctx, pool, mCfg, taskID, note)
 		if err != nil {
 			return out, err
 		}
@@ -113,19 +113,27 @@ func approveRef(ctx context.Context, pool *pgxpool.Pool, mCfg MergeConfig, prov 
 // mirrors applyVerdict's ready_to_merge obligation so a task whose PR row is
 // missing can still be published by the drainer; uq_task_outbox_live makes
 // the enqueue idempotent.
-func forceChangesRequestedToReady(ctx context.Context, pool *pgxpool.Pool, taskID, note string) (bool, error) {
+//
+// The flip is not complete on its own: the round's fix episode and any live
+// fixer belong to the changes_requested state being left. They are released
+// in the SAME transaction (the guarded task UPDATE is the single winner), so
+// a forced merge that later fails its gate returns to changes_requested with
+// a clean episode a fresh fixer can claim, and no orphan fixer holds the
+// task's unique live slot while the merge runs.
+func forceChangesRequestedToReady(ctx context.Context, pool *pgxpool.Pool, mCfg MergeConfig, taskID, note string) (bool, error) {
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback(ctx)
 	var id string
+	var round int
 	err = tx.QueryRow(ctx, `
 		UPDATE tasks
 		SET status = 'ready_to_merge', claimed_by = NULL, claimed_at = NULL
 		WHERE id = $1 AND status = 'changes_requested'
-		RETURNING id
-	`, taskID).Scan(&id)
+		RETURNING id, review_rounds
+	`, taskID).Scan(&id, &round)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
@@ -141,11 +149,56 @@ func forceChangesRequestedToReady(ctx context.Context, pool *pgxpool.Pool, taskI
 	`, taskID, note); err != nil {
 		return false, err
 	}
+
+	// Snapshot the live fixers' pane bindings before retiring them (the
+	// retire clears tmux_window), then release the round's fix episode.
+	// fixerCandidatesSQL keys on that row; deleting it is what lets a gate
+	// failure re-derive a fixer for this same round.
+	type fixerLeg struct{ agentID, session, window string }
+	rows, err := tx.Query(ctx, `
+		SELECT id, COALESCE(tmux_session, ''), COALESCE(tmux_window, '')
+		FROM agents
+		WHERE task_id = $1 AND role = $2 AND status <> 'dead'
+		FOR UPDATE
+	`, taskID, fixerRole)
+	if err != nil {
+		return false, err
+	}
+	var fixers []fixerLeg
+	for rows.Next() {
+		var f fixerLeg
+		if err := rows.Scan(&f.agentID, &f.session, &f.window); err != nil {
+			rows.Close()
+			return false, err
+		}
+		fixers = append(fixers, f)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return false, err
+	}
+	rows.Close()
+	for _, f := range fixers {
+		when := fmt.Sprintf("force-approved: retired live fixer %s (round %d) before merging", f.agentID, round)
+		if _, err := retireAgentRowTx(ctx, tx, f.agentID, taskID, when, "", nil); err != nil {
+			return false, err
+		}
+	}
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM task_context
+		WHERE task_id = $1 AND kind = 'fix' AND content = $2
+	`, taskID, fmt.Sprintf("round %d", round)); err != nil {
+		return false, err
+	}
+
 	if err := db.EnqueueOutboxIntent(ctx, tx, taskID, "open_pr"); err != nil {
 		return false, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return false, err
+	}
+	for _, f := range fixers {
+		killReviewerPane(mCfg.SessionName, f.session, f.window, mCfg.KillWindow)
 	}
 	notifyTaskf(ctx, pool, taskID, "👍 %s: force-approved from changes_requested — bypassing the fixer loop by operator request.", taskTitle(ctx, pool, taskID))
 	return true, nil

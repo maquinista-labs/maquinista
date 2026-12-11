@@ -8,6 +8,7 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/db"
 	"github.com/maquinista-labs/maquinista/internal/gh"
 	"github.com/maquinista-labs/maquinista/internal/pipeline"
+	"github.com/maquinista-labs/maquinista/internal/tmux"
 	"github.com/spf13/cobra"
 )
 
@@ -49,6 +50,8 @@ var approveCmd = &cobra.Command{
 		}
 		mCfg := pipeline.MergeConfigFromEnv()
 		mCfg.Gh = gh.New()
+		mCfg.SessionName = getSessionName()
+		mCfg.KillWindow = tmux.KillWindow
 		var out *pipeline.ApproveOutcome
 		if approveForce {
 			out, err = pipeline.ApproveRefForce(context.Background(), pool, mCfg, prov, tCfg.TeamID, resolvedID, "")

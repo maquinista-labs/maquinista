@@ -1357,8 +1357,13 @@ path. The verb arms a merge audit observation (`approved via … by <who>`).
 The explicit `--force` operator verb (MAQ-92) additionally lifts a task in
 `changes_requested` to `ready_to_merge` (guarded UPDATE, audit row, the
 same `open_pr` obligation as a verdict) and then merges in gh mode — the
-escape hatch when the fixer loop stalls with the work already pushed. It is
-available as `maquinista approve <ref> --force` and as
+escape hatch when the fixer loop stalls with the work already pushed. The
+same guarded transition releases the round's fix episode and retires any
+live fixer (DB row dead, task prompts dropped, pane torn down after
+commit), so a forced merge that fails its gate returns to
+`changes_requested` with a claimable episode instead of wedging behind a
+consumed fix row and an orphaned live fixer. It is available as
+`maquinista approve <ref> --force` and as
 `maquinista approve --force` on the PR comment surface.
 
 - **Telegram** — `/approve <task-ref>` as a bot command (any topic,

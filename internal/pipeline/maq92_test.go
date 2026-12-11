@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/maquinista-labs/maquinista/internal/db"
 )
 
 // seedAdvancedFixerEpisode builds a changes_requested episode whose branch
@@ -102,5 +103,95 @@ func TestWatchdog_WithPushGoesToReview(t *testing.T) {
 	}
 	if got := latestObservationCause(t, pool, taskID); got != CauseSilentSuccess {
 		t.Fatalf("observation cause = %q, want %s", got, CauseSilentSuccess)
+	}
+}
+
+// TestForceApprove_GateFailureReDerivesFixer is the MAQ-92 force-transition
+// regression the review called out: --force leaves changes_requested, so it
+// must also leave behind the round's consumed fix episode and retire any live
+// fixer. Otherwise a gate failure after the forced merge returns to
+// changes_requested with a fresh request_changes verdict that fixerCandidatesSQL
+// cannot claim (fix row still there), while the old fixer keeps the unique
+// live slot.
+func TestForceApprove_GateFailureReDerivesFixer(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	const taskID, fixerID = "m92force", "fixer-m92force"
+	seedFixEpisode(t, pool, taskID, "uuid-"+taskID, "/tmp/wt-"+taskID, 2)
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, agent_id, kind, content)
+		VALUES ($1, 'fixer-'||$1, 'fix', 'round 2')
+	`, taskID)
+	seedFixer(t, pool, fixerID, taskID)
+	execOK(t, pool, `UPDATE agents SET tmux_window = 'win-old' WHERE id = $1`, fixerID)
+	execOK(t, pool, `
+		INSERT INTO agent_inbox (agent_id, from_kind, origin_channel, external_msg_id, content)
+		VALUES ($1, 'system', 'task', 'fix:'||$2||':2', '{}'::jsonb)
+	`, fixerID, taskID)
+
+	var killed []string
+	cfg := MergeConfig{
+		Mode: MergeModeLocal, SessionName: "sess",
+		KillWindow: func(session, window string) error {
+			killed = append(killed, session+":"+window)
+			return nil
+		},
+	}
+	out, err := ApproveRefForce(ctx, pool, cfg, &fakeProvider{}, "team-1", taskID,
+		"force-approved by operator")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !out.Forced || out.Ran {
+		t.Fatalf("outcome = %+v, want forced=true ran=false in local mode", out)
+	}
+	if got := taskCol(t, pool, taskID, "status"); got != "ready_to_merge" {
+		t.Fatalf("status after force = %q, want ready_to_merge", got)
+	}
+	if n := count(t, pool, `SELECT count(*) FROM task_context
+		WHERE task_id='`+taskID+`' AND kind='fix' AND content='round 2'`); n != 0 {
+		t.Fatalf("force left %d fix rows for round 2, want 0 (episode released)", n)
+	}
+	if got := agentStatus(t, pool, fixerID); got != "dead" {
+		t.Fatalf("live fixer status = %q, want dead (retired with the transition)", got)
+	}
+	var window string
+	if err := pool.QueryRow(ctx, `SELECT COALESCE(tmux_window, '') FROM agents WHERE id=$1`, fixerID).Scan(&window); err != nil {
+		t.Fatal(err)
+	}
+	if window != "" {
+		t.Fatalf("retired fixer tmux_window = %q, want empty", window)
+	}
+	if n := count(t, pool, `SELECT count(*) FROM agent_inbox WHERE agent_id='`+fixerID+`'`); n != 0 {
+		t.Fatalf("retired fixer inbox rows = %d, want 0", n)
+	}
+	if len(killed) != 1 || killed[0] != "sess:win-old" {
+		t.Fatalf("killed panes = %v, want [sess:win-old]", killed)
+	}
+
+	// The forced merge hits a red gate: the task re-opens to
+	// changes_requested for the SAME review round. With the episode released
+	// above, fixerPass must derive and spawn a fresh fixer.
+	execOK(t, pool, `
+		INSERT INTO merge_queue (task_id, agent_id, branch, worktree_dir, base_branch, commit_sha)
+		VALUES ($1, 'merger', 'm92-force-branch', '/tmp/wt-m92force', 'main', '')
+	`, taskID)
+	entry, err := db.GetPendingMergeEntryByTask(pool, taskID)
+	if err != nil || entry == nil {
+		t.Fatalf("seeding pending entry: %v (entry %v)", err, entry)
+	}
+	if err := parkGateFailure(ctx, pool, parkFanout{}, taskID, entry, testGateStep,
+		"go test ./...", "--- FAIL: TestForceGate\n"); err != nil {
+		t.Fatalf("parkGateFailure: %v", err)
+	}
+	if got := taskCol(t, pool, taskID, "status"); got != "changes_requested" {
+		t.Fatalf("status after gate failure = %q, want changes_requested", got)
+	}
+	sp := &fakeSpawner{t: t, pool: pool}
+	if err := fixerPass(ctx, pool, nil, sp, DefaultImplementorIdleAfter); err != nil {
+		t.Fatalf("fixerPass: %v", err)
+	}
+	if len(sp.spawns) != 1 || sp.spawns[0].TaskID != taskID || sp.spawns[0].Role != fixerRole {
+		t.Fatalf("spawns = %+v, want exactly one re-derived fixer for %s", sp.spawns, taskID)
 	}
 }

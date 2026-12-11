@@ -815,6 +815,31 @@ func retireFrozenAgentTx(ctx context.Context, pool *pgxpool.Pool, agentID, taskI
 		return false, err
 	}
 	defer tx.Rollback(ctx)
+	applied, err := retireAgentRowTx(ctx, tx, agentID, taskID, note, cause, extra)
+	if err != nil {
+		return false, err
+	}
+	if !applied {
+		return false, nil // raced to dead elsewhere — no notification
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	// MAQ-22/MAQ-31: the guarded retire above fired exactly once, so the
+	// 🆘 does too — inside the applied branch, never on a raced no-op.
+	// The note (ids, timings) went to the task_context ledger above; the
+	// notification carries only the human sentence (MAQ-37). Links ride
+	// via NotifyTask's decoration.
+	notifyTaskf(ctx, pool, taskID, "🆘 %s: %s", TaskTitle(ctx, pool, taskID), human)
+	return true, nil
+}
+
+// retireAgentRowTx is the transaction-scoped retire shared by the watchdog
+// and the --force state transition: guarded status→dead, observation,
+// undriven task prompts dropped, stall card resolved. It does not commit,
+// notify or kill the pane — callers own those steps so the force arm can
+// retire every live fixer inside ONE transaction with the task transition.
+func retireAgentRowTx(ctx context.Context, tx pgx.Tx, agentID, taskID, note, cause string, extra func(pgx.Tx) error) (bool, error) {
 	// MAQ-38: the retire also releases the tmux_window binding. A dead row
 	// holding @N is a collision timebomb — tmux window ids restart with the
 	// tmux server, and the next pane to draw that id would share it with a
@@ -857,14 +882,5 @@ func retireFrozenAgentTx(ctx context.Context, pool *pgxpool.Pool, agentID, taskI
 			return false, err
 		}
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return false, err
-	}
-	// MAQ-22/MAQ-31: the guarded retire above fired exactly once, so the
-	// 🆘 does too — inside the applied branch, never on a raced no-op.
-	// The note (ids, timings) went to the task_context ledger above; the
-	// notification carries only the human sentence (MAQ-37). Links ride
-	// via NotifyTask's decoration.
-	notifyTaskf(ctx, pool, taskID, "🆘 %s: %s", TaskTitle(ctx, pool, taskID), human)
 	return true, nil
 }
