@@ -169,6 +169,19 @@ func gateTree(worktreeDir, ref string) (dir string, cleanup func(), err error) {
 	if err != nil {
 		return "", nil, fmt.Errorf("gate tree: repo root: %w", err)
 	}
+	// MAQ-348: resolve ref to a SHA in the SOURCE repo before cloning. The
+	// clone's "origin" points at this local admin, so passing a
+	// remote-tracking name like "origin/<branch>" through to the clone would
+	// resolve against the clone's refs/remotes/origin/<branch> — which is a
+	// copy of the ADMIN's refs/heads/<branch>, not GitHub's tip. A push that
+	// reached the remote without moving the local ref (fixer/agent-worktree
+	// push, guest write-back) then built the stale local tree while the
+	// squash-merge took the remote one. Pinning the SHA here makes the gate
+	// build exactly the commit the caller named.
+	tip, err := git.RevParse(admin, ref)
+	if err != nil {
+		return "", nil, fmt.Errorf("gate tree: resolve %s: %w", ref, err)
+	}
 	// Materialize from a throwaway --shared CLONE, never a worktree of the
 	// task repo: the pipeline suite leak-checks TempDir for mergegate-*
 	// trees (assertNoGateLeak) and greps the repo's worktree registry — a
@@ -221,9 +234,9 @@ func gateTree(worktreeDir, ref string) (dir string, cleanup func(), err error) {
 		return "", nil, fmt.Errorf("gate tree: clone %s: %w", admin, err)
 	}
 	dir = filepath.Join(root, "tree")
-	if err := git.WorktreeAddDetached(repo, dir, ref); err != nil {
+	if err := git.WorktreeAddDetached(repo, dir, tip); err != nil {
 		cleanup()
-		return "", nil, fmt.Errorf("gate tree: materialize %s: %w", ref, err)
+		return "", nil, fmt.Errorf("gate tree: materialize %s (%s): %w", ref, tip, err)
 	}
 	return dir, cleanup, nil
 }
