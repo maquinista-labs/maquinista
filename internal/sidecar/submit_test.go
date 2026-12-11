@@ -117,6 +117,47 @@ func TestPromptParkedIgnoresAnsiAndTranscript(t *testing.T) {
 	}
 }
 
+// TestPromptParkedIgnoresEchoAboveEmptyBox pins the box-boundary check: a
+// submitted prompt's transcript echo can sit in the last few pane lines
+// before any output scrolls, while the box between the rules is empty. The
+// old bottom-slice heuristic would call that parked and burn four Enters on a
+// healthy leg.
+func TestPromptParkedIgnoresEchoAboveEmptyBox(t *testing.T) {
+	pane := strings.Join([]string{
+		"❯ " + driveText,
+		"⠏ Working...",
+		"──────────────────────────────────────────────────────────────",
+		"──────────────────────────────────────────────────────────────",
+		"~/code/maquinista.maq342 (maq342)",
+		"↑0 ↓0 R0 0.0%/200k (auto)                    glm-5.3-flash • medium",
+	}, "\n")
+	if promptParked(pane, driveText) {
+		t.Fatal("a transcript echo above an empty input box must not read as parked")
+	}
+}
+
+// TestPromptParkedFindsLongWrappedPrompt: a prompt taller than the fallback
+// bottom slice still sits between the box rules and must be detected, or the
+// clean-Enter retry never fires for long task payloads.
+func TestPromptParkedFindsLongWrappedPrompt(t *testing.T) {
+	var box []string
+	for i := 0; i < 10; i++ {
+		box = append(box, "wrapped prompt line "+string(rune('a'+i)))
+	}
+	box = append(box, "tail "+submitTail(driveText))
+	pane := strings.Join(append(append([]string{
+		"❯ previous transcript entry",
+		"──────────────────────────────────────────────────────────────",
+	}, box...),
+		"──────────────────────────────────────────────────────────────",
+		"~/code/maquinista.maq342 (maq342)",
+		"↑0 ↓0 R0 0.0%/200k (auto)",
+	), "\n")
+	if !promptParked(pane, driveText) {
+		t.Fatal("a wrapped prompt between the box rules must be reported as parked")
+	}
+}
+
 func TestPromptParkedEmptyTail(t *testing.T) {
 	if promptParked(parkedPane(), "") {
 		t.Fatal("an empty drive text must never report as parked")

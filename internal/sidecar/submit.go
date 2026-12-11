@@ -47,7 +47,15 @@ const (
 	submitBoxLines = 6
 )
 
-var ansiSeq = regexp.MustCompile(`\x1b\[[0-9;?]*[a-zA-Z]`)
+var (
+	ansiSeq = regexp.MustCompile(`\x1b\[[0-9;?]*[a-zA-Z]`)
+	// boxRule matches the horizontal rules pi/claude draw above and below the
+	// input box. When present they bound the ONLY region worth searching: a
+	// submitted prompt's transcript echo can sit within the last few lines of
+	// the pane, and a bottom-slice heuristic would mistake that echo for a
+	// parked prompt.
+	boxRule = regexp.MustCompile(`^[\-─━═]{10,}$`)
+)
 
 // submitTail returns the last submitTailLen non-space characters of text,
 // which is what we hunt for in the input box.
@@ -59,18 +67,27 @@ func submitTail(text string) string {
 	return flat[len(flat)-submitTailLen:]
 }
 
-// promptParked reports whether the driven text is still sitting in the
-// runner's input box. The box is the bottom of the pane; once the runner
-// takes the prompt it moves into the transcript above and the box empties.
-// An empty/unknown pane (capture failed) is reported as not parked so a
-// backend that cannot capture never blocks the drive path.
-func promptParked(pane, text string) bool {
-	tail := submitTail(text)
-	if tail == "" {
-		return false
+// inputBoxLines returns the pane lines that hold the runner's input box.
+// TUIs paint the box between the last two horizontal rules; searching that
+// slice (instead of the bottom N non-blank lines) keeps a submitted prompt's
+// transcript echo — which can still be near the bottom before output scrolls
+// — from reading as parked. Panes without the two rules fall back to the
+// historical bottom slice, so backends/TUI variants we cannot delimit stay
+// on the conservative path.
+func inputBoxLines(lines []string) []string {
+	var rules []int
+	for i, line := range lines {
+		if boxRule.MatchString(strings.TrimSpace(line)) {
+			rules = append(rules, i)
+		}
 	}
-	pane = ansiSeq.ReplaceAllString(pane, "")
-	lines := strings.Split(pane, "\n")
+	if len(rules) >= 2 {
+		top, bottom := rules[len(rules)-2], rules[len(rules)-1]
+		if bottom > top+1 {
+			return lines[top+1 : bottom]
+		}
+		return nil // the two rules are adjacent: the box is visibly empty
+	}
 	var box []string
 	for i := len(lines) - 1; i >= 0 && len(box) < submitBoxLines; i-- {
 		if strings.TrimSpace(lines[i]) == "" {
@@ -78,6 +95,21 @@ func promptParked(pane, text string) bool {
 		}
 		box = append(box, lines[i])
 	}
+	return box
+}
+
+// promptParked reports whether the driven text is still sitting in the
+// runner's input box. Once the runner takes the prompt it moves into the
+// transcript above and the box empties. An empty/unknown pane (capture
+// failed) is reported as not parked so a backend that cannot capture never
+// blocks the drive path.
+func promptParked(pane, text string) bool {
+	tail := submitTail(text)
+	if tail == "" {
+		return false
+	}
+	pane = ansiSeq.ReplaceAllString(pane, "")
+	box := inputBoxLines(strings.Split(pane, "\n"))
 	return strings.Contains(strings.Join(strings.Fields(strings.Join(box, "")), ""), tail)
 }
 
