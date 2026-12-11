@@ -182,13 +182,18 @@ func TestEnsureAgent_MintPastLegacyCap(t *testing.T) {
 	if _, err := pool.Exec(ctx, `INSERT INTO tasks (id, title, worktree_path) VALUES ('T-100', 'past cap', $1)`, dir); err != nil {
 		t.Fatal(err)
 	}
-	// The legacy saturation set: unsuffixed base plus r2..r99, all dead.
+	// The legacy saturation set: unsuffixed base plus r2..r99, all dead. The
+	// legs are aged outside the spawn-churn window on purpose: 99 legs built
+	// up over hours must mint fine (that is this test's subject), while 99
+	// legs inside the window are churn and the cord refuses (see
+	// TestEnsureAgent_SpawnChurnCordTrips).
 	if _, err := pool.Exec(ctx, `
 		INSERT INTO agents (id, tmux_session, tmux_window, task_id, status, role, runner_type, started_at, last_seen)
 		SELECT CASE WHEN g = 1 THEN 'impl-T-100' ELSE 'impl-T-100-r' || g END,
 		       'maquinista',
 		       CASE WHEN g = 1 THEN 'impl-T-100' ELSE 'impl-T-100-r' || g END,
-		       'T-100', 'dead', 'implementor', 'pi', NOW(), NOW()
+		       'T-100', 'dead', 'implementor', 'pi',
+		       NOW() - INTERVAL '1 hour', NOW() - INTERVAL '1 hour'
 		FROM generate_series(1, 99) AS g
 	`); err != nil {
 		t.Fatal(err)
