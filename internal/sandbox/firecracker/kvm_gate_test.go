@@ -565,9 +565,12 @@ func TestKVMGate(t *testing.T) {
 			t.Fatalf("typed text never showed in the pi input; pane tail: %q", gateTail(pane, 400))
 		}
 		// Explicit submit: a fast char burst may end in bracketed-paste
-		// mode (?2026) — a clean CR after it closes the input.
+		// mode (?2026) — a clean CR after it closes the input. This is the
+		// exact MAQ-342 seam the sidecar retries through (Submit = bare CR,
+		// no empty paste framing); the mirror growth below proves the first
+		// submit started a real turn.
 		time.Sleep(300 * time.Millisecond)
-		if kerr := gi.SendKeys("\r"); kerr != nil {
+		if kerr := gi.Submit(); kerr != nil {
 			t.Fatalf("submit CR: %v", kerr)
 		}
 

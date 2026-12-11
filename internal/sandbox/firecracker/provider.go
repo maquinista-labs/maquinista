@@ -103,6 +103,7 @@ type Provider struct {
 var (
 	_ sandbox.Provider  = (*Provider)(nil)
 	_ sandbox.Instance  = (*Instance)(nil)
+	_ sandbox.Submitter = (*Instance)(nil)
 	_ sandbox.Destroyer = (*Provider)(nil)
 )
 
