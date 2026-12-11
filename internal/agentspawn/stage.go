@@ -244,11 +244,11 @@ func buildReplayStage(worktree string) (map[string][]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("stage: base tree: %w", err)
 	}
-	tip, err := commitTree(seed, stageIdent, baseTree, "", fmt.Sprintf("stage-in: base %s", base))
+	stageTip, err := commitTree(seed, stageIdent, baseTree, "", fmt.Sprintf("stage-in: base %s", base))
 	if err != nil {
 		return nil, err
 	}
-	baseRef := tip
+	baseRef := stageTip
 
 	// Replay every task-branch commit in order: original tree, original
 	// subject, linear chain.
@@ -268,13 +268,13 @@ func buildReplayStage(worktree string) (map[string][]byte, error) {
 		if err != nil {
 			return nil, fmt.Errorf("stage: subject of %s: %w", c, err)
 		}
-		tip, err = commitTree(seed, stageIdent, tree, tip, subject)
+		stageTip, err = commitTree(seed, stageIdent, tree, stageTip, subject)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	if out, err := gitOut(seed, "update-ref", "refs/heads/task", tip); err != nil {
+	if out, err := gitOut(seed, "update-ref", "refs/heads/task", stageTip); err != nil {
 		return nil, fmt.Errorf("stage: ref task: %w (%s)", err, out)
 	}
 	if out, err := gitOut(seed, "update-ref", "refs/heads/origin/main", baseRef); err != nil {
