@@ -701,6 +701,48 @@ func TestDispatchOne_RunnerNotReadyParks(t *testing.T) {
 	}
 }
 
+func TestDispatchOne_MintExhaustedParks(t *testing.T) {
+	pool := setup(t)
+	ctx := context.Background()
+
+	dir := t.TempDir()
+	pool.Exec(ctx, `INSERT INTO tasks (id, title, status, worktree_path) VALUES ('MX', 'mint exhausted', 'ready', $1)`, dir)
+
+	cfg := Config{EnsureAgent: func(_ context.Context, _, taskID string) (string, error) {
+		return "", fmt.Errorf("mintAgentID: exhausted retries for impl-%s", taskID)
+	}}
+
+	ok, err := DispatchOne(ctx, pool, cfg)
+	if err != nil || !ok {
+		t.Fatalf("ok=%v err=%v", ok, err)
+	}
+
+	var status string
+	pool.QueryRow(ctx, `SELECT status FROM tasks WHERE id='MX'`).Scan(&status)
+	if status != "pending_approval" {
+		t.Fatalf("status = %q, want pending_approval (an immutable mint error must never requeue)", status)
+	}
+	var note string
+	if err := pool.QueryRow(ctx, `SELECT content FROM task_context WHERE task_id='MX' AND kind='verdict'`).Scan(&note); err != nil {
+		t.Fatalf("verdict note: %v", err)
+	}
+	if !strings.Contains(note, "mint exhausted") {
+		t.Errorf("verdict note = %q, want mint-exhausted cause", note)
+	}
+	var agents, inbox int
+	pool.QueryRow(ctx, `SELECT COUNT(*) FROM agents WHERE task_id='MX'`).Scan(&agents)
+	pool.QueryRow(ctx, `SELECT COUNT(*) FROM agent_inbox WHERE external_msg_id='task:MX'`).Scan(&inbox)
+	if agents != 0 || inbox != 0 {
+		t.Errorf("agents=%d inbox=%d, want 0/0 (no half-spawned pane)", agents, inbox)
+	}
+
+	// Park returns (true,nil), so the next tick moves on instead of
+	// re-claiming this task and starving the queue.
+	if ok, err := DispatchOne(ctx, pool, cfg); err != nil || ok {
+		t.Fatalf("second tick: ok=%v err=%v, want false/nil (parked task not re-claimed)", ok, err)
+	}
+}
+
 // MAQ-339 regression: a spawn that fails must not come straight back on the
 // next wake. The old path reverted the task to 'ready', and that revert fires
 // task_events — so the scheduler woke on its own write and re-claimed the same
@@ -716,7 +758,10 @@ func TestDispatchOne_BacksOffAfterSpawnFailure(t *testing.T) {
 	calls := 0
 	cfg := Config{EnsureAgent: func(_ context.Context, _, _ string) (string, error) {
 		calls++
-		return "", errors.New("mintAgentID: exhausted retries")
+		// A generic (non-mint) failure exercises the MAQ-339 backoff path; an
+		// exhausted mint is immutable and parks immediately
+		// (TestDispatchOne_MintExhaustedParks, MAQ-346).
+		return "", errors.New("spawn crashed before the pane came up")
 	}}
 
 	if ok, err := DispatchOne(ctx, pool, cfg); err != nil || !ok {

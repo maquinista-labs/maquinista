@@ -206,13 +206,14 @@ func countRecentDeadLegs(ctx context.Context, pool *pgxpool.Pool, taskID, role s
 // present in the agents table. Uses a role-derived prefix ("impl" for
 // implementor, otherwise the role itself truncated to 8 chars).
 //
-// The suffix scan is deliberately unbounded: rows are historical evidence and
-// are never deleted, so a task that burned legs in a retry loop can easily
-// own base + r2..r99. A fixed ceiling turns that history into a permanent
-// dispatch wedge (MAQ-344: MAQ-342's 99 dead rows made every EnsureAgent fail
-// with "exhausted retries" and hot-loop the scheduler). The first free id wins
-// and every DB call honours ctx; only an impossible infinite id set could keep
-// the loop running.
+// The suffix is resolved in a single query: agents rows are historical
+// evidence and are never deleted, so a task that burned legs in a retry loop
+// can easily own base + r2..r99. A fixed ceiling turns that history into a
+// permanent dispatch wedge (MAQ-344: MAQ-342's 99 dead rows made every
+// EnsureAgent fail with "exhausted retries" and hot-loop the scheduler).
+// Treating the base as suffix 1 and -rN rows as suffix N, `max+1` is the next
+// free id without scanning or capping. When the base is still free it wins
+// (first free id), even if higher -rN rows survived an earlier episode.
 func mintAgentID(ctx context.Context, pool *pgxpool.Pool, role, taskID string) (string, error) {
 	prefix := "impl"
 	if role != "implementor" {
@@ -222,17 +223,23 @@ func mintAgentID(ctx context.Context, pool *pgxpool.Pool, role, taskID string) (
 		}
 	}
 	base := fmt.Sprintf("%s-%s", prefix, taskID)
-	for n := 1; ; n++ {
-		candidate := base
-		if n > 1 {
-			candidate = fmt.Sprintf("%s-r%d", base, n)
-		}
-		var exists bool
-		if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM agents WHERE id=$1)`, candidate).Scan(&exists); err != nil {
-			return "", err
-		}
-		if !exists {
-			return candidate, nil
-		}
+
+	var maxSuffix int
+	var baseExists bool
+	if err := pool.QueryRow(ctx, `
+		SELECT
+		    COALESCE(MAX(CASE
+		        WHEN id = $1 THEN 1
+		        WHEN id ~ '-r[0-9]+$' THEN regexp_replace(id, '^.*-r', '')::int
+		    END), 0),
+		    COUNT(*) FILTER (WHERE id = $1) > 0
+		FROM agents
+		WHERE id = $1 OR id LIKE $2
+	`, base, base+"-r%").Scan(&maxSuffix, &baseExists); err != nil {
+		return "", err
 	}
+	if !baseExists {
+		return base, nil
+	}
+	return fmt.Sprintf("%s-r%d", base, maxSuffix+1), nil
 }

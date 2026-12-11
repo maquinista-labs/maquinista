@@ -546,32 +546,30 @@ const mintTaggedAttempts = 10
 
 func mintAgentID(ctx context.Context, pool *pgxpool.Pool, role, taskID string) (string, error) {
 	base := role + "-" + taskID
-	// One pass over the id space of this task (role and task ids carry no
-	// LIKE metacharacters) instead of one EXISTS probe per candidate.
-	rows, err := pool.Query(ctx, `SELECT id FROM agents WHERE id = $1 OR id LIKE $1 || '-r%'`, base)
-	if err != nil {
+
+	// One query resolves the readable suffix space: the base counts as suffix
+	// 1 and -rN rows as suffix N, so max+1 is the next free id without a
+	// per-candidate scan or a hard cap (MAQ-346). Tagged ids past the ladder
+	// do not match the numeric suffix and are retried below on collision.
+	var maxSuffix int
+	var baseExists bool
+	if err := pool.QueryRow(ctx, `
+		SELECT
+		    COALESCE(MAX(CASE
+		        WHEN id = $1 THEN 1
+		        WHEN id ~ '-r[0-9]+$' THEN regexp_replace(id, '^.*-r', '')::int
+		    END), 0),
+		    COUNT(*) FILTER (WHERE id = $1) > 0
+		FROM agents
+		WHERE id = $1 OR id LIKE $2
+	`, base, base+"-r%").Scan(&maxSuffix, &baseExists); err != nil {
 		return "", err
 	}
-	defer rows.Close()
-	taken := make(map[string]struct{}, 8)
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return "", err
-		}
-		taken[id] = struct{}{}
+	if !baseExists {
+		return base, nil
 	}
-	if err := rows.Err(); err != nil {
-		return "", err
-	}
-	for n := 1; n <= mintSequentialLimit; n++ {
-		candidate := base
-		if n > 1 {
-			candidate = fmt.Sprintf("%s-r%d", base, n)
-		}
-		if _, exists := taken[candidate]; !exists {
-			return candidate, nil
-		}
+	if maxSuffix < mintSequentialLimit {
+		return fmt.Sprintf("%s-r%d", base, maxSuffix+1), nil
 	}
 	for i := 0; i < mintTaggedAttempts; i++ {
 		tag, err := mintTag()
@@ -579,7 +577,11 @@ func mintAgentID(ctx context.Context, pool *pgxpool.Pool, role, taskID string) (
 			return "", err
 		}
 		candidate := fmt.Sprintf("%s-r%d-%s", base, mintSequentialLimit, tag)
-		if _, exists := taken[candidate]; !exists {
+		var exists bool
+		if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM agents WHERE id=$1)`, candidate).Scan(&exists); err != nil {
+			return "", err
+		}
+		if !exists {
 			return candidate, nil
 		}
 	}
