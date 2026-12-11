@@ -720,6 +720,11 @@ false needs-human park):
     `first_token_stall` operator card); every guarded retire resolves
     the retired leg's open card (a dead leg cannot produce its first
     token), and the watch itself resolves on recovery.
+  - **Drive-time sibling (MAQ-342):** a prompt that never leaves the input
+    box is not a model stall — the sidecar files cause `prompt_parked` as
+    soon as the clean Enter retries are exhausted, so the inbox row owns
+    the retry instead of the freeze watchdog. The first-token watch still
+    covers the case where the box clears but the transcript never grows.
 - **Bounds unchanged.** 30m idle / 10m spawn grace / respawn cap 3 — the
   watchdog stops being the primary completion detector and becomes the
   crash/hang safety net it should have been. Rows written before the
@@ -855,6 +860,7 @@ error — the guarded UPDATE's rowcount is the exactly-once guard.
 | `MAQUINISTA_WATCHDOG_RESPAWN_CAP` | freeze→respawn circuit breaker: after this many `true_freeze` watchdog retires of one episode (task+round for reviewer/fixer, task for implementor) the next freeze parks needs-human instead of re-dispatching; `first_token_stall` (never-streamed) retires do not spend it (MAQ-343) | `3` |
 | `MAQUINISTA_FIRST_TOKEN_TIMEOUT` | first-token bound at the LLM boundary (MAQ-324): a task leg whose transcript shows no growth this long after a drive is stalling pre-first-token; the sidecar interrupts (ESC) and re-drives the same prompt in place | `2m` |
 | `MAQUINISTA_FIRST_TOKEN_RETRIES` | consecutive stalled windows the sidecar repairs in place before giving up to the freeze watchdog (and filing the stall events) | `2` |
+| `MAQUINISTA_SUBMIT_CONFIRM_TIMEOUT` | drive-path submit measurement (MAQ-342): the transcript watermark must advance this soon after the drive's submit phase; otherwise the sidecar logs a loud `submit UNCONFIRMED` and the first-token watch continues the recovery | `20s` |
 | `MAQUINISTA_IMPLEMENTOR_IDLE_AFTER` | stuck-worker self-heal bound: outbox idleness past this retires a `uq_agents_task_live`-blocking worker row (implementor or healer) | `10m` |
 | `MAQUINISTA_REVIEW_ROUNDS_MAX` | fixer-loop cap: the request_changes landing at/after this review round parks the task | `3` |
 | `MAQUINISTA_PI_MODEL_HIGH` | model for `reasoning_class: high` reviewers | falls back to `MAQUINISTA_PI_MODEL` |

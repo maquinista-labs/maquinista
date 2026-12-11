@@ -67,6 +67,16 @@ const (
 	FirstTokenTimeoutEnv = "MAQUINISTA_FIRST_TOKEN_TIMEOUT"
 	FirstTokenRetriesEnv = "MAQUINISTA_FIRST_TOKEN_RETRIES"
 
+	// DefaultSubmitConfirmTimeout is how soon after a drive the sidecar
+	// expects the transcript to grow — the evidence that the first submit
+	// actually started a turn (MAQ-342). A healthy endpoint's first token
+	// lands in seconds; a VM leg whose text was submitted but whose Enter
+	// was swallowed never grows its transcript at all.
+	DefaultSubmitConfirmTimeout = 20 * time.Second
+	// SubmitConfirmTimeoutEnv tunes the submit-confirmation window
+	// (MAQUINISTA_SUBMIT_CONFIRM_TIMEOUT).
+	SubmitConfirmTimeoutEnv = "MAQUINISTA_SUBMIT_CONFIRM_TIMEOUT"
+
 	// StallCardKind is the ADR-0017 operator-card kind the give-up path
 	// files (deduped per agent while open, resolved on recovery or retire).
 	// The value is owned by the pipeline cause ledger (one source of truth
@@ -121,6 +131,21 @@ func FirstTokenWatchFromEnv() (timeout time.Duration, retries int) {
 		}
 	}
 	return timeout, retries
+}
+
+// SubmitConfirmFromEnv resolves the drive-path transcript-growth window
+// from MAQUINISTA_SUBMIT_CONFIRM_TIMEOUT, falling back to the documented
+// default on absent or malformed values.
+func SubmitConfirmFromEnv() time.Duration {
+	timeout := DefaultSubmitConfirmTimeout
+	if v := strings.TrimSpace(os.Getenv(SubmitConfirmTimeoutEnv)); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d >= 0 {
+			timeout = d
+		} else {
+			log.Printf("sidecar: submit confirm: invalid %s %q, using %s", SubmitConfirmTimeoutEnv, v, timeout)
+		}
+	}
+	return timeout
 }
 
 // firstTokenPollInterval is the watermark poll cadence inside one watch
@@ -239,6 +264,34 @@ func (s *SidecarRunner) awaitGrowth(ctx context.Context, baseline watermark, tim
 		case <-time.After(poll):
 		}
 	}
+}
+
+// reportSubmitGrowth is the MAQ-342 drive-path measurement: within
+// SubmitConfirmTimeout of the drive's submit phase completing, the transcript
+// must grow. Growth is the ground truth that the submit reached the runner; a
+// pane can show the text as taken while the turn never starts, and the old
+// code could not tell either from silence until the 2-minute stall watch. The
+// probe is report-only (the recovery is watchFirstToken's): it fails LOUD in
+// the journal with the window and lets the existing watch own the retry. Only
+// task-scoped legs are measured — human chat panes keep the old shape.
+func (s *SidecarRunner) reportSubmitGrowth(ctx context.Context, baseline watermark, driveEnded time.Time) {
+	timeout := s.cfg.SubmitConfirmTimeout
+	if timeout <= 0 {
+		return
+	}
+	li, ok := s.legInfo(ctx)
+	if !ok || li.taskID == "" {
+		return
+	}
+	remaining := timeout - time.Since(driveEnded)
+	if remaining < 0 {
+		remaining = 0
+	}
+	if s.awaitGrowth(ctx, baseline, remaining, firstTokenPollInterval(timeout)) {
+		log.Printf("sidecar %s: submit confirmed — transcript grew within %s of the drive", s.cfg.AgentID, timeout)
+		return
+	}
+	log.Printf("sidecar %s: submit UNCONFIRMED — no transcript growth within %s of the drive; handing the leg to the first-token watch", s.cfg.AgentID, timeout)
 }
 
 // interruptAndRedrive is the in-place repair: ESC cancels the hung request,

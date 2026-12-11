@@ -83,6 +83,12 @@ type Config struct {
 	// repairs in place before giving up to the freeze watchdog (and filing
 	// the stall events). See firsttoken.go.
 	FirstTokenRetries int
+	// SubmitConfirmTimeout bounds the drive-path report that the first
+	// submit actually started the turn: transcript growth must be observed
+	// within this window after the drive's submit phase (MAQ-342). 0
+	// disables the confirmation probe; the first-token watch still owns the
+	// recovery.
+	SubmitConfirmTimeout time.Duration
 	// OnClaim is called just after an inbox row is claimed and before it is
 	// driven to the PTY. The monitor's OutboxSink reads this mapping to stamp
 	// in_reply_to on outbox rows so the relay can route responses back to
@@ -95,12 +101,13 @@ type Config struct {
 func DefaultConfig(agentID string) Config {
 	timeout, retries := FirstTokenWatchFromEnv()
 	return Config{
-		AgentID:           agentID,
-		WorkerID:          fmt.Sprintf("sidecar-%s-%s", agentID, uuid.New().String()[:8]),
-		Lease:             5 * time.Minute,
-		Poll:              10 * time.Second,
-		FirstTokenTimeout: timeout,
-		FirstTokenRetries: retries,
+		AgentID:              agentID,
+		WorkerID:             fmt.Sprintf("sidecar-%s-%s", agentID, uuid.New().String()[:8]),
+		Lease:                5 * time.Minute,
+		Poll:                 10 * time.Second,
+		FirstTokenTimeout:    timeout,
+		FirstTokenRetries:    retries,
+		SubmitConfirmTimeout: SubmitConfirmFromEnv(),
 	}
 }
 
@@ -225,6 +232,19 @@ func (s *SidecarRunner) processOneInbox(ctx context.Context) (bool, error) {
 	// token" (no advance within the bound).
 	baseline := s.transcriptWatermark(ctx)
 	driveErr := s.driver.Drive(ctx, text)
+	driveEnded := time.Now()
+
+	// MAQ-342: a parked prompt is known NOW, not after a window. Put the
+	// named event on the ledger before the row retries so the leg cannot sit
+	// silent until the freeze watchdog. Done outside the fail/ack tx: the
+	// event must persist even if the inbox transition loses a race, and the
+	// notification helper takes its own connection.
+	if driveErr != nil {
+		var parked *SubmitParkedError
+		if errors.As(driveErr, &parked) {
+			s.recordSubmitParked(ctx, parked, row.Attempts)
+		}
+	}
 
 	tx2, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -246,6 +266,9 @@ func (s *SidecarRunner) processOneInbox(ctx context.Context) (bool, error) {
 	// same prompt after an ESC cancel — serializes against the next claim
 	// simply by blocking this sidecar's inbox loop for its duration.
 	if driveErr == nil {
+		// MAQ-342: measure the submit before the (much longer) first-token
+		// window. A VM drive whose Enter was lost never grows the transcript.
+		s.reportSubmitGrowth(ctx, baseline, driveEnded)
 		s.watchFirstToken(ctx, text, baseline)
 	}
 	return true, nil

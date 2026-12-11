@@ -219,6 +219,17 @@ func (i *Instance) SendKeys(text string) error {
 	return nil
 }
 
+// Submit sends one clean, bare CR (the Enter keystroke) with no bracketed
+// paste framing. MAQ-342: the drive's first CR can be swallowed while pi is
+// still finishing its paste/input setup, and the MAQ-338 retry used
+// SendKeysWithDelay("", 0) — which on this backend wraps the retry in an
+// EMPTY bracketed paste — so every re-sent Enter looked exactly like the
+// lost one. The guest PTY needs no paste markers around a lone Enter; this
+// is the proven submit path (kvm gate h sends the same raw CR after a drive).
+func (i *Instance) Submit() error {
+	return i.SendKeys("\r")
+}
+
 // SendKeysWithDelay sends text, waits delayMs, then sends Enter.
 //
 // Two box lessons live here (both live-found on real guest pi sessions):
@@ -241,6 +252,13 @@ func (i *Instance) SendKeys(text string) error {
 //     beat before typing — the spawn paths deliberately skip readiness
 //     for VMs ("checked at first drive"), and this IS that check.
 func (i *Instance) SendKeysWithDelay(text string, delayMs int) error {
+	// An empty text is the submit-only shape (the sidecar's retry fallback):
+	// send the bare CR directly. Wrapping an empty string in paste markers
+	// produces "open paste, close paste, CR", which is precisely the framing
+	// a TUI can mistake for a paste and swallow instead of a submit (MAQ-342).
+	if text == "" {
+		return i.SendKeys("\r")
+	}
 	i.firstDriveMu.Lock()
 	first := !i.painted
 	i.firstDriveMu.Unlock()
