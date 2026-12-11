@@ -31,7 +31,7 @@ guard.
 | Agent identity | souls (`agent_souls`, templates incl. `default`) rendered at spawn | `maquinista soul template …` |
 | Topic → agent | tier-3 spawn: first message in a fresh forum topic creates agent `t-<chatID>-<threadID>` + owner binding | automatic (`arch/routing.md`) |
 | Dashboard path | dashboard-spawned agent, then `/agent_default @handle` binds it to a topic | `routing.SetUserDefault` |
-| Runner class | flash-class via `MAQUINISTA_DEFAULT_RUNNER=pi` + `MAQUINISTA_PI_MODEL=zai/glm-5.3-flash` | `.env` (box-wide) |
+| Runner class | flash-class via `MAQUINISTA_DEFAULT_RUNNER=pi` + `MAQUINISTA_PI_MODEL=deepseek/deepseek-v4.1-flash-1017` | `.env` (box-wide) |
 | Workspaces | `scope=agent` worktrees `.worktrees/<agent-id>/` keep parallel agents off each other's branches | `maquinista agent ws …` (`arch/workspaces.md`) |
 | Cost capture | monitor writes `agent_turn_costs` at model rates (`model_rates`) per turn | automatic (`internal/monitor/cost.go`) |
 | PR egress | box-wide `gh` login + shared runner creds | host-level (see §4) |
@@ -77,11 +77,14 @@ now shipping real PRs as F0 requires.
 ## 3. Runner class and what it costs
 
 F0 runs every pilot agent on the flash-class runner
-(`pi` + `zai/glm-5.3-flash`). That choice is load-bearing:
+(`pi` + `deepseek/deepseek-v4.1-flash-1017` via OpenRouter — the same model
+baked into the guest image by `scripts/mkrootfs.sh`). That choice is
+load-bearing:
 
 - COGS target ≈ $1–2/user (ADR-0009 Rev 4); the ledger (P3) replaces the
   estimate with measured numbers.
-- Model keys are **box-wide** (`ZAI_API_KEY`): per-user spend is computed
+- Model keys are **box-wide** (`OPENROUTER_API_KEY`, `ZAI_API_KEY` as the
+  fallback provider): per-user spend is computed
   token-side from `agent_turn_costs` × `model_rates`, not at the provider.
 - Per-user model overrides / BYOK are F2 — do not promise them to pilot
   users.

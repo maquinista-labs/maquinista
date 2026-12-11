@@ -529,7 +529,7 @@ func TestKVMGate(t *testing.T) {
 		uds := gi.vmuxUDS()
 		gateExecUp(t, uds)
 
-		// Health check first: pi + node + the baked z.ai config must load
+		// Health check first: pi + node + the baked openrouter config must load
 		// non-interactively (any breakage shows here, not as a silent
 		// mirror timeout).
 		ver := gateExec(t, uds, "pi --version 2>&1 | head -1")
@@ -538,7 +538,7 @@ func TestKVMGate(t *testing.T) {
 		// Readiness signal: the pi footer shows the model from the baked
 		// settings.json. Type only after it paints — keys sent during the
 		// TUI's terminal setup are swallowed.
-		gateWaitPane(t, gi, "glm-5.3-flash", 30*time.Second)
+		gateWaitPane(t, gi, "deepseek-v4.1-flash", 30*time.Second)
 		time.Sleep(1 * time.Second)
 		if kerr := gi.SendKeysWithDelay("responda exatamente: PI_ZAI_GATE_OK", 60); kerr != nil {
 			t.Fatalf("sendkeys: %v", kerr)

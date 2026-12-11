@@ -71,7 +71,7 @@ func TestPiRunner_Model(t *testing.T) {
 	t.Run("default", func(t *testing.T) {
 		t.Setenv("MAQUINISTA_PI_MODEL", "")
 		cmd := (&PiRunner{}).LaunchCommand(Config{})
-		if !strings.Contains(cmd, `--model "anthropic/claude-sonnet-4-6"`) {
+		if !strings.Contains(cmd, `--model "openrouter/deepseek/deepseek-v4.1-flash-1017"`) {
 			t.Errorf("default model missing: %s", cmd)
 		}
 	})

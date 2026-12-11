@@ -52,17 +52,23 @@ var profiles = map[string]Profile{
 		// (default ~/.pi/agent/sessions — internal/monitor/source_pi.go);
 		// the guest sets no PI_CODING_AGENT_DIR, so the default applies.
 		//
-		// Provider/auth (P4-7 — pi + z.ai GLM, Otavio 03/12: pi instead of
-		// claude/anthropic): mkrootfs.sh bakes the box-verified zai config
-		// (models.json provider zai, openai-completions, glm-5.3-flash;
-		// settings.json defaultProvider/defaultModel). ZAI_API_KEY here is
-		// a PLACEHOLDER: pi sends it as the Authorization header and the
-		// egress proxy replaces it host-side (rule credential_ref ZAI →
-		// MAQUINISTA_EGRESS_CRED_ZAI), so no real key ever enters the VM.
+		// Provider/auth (P4-7 — pi, Otavio 03/12: pi instead of
+		// claude/anthropic): mkrootfs.sh bakes the openrouter provider
+		// (models.json provider openrouter + zai fallback; settings.json
+		// defaultProvider openrouter, defaultModel
+		// deepseek/deepseek-v4.1-flash-1017 — the 11/12 switch off
+		// nvidia/nemotron-3.5-lightning:free, which OpenRouter 429s on the
+		// free daily quota). The keys here are PLACEHOLDERS: pi sends them
+		// as the Authorization header and the egress proxy replaces them
+		// host-side (rule credential_ref ZAI / OPENROUTER →
+		// MAQUINISTA_EGRESS_CRED_*), so no real key ever enters the VM.
 		// Spawn merges Env into the guest env caller-wins.
 		Name:           "pi",
 		Binary:         "pi",
-		Env:            map[string]string{"ZAI_API_KEY": "sandbox-egress-placeholder"},
+		Env: map[string]string{
+			"ZAI_API_KEY":        "sandbox-egress-placeholder",
+			"OPENROUTER_API_KEY": "sandbox-egress-placeholder",
+		},
 		TranscriptGlob: "~/.pi/agent/sessions/*/*.jsonl",
 	},
 	"opencode": {

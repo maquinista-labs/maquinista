@@ -31,7 +31,13 @@ func (p *PiRunner) Name() string { return "pi" }
 // defaultPiModel is the fallback model when neither the runner instance
 // nor MAQUINISTA_PI_MODEL supplies one — provider-prefixed so fresh
 // installs work without a separate pi provider config.
-const defaultPiModel = "anthropic/claude-sonnet-4-6"
+//
+// 11/12: deepseek-v4.1-flash via OpenRouter, the same model the guest image
+// bakes (scripts/mkrootfs.sh) and the house runners use. The old
+// anthropic/claude-sonnet-4-6 fallback was dead weight: no Anthropic key
+// exists on the box (ADR-0009 / P4 runner decision), so any spawn that
+// missed the env landed on a model it could not authenticate.
+const defaultPiModel = "openrouter/deepseek/deepseek-v4.1-flash-1017"
 
 // resolvedModel: instance > MAQUINISTA_PI_MODEL > default. Note we never
 // read bare PI_MODEL here — pi injects PI_MODEL / PI_PROVIDER /
