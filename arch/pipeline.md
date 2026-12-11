@@ -837,6 +837,7 @@ error — the guarded UPDATE's rowcount is the exactly-once guard.
 | `MAQUINISTA_TICKETS_REPO` | repo root the bridge provisions sibling worktrees from (MAQ-13); also the deployment repo default when a ticket carries no `repo:` label | the orchestrator cwd's git root |
 | `MAQUINISTA_REPOS` | repo registry (ADR-0016): slug → `{path, base, gate}`, inline JSON or `@/path/to/file`; per-repo merge base (default `origin/main`) and gate profile (default `go`, `none` = explicit loud opt-out) | unset = deployment repo only |
 | `MAQUINISTA_WORKTREE_GRACE` | how long an unspawnable claimed task (no worktree, no live agent) sits before the scheduler parks it needs-human | `10m` |
+| `MAQUINISTA_WORKSPACE_TMP_DIR` | root for throwaway pipeline trees (merge-gate clone, merge-up worktree) and the gate's TMPDIR/GOTMPDIR (ADR-0022 L2, MAQ-298); per-repo `workspace_tmp_dir` in `MAQUINISTA_REPOS` wins | `os.TempDir()` |
 | `MAQUINISTA_TICKETS_APPROVERS` | ticket-system identities (email or display name, comma-separated) allowed to drive comment verbs; empty = fail-closed | (nobody) |
 | `MAQUINISTA_TICKETS_POLL` | claim-loop interval; also the heartbeat's stall-bound unit (bound = 3× interval, floor 10m — MAQ-93) | `60s` |
 | `MAQUINISTA_WATCHDOG_IDLE` | freeze silence bound: a live pipeline agent with no outbox row AND no transcript growth this long (past the spawn grace) is auto-retired and its work re-dispatched (MAQ-31); the effective value is shown on the dashboard health card (MAQ-343) | `30m` |
@@ -979,7 +980,16 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
   run under a strict env allowlist (`gateEnv`): the orchestrator's
   runtime config (`DATABASE_URL`, bot tokens, `MAQUINISTA_*`/`PIPELINE_*`
   knobs) never leaks into a gate run — a gate that behaves differently
-  from a developer shell or CI gates nothing. Infra trouble (toolchain missing, worktree add
+  from a developer shell or CI gates nothing. The clone root comes from
+  the configured workspace tmp root, and the gate FORCES `TMPDIR`/
+  `GOTMPDIR` to that per-gate clone root instead of inheriting an ambient
+  `/tmp` (MAQ-298: `go test` work dirs filled the separate 2.7G `/tmp`
+  until clone materialization died with ENOSPC while the root fs was at
+  23%). Before each materialization the gate best-effort reclaims
+  abandoned clone roots (live `owner.pid` clones skipped) and `go-build*`
+  work dirs older than an hour under the workspace root, `os.TempDir()`
+  and legacy `/tmp`; the doctor files a low-disk operator card when `/tmp`
+  free falls below 500 MiB and auto-resolves it on recovery. Infra trouble (toolchain missing, worktree add
   failure, >10 min build or >10 min test run) fails the entry without
   blaming the branch — re-approve retries. A branch root without `go.mod`
   passes vacuously (non-Go repos unchanged). The worktree is removed on
