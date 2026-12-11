@@ -63,7 +63,10 @@ import (
 const Host = "git.relay"
 
 // DefaultCredRef is the credential_ref the relay resolves by default:
-// MAQUINISTA_EGRESS_CRED_GITHUB on the EnvCredentialSource. The value form
+// MAQUINISTA_EGRESS_CRED_GITHUB on the EnvCredentialSource. The production
+// box convention also spells it MAQUINISTA_EGRESS_CRED_GH; EnvCredentialSource
+// treats the two as aliases of the same credential (canonical key first), so
+// either env naming arms guest pushes. The value form
 // for git smart-HTTP is "basic:x-access-token:<PAT>" (github's git auth is
 // Basic with the PAT as password — "x-access-token:<PAT>" also works and is
 // the documented machine-user form; EnvCredentialSource's basic: encoding

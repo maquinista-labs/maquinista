@@ -103,6 +103,36 @@ func TestEnvCredentialSourceMissing(t *testing.T) {
 	})
 }
 
+// The box's .env ships the GitHub PAT as MAQUINISTA_EGRESS_CRED_GH while
+// the relay's canonical ref is "github". Both must resolve to the same
+// Authorization value, and the canonical spelling must still win when both
+// are present.
+func TestEnvCredentialSourceAliasesGitHubGH(t *testing.T) {
+	t.Run("GH resolves canonical github ref", func(t *testing.T) {
+		t.Setenv("MAQUINISTA_EGRESS_CRED_GITHUB", "")
+		t.Setenv("MAQUINISTA_EGRESS_CRED_GH", "basic:x-access-token:box-pat")
+		src := NewEnvCredentialSource()
+		got, err := src.Credential(context.Background(), "github")
+		if err != nil {
+			t.Fatalf("GH alias must resolve the github ref: %v", err)
+		}
+		// base64("x-access-token:box-pat") = "eC1hY2Nlc3MtdG9rZW46Ym94LXBhdA=="
+		if want := "Basic eC1hY2Nlc3MtdG9rZW46Ym94LXBhdA=="; got != want {
+			t.Fatalf("Authorization value = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("canonical github wins over GH", func(t *testing.T) {
+		t.Setenv("MAQUINISTA_EGRESS_CRED_GITHUB", "bearer:canonical")
+		t.Setenv("MAQUINISTA_EGRESS_CRED_GH", "bearer:alias")
+		src := NewEnvCredentialSource()
+		got, err := src.Credential(context.Background(), "github")
+		if err != nil || got != "Bearer canonical" {
+			t.Fatalf("canonical env must win: got %q (%v), want Bearer canonical", got, err)
+		}
+	})
+}
+
 // The cache must serve a previously resolved value while inside the TTL —
 // even if the environment changed underneath (env rotation is invisible to a
 // running process by design) — and re-read once the TTL elapsed. `now` is
