@@ -328,6 +328,10 @@ func TestRetireFrozenClaims_RespawnCapParks(t *testing.T) {
 	pool := setup(t)
 	ctx := context.Background()
 	seedClaim(t, pool, "FP", "impl-fp")
+	// The current retire is a TRUE freeze (the implementor streamed before it
+	// hung): the MAQ-343 stall exception requeues never-streamed legs past the
+	// cap, so the circuit-breaker test seeds output on the live leg.
+	exec(t, pool, `INSERT INTO agent_outbox (agent_id, content, created_at) VALUES ('impl-fp', '{"text":"streamed before the freeze"}', NOW() - interval '31 minutes')`)
 	// Three freeze cycles already spent (the observation ledger the guarded
 	// retires wrote).
 	for i := 0; i < 3; i++ {
@@ -550,12 +554,12 @@ func TestRetireFrozenClaims_NilPaneProbeShipsUnknown(t *testing.T) {
 	}
 }
 
-// TestRetireFrozenClaims_NeverStreamedClassifiedStall (MAQ-324): a frozen
-// implementor that NEVER streamed (no outbox row ever, no transcript growth
-// during its life) hung before the model's first token — its retire carries
-// cause=first_token_stall and the note names the class, while the respawn
-// budget is UNCHANGED: stall rows count (CountFreezeRetires includes the
-// cause), so the cap still parks a poisoned endpoint.
+// TestRetireFrozenClaims_NeverStreamedClassifiedStall (MAQ-324/MAQ-343):
+// a frozen implementor that NEVER streamed (no outbox row ever, no transcript
+// growth during its life) hung before the model's first token — its retire
+// carries cause=first_token_stall and the note names the class. MAQ-343: the
+// retire does NOT spend the respawn budget, so repeated infrastructure
+// retries keep requeueing instead of parking needs-human with zero work.
 func TestRetireFrozenClaims_NeverStreamedClassifiedStall(t *testing.T) {
 	pool := setup(t)
 	ctx := context.Background()
@@ -581,11 +585,10 @@ func TestRetireFrozenClaims_NeverStreamedClassifiedStall(t *testing.T) {
 		t.Fatalf("retire note = %q, want the never-streamed clause", note)
 	}
 
-	// Two more stall respawns then the cap: the budget accrues on stall rows
-	// (the reclassification changed the ledger's LABEL, not its arithmetic),
-	// and the fourth freeze parks instead of requeueing.
+	// More than three stall retries: unlike a true_freeze, these never spend
+	// the cap — every cycle retires and leaves the task for the reaper.
 	reseed := func(agentID string) {
-		exec(t, pool, `UPDATE tasks SET status='claimed', claimed_by=$1, claimed_at=NOW() WHERE id='FS'`, "@"+agentID)
+		exec(t, pool, `UPDATE tasks SET status='claimed', claimed_by=$1, claimed_at=NOW() - interval '10 minutes' WHERE id='FS'`, "@"+agentID)
 		exec(t, pool, `
 			INSERT INTO agents (id, tmux_session, tmux_window, role, task_id, status, runner_type, cwd,
 			                    window_name, started_at, last_seen, stop_requested)
@@ -593,7 +596,7 @@ func TestRetireFrozenClaims_NeverStreamedClassifiedStall(t *testing.T) {
 			        $1, NOW() - interval '31 minutes', NOW(), FALSE)
 		`, agentID)
 	}
-	for i := 2; i <= 4; i++ {
+	for i := 2; i <= 5; i++ {
 		agentID := "impl-fs-r" + strconv.Itoa(i)
 		reseed(agentID)
 		retired, err := RetireFrozenClaims(ctx, pool, 30*time.Minute, 10*time.Minute, 3, "maquinista", nil, nil, nil)
@@ -603,10 +606,25 @@ func TestRetireFrozenClaims_NeverStreamedClassifiedStall(t *testing.T) {
 		if retired != 1 {
 			t.Fatalf("cycle %d: retired = %d, want 1", i, retired)
 		}
+		if got := taskStatus(t, pool, "FS"); got == "pending_approval" {
+			t.Fatalf("cycle %d: never-streamed retries must not park needs-human", i)
+		}
 	}
-	// The fourth stall hit the cap: parked, never having requeued again.
-	if got := taskStatus(t, pool, "FS"); got != "pending_approval" {
-		t.Fatalf("status after cap = %q, want pending_approval", got)
+	spent, err := pipeline.CountFreezeRetires(ctx, pool, "FS", "watchdog: implementor")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spent != 0 {
+		t.Fatalf("infra retries spent %d respawn-budget slots, want 0", spent)
+	}
+	// The hand-off is the ordinary requeue: the reaper releases the claim to
+	// ready for a fresh attempt.
+	reaped, err := ReapStaleClaims(ctx, pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reaped != 1 || taskStatus(t, pool, "FS") != "ready" {
+		t.Fatalf("reaped = %d status = %q, want 1/ready (requeue, not park)", reaped, taskStatus(t, pool, "FS"))
 	}
 	var stalls int
 	if err := pool.QueryRow(ctx, `
@@ -615,7 +633,39 @@ func TestRetireFrozenClaims_NeverStreamedClassifiedStall(t *testing.T) {
 	`).Scan(&stalls); err != nil {
 		t.Fatal(err)
 	}
-	if stalls != 4 {
-		t.Fatalf("stall rows = %d, want 4 (three respawn retires + the cap park)", stalls)
+	if stalls != 5 {
+		t.Fatalf("stall rows = %d, want 5 (every never-streamed retire labelled)", stalls)
+	}
+}
+
+// TestRetireFrozenClaims_SlowLegTranscriptGrowthSpared is the MAQ-343 AC 3
+// regression: a leg can go 30+ minutes without an outbox row while still
+// working — its transcript keeps growing. That growth is the MAQ-9 liveness
+// veto; wall-clock outbox silence alone must not retire it.
+func TestRetireFrozenClaims_SlowLegTranscriptGrowthSpared(t *testing.T) {
+	pool := setup(t)
+	ctx := context.Background()
+	seedClaim(t, pool, "SLOW", "impl-slow")
+	exec(t, pool, `
+		UPDATE agents
+		SET started_at = NOW() - interval '55 minutes',
+		    last_transcript_at = NOW() - interval '1 minute'
+		WHERE id = 'impl-slow'
+	`)
+	exec(t, pool, `
+		INSERT INTO agent_outbox (agent_id, content, created_at)
+		VALUES ('impl-slow', '{"text":"starting the long verification run"}'::jsonb,
+		        NOW() - interval '45 minutes')
+	`)
+
+	retired, err := RetireFrozenClaims(ctx, pool, 30*time.Minute, 10*time.Minute, 3, "maquinista", nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if retired != 0 {
+		t.Fatalf("retired = %d, want 0 (growing transcript is alive)", retired)
+	}
+	if got := agentStatus(t, pool, "impl-slow"); got != "running" {
+		t.Fatalf("slow leg status = %q, want running", got)
 	}
 }

@@ -382,7 +382,10 @@ func TestFixerWatchdog_RespawnCapParks(t *testing.T) {
 	ctx := context.Background()
 	seedFixEpisode(t, pool, "fc", "uuid-fc", "/tmp/wt-fc", 1)
 	seedFixer(t, pool, "fixer-fc", "fc")
+	// True freeze, not the MAQ-343 never-streamed exception: the fixer
+	// streamed before it hung, so the spent budget parks it.
 	execOK(t, pool, `UPDATE agents SET started_at = NOW() - interval '31 minutes' WHERE id='fixer-fc'`)
+	execOK(t, pool, `INSERT INTO agent_outbox (agent_id, content, created_at) VALUES ('fixer-fc', '{"text":"streamed before the freeze"}', NOW() - interval '31 minutes')`)
 	execOK(t, pool, `
 		INSERT INTO task_context (task_id, agent_id, kind, content)
 		VALUES ('fc', 'fixer-fc', 'fix', 'round 1')

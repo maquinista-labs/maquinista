@@ -96,9 +96,10 @@ adds the loud surfaces: one Pipeline note and one ADR-0017 operator card
 (`first_token_stall`, deduped per agent while open). The card resolves when
 the leg recovers (a later watch window sees growth) or when any guarded
 retire kills the agent (a dead leg cannot produce its first token).
-Downstream semantics — the freeze respawn budget counts stall rows, and a
+Downstream semantics — the freeze respawn budget does NOT count stall rows
+(MAQ-343: infrastructure retries requeue instead of parking), and a
 stalled reviewer's respawn re-issues the round without burning one — live in
-arch/pipeline.md (First-token stall class, MAQ-324).
+arch/pipeline.md (First-token stall class, MAQ-324/MAQ-343).
 
 ### Handle-shape invariant (MAQ-271 → MAQ-288)
 

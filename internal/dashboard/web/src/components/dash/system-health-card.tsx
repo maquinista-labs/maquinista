@@ -39,6 +39,13 @@ export function SystemHealthCard() {
         {h.pg.waiting > 0 ? ` / waiting ${h.pg.waiting}` : ""}
       </span>
       <span data-testid="health-uptime">up {humanDuration(h.uptime_ms)}</span>
+      <span
+        data-testid="health-watchdog"
+        title="Freeze watchdog: outbox+transcript silence bound / newborn grace / true-freeze retires before needs-human"
+      >
+        watchdog: idle {humanDuration(h.watchdog.idle_ms)} / spawn{" "}
+        {humanDuration(h.watchdog.spawn_ms)} / cap {h.watchdog.respawn_cap}
+      </span>
       <span className="text-muted-foreground">pid {h.pid}</span>
       <span className="text-muted-foreground">node {h.node_version}</span>
       <span className="text-muted-foreground">{h.platform}</span>
