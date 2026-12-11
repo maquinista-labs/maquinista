@@ -43,16 +43,29 @@ type Config struct {
 	MemMib int
 	// BootTimeout bounds the wait for guest-agent readiness after launch.
 	BootTimeout time.Duration
+
+	// MinFreeDiskBytes is the free-space floor on RunDir's filesystem before
+	// Spawn boots a VM (MAQ-291). Zero disables the check — injected/test
+	// launchers that never materialize a disk use that. DefaultConfig seeds
+	// it from MAQUINISTA_SANDBOX_MIN_FREE_DISK (default 2 GiB).
+	MinFreeDiskBytes int64
+	// MinAvailableRAMBytes is the host MemAvailable floor before Spawn boots
+	// a VM. Zero disables it. DefaultConfig seeds it from
+	// MAQUINISTA_SANDBOX_MIN_AVAILABLE_RAM (default 1 GiB).
+	MinAvailableRAMBytes int64
 }
 
 // DefaultConfig mirrors the hand-proof script values.
 func DefaultConfig(assetsDir, runDir string) Config {
+	diskFloor, ramFloor := capacityLimitsFromEnv()
 	return Config{
-		AssetsDir:   assetsDir,
-		RunDir:      runDir,
-		VCPUs:       2,
-		MemMib:      512,
-		BootTimeout: 60 * time.Second,
+		AssetsDir:            assetsDir,
+		RunDir:               runDir,
+		VCPUs:                2,
+		MemMib:               512,
+		BootTimeout:          60 * time.Second,
+		MinFreeDiskBytes:     diskFloor,
+		MinAvailableRAMBytes: ramFloor,
 	}
 }
 
@@ -96,6 +109,12 @@ type Provider struct {
 	// both so Destroy/LiveLegs run without a real /proc.
 	procScan  func() (map[string]bool, error)
 	stopBound func(dir string) int
+
+	// MAQ-291 capacity-gate seams: the Spawn preflight measures free disk on
+	// the run-dir filesystem and host MemAvailable. Tests swap both so the
+	// gate can be exercised without filling a disk or starving the host.
+	diskFreeBytes     func(path string) (int64, error)
+	availableRAMBytes func() (int64, error)
 }
 
 // Compile-time proof this backend satisfies the seam the orchestrator codes
@@ -120,6 +139,9 @@ func NewProvider(cfg Config, launcher Launcher) *Provider {
 		nextCID:   3, // 0 invalid, 1 hypervisor, 2 host — guests start at 3
 		procScan:  liveProcRunDirs,
 		stopBound: stopBoundProcesses,
+
+		diskFreeBytes:     diskFreeBytes,
+		availableRAMBytes: availableRAMBytes,
 	}
 }
 
@@ -152,6 +174,13 @@ func (p *Provider) EnsureSession(session string) error {
 func (p *Provider) Spawn(session, id, dir, cmd string, env map[string]string) (sandbox.Instance, error) {
 	if !vmIDRe.MatchString(id) {
 		return nil, fmt.Errorf("firecracker: bad instance id %q", id)
+	}
+	// MAQ-291: refuse a boot the host cannot carry BEFORE any resource is
+	// touched (no rootfs copy, no stage consumed). CapacityError unwraps to
+	// sandbox.ErrNoCapacity, which the scheduler treats as a retryable spawn
+	// failure (backoff), not a silent ENOSPC/OOM later in the round.
+	if err := p.checkCapacity(); err != nil {
+		return nil, err
 	}
 
 	// Profile resolution happens BEFORE the VM boots: a bad runner name must

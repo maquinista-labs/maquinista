@@ -21,6 +21,7 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/mailbox"
 	"github.com/maquinista-labs/maquinista/internal/orchestrator"
 	"github.com/maquinista-labs/maquinista/internal/pipeline"
+	"github.com/maquinista-labs/maquinista/internal/sandbox"
 )
 
 // EnsureAgentFn is a thin adapter so the scheduler can be tested without
@@ -447,6 +448,18 @@ func DispatchOne(ctx context.Context, pool *pgxpool.Pool, cfg Config) (bool, err
 
 	agentID, err := cfg.EnsureAgent(ctx, role, taskID)
 	if err != nil && !errors.Is(err, orchestrator.ErrAgentAlreadyLive) {
+		// MAQ-291: the host-capacity gate refused the boot before any VM
+		// resource was touched. Capacity is transient by nature (the next
+		// round may have reclaimed disk/RAM), so this is the retryable
+		// branch: book the attempt on the MAQ-339 backoff ladder instead of
+		// parking or letting the task wedge. CapacityError unwraps to
+		// sandbox.ErrNoCapacity through the orchestrator/agentspawn wrappers.
+		if errors.Is(err, sandbox.ErrNoCapacity) {
+			if berr := recordSpawnFailure(ctx, pool, cfg, taskID, err); berr != nil {
+				return true, fmt.Errorf("capacity backoff %s: %v (underlying: %v)", taskID, berr, err)
+			}
+			return true, nil
+		}
 		// MAQ-299: a genuinely dead runner (ErrRunnerNotReady — two full
 		// ready-waits after one retry, no pane process, no session) must NOT
 		// take the revert-to-ready path: that loop is exactly what minted
