@@ -450,21 +450,28 @@ func ProcessMergeGH(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfig, pr
 	if err := git.Fetch(wt, "origin"); err != nil {
 		return failMerge(ctx, pool, fan, entry.ID, taskID, fmt.Sprintf("git fetch failed: %v", err))
 	}
-	// MAQ-304: guest write-back materialization. Guest agents push through
-	// the git relay; this worktree's local branch did NOT advance with
-	// them. Before anything worktree-local runs (the up-to-date check's
-	// ancestors are remote refs — fine — but the rebase leg and the lease
-	// push are LOCAL branch operations), fast-forward the branch to the
-	// fetched truth. Skipping the rebase via the fast path afterwards is
-	// then genuinely safe, and a rebase that does run replays the guest's
-	// pushed commits instead of silently rewriting the branch to the stale
-	// local tip (the lease would pass — the tracking ref is fresh — and
-	// the force push would erase the guest's work). Fail-forward pushes
-	// from red-CI rounds materialize through the same leg.
-	if synced, serr := git.SyncBranchFastForward(wt, entry.Branch); serr != nil {
-		log.Printf("pipeline: merge %s: fast-forward sync of %s failed (continuing — the rebase leg will surface the state): %v", taskID, entry.Branch, serr)
-	} else if synced {
-		log.Printf("pipeline: merge %s: branch %s fast-forwarded to origin/<branch> (guest push materialized)", taskID, entry.Branch)
+	// MAQ-304/348: reconcile the worktree's local branch with the fetched
+	// remote before anything worktree-local runs. The old FF-only sync left
+	// a diverged branch on its stale local tip; the rebase leg then rewrote
+	// the wrong history and the lease push erased the remote commit. The
+	// action distinguishes guest write-back (fast-forward), unpushed fixer
+	// work (keep), a clean divergence (reset to the remote) and a live dirty
+	// tree (defer below rather than rebase the wrong branch).
+	syncAction := ""
+	if action, serr := git.SyncBranchToRemote(wt, entry.Branch); serr != nil {
+		log.Printf("pipeline: merge %s: sync of %s failed (continuing — the rebase leg will surface the state): %v", taskID, entry.Branch, serr)
+	} else {
+		syncAction = action
+		switch action {
+		case git.SyncActionFastForward:
+			log.Printf("pipeline: merge %s: branch %s fast-forwarded to origin/<branch> (guest push materialized)", taskID, entry.Branch)
+		case git.SyncActionReset:
+			log.Printf("pipeline: merge %s: branch %s diverged with a clean tree — reset to origin/<branch>", taskID, entry.Branch)
+		case git.SyncActionUnpushed:
+			log.Printf("pipeline: merge %s: branch %s has unpushed commits — kept (not overwritten)", taskID, entry.Branch)
+		case git.SyncActionDirty:
+			log.Printf("pipeline: merge %s: branch %s diverged with uncommitted changes — deferring if a rebase is needed", taskID, entry.Branch)
+		}
 	}
 	// Up-to-date fast path (MAQ-26): the remote branch already contains the
 	// base — a prior pass's clean rebase-push, or an auto merge-up waiting
@@ -484,6 +491,16 @@ func ProcessMergeGH(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfig, pr
 		}
 	}
 	if !upToDate {
+		// A diverged branch with uncommitted tracked changes belongs to a
+		// live leg. Rebasing here would rewrite the stale tree and the lease
+		// push would drop the remote commit; defer instead of guessing.
+		if syncAction == git.SyncActionDirty {
+			if err := db.ReleaseMergeEntry(pool, entry.ID); err != nil {
+				return fmt.Errorf("pipeline: releasing %d: %w", entry.ID, err)
+			}
+			log.Printf("pipeline: merge %s: %s diverged and dirty — entry released for a later pass (no rebase)", taskID, entry.Branch)
+			return nil
+		}
 		if _, err := git.Rebase(wt, "origin/"+base); err != nil {
 			conflictErr, ok := err.(*git.ConflictError)
 			if !ok {

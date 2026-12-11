@@ -704,3 +704,50 @@ func TestParkGateFailure_ReopenSpawnsFixer(t *testing.T) {
 	}
 	t.Log("PASS TestParkGateFailure_ReopenSpawnsFixer")
 }
+
+// TestGateTree_BuildsTheRemoteTipNotTheLocalBranch (MAQ-348 regression): a
+// push can move the remote branch without moving the host's refs/heads
+// (fixer/agent-worktree pushes, guest write-back). gateTree used to pass
+// origin/<branch> into a clone whose origin IS the host, so the clone
+// resolved the host's LOCAL branch tip and gated the stale tree. The gate
+// must materialize the SHA the caller's origin/<branch> names.
+func TestGateTree_BuildsTheRemoteTipNotTheLocalBranch(t *testing.T) {
+	admin, worktree := initRemoteTrio(t, "gatetip")
+	branch := "t-gatetip/feature"
+
+	// A guest pushes a fix to the remote; the host fetches but its local
+	// branch ref stays at the old tip (the shape MAQ-297 hit).
+	guest := t.TempDir()
+	gitRun(t, guest, "clone", mustRemoteURL(t, admin), ".")
+	gitRun(t, guest, "config", "user.email", "g@t")
+	gitRun(t, guest, "config", "user.name", "Guest")
+	gitRun(t, guest, "checkout", branch)
+	gitCommitFile(t, guest, "fix.txt", "remote fix\n")
+	gitRun(t, guest, "push", "origin", branch)
+	gitRun(t, admin, "fetch", "origin")
+
+	localTip := gitRun(t, admin, "rev-parse", "refs/heads/"+branch)
+	remoteTip := gitRun(t, admin, "rev-parse", "origin/"+branch)
+	if localTip == remoteTip {
+		t.Fatalf("fixture is not exercising the bug: local and remote tips are both %s", localTip)
+	}
+
+	dir, cleanup, err := gateTree(worktree, "origin/"+branch)
+	if err != nil {
+		t.Fatalf("gateTree: %v", err)
+	}
+	defer cleanup()
+
+	if got := gitRun(t, dir, "rev-parse", "HEAD"); got != remoteTip {
+		t.Errorf("gate tree built %s (local branch %s), want the remote tip %s", got, localTip, remoteTip)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "fix.txt")); err != nil {
+		t.Errorf("gate tree is missing the remote fix: %v", err)
+	}
+}
+
+// mustRemoteURL returns the origin URL of admin (the bare repo path).
+func mustRemoteURL(t *testing.T, admin string) string {
+	t.Helper()
+	return gitRun(t, admin, "remote", "get-url", "origin")
+}

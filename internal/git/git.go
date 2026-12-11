@@ -408,6 +408,10 @@ func PushForceWithLease(dir, branch, remote string) error {
 // reconcile itself). A dirty worktree fails the merge loudly and returns
 // the error — callers log it and proceed, the rebase leg then surfaces the
 // same dirt through its own path.
+//
+// Deprecated: the merge leg uses SyncBranchToRemote, which also handles
+// divergence explicitly. Kept for callers that only want a strict
+// fast-forward.
 func SyncBranchFastForward(dir, branch string) (bool, error) {
 	remoteRef := "refs/remotes/origin/" + branch
 	if !RefExistsQuiet(dir, remoteRef) {
@@ -441,6 +445,100 @@ func SyncBranchFastForward(dir, branch string) (bool, error) {
 		return false, fmt.Errorf("git merge --ff-only %s in %s: %s: %w", remote, dir, string(out), err)
 	}
 	return true, nil
+}
+
+// SyncBranchToRemote's actions (see the function for their meaning).
+const (
+	SyncActionCurrent     = "current"
+	SyncActionFastForward = "fast-forward"
+	SyncActionUnpushed    = "unpushed"
+	SyncActionReset       = "reset"
+	SyncActionDirty       = "dirty"
+	SyncActionSkip        = "skip"
+)
+
+// SyncBranchToRemote reconciles the checked-out local branch with the
+// fetched origin/<branch> tip before the merge leg's rebase. The old
+// FF-only sync silently ignored divergence, so a branch whose remote had
+// been rewritten (a fixer leg pushing from another worktree, a guest
+// write-back) stayed on the stale local tip; the rebase leg then rewrote
+// the wrong history and the lease push erased the remote commit (MAQ-348).
+//
+// The returned action says exactly what was done and lets the caller decide
+// whether it is safe to continue:
+//
+//   - "current":      local and remote are the same commit — no-op.
+//   - "fast-forward": local was strictly behind → moved to the remote tip
+//     (the MAQ-304 guest write-back path).
+//   - "unpushed":     local is strictly ahead → fixer/agent work that has
+//     not reached the remote yet; never discard it.
+//   - "reset":        diverged and the tracked tree is clean → reset --hard
+//     to the remote tip (the remote is authoritative).
+//   - "dirty":        diverged with uncommitted tracked changes → a live leg
+//     may be editing this worktree; do not touch it. The caller must return
+//     the queue entry for a later pass rather than rebase the stale tree.
+//   - "skip":         no local branch, no remote-tracking ref (never pushed),
+//     or the worktree is not on the named branch — nothing to reconcile.
+//
+// The caller is expected to have fetched origin already: "the remote tip"
+// means the fetched tracking ref, never a network round-trip hidden here.
+func SyncBranchToRemote(dir, branch string) (string, error) {
+	remote := "origin/" + branch
+	if !RefExistsQuiet(dir, "refs/remotes/"+remote) {
+		return SyncActionSkip, nil
+	}
+	if !RefExistsQuiet(dir, "refs/heads/"+branch) {
+		return SyncActionSkip, nil
+	}
+	// All the mutations below operate on the CURRENT branch — a worktree on
+	// another branch is not ours to reconcile.
+	current, err := CurrentBranch(dir)
+	if err != nil || current != branch {
+		return SyncActionSkip, nil
+	}
+	local, err := revParse(dir, branch)
+	if err != nil {
+		return "", err
+	}
+	remoteTip, err := revParse(dir, remote)
+	if err != nil {
+		return "", err
+	}
+	if local == remoteTip {
+		return SyncActionCurrent, nil
+	}
+	localBehind, err := IsAncestor(dir, local, remoteTip)
+	if err != nil {
+		return "", err
+	}
+	if localBehind {
+		cmd := exec.Command("git", "-C", dir, "merge", "--ff-only", remote)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return "", fmt.Errorf("git merge --ff-only %s in %s: %s: %w", remote, dir, string(out), err)
+		}
+		return SyncActionFastForward, nil
+	}
+	remoteBehind, err := IsAncestor(dir, remoteTip, local)
+	if err != nil {
+		return "", err
+	}
+	if remoteBehind {
+		return SyncActionUnpushed, nil
+	}
+	// Histories diverged. A clean tree can safely take the remote tip; a
+	// dirty tree belongs to a live leg and must not be reset or rebased.
+	dirty, err := HasUncommittedChanges(dir)
+	if err != nil {
+		return "", err
+	}
+	if dirty {
+		return SyncActionDirty, nil
+	}
+	cmd := exec.Command("git", "-C", dir, "reset", "--hard", remote)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return "", fmt.Errorf("git reset --hard %s in %s: %s: %w", remote, dir, string(out), err)
+	}
+	return SyncActionReset, nil
 }
 
 // DeleteRemoteBranch deletes a branch on the remote.

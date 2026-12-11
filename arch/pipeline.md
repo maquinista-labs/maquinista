@@ -111,8 +111,9 @@ toolchain in the rootfs, by decision), and stage-in gained the RW
 write-back family: a thin REAL-SHA pack + `task.meta`; the guest branch
 is created under the host branch name and pushes land on the exact
 upstream ref the drainer/merge queue address; the merge queue
-fast-forwards the task worktree to origin/<branch> before any local
-operation — `git.SyncBranchFastForward`, the clobber guard). Write-back
+reconciles the task worktree with origin/<branch> before any local
+operation — `git.SyncBranchToRemote`, the clobber guard (fast-forward /
+keep unpushed / reset a clean divergence / defer a dirty one)). Write-back
 roles refuse to spawn without the git relay armed. Stage failure kills
 the spawn loud (no tmux fallback, no empty-VM boot). `healer` and
 `arbiter` stay host-bound; the pin is default-deny for any new role.
