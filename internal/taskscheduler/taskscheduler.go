@@ -44,6 +44,26 @@ const parkRunnerNotReadyNote = "runner never became ready after spawn + one in-p
 // just mints leg N+1 (MAQ-294 r2..r13, MAQ-342 99 legs).
 const parkSpawnChurnNote = "spawn churn cord tripped: the task burned its dead-leg budget inside the window (legs died on spawn/readiness, no artifact) — parked needs-human instead of minting another -rN leg (MAQ-294/MAQ-342)"
 
+// parkMintExhaustedNote is the task_context verdict row recorded when the
+// agent-id mint can never produce another id. Older builds returned
+// "mintAgentID: exhausted retries" after a hard 99-candidate cap; newer ones
+// resolve max+1 in one query, but a future hard mint failure is still
+// immutable. Requeueing it only produces the hot ready→claimed→ready loop
+// that starved the whole ready queue (MAQ-342/MAQ-346).
+const parkMintExhaustedNote = "agent-id mint exhausted: no free implementor id can be minted for this task (immutable mint failure) — parked needs-human instead of requeueing the same task into a hot ready→claimed→ready loop (MAQ-346)"
+
+// mintExhaustedMarker is the immutable failure string emitted by older builds
+// (the 99-candidate cap). The cap is gone, but a deployment can still run an
+// old orchestrator during a rolling upgrade; recognising the marker keeps
+// that failure parked instead of hot-looping.
+const mintExhaustedMarker = "mintAgentID: exhausted retries"
+
+// isMintExhaustedErr reports the immutable mint failure. Any retry of the
+// same task hits the same id space, so DispatchOne must park, not requeue.
+func isMintExhaustedErr(err error) bool {
+	return err != nil && strings.Contains(err.Error(), mintExhaustedMarker)
+}
+
 // Config bundles scheduler knobs.
 type Config struct {
 	PollInterval time.Duration
@@ -442,8 +462,22 @@ func DispatchOne(ctx context.Context, pool *pgxpool.Pool, cfg Config) (bool, err
 		// spawn/readiness, no artifact) never gets another mint. Same park as
 		// the dead-runner path: unrecoverable without a human decision.
 		if errors.Is(err, orchestrator.ErrSpawnChurn) {
-			if perr := parkSpawnNotReady(ctx, pool, cfg, taskID, parkSpawnChurnNote, err); perr != nil {
+			if perr := parkSpawnFailure(ctx, pool, cfg, taskID, parkSpawnChurnNote, err,
+				"spawn churn cord tripped — the task burned its dead-leg budget inside the window. Parked needs-human instead of minting another -rN leg. Inspect the spawn/readiness failures, then `maquinista requeue`.",
+				"Spawn churn cord tripped — the task burned its dead-leg budget. Parked needs-human; inspect the spawn/readiness failures, then requeue."); perr != nil {
 				return true, fmt.Errorf("park spawn-churn %s: %v (underlying: %v)", taskID, perr, err)
+			}
+			return true, nil
+		}
+		// MAQ-346: an exhausted mint is immutable. Older builds capped the
+		// scan at 99 ids; newer ones resolve max+1 in one query, but any
+		// future hard mint failure must still never bounce back to ready —
+		// that is the hot ready→claimed→ready loop that starved the queue.
+		if isMintExhaustedErr(err) {
+			if perr := parkSpawnFailure(ctx, pool, cfg, taskID, parkMintExhaustedNote, err,
+				"agent-id mint exhausted — no free implementor id can be minted for this task, so retrying cannot succeed. Parked needs-human instead of hot-looping the ready queue. Inspect the agents history, then `maquinista requeue` once the id space is cleared.",
+				"Agent-id mint exhausted — no free implementor id can be minted; parked needs-human instead of requeueing into a hot loop."); perr != nil {
+				return true, fmt.Errorf("park mint-exhausted %s: %v (underlying: %v)", taskID, perr, err)
 			}
 			return true, nil
 		}
@@ -561,10 +595,21 @@ func parkSpawnFailed(ctx context.Context, pool *pgxpool.Pool, cfg Config, taskID
 
 // parkSpawnNotReady parks a claimed task needs-human after its implementor
 // spawn died genuinely (MAQ-299): two full ready-waits, no pane process, no
-// session store growth. Mirrors the no-worktree park: guarded
-// claimed→pending_approval flip, verdict note, Pipeline ping, park fanout.
-// The user requeues via `maquinista requeue` once the runner env is fixed.
+// session store growth. The user requeues via `maquinista requeue` once the
+// runner env is fixed.
 func parkSpawnNotReady(ctx context.Context, pool *pgxpool.Pool, cfg Config, taskID, note string, cause error) error {
+	return parkSpawnFailure(ctx, pool, cfg, taskID, note, cause,
+		"implementor spawn failed — the runner never became ready (pane died twice, smart readiness MAQ-299). Parked needs-human instead of requeueing into the -rN churn. Check the runner env/model for this worktree, then `maquinista requeue`.",
+		"Implementor spawn failed — runner never became ready after one retry. Parked needs-human; fix the runner env, then requeue.")
+}
+
+// parkSpawnFailure is the shared spawn-park form: guarded
+// claimed→pending_approval flip, verdict note, Pipeline ping, park fanout.
+// RowsAffected()==0 means the task raced to another status, so the note is
+// skipped rather than left as an orphan. Returning (true, nil) from
+// DispatchOne after a successful park lets the next tick pick a different
+// ready task instead of re-claiming this one (no queue starvation).
+func parkSpawnFailure(ctx context.Context, pool *pgxpool.Pool, cfg Config, taskID, note string, cause error, notifyText, fanoutSummary string) error {
 	tag, err := pool.Exec(ctx, `UPDATE tasks SET status='pending_approval' WHERE id=$1 AND status='claimed'`, taskID)
 	if err != nil {
 		return err
@@ -578,10 +623,9 @@ func parkSpawnNotReady(ctx context.Context, pool *pgxpool.Pool, cfg Config, task
 		return err
 	}
 	log.Printf("taskscheduler: task %s parked needs-human: %v", taskID, cause)
-	pipeline.NotifyTaskf(ctx, pool, taskID, "🆘 %s: implementor spawn failed — the runner never became ready (pane died twice, smart readiness MAQ-299). Parked needs-human instead of requeueing into the -rN churn. Check the runner env/model for this worktree, then `maquinista requeue`.",
-		pipeline.TaskTitle(ctx, pool, taskID))
+	pipeline.NotifyTaskf(ctx, pool, taskID, "🆘 %s: %s", pipeline.TaskTitle(ctx, pool, taskID), notifyText)
 	if cfg.ParkFanout != nil {
-		cfg.ParkFanout(ctx, taskID, "Implementor spawn failed — runner never became ready after one retry. Parked needs-human; fix the runner env, then requeue.")
+		cfg.ParkFanout(ctx, taskID, fanoutSummary)
 	}
 	return nil
 }

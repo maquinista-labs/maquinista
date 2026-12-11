@@ -253,6 +253,43 @@ func TestMintReviewerID_PastLegacyCap(t *testing.T) {
 	}
 }
 
+// TestMintAgentID_BaseAndPastLegacyCap is the MAQ-346 mint regression for the
+// pipeline path: a free base stays `base`, while base + r2..r99 resolves to
+// r100 in one query (no cap, no "exhausted retries").
+func TestMintAgentID_BaseAndPastLegacyCap(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	seedReviewTask(t, pool, "t346", "uuid-346", "/tmp/wt-t346")
+
+	id, err := mintAgentID(ctx, pool, "implementor", "t346")
+	if err != nil {
+		t.Fatalf("fresh mint: %v", err)
+	}
+	if id != "implementor-t346" {
+		t.Fatalf("fresh mint = %q, want implementor-t346", id)
+	}
+
+	execOK(t, pool, `
+		INSERT INTO agents (id, tmux_session, tmux_window, role, task_id, status,
+		                    runner_type, cwd, window_name, started_at, last_seen, stop_requested)
+		SELECT CASE WHEN g = 1 THEN 'implementor-t346' ELSE 'implementor-t346-r' || g END,
+		       'sess',
+		       CASE WHEN g = 1 THEN 'implementor-t346' ELSE 'implementor-t346-r' || g END,
+		       'implementor', 't346', 'dead', 'pi', '/tmp/wt',
+		       CASE WHEN g = 1 THEN 'implementor-t346' ELSE 'implementor-t346-r' || g END,
+		       NOW(), NOW(), FALSE
+		FROM generate_series(1, 99) AS g
+	`)
+
+	id, err = mintAgentID(ctx, pool, "implementor", "t346")
+	if err != nil {
+		t.Fatalf("mint past 99 legs: %v", err)
+	}
+	if id != "implementor-t346-r100" {
+		t.Fatalf("mint = %q, want implementor-t346-r100", id)
+	}
+}
+
 // TestZeroAuthor_RejectsSelfReview: a pathological author identity equal to
 // the reviewer mint never spawns — the task parks in needs-human instead.
 func TestZeroAuthor_RejectsSelfReview(t *testing.T) {
