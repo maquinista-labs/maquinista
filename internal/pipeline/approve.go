@@ -190,6 +190,18 @@ func forceChangesRequestedToReady(ctx context.Context, pool *pgxpool.Pool, mCfg 
 	`, taskID, fmt.Sprintf("round %d", round)); err != nil {
 		return false, err
 	}
+	// The baseline belongs to the episode being released. Leaving it behind
+	// would let a re-derived fixer inherit a pre-force tip: a no-op fixer on
+	// a branch that already carries the previous push would then be
+	// misclassified as advanced and sent straight back to review instead of
+	// spending the churn budget. The fresh episode records its own baseline
+	// at spawn.
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM task_context
+		WHERE task_id = $1 AND kind = $2 AND content LIKE $3
+	`, taskID, fixBaseKind, fmt.Sprintf("round %d %%", round)); err != nil {
+		return false, err
+	}
 
 	if err := db.EnqueueOutboxIntent(ctx, tx, taskID, "open_pr"); err != nil {
 		return false, err

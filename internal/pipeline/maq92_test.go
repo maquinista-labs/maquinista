@@ -85,7 +85,7 @@ func TestWatchdog_WithPushGoesToReview(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
 	const taskID, fixerID = "m92b", "fixer-m92b"
-	seedAdvancedFixerEpisode(t, taskID)
+	seedAdvancedFixerEpisode(t, pool, taskID)
 	seedFixer(t, pool, fixerID, taskID)
 	execOK(t, pool, `
 		UPDATE agents
@@ -193,5 +193,91 @@ func TestForceApprove_GateFailureReDerivesFixer(t *testing.T) {
 	}
 	if len(sp.spawns) != 1 || sp.spawns[0].TaskID != taskID || sp.spawns[0].Role != fixerRole {
 		t.Fatalf("spawns = %+v, want exactly one re-derived fixer for %s", sp.spawns, taskID)
+	}
+}
+
+// TestForceApprove_GateFailure_NoOpFixerBurnsBudget pins the baseline reset
+// on the force transition: the round whose episode was released must not
+// leave its fix_base row behind. Otherwise the re-derived fixer inherits the
+// pre-force tip, a silent no-op on the already-pushed branch reads as
+// "advanced", and the same failed tip goes straight back to review without
+// spending the churn budget.
+func TestForceApprove_GateFailure_NoOpFixerBurnsBudget(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	const taskID, fixerID = "m92forcenoop", "fixer-m92forcenoop"
+	wt := seedOutboxWorktree(t)
+	seedFixEpisode(t, pool, taskID, "uuid-"+taskID, wt, 2)
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, agent_id, kind, content)
+		VALUES ($1, 'fixer-'||$1, 'fix', 'round 2')
+	`, taskID)
+	// The round's baseline predates the previous fixer's push: this is the
+	// stale tip a force release must not hand to the next fixer.
+	recordFixBase(ctx, pool, taskID, 2, wt)
+	gitCommitFile(t, wt, "previous-fix.txt", "previous fix\n")
+	seedFixer(t, pool, fixerID, taskID)
+
+	cfg := MergeConfig{Mode: MergeModeLocal, SessionName: "sess", KillWindow: func(string, string) error { return nil }}
+	out, err := ApproveRefForce(ctx, pool, cfg, &fakeProvider{}, "team-1", taskID, "force-approved")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !out.Forced {
+		t.Fatalf("outcome = %+v, want forced", out)
+	}
+	if n := count(t, pool, `SELECT count(*) FROM task_context
+		WHERE task_id='`+taskID+`' AND kind='fix_base'`); n != 0 {
+		t.Fatalf("force left %d fix_base rows, want 0 (baseline released with the episode)", n)
+	}
+
+	// The forced merge fails its gate and re-opens the same round.
+	execOK(t, pool, `
+		INSERT INTO merge_queue (task_id, agent_id, branch, worktree_dir, base_branch, commit_sha)
+		VALUES ($1, 'merger', 'm92-forcenoop-branch', $2, 'main', '')
+	`, taskID, wt)
+	entry, err := db.GetPendingMergeEntryByTask(pool, taskID)
+	if err != nil || entry == nil {
+		t.Fatalf("seeding pending entry: %v (entry %v)", err, entry)
+	}
+	if err := parkGateFailure(ctx, pool, parkFanout{}, taskID, entry, testGateStep,
+		"go test ./...", "--- FAIL: TestForceNoOpGate\n"); err != nil {
+		t.Fatalf("parkGateFailure: %v", err)
+	}
+
+	sp := &fakeSpawner{t: t, pool: pool, insertRow: true}
+	if err := fixerPass(ctx, pool, nil, sp, DefaultImplementorIdleAfter); err != nil {
+		t.Fatalf("fixerPass: %v", err)
+	}
+	if len(sp.spawns) != 1 {
+		t.Fatalf("spawns = %+v, want one re-derived fixer", sp.spawns)
+	}
+	if n := count(t, pool, `SELECT count(*) FROM task_context
+		WHERE task_id='`+taskID+`' AND kind='fix_base'`); n != 1 {
+		t.Fatalf("fresh episode fix_base rows = %d, want 1 (new baseline at the current tip)", n)
+	}
+
+	// The fresh fixer ends its turn without pushing anything. With the
+	// baseline reset it must be classified as commit-less churn, not as a
+	// pushed fix waiting for review.
+	newFixerID := sp.spawns[0].AgentID
+	execOK(t, pool, `
+		UPDATE agents
+		SET started_at = NOW() - interval '40 minutes',
+		    last_turn_end_at = NOW() - interval '40 minutes',
+		    last_transcript_at = NOW() - interval '45 minutes'
+		WHERE id = $1
+	`, newFixerID)
+	if err := watchdogPass(ctx, pool, 30*time.Minute, 10*time.Minute, 3, "sess", nil, parkFanout{}); err != nil {
+		t.Fatalf("watchdogPass: %v", err)
+	}
+	if got := taskCol(t, pool, taskID, "status"); got != "changes_requested" {
+		t.Fatalf("task status = %q, want changes_requested (no-op fixer re-armed, not re-reviewed)", got)
+	}
+	if got := latestObservationCause(t, pool, taskID); got != CauseSilentSuccessNoWork {
+		t.Fatalf("observation cause = %q, want %s (no-op fixer burns the churn budget)", got, CauseSilentSuccessNoWork)
+	}
+	if got := agentStatus(t, pool, newFixerID); got != "dead" {
+		t.Fatalf("no-op fixer status = %q, want dead (retired)", got)
 	}
 }
