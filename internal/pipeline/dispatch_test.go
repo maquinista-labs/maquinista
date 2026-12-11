@@ -378,6 +378,32 @@ func TestTaskAuthor_NullResultFallsBack(t *testing.T) {
 	}
 }
 
+// TestTaskAuthor_EmptyResultFallsBack: the done path can leave a result row
+// whose agent id is blank (a retired row's reference cleared). That is just as
+// unusable as a null id — the history fallback still names the worker instead
+// of treating the blank result as the author.
+func TestTaskAuthor_EmptyResultFallsBack(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	seedReviewTask(t, pool, "tae", "uuid-ae", "/tmp/wt-ae")
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, agent_id, kind, content)
+		VALUES ('tae', '', 'result', 'done')
+	`)
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, agent_id, kind, content)
+		VALUES ('tae', 'impl-tae', 'observation', 'silent success')
+	`)
+
+	author, err := taskAuthor(ctx, pool, "tae")
+	if err != nil {
+		t.Fatalf("taskAuthor with empty result: %v", err)
+	}
+	if author != "impl-tae" {
+		t.Fatalf("author = %q, want impl-tae (history fallback)", author)
+	}
+}
+
 // TestTaskAuthor_FallbackSkipsReviewerAndMarkerRows: history fallback must
 // not adopt a reviewer identity (the zero-author guard compares against that
 // mint space) or an internal marker row. The newest usable worker wins.
