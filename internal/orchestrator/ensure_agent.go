@@ -162,6 +162,14 @@ func lookupLiveAgent(ctx context.Context, pool *pgxpool.Pool, taskID string) (st
 // mintAgentID picks the first @<alias>-<task_id>[-rN] variant not already
 // present in the agents table. Uses a role-derived prefix ("impl" for
 // implementor, otherwise the role itself truncated to 8 chars).
+//
+// The suffix scan is deliberately unbounded: rows are historical evidence and
+// are never deleted, so a task that burned legs in a retry loop can easily
+// own base + r2..r99. A fixed ceiling turns that history into a permanent
+// dispatch wedge (MAQ-344: MAQ-342's 99 dead rows made every EnsureAgent fail
+// with "exhausted retries" and hot-loop the scheduler). The first free id wins
+// and every DB call honours ctx; only an impossible infinite id set could keep
+// the loop running.
 func mintAgentID(ctx context.Context, pool *pgxpool.Pool, role, taskID string) (string, error) {
 	prefix := "impl"
 	if role != "implementor" {
@@ -171,7 +179,7 @@ func mintAgentID(ctx context.Context, pool *pgxpool.Pool, role, taskID string) (
 		}
 	}
 	base := fmt.Sprintf("%s-%s", prefix, taskID)
-	for n := 1; n < 100; n++ {
+	for n := 1; ; n++ {
 		candidate := base
 		if n > 1 {
 			candidate = fmt.Sprintf("%s-r%d", base, n)
@@ -184,5 +192,4 @@ func mintAgentID(ctx context.Context, pool *pgxpool.Pool, role, taskID string) (
 			return candidate, nil
 		}
 	}
-	return "", fmt.Errorf("mintAgentID: exhausted retries for %s", base)
 }

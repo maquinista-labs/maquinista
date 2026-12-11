@@ -171,6 +171,48 @@ func TestEnsureAgent_Concurrency_UniqueLive(t *testing.T) {
 	}
 }
 
+// TestEnsureAgent_MintPastLegacyCap is the MAQ-344 regression: historical dead
+// rows are never deleted, so a task that burned 99 legs in a retry loop must
+// mint -r100 instead of failing with "exhausted retries" forever.
+func TestEnsureAgent_MintPastLegacyCap(t *testing.T) {
+	pool := setup(t)
+	ctx := context.Background()
+
+	dir := t.TempDir()
+	if _, err := pool.Exec(ctx, `INSERT INTO tasks (id, title, worktree_path) VALUES ('T-100', 'past cap', $1)`, dir); err != nil {
+		t.Fatal(err)
+	}
+	// The legacy saturation set: unsuffixed base plus r2..r99, all dead.
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO agents (id, tmux_session, tmux_window, task_id, status, role, runner_type, started_at, last_seen)
+		SELECT CASE WHEN g = 1 THEN 'impl-T-100' ELSE 'impl-T-100-r' || g END,
+		       'maquinista',
+		       CASE WHEN g = 1 THEN 'impl-T-100' ELSE 'impl-T-100-r' || g END,
+		       'T-100', 'dead', 'implementor', 'pi', NOW(), NOW()
+		FROM generate_series(1, 99) AS g
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	var spawned string
+	spawner := AgentSpawnerFunc(func(_ context.Context, id, _, _ string) error {
+		spawned = id
+		return nil
+	})
+	id, err := EnsureAgent(ctx, EnsureAgentParams{
+		Pool: pool, Spawner: spawner, Role: "implementor", TaskID: "T-100",
+	})
+	if err != nil {
+		t.Fatalf("EnsureAgent past 99 legs: %v", err)
+	}
+	if id != "impl-T-100-r100" {
+		t.Fatalf("id = %q, want impl-T-100-r100", id)
+	}
+	if spawned != id {
+		t.Fatalf("spawner got %q, want %q", spawned, id)
+	}
+}
+
 func TestEnsureAgent_SpawnerFailureMarksDead(t *testing.T) {
 	pool := setup(t)
 	ctx := context.Background()

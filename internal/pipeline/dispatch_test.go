@@ -224,6 +224,35 @@ func TestMintReviewerID_BumpsSuffix(t *testing.T) {
 	}
 }
 
+// TestMintReviewerID_PastLegacyCap is the MAQ-344 regression on the pipeline
+// mint: retired reviewer rows are historical evidence and never deleted, so a
+// 99-leg task must mint -r100 instead of wedging on "exhausted retries".
+func TestMintReviewerID_PastLegacyCap(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	seedReviewTask(t, pool, "t100", "uuid-100", "/tmp/wt-t100")
+
+	execOK(t, pool, `
+		INSERT INTO agents (id, tmux_session, tmux_window, role, task_id, status,
+		                    runner_type, cwd, window_name, started_at, last_seen, stop_requested)
+		SELECT CASE WHEN g = 1 THEN 'reviewer-t100' ELSE 'reviewer-t100-r' || g END,
+		       'sess',
+		       CASE WHEN g = 1 THEN 'reviewer-t100' ELSE 'reviewer-t100-r' || g END,
+		       'reviewer', 't100', 'dead', 'pi', '/tmp/wt',
+		       CASE WHEN g = 1 THEN 'reviewer-t100' ELSE 'reviewer-t100-r' || g END,
+		       NOW(), NOW(), FALSE
+		FROM generate_series(1, 99) AS g
+	`)
+
+	id, err := mintReviewerID(ctx, pool, "t100")
+	if err != nil {
+		t.Fatalf("mint past 99 legs: %v", err)
+	}
+	if id != "reviewer-t100-r100" {
+		t.Fatalf("mint = %q, want reviewer-t100-r100", id)
+	}
+}
+
 // TestZeroAuthor_RejectsSelfReview: a pathological author identity equal to
 // the reviewer mint never spawns — the task parks in needs-human instead.
 func TestZeroAuthor_RejectsSelfReview(t *testing.T) {
