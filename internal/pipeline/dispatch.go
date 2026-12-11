@@ -524,9 +524,15 @@ func taskAuthor(ctx context.Context, pool *pgxpool.Pool, taskID string) (string,
 // mintAgentID picks the first <role>-<taskID>[-rN] id not present in agents
 // (same shape as orchestrator.mintAgentID, kept local to avoid the
 // cross-package dependency).
+//
+// The suffix scan is deliberately unbounded: agents rows are historical
+// evidence, not reusable slots, so a task that burned legs in a retry loop can
+// own base + r2..r99. A fixed ceiling turns that history into a permanent
+// dispatch wedge (MAQ-344). The first free id wins and every DB call honours
+// ctx; only an impossible infinite id set could keep the loop running.
 func mintAgentID(ctx context.Context, pool *pgxpool.Pool, role, taskID string) (string, error) {
 	base := role + "-" + taskID
-	for n := 1; n < 100; n++ {
+	for n := 1; ; n++ {
 		candidate := base
 		if n > 1 {
 			candidate = fmt.Sprintf("%s-r%d", base, n)
@@ -539,7 +545,6 @@ func mintAgentID(ctx context.Context, pool *pgxpool.Pool, role, taskID string) (
 			return candidate, nil
 		}
 	}
-	return "", fmt.Errorf("mintAgentID: exhausted retries for %s", base)
 }
 
 func mintReviewerID(ctx context.Context, pool *pgxpool.Pool, taskID string) (string, error) {

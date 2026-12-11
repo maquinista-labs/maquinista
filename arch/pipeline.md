@@ -159,7 +159,10 @@ implementor:
   exactly two panes and one human ping, never another round
 - id mint: `<role>-<taskID>[-rN]` via `pipeline.MintWorkerID` (same shape as
   the reviewer mint; role default `implementor`, overridable via
-  `tasks.metadata->>'role'`)
+  `tasks.metadata->>'role'`). The `-rN` scan has no artificial ceiling: dead
+  agent rows are historical evidence and are never deleted, so a task that
+  burned 99 legs in a retry loop still mints `-r100` instead of parking on
+  "exhausted retries" (MAQ-344)
 - exec contract: `pipeline.ResolveWorkerExec` reads the pipeline-worker
   soul's frozen extras (`default_runner` + `reasoning_class`); on read
   failure the spawn falls back to `cfg.DefaultRunner` (workers are cheap and
