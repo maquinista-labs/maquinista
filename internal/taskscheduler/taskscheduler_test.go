@@ -16,6 +16,7 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/agentspawn"
 	"github.com/maquinista-labs/maquinista/internal/db"
 	"github.com/maquinista-labs/maquinista/internal/dbtest"
+	"github.com/maquinista-labs/maquinista/internal/sandbox"
 )
 
 func setup(t *testing.T) *pgxpool.Pool {
@@ -854,5 +855,39 @@ func TestDispatchOne_ParksAfterRepeatedSpawnFailures(t *testing.T) {
 	// And it stays parked.
 	if ok, err := DispatchOne(ctx, pool, cfg); err != nil || ok {
 		t.Fatalf("parked task claimed again: ok=%v err=%v", ok, err)
+	}
+}
+
+// MAQ-291: the host-capacity refusal is transient. It must take the retryable
+// spawn-backoff path (ready + future backoff), never park or wedge the task.
+func TestDispatchOne_CapacityFailureBacksOff(t *testing.T) {
+	pool := setup(t)
+	ctx := context.Background()
+
+	dir := t.TempDir()
+	pool.Exec(ctx, `INSERT INTO tasks (id, title, status, worktree_path) VALUES ('CAP', 'x', 'ready', $1)`, dir)
+
+	cfg := Config{EnsureAgent: func(_ context.Context, _, _ string) (string, error) {
+		return "", fmt.Errorf("ensure_agent: spawner: %w", &sandbox.CapacityError{
+			Resource: "disk", AvailableBytes: 1, RequiredBytes: 2,
+		})
+	}}
+	if ok, err := DispatchOne(ctx, pool, cfg); err != nil || !ok {
+		t.Fatalf("first dispatch ok=%v err=%v", ok, err)
+	}
+
+	var status string
+	var failures int
+	var backoff *time.Time
+	pool.QueryRow(ctx, `SELECT status, spawn_failures, spawn_backoff_until FROM tasks WHERE id='CAP'`).
+		Scan(&status, &failures, &backoff)
+	if status != "ready" {
+		t.Errorf("status = %q, want ready (capacity is retryable)", status)
+	}
+	if failures != 1 {
+		t.Errorf("spawn_failures = %d, want 1", failures)
+	}
+	if backoff == nil || !backoff.After(time.Now()) {
+		t.Fatalf("spawn_backoff_until = %v, want a future instant", backoff)
 	}
 }
