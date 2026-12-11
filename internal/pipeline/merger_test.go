@@ -93,9 +93,10 @@ func armMergerConflict(t *testing.T, pool *pgxpool.Pool, tag string) (entry *db.
 	return entry, taskID, worktree
 }
 
-// simulateMergerKeepBoth plays the merger agent: rebase onto origin/main,
-// resolve the conflict with the keep-both concatenation, continue.
-func simulateMergerKeepBoth(t *testing.T, worktree, path, resolved string) {
+// rebaseKeepBoth plays the merger agent's rebase half: onto origin/main,
+// resolve the conflict with the keep-both concatenation, continue. It stops
+// short of publishing — see publishResolution.
+func rebaseKeepBoth(t *testing.T, worktree, path, resolved string) {
 	t.Helper()
 	gitRun(t, worktree, "fetch", "origin")
 	out, _ := exec.Command("git", "-C", worktree, "rebase", "origin/main").CombinedOutput()
@@ -111,6 +112,27 @@ func simulateMergerKeepBoth(t *testing.T, worktree, path, resolved string) {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("git rebase --continue: %v: %s", err, out)
 	}
+}
+
+// publishResolution is the merger contract's last step (the brief mandates
+// `git push --force-with-lease origin <branch>`): a resolution that was never
+// pushed does not exist as far as the merge queue is concerned, because the
+// queue reads the PUSHED branch (MAQ-348 — the remote tip is the source of
+// truth). Tests that skip this step model a contract violation, not the
+// normal path.
+func publishResolution(t *testing.T, worktree string) {
+	t.Helper()
+	branch := gitRun(t, worktree, "rev-parse", "--abbrev-ref", "HEAD")
+	gitRun(t, worktree, "push", "--force-with-lease", "origin", branch)
+}
+
+// simulateMergerKeepBoth plays the merger agent end to end: rebase onto
+// origin/main, resolve the conflict with the keep-both concatenation,
+// continue, and publish — exactly what the merger brief requires.
+func simulateMergerKeepBoth(t *testing.T, worktree, path, resolved string) {
+	t.Helper()
+	rebaseKeepBoth(t, worktree, path, resolved)
+	publishResolution(t, worktree)
 }
 
 // seedMerger inserts a live merger agent row and, when outboxText is
@@ -276,6 +298,50 @@ func TestMergerVerdict_MergedContinuesToMerge(t *testing.T) {
 	}
 	if gh.mergeCalls != 1 {
 		t.Errorf("gh merge calls = %d, want 1", gh.mergeCalls)
+	}
+}
+
+// ---- AC 1b: a resolution the merger never pushed is not merged (MAQ-348) ----
+
+// TestMergerVerdict_UnpushedResolutionNeverMerges pins the other side of the
+// remote-is-truth rule: the merger verdicts `merged` but never publishes its
+// rebase. The merge leg must NOT rebuild the stale local branch (that is how
+// a lease push erased a remote commit) — it resets the worktree to
+// origin/<branch>, the conflict with main is still there, so a fresh episode
+// arms and nothing is merged.
+func TestMergerVerdict_UnpushedResolutionNeverMerges(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	_, taskID, worktree := armMergerConflict(t, pool, "nopush")
+
+	agentID := "merger-" + taskID
+	// The rebase half only — the brief's publish step is withheld, which is
+	// exactly the contract violation this test pins.
+	rebaseKeepBoth(t, worktree, "feature.txt", "main side\nbranch side\n")
+
+	seedMerger(t, pool, agentID, taskID, "kept both sides locally\nVERDICT: merged\n")
+	if err := mergerVerdictPass(ctx, pool, "sess", nil, parkFanout{}); err != nil {
+		t.Fatal(err)
+	}
+
+	claimed, err := db.ClaimMergeEntry(pool)
+	if err != nil || claimed == nil {
+		t.Fatalf("re-claim: %v (%+v)", err, claimed)
+	}
+	gh := &fakeGh{checks: ChecksGreen}
+	cfg := MergeConfig{Mode: MergeModeGH, AutoMerge: true, MergeAgent: true, Gh: gh}
+	if err := ProcessMergeGH(ctx, pool, cfg, &fakeProvider{}, "team-1", claimed); err != nil {
+		t.Fatal(err)
+	}
+	if gh.mergeCalls != 0 {
+		t.Errorf("gh merge calls = %d, want 0 — the pushed branch is the only thing that may merge", gh.mergeCalls)
+	}
+	status, prState := taskRow(t, pool, taskID)
+	if status == "done" || prState == "merged" {
+		t.Errorf("task = %s/%s, want NOT done/merged (unpushed resolution)", status, prState)
+	}
+	if got := entryStatus(t, pool, claimed.ID); got != "pending" {
+		t.Errorf("entry = %q, want pending (released for the next episode)", got)
 	}
 }
 
