@@ -53,7 +53,10 @@ Tmux sessions live on the host — if `maquinista` crashes or gets OOM-killed, p
     route `@N` to tmux, VM ids to `Destroy`); and the reconcile pass carries
     `sweepRetiredVMLegs` (boot + every 5 s tick): every booted leg whose agent
     row is gone, terminal (`dead`/`archived`), or operator-killed
-    (`stop_requested`) is destroyed — rows `maquinista stop` deletes outright,
+    (`stop_requested`) is destroyed. The sweep joins legs to rows on
+    `agents.id` (MAQ-339) — the instance id is the agent id on every backend;
+    `tmux_window` is tmux-only and empty for Firecracker legs — rows
+    `maquinista stop` deletes outright,
     legs retired before the fix, anything the in-memory registry lost across a
     restart. Plain `stopped` rows are never touched (mid-spawn window and the
     restart park that `adoptLiveAgent` re-binds).

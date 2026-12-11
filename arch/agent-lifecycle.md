@@ -251,7 +251,11 @@ collisions are notified once on the Pipeline topic at boot.
 
 After each pass, `sweepRetiredVMLegs` (MAQ-335) destroys every booted
 firecracker leg whose agent row is gone, terminal (`dead`/`archived`),
-or operator-killed (`stop_requested`) — retirement marks the row dead,
+or operator-killed (`stop_requested`). The leg is joined to its row by
+`agents.id` (MAQ-339) — the provider instance id on every backend — not
+by `tmux_window`, which the Firecracker path leaves empty; keying on
+`tmux_window` made every newborn VM look like `row gone` and tore it
+down mid-boot. Retirement marks the row dead,
 but the leg's microVM kept booting until this sweep existed (the retire
 kill only spoke tmux; a VM id there is a silent no-op). Plain `stopped`
 rows are never touched: that is the mid-spawn window and the restart
