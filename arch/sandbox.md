@@ -60,6 +60,7 @@ Tmux sessions live on the host — if `maquinista` crashes or gets OOM-killed, p
     legs retired before the fix, anything the in-memory registry lost across a
     restart. Plain `stopped` rows are never touched (mid-spawn window and the
     restart park that `adoptLiveAgent` re-binds).
+- **Capacity gate before boot (MAQ-291).** `firecracker.Provider.Spawn` measures host headroom before the launcher copies a rootfs: free bytes on `RunDir`'s filesystem (default floor 2 GiB — one `disk.img` copy is ≥415 MiB plus transcript growth) and `/proc/meminfo` `MemAvailable` (default floor 1 GiB). A refusal is a `sandbox.CapacityError` wrapping `sandbox.ErrNoCapacity` (resource + available + required bytes), so the task scheduler classifies it on the retryable spawn-failure backoff ladder instead of discovering ENOSPC/OOM mid-round. Floors are configured on `firecracker.Config` and seeded by `DefaultConfig` from `MAQUINISTA_SANDBOX_MIN_FREE_DISK` / `MAQUINISTA_SANDBOX_MIN_AVAILABLE_RAM` (byte counts or K/M/G suffixes; `SANDBOX_MIN_FREE_DISK_MB` / `SANDBOX_MIN_AVAILABLE_RAM_MB` are accepted aliases). A zero field disables that check for injected/test launchers.
 - **Boot time gate (P3):** cold boot measured from kick-off to "guest agent ready" frame must be < 3s on barceloneta.
 - **vsock does not survive snapshot.** The host reconnects after restore and replays the scrollback ring.
 - **Snapshots break the vsock connection.** Kill-and-restage is the fallback during resume — the instance becomes a new vsock handle.

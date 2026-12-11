@@ -16,6 +16,7 @@ package sandbox
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 )
 
@@ -23,6 +24,27 @@ import (
 // new instance (P6 admission control: measured free RAM / MAX_VMS). The
 // caller keeps the work queued instead of launching.
 var ErrNoCapacity = errors.New("sandbox: no capacity for new instance")
+
+// CapacityError is the structured form of ErrNoCapacity: which host resource
+// the spawn gate measured, what was available, and the configured floor. It
+// unwraps to ErrNoCapacity so callers (taskscheduler) classify it with
+// errors.Is even after the backend/agentspawn wrappers add context. The
+// resource values are bytes.
+type CapacityError struct {
+	Resource       string // "disk" or "ram"
+	AvailableBytes int64
+	RequiredBytes  int64
+}
+
+// Error renders the refusal with both numbers — an operator must be able to
+// tell "disk is genuinely full" from "someone configured a silly threshold".
+func (e *CapacityError) Error() string {
+	return fmt.Sprintf("%v: %s headroom %d bytes is below the %d-byte floor",
+		ErrNoCapacity, e.Resource, e.AvailableBytes, e.RequiredBytes)
+}
+
+// Unwrap makes errors.Is(err, ErrNoCapacity) true for every CapacityError.
+func (e *CapacityError) Unwrap() error { return ErrNoCapacity }
 
 // ErrBackendUnknown is returned by the backend resolver (sandbox/tmux.For)
 // for a backend name that has no implementation registered.
