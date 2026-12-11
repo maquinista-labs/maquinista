@@ -98,6 +98,10 @@ func armMergerConflict(t *testing.T, pool *pgxpool.Pool, tag string) (entry *db.
 // short of publishing — see publishResolution.
 func rebaseKeepBoth(t *testing.T, worktree, path, resolved string) {
 	t.Helper()
+	// The conflict arm aborts its own rebase, but a fixture that starts from a
+	// leftover rebase state must not fail on the next command with an unrelated
+	// "rebase in progress" error. Abort defensively (no-op when clean).
+	_ = exec.Command("git", "-C", worktree, "rebase", "--abort").Run()
 	gitRun(t, worktree, "fetch", "origin")
 	out, _ := exec.Command("git", "-C", worktree, "rebase", "origin/main").CombinedOutput()
 	if !strings.Contains(string(out), "CONFLICT") {
@@ -122,6 +126,10 @@ func rebaseKeepBoth(t *testing.T, worktree, path, resolved string) {
 // normal path.
 func publishResolution(t *testing.T, worktree string) {
 	t.Helper()
+	// Refresh the remote-tracking ref first: --force-with-lease compares the
+	// push against the lease recorded from origin/<branch>, so a stale tracking
+	// ref must never turn a correct publish into a lease rejection.
+	gitRun(t, worktree, "fetch", "origin")
 	branch := gitRun(t, worktree, "rev-parse", "--abbrev-ref", "HEAD")
 	gitRun(t, worktree, "push", "--force-with-lease", "origin", branch)
 }
