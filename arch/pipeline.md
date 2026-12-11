@@ -627,20 +627,32 @@ guarded UPDATE is the exactly-once 🆘 dedup; the retired agent's undriven
 task prompts are dropped so episode dedup keys free up), the pane is
 killed, and the work re-dispatches per role: reviewer → fresh `-rN`
 reviewer IN-ROUND (task stays `review`; the spawn pass mints), fixer →
-episode re-armed (the round's fix row is released; task stays
-`changes_requested`), implementor → claim requeued to `ready` by the
+either a straight-to-review transition or an episode re-arm (see MAQ-92
+below), implementor → claim requeued to `ready` by the
 stale-claim reaper (the task scheduler runs the same freeze predicate
 every wake — `taskscheduler.RetireFrozenClaims`). Every auto-retire
-notifies; silence is never a heal. The fixer re-arm is role-contract aware
-(MAQ-54): where the fixer pass can re-derive the episode (the newest
-verdict IS `request_changes`) releasing the fix row is the transition; where it
-cannot — a comment-reround episode born from a park, whose newest verdict is
-`approve`/`needs_human`, so `fixerCandidatesSQL`'s LATERAL never re-selects the
-task (the a00c5d33/MAQ-46 wedge: 28 min on `changes_requested`, zero live
-agents, until an operator reset) — the retire tx REQUEUES the task to `ready`
-with the claim released, and the task scheduler re-derives the leg within its
-normal tick. A silent-success fixer therefore never leaves the task parked in
-`changes_requested` with no live agent.
+notifies; silence is never a heal.
+
+**Fixer churn guard (MAQ-92).** A fixer that pushed commits and then ended
+its turn without `maquinista-done` used to be re-armed onto the same
+findings forever: the fix row was released for free, the round counter never
+advanced, and the request_changes round cap could never fire (PR #77 /
+task 02d72630: r6→r7→r8 with zero new commits and untouched budget). The
+watchdog now asks whether the branch moved during the episode. The
+`fix_base` task_context row records the round's starting local HEAD and
+remote tip at the first fixer spawn; comparison covers both host-worktree
+and guest-relay pushes (legacy episodes without a baseline fall back to
+commit time vs the fix-row timestamp). If commits landed, the retire tx
+flips `changes_requested → review` (the MarkDone done-path shape) and the
+next reviewer judges the push — no new fix round, no budget burn. The same
+check runs on the turn-end signal before the one-shot nudge, so a pushed
+fix is re-reviewed within one tick instead of waiting out the freeze bound.
+If no commit landed, the retire carries `silent_success_no_work` and DOES
+spend the respawn budget; past `MAQUINISTA_WATCHDOG_RESPAWN_CAP` the task
+parks `pending_approval` with the standard park fan-out + operator card,
+so a commit-less churn loop has a terminal state. MAQ-54's role-contract
+split still applies below the cap: a standard episode releases the fix row
+for `fixerPass`, a superseded comment-reround episode requeues to ready.
 
 **Turn-end completion contract (ADR-0008).** The watchdog is a BACKSTOP,
 not the completion detector. The monitor records a sticky turn-end signal
@@ -664,7 +676,9 @@ false needs-human park):
   completion verbs. Nudge candidates EXCLUDE frozen agents — a wake sees
   a nudge (fresh turn end) or a retire (silence past the bound), never a
   wasted prompt into a corpse; a nudge lost to a concurrent retire
-  degrades to today's behavior, never to a double fire.
+  degrades to today's behavior, never to a double fire. A FIXER turn end
+  whose branch moved is not nudged at all: it is retired and sent straight
+  to review (MAQ-92, see the fixer churn guard above).
 - **Cause-aware freeze ledger.** Every freeze observation row
   (`task_context.cause`) classifies WHY the agent froze, from the
   signals' ordering (`pipeline.FreezeCauseOf`): `silent_success` — the
@@ -672,8 +686,9 @@ false needs-human park):
   transcript growth) — vs `true_freeze` — transcript growth after the
   last turn end (a later turn started and died mid-way) or no turn end
   ever. `silent_success` retires WITHOUT burning respawn budget:
-  `CountFreezeRetires` counts only `true_freeze` rows; `silent_success`
-  and `first_token_stall` rows stay free. For the
+  `CountFreezeRetires` counts `true_freeze` rows plus a fixer's
+  commit-less `silent_success_no_work` rows (MAQ-92 churn guard); real
+  `silent_success` and `first_token_stall` rows stay free. For the
   implementor phase, when the artifacts allow (PR `pr_state='open'`,
   branch clean and current with base — `git.BranchUpToDate` — and the
   task ticket-mapped), the retire tx flips the task straight to `review`
@@ -681,15 +696,19 @@ false needs-human park):
   requeues to `ready` — either way no respawn is spent and a board full
   of finished work can no longer park itself needs-human. `true_freeze`
   keeps MAQ-31's behavior exactly: budget burns, past the cap the task
-  parks. Reviewer/fixer silent successes respawn/re-arm in-round for
-  free (salvage still applies — a turn-ended reviewer very likely wrote
-  its findings) — and since MAQ-54 the fixer re-arm is a state
-  transition, never just a log line: an episode the fixer pass can
+  parks. Reviewer silent successes respawn in-round for free, and a fixer
+  silent success with new commits transitions straight to review (salvage
+  still applies — a turn-ended reviewer very likely wrote its findings).
+  A fixer with NO new commit pays the churn budget. Below the cap the
+  fixer re-arm is a state transition, never just a log line: an episode
+  the fixer pass can
   re-derive (newest verdict `request_changes`) releases its fix row for
   the next fixerPass; a superseded episode (comment-reround from a park —
   no `request_changes` verdict behind it) requeues the task to `ready`
   with the claim released, so the scheduler re-derives the leg instead of
-  the task wedging unclaimed. Mergers are out of scope: the money path
+  the task wedging unclaimed. A fixer silent success WITH new commits is
+  the third arm: it transitions straight to review and never re-arms the
+  same findings (MAQ-92). Mergers are out of scope: the money path
   keeps its needs-human park (unclassified cause).
 - **First-token stall class (MAQ-324).** Within the true freezes there is
   a finer split, decided at the retire site by `AgentProducedOutput` (≥1
@@ -782,10 +801,11 @@ loop, and a systemic silent-worker outage would spin it forever —
 freeze→respawn→freeze every ~31m, one 🆘 per cycle. So each episode has a
 respawn budget: `MAQUINISTA_WATCHDOG_RESPAWN_CAP` (default 3)
 `true_freeze` retires per task+round for the reviewer/fixer arms, per task
-for the implementor arm — the `watchdog:` observation rows each guarded
-retire writes are the ledger. `first_token_stall` retires never spend it
-(MAQ-343): three infrastructure retries must requeue, not park. Once the
-true-freeze budget is spent, the next freeze parks the task needs-human in
+for the implementor arm — plus, since MAQ-92, a fixer's commit-less
+`silent_success_no_work` retires — the `watchdog:` observation rows each
+guarded retire writes are the ledger. `first_token_stall` retires never
+spend it (MAQ-343): three infrastructure retries must requeue, not park.
+Once the budget is spent, the next freeze parks the task needs-human in
 the same retire tx (guarded `pending_approval` transition + verdict row,
 exactly once with the 🆘; the fixer's episode is released too, so a human
 flip back re-arms clean). At the default bounds that spans ~2h — the old
@@ -1330,10 +1350,16 @@ The human release authority is a comment from an allowed approver on a
 surface he already has open — the Telegram Pipeline topic or the ticket
 issue. Both surfaces route into ONE verb arm, `pipeline.ApproveRef`
 (`approve.go`): resolve the task reference (full uuid or unambiguous
-prefix), no-op unless the task is `ready_to_merge` (approve never forces a
-transition), then `RunMergeOnApprove` — the same queue flow the CLI uses,
-overriding the auto-merge gate for that one merge. No new merge code path.
-The verb arms a merge audit observation (`approved via … by <who>`).
+prefix), no-op unless the task is `ready_to_merge` (plain approve never
+forces a transition), then `RunMergeOnApprove` — the same queue flow the CLI
+uses, overriding the auto-merge gate for that one merge. No new merge code
+path. The verb arms a merge audit observation (`approved via … by <who>`).
+The explicit `--force` operator verb (MAQ-92) additionally lifts a task in
+`changes_requested` to `ready_to_merge` (guarded UPDATE, audit row, the
+same `open_pr` obligation as a verdict) and then merges in gh mode — the
+escape hatch when the fixer loop stalls with the work already pushed. It is
+available as `maquinista approve <ref> --force` and as
+`maquinista approve --force` on the PR comment surface.
 
 - **Telegram** — `/approve <task-ref>` as a bot command (any topic,
   `ALLOWED_USERS` gate is the stock one in `handleUpdate`), or a bare

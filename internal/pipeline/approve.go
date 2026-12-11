@@ -26,6 +26,7 @@ type ApproveOutcome struct {
 	TaskID string // resolved (full) task id
 	Status string // task status observed before acting
 	Ran    bool   // true when the gh merge flow ran for this task
+	Forced bool   // true when --force lifted changes_requested to ready_to_merge
 }
 
 // ApproveRef is the shared approve-verb arm behind the CLI, the Telegram
@@ -33,10 +34,32 @@ type ApproveOutcome struct {
 // UUID or unambiguous prefix) and — only when the task is ready_to_merge
 // under gh merge mode — runs the merge flow immediately, overriding the
 // auto-merge gate for this one merge. Any other status is a no-op: approve
-// never forces a state transition. note (when non-empty) is recorded as a
-// task observation whenever the verb armed a merge, so the audit trail says
-// who pulled the trigger from which surface.
-func ApproveRef(ctx context.Context, pool *pgxpool.Pool, mCfg MergeConfig, prov TicketProvider, teamID, taskRef, note string) (*ApproveOutcome, error) {
+// never forces a state transition (use ApproveRefForce for the explicit
+// operator override). note (when non-empty) is recorded as a task
+// observation whenever the verb armed a merge, so the audit trail says who
+// pulled the trigger from which surface.
+func ApproveRef(ctx context.Context, pool *pgxpool.Pool, mCfg MergeConfig, prov TicketProvider, teamID, taskRef, note string, force ...bool) (*ApproveOutcome, error) {
+	f := false
+	if len(force) > 0 {
+		f = force[0]
+	}
+	return approveRef(ctx, pool, mCfg, prov, teamID, taskRef, note, f)
+}
+
+// ApproveRefForce is ApproveRef with the explicit operator override. With
+// force=true a task in changes_requested is lifted to ready_to_merge first
+// (MAQ-92: the PR #77 churn left the operator escape unreachable — approve
+// refused changes_requested while the fixer loop kept re-arming). The flip
+// is guarded on the status, records the audit note, and enqueues the same
+// open_pr obligation the verdict path uses; the gh merge flow then runs
+// exactly as a normal approve. Every other status keeps ApproveRef's
+// semantics (pending_approval still goes through db.ApproveTask at the CLI
+// layer).
+func ApproveRefForce(ctx context.Context, pool *pgxpool.Pool, mCfg MergeConfig, prov TicketProvider, teamID, taskRef, note string) (*ApproveOutcome, error) {
+	return approveRef(ctx, pool, mCfg, prov, teamID, taskRef, note, true)
+}
+
+func approveRef(ctx context.Context, pool *pgxpool.Pool, mCfg MergeConfig, prov TicketProvider, teamID, taskRef, note string, force bool) (*ApproveOutcome, error) {
 	taskID, err := db.ResolvePartialID(pool, taskRef)
 	if err != nil {
 		return nil, err
@@ -46,6 +69,30 @@ func ApproveRef(ctx context.Context, pool *pgxpool.Pool, mCfg MergeConfig, prov 
 		return nil, err
 	}
 	out := &ApproveOutcome{TaskID: taskID, Status: t.Status}
+	if force && t.Status == "changes_requested" {
+		forced, err := forceChangesRequestedToReady(ctx, pool, taskID, note)
+		if err != nil {
+			return out, err
+		}
+		if forced {
+			out.Forced = true
+			if mCfg.Mode != MergeModeGH {
+				return out, nil
+			}
+			if err := RunMergeOnApprove(ctx, pool, mCfg, prov, teamID, taskID); err != nil {
+				return out, err
+			}
+			out.Ran = true
+			return out, nil
+		}
+		// Raced out of changes_requested: fall through to the normal status
+		// gate with the freshly observed state.
+		t, err = db.GetTask(pool, taskID)
+		if err != nil {
+			return out, err
+		}
+		out.Status = t.Status
+	}
 	if t.Status != "ready_to_merge" || mCfg.Mode != MergeModeGH {
 		return out, nil
 	}
@@ -59,6 +106,49 @@ func ApproveRef(ctx context.Context, pool *pgxpool.Pool, mCfg MergeConfig, prov 
 	}
 	out.Ran = true
 	return out, nil
+}
+
+// forceChangesRequestedToReady is the --force state transition: only
+// changes_requested is liftable, guarded in one UPDATE. The open_pr intent
+// mirrors applyVerdict's ready_to_merge obligation so a task whose PR row is
+// missing can still be published by the drainer; uq_task_outbox_live makes
+// the enqueue idempotent.
+func forceChangesRequestedToReady(ctx context.Context, pool *pgxpool.Pool, taskID, note string) (bool, error) {
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback(ctx)
+	var id string
+	err = tx.QueryRow(ctx, `
+		UPDATE tasks
+		SET status = 'ready_to_merge', claimed_by = NULL, claimed_at = NULL
+		WHERE id = $1 AND status = 'changes_requested'
+		RETURNING id
+	`, taskID).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("pipeline: force approve %s: %w", taskID, err)
+	}
+	if note == "" {
+		note = "force-approved from changes_requested"
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO task_context (task_id, agent_id, kind, content)
+		VALUES ($1, 'merger', 'observation', $2)
+	`, taskID, note); err != nil {
+		return false, err
+	}
+	if err := db.EnqueueOutboxIntent(ctx, tx, taskID, "open_pr"); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	notifyTaskf(ctx, pool, taskID, "👍 %s: force-approved from changes_requested — bypassing the fixer loop by operator request.", taskTitle(ctx, pool, taskID))
+	return true, nil
 }
 
 // shortTaskID is the display form used in approve hints: long enough to
