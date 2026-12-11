@@ -629,12 +629,13 @@ func handleUniqueLiveBlocker(ctx context.Context, pool *pgxpool.Pool, taskID str
 
 // taskAuthor returns the agent whose output is under review. The canonical
 // row is the latest task_context 'result' written by the done path. Reviews
-// can also be entered without one (a silent-success retire, a manual
-// MarkReview, a PR-comment round, or a purge that removed the row), so an
-// absent result is NOT an error: fall back to the newest task_context row
-// carrying any agent identity (history-driven), then to "" (no author to
-// compare against — the fresh-mint zero-author guard is vacuous). MAQ-297:
-// the old ErrNoRows propagation made every tick log the same lookup failure.
+// can also be entered without a usable one (a silent-success retire, a manual
+// MarkReview, a PR-comment round, a purge that removed the row, or a result
+// row whose agent_id was nulled) — that is NOT an error: fall back to the
+// newest task_context row carrying any worker identity (history-driven), then
+// to "" (no author to compare against — the fresh-mint zero-author guard is
+// vacuous). MAQ-297: the old ErrNoRows propagation made every tick log the
+// same lookup failure.
 func taskAuthor(ctx context.Context, pool *pgxpool.Pool, taskID string) (string, error) {
 	var author *string
 	err := pool.QueryRow(ctx, `
@@ -642,17 +643,22 @@ func taskAuthor(ctx context.Context, pool *pgxpool.Pool, taskID string) (string,
 		WHERE task_id = $1 AND kind = 'result'
 		ORDER BY created_at DESC LIMIT 1
 	`, taskID).Scan(&author)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return "", err
+	}
+	if author != nil && strings.TrimSpace(*author) != "" {
+		return *author, nil
+	}
+
+	err = pool.QueryRow(ctx, `
+		SELECT agent_id FROM task_context
+		WHERE task_id = $1 AND agent_id IS NOT NULL AND agent_id <> ''
+		  AND kind NOT IN ('dispatch_failure', 'liveness', 'parkfanout')
+		  AND agent_id NOT LIKE 'reviewer-%'
+		ORDER BY created_at DESC LIMIT 1
+	`, taskID).Scan(&author)
 	if errors.Is(err, pgx.ErrNoRows) {
-		err = pool.QueryRow(ctx, `
-			SELECT agent_id FROM task_context
-			WHERE task_id = $1 AND agent_id IS NOT NULL AND agent_id <> ''
-			  AND kind NOT IN ('dispatch_failure', 'liveness', 'parkfanout')
-			  AND agent_id NOT LIKE 'reviewer-%'
-			ORDER BY created_at DESC LIMIT 1
-		`, taskID).Scan(&author)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return "", nil
-		}
+		return "", nil
 	}
 	if err != nil {
 		return "", err

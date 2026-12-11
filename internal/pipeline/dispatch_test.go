@@ -315,6 +315,55 @@ func TestTaskAuthor_MissingIsNotAnError(t *testing.T) {
 	}
 }
 
+// TestTaskAuthor_NullResultFallsBack: a result row whose agent_id was nulled
+// (the agent row is gone but the ledger row survived) is not a usable author.
+// History still names the worker, so dispatch must not treat the null result
+// as a terminal "no author" answer.
+func TestTaskAuthor_NullResultFallsBack(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	seedReviewTask(t, pool, "tan", "uuid-an", "/tmp/wt-an")
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, agent_id, kind, content)
+		VALUES ('tan', NULL, 'result', 'done')
+	`)
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, agent_id, kind, content)
+		VALUES ('tan', 'impl-tan', 'observation', 'silent success')
+	`)
+
+	author, err := taskAuthor(ctx, pool, "tan")
+	if err != nil {
+		t.Fatalf("taskAuthor with null result: %v", err)
+	}
+	if author != "impl-tan" {
+		t.Fatalf("author = %q, want impl-tan (history fallback)", author)
+	}
+}
+
+// TestTaskAuthor_FallbackSkipsReviewerAndMarkerRows: history fallback must
+// not adopt a reviewer identity (the zero-author guard compares against that
+// mint space) or an internal marker row. The newest usable worker wins.
+func TestTaskAuthor_FallbackSkipsReviewerAndMarkerRows(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	seedReviewTask(t, pool, "tas", "uuid-as", "/tmp/wt-as")
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, agent_id, kind, content)
+		VALUES ('tas', 'impl-tas', 'observation', 'implemented'),
+		       ('tas', 'reviewer-tas', 'observation', 'reviewed'),
+		       ('tas', NULL, 'dispatch_failure', 'spawn failed')
+	`)
+
+	author, err := taskAuthor(ctx, pool, "tas")
+	if err != nil {
+		t.Fatalf("taskAuthor fallback: %v", err)
+	}
+	if author != "impl-tas" {
+		t.Fatalf("author = %q, want impl-tas (skip reviewer/marker rows)", author)
+	}
+}
+
 // TestDispatch_MissingAuthorStillSpawns proves the missing author row no
 // longer blocks the reviewer leg: dispatch mints + spawns exactly as on a
 // task with a recorded result.

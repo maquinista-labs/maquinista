@@ -332,10 +332,11 @@ live reviewer agent:
   latest `task_context` result; a minted id equal to that author is
   pathological — the task parks in `pending_approval` instead of spawning
   (structural: fresh mints can't collide; the explicit check catches
-  identity corruption). A review entered without a result row (a
-  silent-success retire, manual `MarkReview`, a PR-comment round) falls
-  back to the newest history row carrying an agent id, then to no author
-  — absence is not an error and never blocks the dispatch.
+  identity corruption). A review entered without a usable result row (a
+  silent-success retire, manual `MarkReview`, a PR-comment round, or a
+  result row whose agent id was nulled with its agent row) falls back to
+  the newest history row carrying a worker id, then to no author —
+  absence is not an error and never blocks the dispatch.
 - **dispatch retry cap (MAQ-297)**: consecutive reviewer spawn failures
   for one review episode are recorded as `dispatch_failure` context rows;
   at `MAQUINISTA_DISPATCH_ATTEMPTS_MAX` (default 6) the task parks
