@@ -1029,3 +1029,157 @@ func withoutPickup(bodies []string) []string {
 	}
 	return out
 }
+
+// ---- repeat-card guard (12/12) ----
+//
+// Live incident: one already-merged PR's queue entry kept failing, the drain
+// pass re-enqueued it every 20 s for 12 hours, and every terminal entry ran a
+// fresh fan-out — 1324 identical Approvals cards. Two guards, both read from
+// queue state so they survive a restart: the enqueue pass holds/park, and the
+// failure fan-out dedupes by the failure's own signature.
+
+// fakeCard records Approvals-topic cards (the MAQ-333 fan-out leg).
+type fakeCard struct{ calls []string }
+
+func (f *fakeCard) PostApprovalCard(taskID string) { f.calls = append(f.calls, taskID) }
+
+// seedQueuedTask inserts a ready_to_merge task with no live queue entry — the
+// state the enqueue pass acts on.
+func seedQueuedTask(t *testing.T, pool *pgxpool.Pool, worktree, prURL string) string {
+	t.Helper()
+	taskID := fmt.Sprintf("t-%d", nextTaskNum())
+	execOK(t, pool, `
+		INSERT INTO tasks (id, title, status, worktree_path, pr_url, pr_state, metadata)
+		VALUES ($1, 'queued', 'ready_to_merge', $2, $3, 'open', '{"ticket_issue_id":"issue-q"}'::jsonb)
+	`, taskID, worktree, prURL)
+	return taskID
+}
+
+// insertFailedEntry records a terminal merge failure completed age ago.
+func insertFailedEntry(t *testing.T, pool *pgxpool.Pool, taskID, worktree string, age time.Duration) int64 {
+	t.Helper()
+	var id int64
+	if err := pool.QueryRow(context.Background(), `
+		INSERT INTO merge_queue (task_id, agent_id, branch, worktree_dir, base_branch, status,
+		                         error_msg, enqueued_at, started_at, completed_at)
+		VALUES ($1, 'merger', 'b', $2, 'main', 'failed', 'boom',
+		        NOW() - $3::bigint * interval '1 second', NOW(), NOW())
+		RETURNING id
+	`, taskID, worktree, int64(age/time.Second)).Scan(&id); err != nil {
+		t.Fatalf("inserting failed entry: %v", err)
+	}
+	return id
+}
+
+// insertMergingEntry records a live entry so failMerge has one to terminate.
+func insertMergingEntry(t *testing.T, pool *pgxpool.Pool, taskID, worktree string) int64 {
+	t.Helper()
+	var id int64
+	if err := pool.QueryRow(context.Background(), `
+		INSERT INTO merge_queue (task_id, agent_id, branch, worktree_dir, base_branch, status, started_at)
+		VALUES ($1, 'merger', 'b', $2, 'main', 'merging', NOW())
+		RETURNING id
+	`, taskID, worktree).Scan(&id); err != nil {
+		t.Fatalf("inserting merging entry: %v", err)
+	}
+	return id
+}
+
+func TestMergeEnqueuePass_HoldsRetryInsideCooldown(t *testing.T) {
+	t.Setenv("MAQUINISTA_MERGE_RETRY_COOLDOWN", "")
+	t.Setenv("MAQUINISTA_MERGE_FAILS_MAX", "")
+	pool := testPool(t)
+	_, worktree := initRemoteTrio(t, "hold1")
+	taskID := seedQueuedTask(t, pool, worktree, "https://github.com/maquinista-labs/maquinista/pull/97")
+	insertFailedEntry(t, pool, taskID, worktree, 20*time.Second)
+
+	n, err := RunMergeEnqueuePass(context.Background(), pool, MergeConfig{Mode: MergeModeGH})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("enqueued %d entries inside the cooldown, want 0", n)
+	}
+
+	// Past the cooldown the retry is allowed again.
+	if _, err := pool.Exec(context.Background(),
+		`UPDATE merge_queue SET completed_at = NOW() - interval '2 hours' WHERE task_id = $1`,
+		taskID); err != nil {
+		t.Fatal(err)
+	}
+	n, err = RunMergeEnqueuePass(context.Background(), pool, MergeConfig{Mode: MergeModeGH})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("enqueued %d entries after the cooldown, want 1", n)
+	}
+}
+
+func TestMergeEnqueuePass_ParksAtFailureCap(t *testing.T) {
+	t.Setenv("MAQUINISTA_MERGE_RETRY_COOLDOWN", "")
+	t.Setenv("MAQUINISTA_MERGE_FAILS_MAX", "")
+	pool := testPool(t)
+	_, worktree := initRemoteTrio(t, "cap1")
+	taskID := seedQueuedTask(t, pool, worktree, "https://github.com/maquinista-labs/maquinista/pull/96")
+	for i := 0; i < 3; i++ {
+		insertFailedEntry(t, pool, taskID, worktree, 3*time.Hour)
+	}
+	card := &fakeCard{}
+
+	n, err := RunMergeEnqueuePass(context.Background(), pool, MergeConfig{Mode: MergeModeGH, Card: card})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("enqueued %d entries past the failure cap, want 0", n)
+	}
+	if status, _ := taskRow(t, pool, taskID); status != "pending_approval" {
+		t.Fatalf("task status = %q, want pending_approval", status)
+	}
+	if len(card.calls) != 1 {
+		t.Fatalf("posted %d approval cards, want exactly 1", len(card.calls))
+	}
+
+	// A parked task leaves the pass's selection: another tick adds nothing.
+	n, err = RunMergeEnqueuePass(context.Background(), pool, MergeConfig{Mode: MergeModeGH, Card: card})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 || len(card.calls) != 1 {
+		t.Fatalf("second tick: enqueued %d and %d cards, want 0 and 1", n, len(card.calls))
+	}
+}
+
+func TestFailMerge_SuppressesRepeatedIdenticalFanout(t *testing.T) {
+	t.Setenv("MAQUINISTA_MERGE_FAIL_FANOUT_WINDOW", "")
+	pool := testPool(t)
+	_, worktree := initRemoteTrio(t, "dedup1")
+	taskID := seedQueuedTask(t, pool, worktree, "https://github.com/maquinista-labs/maquinista/pull/95")
+	card := &fakeCard{}
+	fan := parkFanout{card: card}
+
+	const repeated = "reconciled: PR #95 already MERGED on GitHub; branch deleted"
+	for i := 0; i < 3; i++ {
+		entryID := insertMergingEntry(t, pool, taskID, worktree)
+		if err := failMerge(context.Background(), pool, fan, entryID, taskID, repeated); err != nil {
+			t.Fatalf("failMerge #%d: %v", i+1, err)
+		}
+	}
+	if len(card.calls) != 1 {
+		t.Fatalf("posted %d approval cards for one repeated failure, want 1", len(card.calls))
+	}
+	// The repeat is suppressed in the dossier too — one observation, not three.
+	if got := observationCount(t, pool, taskID, "merger"); got != 1 {
+		t.Errorf("merger observations = %d, want 1 (the repeated failure must not restamp the anchor)", got)
+	}
+
+	// A DIFFERENT failure is a new episode: it fans out.
+	entryID := insertMergingEntry(t, pool, taskID, worktree)
+	if err := failMerge(context.Background(), pool, fan, entryID, taskID, "git push rejected: non-fast-forward"); err != nil {
+		t.Fatal(err)
+	}
+	if len(card.calls) != 2 {
+		t.Fatalf("posted %d cards after a distinct failure, want 2", len(card.calls))
+	}
+}

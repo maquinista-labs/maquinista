@@ -195,6 +195,67 @@ func loadTaskMergeInfo(pool *pgxpool.Pool, taskID string) (*taskMergeInfo, error
 	return info, nil
 }
 
+// mergeRetryCooldown is the minimum gap between two automatic re-enqueues of
+// the same task's merge (MAQUINISTA_MERGE_RETRY_COOLDOWN, default 30m). A
+// human approve bypasses it: RunMergeOnApprove enqueues on demand.
+func mergeRetryCooldown() time.Duration {
+	def := 30 * time.Minute
+	v := strings.TrimSpace(os.Getenv("MAQUINISTA_MERGE_RETRY_COOLDOWN"))
+	if v == "" {
+		return def
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d < 0 {
+		log.Printf("pipeline: invalid MAQUINISTA_MERGE_RETRY_COOLDOWN %q — using %s", v, def)
+		return def
+	}
+	return d
+}
+
+// mergeFailsMax is how many consecutive terminal merge failures park the task
+// for a human instead of re-enqueueing it (MAQUINISTA_MERGE_FAILS_MAX,
+// default 3, minimum 1).
+func mergeFailsMax() int {
+	def := 3
+	v := strings.TrimSpace(os.Getenv("MAQUINISTA_MERGE_FAILS_MAX"))
+	if v == "" {
+		return def
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 1 {
+		log.Printf("pipeline: invalid MAQUINISTA_MERGE_FAILS_MAX %q — using %d", v, def)
+		return def
+	}
+	return n
+}
+
+// parkExhaustedMerge parks a ready_to_merge task whose merge failed maxFails
+// times since the last successful merge: status → pending_approval behind the
+// usual guarded single-winner UPDATE, one observation, one 🆘 in the pipeline
+// topic, ONE Approvals-topic card. Returns false when the task was no longer
+// ready_to_merge (already parked, merged, or claimed elsewhere).
+func parkExhaustedMerge(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfig, taskID string, fails int, lastFail time.Time) (bool, error) {
+	tag, err := pool.Exec(ctx, `
+		UPDATE tasks
+		SET    status = 'pending_approval'
+		WHERE  id = $1 AND status = 'ready_to_merge'
+	`, taskID)
+	if err != nil {
+		return false, fmt.Errorf("pipeline: parking exhausted merge %s: %w", taskID, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return false, nil
+	}
+	summary := fmt.Sprintf("The merge failed %d times in a row (last attempt %s); the queue stopped auto-retrying.",
+		fails, lastFail.UTC().Format(time.RFC3339))
+	db.AddObservation(pool, taskID, "merger", "Merge retry cap hit. "+summary)
+	notifyTaskf(ctx, pool, taskID, "🆘 %s: %s Re-approve to retry the merge — that enqueues a fresh entry.",
+		taskTitle(ctx, pool, taskID), summary)
+	parkFanout{card: cfg.Card}.notify(ctx, pool, taskID, summary)
+	log.Printf("pipeline: merge %s parked after %d consecutive failures", taskID, fails)
+	return true, nil
+}
+
 // RunMergeEnqueuePass enqueues merge_queue entries for pipeline tasks that
 // landed in ready_to_merge with a PR URL and a worktree, but have no live
 // queue entry yet. Returns the number of entries created. No-op in local
@@ -204,7 +265,18 @@ func RunMergeEnqueuePass(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfi
 		return 0, nil
 	}
 	rows, err := pool.Query(ctx, `
-		SELECT t.id, COALESCE(t.worktree_path, '')
+		SELECT t.id,
+		       COALESCE(t.worktree_path, ''),
+		       (SELECT count(*) FROM merge_queue f
+		        WHERE f.task_id = t.id
+		          AND f.status = 'failed'
+		          AND f.completed_at > COALESCE(
+		                (SELECT max(m.completed_at) FROM merge_queue m
+		                  WHERE m.task_id = t.id AND m.status = 'merged'),
+		                'epoch'::timestamptz)) AS fails_since_merge,
+		       COALESCE((SELECT max(f.completed_at) FROM merge_queue f
+		                 WHERE f.task_id = t.id AND f.status = 'failed'),
+		               'epoch'::timestamptz) AS last_fail_at
 		FROM   tasks t
 		WHERE  t.status = 'ready_to_merge'
 		  AND  t.pr_url IS NOT NULL
@@ -219,11 +291,15 @@ func RunMergeEnqueuePass(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfi
 	}
 	defer rows.Close()
 
-	type candidate struct{ id, worktree string }
+	type candidate struct {
+		id, worktree string
+		fails        int
+		lastFail     time.Time
+	}
 	var candidates []candidate
 	for rows.Next() {
 		var c candidate
-		if err := rows.Scan(&c.id, &c.worktree); err != nil {
+		if err := rows.Scan(&c.id, &c.worktree, &c.fails, &c.lastFail); err != nil {
 			return 0, fmt.Errorf("pipeline: merge enqueue scan: %w", err)
 		}
 		candidates = append(candidates, c)
@@ -233,7 +309,29 @@ func RunMergeEnqueuePass(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfi
 	}
 
 	enqueued := 0
+	cooldown, maxFails := mergeRetryCooldown(), mergeFailsMax()
 	for _, c := range candidates {
+		// Two state-based guards keep a failing merge from being re-enqueued on
+		// every drain tick (both survive restarts: the queue rows are the state).
+		//   1. maxFails consecutive terminal failures park the task for a human
+		//      (ONE card) instead of feeding the loop forever; and
+		//   2. below the cap, a failure younger than the cooldown holds the
+		//      re-enqueue, so a persistent failure retries on a slow cadence
+		//      instead of a 20 s hot loop.
+		// Live-found 12/12: one already-merged PR's entry kept failing, the pass
+		// re-enqueued it every 20 s for 12 h and every terminal entry fanned out
+		// a fresh Approvals card — 1324 identical cards, one per tick.
+		if c.fails >= maxFails {
+			if _, err := parkExhaustedMerge(ctx, pool, cfg, c.id, c.fails, c.lastFail); err != nil {
+				return enqueued, err
+			}
+			continue
+		}
+		if time.Since(c.lastFail) < cooldown {
+			log.Printf("pipeline: merge enqueue %s held — last failure %s ago (< %s cooldown)",
+				c.id, time.Since(c.lastFail).Round(time.Second), cooldown)
+			continue
+		}
 		branch, err := git.CurrentBranch(c.worktree)
 		if err != nil {
 			log.Printf("pipeline: merge enqueue %s: worktree %s unreadable: %v", c.id, c.worktree, err)
@@ -722,10 +820,27 @@ func failMerge(ctx context.Context, pool *pgxpool.Pool, fan parkFanout, entryID 
 	if err := db.FailMerge(pool, entryID, msg); err != nil {
 		return fmt.Errorf("pipeline: failing merge %d: %w", entryID, err)
 	}
-	// The failure observation is also the MAQ-34 fan-out's episode anchor:
-	// each failed entry moves it, so every failure comments once and a
-	// re-approve + fresh failure comments again (unlike the parks, the task
-	// never left ready_to_merge — nothing else moves the anchor here).
+	// A repeated mechanical failure is NOT a new episode: the drain loop can
+	// re-fail the same cause several times a minute, and each terminal entry
+	// used to move the fan-out anchor and post another Approvals card (12/12:
+	// 1324 identical cards in 12 h). The signature claim makes the card/PR/
+	// issue legs fire once per distinct failure per window; the observation is
+	// suppressed with them so the task dossier stops repeating too. Fail open:
+	// a guard error never swallows a real alert.
+	sig := failureSignature(msg)
+	fresh, claimErr := claimFailureFanout(ctx, pool, taskID, sig)
+	if claimErr != nil {
+		log.Printf("pipeline: merge %s: failure fanout claim: %v — alerting anyway", taskID, claimErr)
+		fresh = true
+	}
+	if !fresh {
+		log.Printf("pipeline: merge %s failed again with signature %s (entry %d) — card/PR/issue suppressed until the window clears",
+			taskID, sig, entryID)
+		return nil
+	}
+	// Only a DISTINCT failure reaches this point (the signature claim above
+	// gates the repeats), so the anchor comment below still describes one
+	// episode per real cause.
 	db.AddObservation(pool, taskID, "merger", fmt.Sprintf("Merge failed: %s (entry %d terminal — re-approve to re-enqueue).", msg, entryID))
 	notifyTaskf(ctx, pool, taskID, "⚠️ %s: the merge machinery failed — %s. The work is safe. Approve again to retry the merge: reply `approve %s` here or comment `approve` on the ticket issue.",
 		taskTitle(ctx, pool, taskID), msg, shortTaskID(taskID))
