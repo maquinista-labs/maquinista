@@ -150,6 +150,63 @@ func TestApproveRef_RunsGHMerge(t *testing.T) {
 	}
 }
 
+// TestApproveRefForce_ChangesRequested is the MAQ-92 operator escape: the
+// PR #77 fixer loop left the task in changes_requested with the work
+// already pushed, where plain approve refused. --force lifts the state
+// (guarded), records the audit observation, and enqueues the open_pr
+// obligation exactly like a verdict-driven ready_to_merge transition.
+func TestApproveRefForce_ChangesRequested(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	taskID := fmt.Sprintf("t-%d", nextTaskNum())
+	execOK(t, pool, `
+		INSERT INTO tasks (id, title, status, worktree_path, claimed_by, claimed_at, metadata)
+		VALUES ($1, 'forced', 'changes_requested', '/tmp/wt-force', 'fixer-old', NOW(),
+		        '{"ticket_issue_id":"issue-force"}'::jsonb)
+	`, taskID)
+
+	// Plain approve still refuses to force a transition.
+	plain, err := ApproveRef(ctx, pool, MergeConfig{Mode: MergeModeLocal}, &fakeProvider{}, "team-1", taskID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plain.Forced || plain.Ran {
+		t.Fatalf("plain approve = %+v, want no-op on changes_requested", plain)
+	}
+	if got := taskCol(t, pool, taskID, "status"); got != "changes_requested" {
+		t.Fatalf("status after plain approve = %q, want changes_requested", got)
+	}
+
+	out, err := ApproveRefForce(ctx, pool, MergeConfig{Mode: MergeModeLocal}, &fakeProvider{}, "team-1", taskID,
+		"force-approved by operator")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !out.Forced || out.Ran {
+		t.Fatalf("outcome = %+v, want forced=true ran=false in local mode", out)
+	}
+	if got := taskCol(t, pool, taskID, "status"); got != "ready_to_merge" {
+		t.Fatalf("status = %q, want ready_to_merge", got)
+	}
+	if got := taskCol(t, pool, taskID, "COALESCE(claimed_by, '')"); got != "" {
+		t.Fatalf("claimed_by = %q, want empty", got)
+	}
+	var obs, intents int
+	if err := pool.QueryRow(ctx,
+		`SELECT COUNT(*) FROM task_context WHERE task_id=$1 AND content='force-approved by operator'`,
+		taskID).Scan(&obs); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx,
+		`SELECT COUNT(*) FROM task_outbox WHERE task_id=$1 AND kind='open_pr'`,
+		taskID).Scan(&intents); err != nil {
+		t.Fatal(err)
+	}
+	if obs != 1 || intents != 1 {
+		t.Fatalf("audit rows=%d open_pr intents=%d, want 1 and 1", obs, intents)
+	}
+}
+
 // ---- comment pass ----
 
 // fakeCommentProvider is a fakeProvider (merge_test.go) with comment support.
