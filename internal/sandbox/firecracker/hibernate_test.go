@@ -165,6 +165,41 @@ func TestSuspendResumeRoundtrip(t *testing.T) {
 	waitContains(t, resumed.(*Instance), "again")
 }
 
+func TestResumeReattachFailureKeepsDiskAndSnapshot(t *testing.T) {
+	l := &fakeLauncher{t: t, startGuest: true}
+	p, runDir := testProvider(t, l)
+	vmDir := filepath.Join(runDir, "a1")
+	startFakeFCAPI(t, vmDir)
+	for _, f := range []string{"snapshot-state", "snapshot-memory", "disk.img"} {
+		if err := os.WriteFile(filepath.Join(vmDir, f), []byte("x"), 0o644); err != nil {
+			t.Fatalf("seed %s: %v", f, err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(vmDir, "profile.txt"), []byte("pi\n"), 0o644); err != nil {
+		t.Fatalf("seed profile: %v", err)
+	}
+	// A file where the transcript mirror expects its directory forces the
+	// reattach to fail after the snapshot has loaded.
+	if err := os.WriteFile(filepath.Join(vmDir, "transcript"), []byte("not a dir"), 0o644); err != nil {
+		t.Fatalf("seed transcript file: %v", err)
+	}
+
+	if err := p.Resume("a1"); err == nil {
+		t.Fatal("Resume succeeded despite a failed reattach; want an error")
+	}
+	if _, err := os.Stat(filepath.Join(vmDir, "disk.img")); err != nil {
+		t.Fatalf("failed resume removed disk.img (snapshot would be unrestorable): %v", err)
+	}
+	for _, f := range []string{"snapshot-state", "snapshot-memory"} {
+		if _, err := os.Stat(filepath.Join(vmDir, f)); err != nil {
+			t.Fatalf("failed resume removed %s; snapshot must stay retryable: %v", f, err)
+		}
+	}
+	if got := l.keepDiskStopCount(); got != 1 {
+		t.Fatalf("keep-disk stops = %d, want 1 (reattach failure must preserve disk)", got)
+	}
+}
+
 func TestPlanHibernationIdleAndCap(t *testing.T) {
 	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
 	cands := []HibernateCandidate{

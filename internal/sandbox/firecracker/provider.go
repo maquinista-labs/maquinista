@@ -565,6 +565,18 @@ func (p *Provider) attach(id string, restoredProc VMProcess) (sandbox.Instance, 
 	}
 	inst = conn
 	inst.init(id, runDir, restoredProc)
+	// Failure cleanup must not destroy a restored VM's disk. Resume attaches a
+	// just-restored process whose disk.img is the hibernated guest's filesystem;
+	// the snapshot files are still present until Resume succeeds, so stop the
+	// process keep-disk and leave a retryable snapshot. Adoption keeps the
+	// terminal Kill (no disk to preserve).
+	failAttach := func() {
+		if restoredProc != nil {
+			_ = inst.shutdown(true)
+			return
+		}
+		_ = inst.Kill()
+	}
 	// P4 adoption wiring: a daemon restart lost the two host-side runtime
 	// services the spawn path created, leaving the adopted VM's agent
 	// invisible (no transcript mirror) and mute (no egress):
@@ -604,11 +616,11 @@ func (p *Provider) attach(id string, restoredProc VMProcess) (sandbox.Instance, 
 	if glob := attachProfileGlob(runDir); glob != "" {
 		mirror, merr := newTranscriptMirror(inst.runDir + "/transcript")
 		if merr != nil {
-			inst.Kill()
+			failAttach()
 			return nil, fmt.Errorf("firecracker: transcript mirror attach %s: %w", id, merr)
 		}
 		if err := inst.TailTranscriptFrom(glob, math.MaxInt64, mirror); err != nil {
-			inst.Kill()
+			failAttach()
 			return nil, fmt.Errorf("firecracker: transcript follow attach %s: %w", id, err)
 		}
 	}

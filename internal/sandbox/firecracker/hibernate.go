@@ -181,7 +181,7 @@ func (p *Provider) Suspend(id string) error {
 	p.mu.Lock()
 	delete(p.vms, id)
 	p.mu.Unlock()
-	if err := inst.shutdown(false, true); err != nil {
+	if err := inst.shutdown(true); err != nil {
 		return fmt.Errorf("firecracker: suspend %s: stop process: %w", id, err)
 	}
 	// An adopted instance has no proc handle: shutdown asked the guest to
@@ -258,9 +258,17 @@ func (p *Provider) Resume(id string) error {
 		stopKeepDisk(proc) // snapshot still valid: preserve the disk it points at
 		return fmt.Errorf("firecracker: resume %s: %w", id, err)
 	}
-	if _, err := p.attach(id, proc); err != nil {
+	attached, err := p.attach(id, proc)
+	if err != nil {
 		stopKeepDisk(proc)
 		return fmt.Errorf("firecracker: resume %s: reattach: %w", id, err)
+	}
+	if !attached.Alive() {
+		// Attach answers a dead handle (seam contract) when the restored guest
+		// is not reachable. Do not delete the snapshot: stop the FC process
+		// keep-disk and leave the hibernation restorable for a retry.
+		stopKeepDisk(proc)
+		return fmt.Errorf("firecracker: resume %s: reattach: restored VM is not alive", id)
 	}
 	// The restore completed AND the host-side channels are live: the snapshot
 	// files are now dead weight (a 512 MiB mem file per dormant session).
