@@ -315,6 +315,7 @@ func spawnCommentFixer(ctx context.Context, d CommentDeps, taskID string, rounds
 		}
 		return "", fmt.Errorf("pipeline: reround: spawn fixer %s for %s: %w", agentID, taskID, err)
 	}
+	recordFixBase(ctx, d.Pool, taskID, rounds, worktree)
 
 	// Episode tx: unpark (pending_approval is not a state any fixer leg
 	// watches — changes_requested is) + the fix row that claims the episode

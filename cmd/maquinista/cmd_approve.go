@@ -8,10 +8,14 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/db"
 	"github.com/maquinista-labs/maquinista/internal/gh"
 	"github.com/maquinista-labs/maquinista/internal/pipeline"
+	"github.com/maquinista-labs/maquinista/internal/tmux"
 	"github.com/spf13/cobra"
 )
 
-var approveBy string
+var (
+	approveBy    string
+	approveForce bool
+)
 
 var approveCmd = &cobra.Command{
 	Use:   "approve <task-id>",
@@ -46,12 +50,23 @@ var approveCmd = &cobra.Command{
 		}
 		mCfg := pipeline.MergeConfigFromEnv()
 		mCfg.Gh = gh.New()
-		out, err := pipeline.ApproveRef(context.Background(), pool, mCfg, prov, tCfg.TeamID, resolvedID, "")
+		mCfg.SessionName = getSessionName()
+		mCfg.KillWindow = tmux.KillWindow
+		var out *pipeline.ApproveOutcome
+		if approveForce {
+			out, err = pipeline.ApproveRefForce(context.Background(), pool, mCfg, prov, tCfg.TeamID, resolvedID, "")
+		} else {
+			out, err = pipeline.ApproveRef(context.Background(), pool, mCfg, prov, tCfg.TeamID, resolvedID, "")
+		}
 		if err != nil {
 			return err
 		}
 		if out.Ran {
 			fmt.Printf("Merged: %s (PR squash-merged, by %s)\n", resolvedID, actor)
+			return nil
+		}
+		if out.Forced {
+			fmt.Printf("Forced: %s (changes_requested → ready_to_merge, by %s)\n", resolvedID, actor)
 			return nil
 		}
 
@@ -142,6 +157,7 @@ var draftReleaseCmd = &cobra.Command{
 
 func init() {
 	approveCmd.Flags().StringVar(&approveBy, "by", "", "approver identity")
+	approveCmd.Flags().BoolVar(&approveForce, "force", false, "force-approve a changes_requested task (lift to ready_to_merge and merge in gh mode)")
 	rootCmd.AddCommand(approveCmd)
 
 	rejectCmd.Flags().StringVar(&rejectReason, "reason", "", "rejection reason")

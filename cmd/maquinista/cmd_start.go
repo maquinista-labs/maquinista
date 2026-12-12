@@ -775,6 +775,10 @@ func runOrchestratorSupervised(ctx context.Context) error {
 			runner := gh.New() // stateless: one runner serves both merge and comment surfaces
 			mCfg.Gh = runner
 			mCfg.Card = approvalCards // MAQ-333: merge-park fan-outs card the Approvals topic
+			// MAQ-92 force-approve retire seam: a live fixer's pane is torn
+			// down after the guarded task flip, substrate-aware.
+			mCfg.SessionName = cfg.TmuxSessionName
+			mCfg.KillWindow = killLegFunc(sandboxProv)
 			// Daemon-native merge executor (MAQ-21): the orchestrator drains
 			// merge_queue in-process, oldest entry first, through the same
 			// guarded ProcessMergeGH arms — merge-watcher.service and its

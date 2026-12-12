@@ -26,6 +26,7 @@ type ApproveOutcome struct {
 	TaskID string // resolved (full) task id
 	Status string // task status observed before acting
 	Ran    bool   // true when the gh merge flow ran for this task
+	Forced bool   // true when --force lifted changes_requested to ready_to_merge
 }
 
 // ApproveRef is the shared approve-verb arm behind the CLI, the Telegram
@@ -33,10 +34,32 @@ type ApproveOutcome struct {
 // UUID or unambiguous prefix) and — only when the task is ready_to_merge
 // under gh merge mode — runs the merge flow immediately, overriding the
 // auto-merge gate for this one merge. Any other status is a no-op: approve
-// never forces a state transition. note (when non-empty) is recorded as a
-// task observation whenever the verb armed a merge, so the audit trail says
-// who pulled the trigger from which surface.
-func ApproveRef(ctx context.Context, pool *pgxpool.Pool, mCfg MergeConfig, prov TicketProvider, teamID, taskRef, note string) (*ApproveOutcome, error) {
+// never forces a state transition (use ApproveRefForce for the explicit
+// operator override). note (when non-empty) is recorded as a task
+// observation whenever the verb armed a merge, so the audit trail says who
+// pulled the trigger from which surface.
+func ApproveRef(ctx context.Context, pool *pgxpool.Pool, mCfg MergeConfig, prov TicketProvider, teamID, taskRef, note string, force ...bool) (*ApproveOutcome, error) {
+	f := false
+	if len(force) > 0 {
+		f = force[0]
+	}
+	return approveRef(ctx, pool, mCfg, prov, teamID, taskRef, note, f)
+}
+
+// ApproveRefForce is ApproveRef with the explicit operator override. With
+// force=true a task in changes_requested is lifted to ready_to_merge first
+// (MAQ-92: the PR #77 churn left the operator escape unreachable — approve
+// refused changes_requested while the fixer loop kept re-arming). The flip
+// is guarded on the status, records the audit note, and enqueues the same
+// open_pr obligation the verdict path uses; the gh merge flow then runs
+// exactly as a normal approve. Every other status keeps ApproveRef's
+// semantics (pending_approval still goes through db.ApproveTask at the CLI
+// layer).
+func ApproveRefForce(ctx context.Context, pool *pgxpool.Pool, mCfg MergeConfig, prov TicketProvider, teamID, taskRef, note string) (*ApproveOutcome, error) {
+	return approveRef(ctx, pool, mCfg, prov, teamID, taskRef, note, true)
+}
+
+func approveRef(ctx context.Context, pool *pgxpool.Pool, mCfg MergeConfig, prov TicketProvider, teamID, taskRef, note string, force bool) (*ApproveOutcome, error) {
 	taskID, err := db.ResolvePartialID(pool, taskRef)
 	if err != nil {
 		return nil, err
@@ -46,6 +69,30 @@ func ApproveRef(ctx context.Context, pool *pgxpool.Pool, mCfg MergeConfig, prov 
 		return nil, err
 	}
 	out := &ApproveOutcome{TaskID: taskID, Status: t.Status}
+	if force && t.Status == "changes_requested" {
+		forced, err := forceChangesRequestedToReady(ctx, pool, mCfg, taskID, note)
+		if err != nil {
+			return out, err
+		}
+		if forced {
+			out.Forced = true
+			if mCfg.Mode != MergeModeGH {
+				return out, nil
+			}
+			if err := RunMergeOnApprove(ctx, pool, mCfg, prov, teamID, taskID); err != nil {
+				return out, err
+			}
+			out.Ran = true
+			return out, nil
+		}
+		// Raced out of changes_requested: fall through to the normal status
+		// gate with the freshly observed state.
+		t, err = db.GetTask(pool, taskID)
+		if err != nil {
+			return out, err
+		}
+		out.Status = t.Status
+	}
 	if t.Status != "ready_to_merge" || mCfg.Mode != MergeModeGH {
 		return out, nil
 	}
@@ -59,6 +106,114 @@ func ApproveRef(ctx context.Context, pool *pgxpool.Pool, mCfg MergeConfig, prov 
 	}
 	out.Ran = true
 	return out, nil
+}
+
+// forceChangesRequestedToReady is the --force state transition: only
+// changes_requested is liftable, guarded in one UPDATE. The open_pr intent
+// mirrors applyVerdict's ready_to_merge obligation so a task whose PR row is
+// missing can still be published by the drainer; uq_task_outbox_live makes
+// the enqueue idempotent.
+//
+// The flip is not complete on its own: the round's fix episode and any live
+// fixer belong to the changes_requested state being left. They are released
+// in the SAME transaction (the guarded task UPDATE is the single winner), so
+// a forced merge that later fails its gate returns to changes_requested with
+// a clean episode a fresh fixer can claim, and no orphan fixer holds the
+// task's unique live slot while the merge runs.
+func forceChangesRequestedToReady(ctx context.Context, pool *pgxpool.Pool, mCfg MergeConfig, taskID, note string) (bool, error) {
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback(ctx)
+	var id string
+	var round int
+	err = tx.QueryRow(ctx, `
+		UPDATE tasks
+		SET status = 'ready_to_merge', claimed_by = NULL, claimed_at = NULL
+		WHERE id = $1 AND status = 'changes_requested'
+		RETURNING id, review_rounds
+	`, taskID).Scan(&id, &round)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("pipeline: force approve %s: %w", taskID, err)
+	}
+	if note == "" {
+		note = "force-approved from changes_requested"
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO task_context (task_id, agent_id, kind, content)
+		VALUES ($1, 'merger', 'observation', $2)
+	`, taskID, note); err != nil {
+		return false, err
+	}
+
+	// Snapshot the live fixers' pane bindings before retiring them (the
+	// retire clears tmux_window), then release the round's fix episode.
+	// fixerCandidatesSQL keys on that row; deleting it is what lets a gate
+	// failure re-derive a fixer for this same round.
+	type fixerLeg struct{ agentID, session, window string }
+	rows, err := tx.Query(ctx, `
+		SELECT id, COALESCE(tmux_session, ''), COALESCE(tmux_window, '')
+		FROM agents
+		WHERE task_id = $1 AND role = $2 AND status <> 'dead'
+		FOR UPDATE
+	`, taskID, fixerRole)
+	if err != nil {
+		return false, err
+	}
+	var fixers []fixerLeg
+	for rows.Next() {
+		var f fixerLeg
+		if err := rows.Scan(&f.agentID, &f.session, &f.window); err != nil {
+			rows.Close()
+			return false, err
+		}
+		fixers = append(fixers, f)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return false, err
+	}
+	rows.Close()
+	for _, f := range fixers {
+		when := fmt.Sprintf("force-approved: retired live fixer %s (round %d) before merging", f.agentID, round)
+		if _, err := retireAgentRowTx(ctx, tx, f.agentID, taskID, when, "", nil); err != nil {
+			return false, err
+		}
+	}
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM task_context
+		WHERE task_id = $1 AND kind = 'fix' AND content = $2
+	`, taskID, fmt.Sprintf("round %d", round)); err != nil {
+		return false, err
+	}
+	// The baseline belongs to the episode being released. Leaving it behind
+	// would let a re-derived fixer inherit a pre-force tip: a no-op fixer on
+	// a branch that already carries the previous push would then be
+	// misclassified as advanced and sent straight back to review instead of
+	// spending the churn budget. The fresh episode records its own baseline
+	// at spawn.
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM task_context
+		WHERE task_id = $1 AND kind = $2 AND content LIKE $3
+	`, taskID, fixBaseKind, fmt.Sprintf("round %d %%", round)); err != nil {
+		return false, err
+	}
+
+	if err := db.EnqueueOutboxIntent(ctx, tx, taskID, "open_pr"); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	for _, f := range fixers {
+		killReviewerPane(mCfg.SessionName, f.session, f.window, mCfg.KillWindow)
+	}
+	notifyTaskf(ctx, pool, taskID, "👍 %s: force-approved from changes_requested — bypassing the fixer loop by operator request.", taskTitle(ctx, pool, taskID))
+	return true, nil
 }
 
 // shortTaskID is the display form used in approve hints: long enough to

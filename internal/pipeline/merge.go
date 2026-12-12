@@ -108,6 +108,12 @@ type MergeConfig struct {
 	// (the bot's ApprovalHandler, wired at the cmd layer). nil skips the
 	// card leg — the merge arms' other fan-out surfaces are unaffected.
 	Card ApprovalCardPoster
+	// SessionName and KillWindow are the force-approve retire seam: the
+	// --force transition marks a live fixer dead in the same tx as the task
+	// flip, then tears its pane down here after commit. nil KillWindow still
+	// releases the DB row (the live slot); the pane cleanup is best-effort.
+	SessionName string
+	KillWindow  func(session, windowID string) error
 }
 
 // defaultMergeAttempts is the CI retry cap when MAQUINISTA_MERGE_ATTEMPTS_MAX

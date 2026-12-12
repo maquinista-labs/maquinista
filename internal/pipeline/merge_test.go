@@ -164,7 +164,10 @@ func gitCommitFile(t *testing.T, dir, path, content string) {
 	os.MkdirAll(filepath.Dir(full), 0755)
 	os.WriteFile(full, []byte(content), 0644)
 	gitRun(t, dir, "add", ".")
-	gitRun(t, dir, "commit", "-m", "update "+path)
+	// Hermetic identity: CI and clean hosts have no global user.name/email,
+	// so seeding worktree commits must not depend on ambient Git config.
+	gitRun(t, dir, "-c", "user.email=test@maquinista", "-c", "user.name=test",
+		"commit", "-m", "update "+path)
 }
 
 // initRemoteTrio creates a bare origin, an admin clone (working repo), and a
