@@ -324,6 +324,10 @@ func TestOutbox_OpenPR_RefusesNothingDelivered(t *testing.T) {
 	for _, args := range [][]string{
 		{"reset", "--hard", "origin/main"},
 		{"push", "--force", "origin", "feat/outbox-task"},
+		// Refresh the tracking ref explicitly: the gate must see the
+		// force-pushed empty tip even on git versions that do not update
+		// remote-tracking refs from a non-fast-forward push.
+		{"fetch", "origin"},
 	} {
 		cmd := exec.Command("git", append([]string{"-C", worktree}, args...)...)
 		if out, err := cmd.CombinedOutput(); err != nil {

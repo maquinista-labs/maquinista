@@ -110,11 +110,20 @@ func CheckDelivery(dir, branch, base string) (Delivery, error) {
 	// leg pushes there while the host worktree stays stale). If the branch
 	// was never pushed, fall back to the local branch so the verb still
 	// gates on the artifact's commits rather than on push bookkeeping.
-	_ = fetchRef(dir, branch, "refs/remotes/origin/"+branch)
+	//
+	// A FAILED branch fetch must not leave a stale remote-tracking ref
+	// deciding the gate: a force-pushed empty branch plus a stale ref would
+	// read as delivered. Prefer the local branch in that case (it is what
+	// the host verb operates on); only an offline probe with no local branch
+	// falls back to the existing tracking ref.
+	branchFetchErr := fetchRef(dir, branch, "refs/remotes/origin/"+branch)
 	headRef := ""
-	if RefExistsQuiet(dir, "refs/remotes/origin/"+branch) {
+	switch {
+	case branchFetchErr != nil && RefExistsQuiet(dir, "refs/heads/"+branch):
+		headRef = branch
+	case RefExistsQuiet(dir, "refs/remotes/origin/"+branch):
 		headRef = "origin/" + branch
-	} else if RefExistsQuiet(dir, "refs/heads/"+branch) {
+	case RefExistsQuiet(dir, "refs/heads/"+branch):
 		headRef = branch
 	}
 	if headRef == "" {
