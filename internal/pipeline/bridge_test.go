@@ -343,6 +343,17 @@ func TestClaimGateProfile_WorktreeMismatchIsNotObserved(t *testing.T) {
 		t.Errorf("matching worktree: profile=%q, want %s", profile, GateProfileNone)
 	}
 
+	// Operator config may name the same repo through a symlink; the common
+	// dir and the registry path must still be recognized as one repo.
+	link := filepath.Join(t.TempDir(), "arapuka")
+	if err := os.Symlink(repo, link); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	t.Setenv(ReposEnv, fmt.Sprintf(`{"arapuka":{"path":%q,"gate":"none"}}`, link))
+	if _, profile := claimGateProfile(iss, &repo); profile != GateProfileNone {
+		t.Errorf("symlinked registry path: profile=%q, want %s", profile, GateProfileNone)
+	}
+
 	if _, profile := claimGateProfile(iss, nil); profile != GateProfileNone {
 		t.Errorf("worktree not provisioned yet: profile=%q, want the label-declared %s", profile, GateProfileNone)
 	}

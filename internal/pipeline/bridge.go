@@ -186,12 +186,29 @@ func claimGateProfile(iss Issue, worktree *string) (slug, profile string) {
 		switch {
 		case err != nil:
 			log.Printf("pipeline: claim %s: repo %q declares gate profile %s, but worktree %s is not resolvable (%v) — recording the label-declared skip; the merge gate follows the actual worktree", iss.Key, slug, GateProfileNone, *worktree, err)
-		case filepath.Clean(root) != filepath.Clean(e.Path):
+		case !sameRepoRoot(root, e.Path):
 			log.Printf("pipeline: claim %s: repo %q declares gate profile %s, but worktree %s belongs to %s — not recording a gate-skip observation; the merge gate follows the actual worktree (R-03 aligns provisioning)", iss.Key, slug, GateProfileNone, *worktree, root)
 			return slug, GateProfileGo
 		}
 	}
 	return slug, e.Gate
+}
+
+// sameRepoRoot compares a worktree's common dir with a registry path after
+// canonicalizing both. The registry path is operator-authored and may be a
+// symlink or carry a trailing slash; the worktree root comes from git and
+// may already be resolved. A non-git/unreadable path falls back to a clean
+// string compare so a mismatch is still a mismatch (never a silent match).
+func sameRepoRoot(a, b string) bool {
+	if filepath.Clean(a) == filepath.Clean(b) {
+		return true
+	}
+	if root, err := git.CommonDir(b); err == nil && filepath.Clean(root) == filepath.Clean(a) {
+		return true
+	}
+	ra, errA := filepath.EvalSymlinks(a)
+	rb, errB := filepath.EvalSymlinks(b)
+	return errA == nil && errB == nil && ra == rb
 }
 
 // RunBridge polls the ticket system on cfg.Interval and claims every
