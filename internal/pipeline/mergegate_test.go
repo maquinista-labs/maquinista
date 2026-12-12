@@ -130,13 +130,11 @@ func TestGateLeaksConcurrentOwner(t *testing.T) {
 		return dir
 	}
 
-	// An exited process's pid: start sleep, reap it, reuse the pid.
-	gone := exec.Command("sleep", "0.05")
-	if err := gone.Start(); err != nil {
-		t.Skipf("no sleep(1) on this box: %v", err)
-	}
-	_, _ = gone.Process.Wait()
-	deadPID := strconv.Itoa(gone.Process.Pid)
+	// A pid that cannot name a live process: above Linux's PID_MAX_LIMIT
+	// (1<<22). Using a just-reaped child here is racy under load — the pid
+	// can be reused before gateLeaks checks it, turning a dead owner into a
+	// live one and red-ing the suite for reasons unrelated to the branch.
+	deadPID := strconv.Itoa(1 << 30)
 
 	liveDir := stamp("live", strconv.Itoa(neighbor.Process.Pid))
 	deadDir := stamp("dead", deadPID)
