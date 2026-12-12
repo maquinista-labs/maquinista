@@ -102,6 +102,11 @@ type Provider struct {
 	vms     map[string]*Instance // live instances by agent id
 	nextCID uint32               // guest CIDs are allocated monotonically
 
+	// hibernateMu serializes snapshot/restore lifecycle operations by id.
+	// The idle sweeper and an on-demand sidecar resume can race: the resume
+	// must wait out an in-flight snapshot and then load it, not fight it.
+	hibernateMu sync.Mutex
+
 	// MAQ-335 test seams for the Destroyer capability: procScan is the
 	// /proc binding scan (the same authority the orphan sweep uses —
 	// which run dirs have a live FC process), stopBound the enforcement
@@ -125,13 +130,14 @@ var (
 	_ sandbox.Instance      = (*Instance)(nil)
 	_ sandbox.Submitter     = (*Instance)(nil)
 	_ sandbox.Destroyer     = (*Provider)(nil)
+	_ sandbox.Hibernator    = (*Provider)(nil)
 )
 
 // NewProvider builds a provider. launcher is injectable for tests; nil uses
 // the real Firecracker launcher (assets under cfg.AssetsDir).
 func NewProvider(cfg Config, launcher Launcher) *Provider {
 	if launcher == nil {
-		launcher = &firecrackerLauncher{assetsDir: cfg.AssetsDir}
+		launcher = &firecrackerLauncher{assetsDir: cfg.AssetsDir, bootWait: cfg.BootTimeout}
 	}
 	return &Provider{
 		cfg:       cfg,
@@ -259,6 +265,13 @@ func (p *Provider) spawn(session, id, dir, cmd string, env map[string]string, si
 	p.mu.Unlock()
 
 	runDir := fmt.Sprintf("%s/%s", p.cfg.RunDir, id)
+	// MAQ-290: a hibernated session's disk.img is the snapshot's rootfs. A
+	// fresh Spawn would materialize a new disk over it and silently destroy
+	// the resumable state, so refuse loudly — Resume (on demand) or Discard
+	// (terminal row) are the only valid ways out of hibernation.
+	if hasCompleteSnapshot(runDir) {
+		return nil, fmt.Errorf("firecracker: spawn %s: session is hibernated (snapshot present) — resume or discard it first", id)
+	}
 	// Pre-boot stage-in (MAQ-301): files StageIn'd for this id ride the fresh
 	// disk copy exactly once. The host copy is consumed by the launch —
 	// removed on every exit path, since the disk it was written into dies
@@ -506,6 +519,18 @@ func (p *Provider) startTranscriptMirror(inst *Instance, glob string) error {
 // fail for backends where liveness shows only at I/O time, so this returns a
 // handle that reports dead on first use rather than an error.
 func (p *Provider) Attach(session, id string) (sandbox.Instance, error) {
+	// Serialize with hibernation: without this, the reconcile probe could
+	// re-adopt a VM in the tiny window between snapshot-create and process
+	// stop, resurrecting the handle the Suspend path is about to kill.
+	p.hibernateMu.Lock()
+	defer p.hibernateMu.Unlock()
+	return p.attach(id, nil)
+}
+
+// attach re-opens the PTY side of a running VM. restoredProc is non-nil for
+// the Resume path (a freshly restored FC process this provider then owns);
+// nil means adoption of a VM launched by an earlier daemon process.
+func (p *Provider) attach(id string, restoredProc VMProcess) (sandbox.Instance, error) {
 	if !vmIDRe.MatchString(id) {
 		return nil, fmt.Errorf("firecracker: bad instance id %q", id)
 	}
@@ -519,7 +544,10 @@ func (p *Provider) Attach(session, id string) (sandbox.Instance, error) {
 	runDir := fmt.Sprintf("%s/%s", p.cfg.RunDir, id)
 	uds := runDir + "/vmux.sock"
 	// No socket = no VM: answer instantly instead of burning the probe
-	// timeout (daemon-restart reconcile calls Attach per agent).
+	// timeout (daemon-restart reconcile calls Attach per agent). This is the
+	// key reason Resume is NOT auto-triggered from Attach: reconcile probes
+	// every hibernated agent periodically, and auto-resuming there would
+	// undo the RAM saving on every tick.
 	if _, err := os.Stat(uds); err != nil {
 		return deadInstance(id), nil
 	}
@@ -532,9 +560,11 @@ func (p *Provider) Attach(session, id string) (sandbox.Instance, error) {
 	if err != nil {
 		return deadInstance(id), nil
 	}
-	conn.closeVM = true // Kill on an adopted instance must stop the VM too
+	if restoredProc == nil {
+		conn.closeVM = true // Kill on an adopted instance must stop the VM too
+	}
 	inst = conn
-	inst.init(id, runDir, nil)
+	inst.init(id, runDir, restoredProc)
 	// P4 adoption wiring: a daemon restart lost the two host-side runtime
 	// services the spawn path created, leaving the adopted VM's agent
 	// invisible (no transcript mirror) and mute (no egress):

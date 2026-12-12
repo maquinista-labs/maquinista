@@ -255,6 +255,15 @@ func (m *Manager) agentHandle(ctx context.Context, agentID string) (string, erro
 // instance surfaces on SendKeysWithDelay and the inbox row fails with
 // retry, mirroring the tmux driver's vanished-window contract.
 func (m *Manager) driveVM(ctx context.Context, agentID, vmID, text string) error {
+	// MAQ-290: an idle session may be hibernated (snapshot on disk, no FC
+	// process). Resume is triggered by the first inbox row, before Attach,
+	// so the normal drive path completes a full round transparently. A live
+	// VM or an id with no snapshot is a no-op.
+	if h, ok := m.prov.(sandbox.Hibernator); ok {
+		if err := h.Resume(vmID); err != nil {
+			return fmt.Errorf("sidecar %s: resume vm %s: %w", agentID, vmID, err)
+		}
+	}
 	inst, attErr := m.prov.Attach(m.session, vmID)
 	if attErr != nil {
 		return fmt.Errorf("sidecar %s: attach vm %s: %w", agentID, vmID, attErr)

@@ -440,6 +440,11 @@ func runOrchestratorSupervised(ctx context.Context) error {
 			log.Println("dashboard: periodic agent reconcile started")
 		}
 
+		// MAQ-290: snapshot idle Firecracker sessions to disk so dormant
+		// agents stop holding guest RAM; the sidecar resumes them on the
+		// first inbox drive. Tmux/no-Hibernator providers no-op.
+		go runVMHibernation(ctx, cfg, pool, prov)
+
 		// Scheduler: fires scheduled_jobs, injecting into existing agents or
 		// spawning fresh agents based on soul_template_id.
 		go func() {
