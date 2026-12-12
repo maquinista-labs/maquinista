@@ -283,6 +283,40 @@ func guestEnvFrom(env map[string]string, runnerType, modelOverride string) map[s
 	return out
 }
 
+// ResolveVMSize reads the optional per-agent VM shape from its soul spec
+// (MAQ-292). A missing soul, a zero pair, or a backend without the sizing
+// capability all mean "use the deployment default" — sizing is an opt-in
+// hint, never a reason to refuse a spawn. Invalid negative values are
+// rejected loudly at write time by the DB constraint; here they are logged
+// and ignored so a pre-constraint row cannot brick the agent's next boot.
+func ResolveVMSize(ctx context.Context, q soul.Querier, agentID string) sandbox.VMSize {
+	if q == nil {
+		return sandbox.VMSize{}
+	}
+	s, err := soul.Load(ctx, q, agentID)
+	if err != nil {
+		if !errors.Is(err, soul.ErrNotFound) {
+			log.Printf("agentspawn: load VM size for %s: %v (using backend default)", agentID, err)
+		}
+		return sandbox.VMSize{}
+	}
+	if s.VCPUs < 0 || s.MemMib < 0 {
+		log.Printf("agentspawn: %s has invalid VM size vcpus=%d mem_mib=%d (using backend default)", agentID, s.VCPUs, s.MemMib)
+		return sandbox.VMSize{}
+	}
+	return sandbox.VMSize{VCPUs: s.VCPUs, MemMib: s.MemMib}
+}
+
+// SpawnSized boots through the provider with the agent's soul-carried VM size
+// when the backend supports per-spawn sizing, and falls back to the plain
+// Provider.Spawn contract otherwise (tmux naturally ignores the hint).
+func SpawnSized(ctx context.Context, q soul.Querier, prov sandbox.Provider, session, id, dir, cmd string, env map[string]string) (sandbox.Instance, error) {
+	if sized, ok := prov.(sandbox.SizedProvider); ok {
+		return sized.SpawnSized(session, id, dir, cmd, env, ResolveVMSize(ctx, q, id))
+	}
+	return prov.Spawn(session, id, dir, cmd, env)
+}
+
 // spawnFreshVM boots a fresh agent inside a sandbox VM. Mirrors reconcile
 // respawnAgent's firecracker semantics (MAQ-289): EnsureSession is the host
 // preflight, cmd="" selects the guest's static runner profile from
@@ -368,7 +402,7 @@ func spawnFreshVM(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config, p
 			log.Printf("agentspawn: git relay armed for %s: rule host=%s, MAQUINISTA_GIT_REMOTE=%s (token stays host-side)", p.AgentID, gitrelay.Host, genv["MAQUINISTA_GIT_REMOTE"])
 		}
 	}
-	inst, err := prov.Spawn(cfg.TmuxSessionName, p.AgentID, sandbox.GuestWorkDir, "", genv)
+	inst, err := SpawnSized(ctx, pool, prov, cfg.TmuxSessionName, p.AgentID, sandbox.GuestWorkDir, "", genv)
 	if err != nil {
 		return "", fmt.Errorf("sandbox spawn %s: %w", p.AgentID, err)
 	}

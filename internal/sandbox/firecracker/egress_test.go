@@ -57,7 +57,7 @@ func TestServeEgressUDSNaming(t *testing.T) {
 // the VM. Also proves Close drops the socket file and that a second start on
 // the same path succeeds (the stale-socket case after a hard kill).
 func TestServeEgressProxyOverUDS(t *testing.T) {
-	dir := t.TempDir()
+	dir := shortTempDir(t)
 	uds := filepath.Join(dir, "vmux.sock")
 
 	store := &fakeEgressStore{rules: []egress.Rule{{AgentID: "a1", Host: "allowed.test", Scheme: "http"}}}

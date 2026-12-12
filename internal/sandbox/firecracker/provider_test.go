@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/maquinista-labs/maquinista/internal/sandbox"
 	"github.com/maquinista-labs/maquinista/internal/sandbox/firecracker/protocol"
 )
 
@@ -408,7 +409,7 @@ func waitCond(t *testing.T, cond func() bool, why string) {
 
 func testProvider(t *testing.T, l *fakeLauncher) (*Provider, string) {
 	t.Helper()
-	runDir := t.TempDir()
+	runDir := shortTempDir(t)
 	p := NewProvider(Config{
 		RunDir:      runDir,
 		VCPUs:       1,
@@ -505,7 +506,7 @@ func TestSpawnProbeFailureStopsVM(t *testing.T) {
 }
 
 func TestAttachAdoptsRunningVM(t *testing.T) {
-	runDir := t.TempDir()
+	runDir := shortTempDir(t)
 	// A previous process owns this VM: muxer socket + a live child.
 	g := newFakeGuest(t, filepath.Join(runDir, "a3", "vmux.sock"))
 	g.mu.Lock()
@@ -612,7 +613,7 @@ func (r *recordingSink) snapshot() ([]string, string) {
 }
 
 func TestTailTranscriptPassthrough(t *testing.T) {
-	tmp := t.TempDir()
+	tmp := shortTempDir(t)
 	g := newFakeGuest(t, filepath.Join(tmp, "vmux.sock"))
 	g.setFollow("{\"type\":\"assistant\"}\n")
 
@@ -783,5 +784,49 @@ func TestWithGuestDefaultsCallerWins(t *testing.T) {
 
 	if got := withGuestDefaults(nil); got["PATH"] == "" {
 		t.Fatalf("nil env must still get PATH, got %v", got)
+	}
+}
+
+// MAQ-292: the optional SpawnSized path carries an agent's shape into the
+// launcher while the plain Spawn contract keeps the provider default. The
+// 256 MiB leg is the light-agent case the ticket asks to make possible.
+func TestSpawnSizedOverridesConfig(t *testing.T) {
+	l := &fakeLauncher{t: t, startGuest: true}
+	p, _ := testProvider(t, l) // default 1 vCPU / 128 MiB
+
+	light, err := p.SpawnSized("maq", "sized-light", "/work", "pi", nil, sandbox.VMSize{VCPUs: 1, MemMib: 256})
+	if err != nil {
+		t.Fatalf("SpawnSized(light): %v", err)
+	}
+	defer light.Kill()
+
+	heavy, err := p.SpawnSized("maq", "sized-heavy", "/work", "pi", nil, sandbox.VMSize{VCPUs: 4, MemMib: 1024})
+	if err != nil {
+		t.Fatalf("SpawnSized(heavy): %v", err)
+	}
+	defer heavy.Kill()
+
+	def, err := p.SpawnSized("maq", "sized-default", "/work", "pi", nil, sandbox.VMSize{})
+	if err != nil {
+		t.Fatalf("SpawnSized(default): %v", err)
+	}
+	defer def.Kill()
+
+	specs := l.launchSpecs()
+	if len(specs) != 3 {
+		t.Fatalf("launches = %d, want 3", len(specs))
+	}
+	if specs[0].VCPUs != 1 || specs[0].MemMib != 256 {
+		t.Errorf("light spec = %+v, want 1 vCPU / 256 MiB", specs[0])
+	}
+	if specs[1].VCPUs != 4 || specs[1].MemMib != 1024 {
+		t.Errorf("heavy spec = %+v, want 4 vCPU / 1024 MiB", specs[1])
+	}
+	if specs[2].VCPUs != 1 || specs[2].MemMib != 128 {
+		t.Errorf("default spec = %+v, want provider default 1 vCPU / 128 MiB", specs[2])
+	}
+
+	if _, err := p.SpawnSized("maq", "sized-bad", "/work", "pi", nil, sandbox.VMSize{VCPUs: -1}); err == nil {
+		t.Error("negative VCPUs must be rejected before launch")
 	}
 }

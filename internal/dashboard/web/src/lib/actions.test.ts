@@ -149,4 +149,42 @@ describe("spawnAgentFromDashboard (validation branches)", () => {
     const select = insert.slice(insert.indexOf("SELECT"));
     expect(select).toContain("a2a_envelope");
   });
+
+  it("clones the template's optional VM sizing into agent_souls (MAQ-292)", async () => {
+    // Same clone path as CreateFromTemplate in Go: a dashboard spawn must
+    // carry vcpus/mem_mib or a light template boots at the fleet default.
+    const soulInserts: string[] = [];
+    const client = {
+      query: vi.fn(async (sql: string) => {
+        if (sql.includes("INSERT INTO agent_souls")) soulInserts.push(sql);
+        if (sql.startsWith("SELECT 1 FROM soul_templates")) return { rows: [] };
+        return { rows: [], rowCount: 1 };
+      }),
+      release: vi.fn(),
+    };
+    const pool = {
+      query: vi.fn(async () => ({ rows: [1] })),
+      connect: vi.fn(async () => client),
+    } as unknown as Pool;
+
+    const result = await spawnAgentFromDashboard(pool, {
+      handle: "sized",
+      runner: "pi",
+      model: null,
+      soulTemplateID: "light",
+      cwd: "/tmp",
+    });
+    expect(result).toEqual({ kind: "created", id: "sized" });
+    expect(soulInserts).toHaveLength(1);
+    const insert = soulInserts[0];
+    const columns = insert.slice(
+      insert.indexOf("("),
+      insert.indexOf(")"),
+    );
+    expect(columns).toContain("vcpus");
+    expect(columns).toContain("mem_mib");
+    const select = insert.slice(insert.indexOf("SELECT"));
+    expect(select).toContain("vcpus");
+    expect(select).toContain("mem_mib");
+  });
 });

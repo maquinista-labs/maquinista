@@ -220,3 +220,47 @@ func TestRender_TruncatesWithHeadTail(t *testing.T) {
 		t.Errorf("missing truncation marker in:\n%s", rendered)
 	}
 }
+
+// MAQ-292: the optional VM shape is part of the agent spec and follows the
+// same clone lifecycle as the rest of the soul — template -> agent_souls.
+func TestCreateFromTemplate_ClonesVMSizing(t *testing.T) {
+	pool, _ := dbtest.PgContainer(t)
+	if _, err := db.RunMigrations(pool); err != nil {
+		t.Fatalf("migrations: %v", err)
+	}
+	ctx := context.Background()
+
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO soul_templates (id, name, role, goal, vcpus, mem_mib)
+		VALUES ('light', 'Light', 'Reviewer', 'Review lightly.', 1, 256)
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO agents (id, tmux_session, tmux_window) VALUES ('sized1', 's', 'w')
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if err := CreateFromTemplate(ctx, pool, "sized1", "light", Overrides{}); err != nil {
+		t.Fatalf("create from template: %v", err)
+	}
+	got, err := Load(ctx, pool, "sized1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.VCPUs != 1 || got.MemMib != 256 {
+		t.Errorf("clone size = %d vCPU / %d MiB, want 1 / 256", got.VCPUs, got.MemMib)
+	}
+
+	vcpus, mem := 4, 1024
+	if err := CreateFromTemplate(ctx, pool, "sized1", "light", Overrides{VCPUs: &vcpus, MemMib: &mem}); err != nil {
+		t.Fatalf("override: %v", err)
+	}
+	got, err = Load(ctx, pool, "sized1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.VCPUs != 4 || got.MemMib != 1024 {
+		t.Errorf("override size = %d vCPU / %d MiB, want 4 / 1024", got.VCPUs, got.MemMib)
+	}
+}

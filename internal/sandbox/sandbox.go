@@ -163,6 +163,24 @@ type Destroyer interface {
 	Destroy(id string) error
 }
 
+// VMSize is an optional per-instance compute shape. The zero value means
+// "use the backend's configured default"; a non-zero field overrides that
+// dimension for this spawn only. It is intentionally separate from the base
+// Provider interface so backends that cannot size (tmux) need not implement
+// it and callers can fall back to Spawn unchanged.
+type VMSize struct {
+	VCPUs  int
+	MemMib int
+}
+
+// SizedProvider is the optional per-spawn VM-sizing capability (MAQ-292).
+// A provider that implements it honours the agent spec's vcpus/mem_mib on
+// this boot; callers probe for it and otherwise use Provider.Spawn. The
+// zero VMSize must behave exactly like Spawn.
+type SizedProvider interface {
+	SpawnSized(session, id, dir, cmd string, env map[string]string, size VMSize) (Instance, error)
+}
+
 // Stats is per-instance resource accounting (P6: dashboard cost feed,
 // admission control). Populated only by backends that can measure it;
 // the tmux backend reports zero values.

@@ -48,7 +48,7 @@ func roundTrip(t *testing.T, conn net.Conn, line string) protocol.DoneAck {
 
 func startCompletion(t *testing.T, sink CompletionSink) string {
 	t.Helper()
-	srv, err := serveCompletion(filepath.Join(t.TempDir(), "vmux.sock"), "agent-under-test", sink)
+	srv, err := serveCompletion(filepath.Join(shortTempDir(t), "vmux.sock"), "agent-under-test", sink)
 	if err != nil {
 		t.Fatalf("serveCompletion: %v", err)
 	}
@@ -110,7 +110,7 @@ func TestCompletionServer_OversizedLineRefused(t *testing.T) {
 }
 
 func TestCompletionServer_CloseRemovesSocket(t *testing.T) {
-	srv, err := serveCompletion(filepath.Join(t.TempDir(), "vmux.sock"), "a", func(agentID string, envelope []byte) []byte {
+	srv, err := serveCompletion(filepath.Join(shortTempDir(t), "vmux.sock"), "a", func(agentID string, envelope []byte) []byte {
 		return mustAck(protocol.DoneAck{OK: true})
 	})
 	if err != nil {

@@ -180,14 +180,17 @@ export async function spawnAgentFromDashboard(
     // soul.CreateFromTemplate in Go — keep in sync if that signature
     // changes. a2a_envelope is protocol (ADR-0018 D1): the clone must
     // carry it verbatim or the spawned agent renders envelope-less.
+    // vcpus/mem_mib are the optional VM shape (MAQ-292): a dashboard
+    // spawn must inherit the template's sizing or a light template would
+    // silently boot at the fleet default.
     await client.query(
       `INSERT INTO agent_souls
          (agent_id, template_id, name, tagline, role, goal,
           core_truths, boundaries, a2a_envelope, vibe, continuity, extras,
-          allow_delegation, max_iter)
+          allow_delegation, max_iter, vcpus, mem_mib)
        SELECT $1, id, name, tagline, role, goal,
               core_truths, boundaries, a2a_envelope, vibe, continuity, extras,
-              allow_delegation, max_iter
+              allow_delegation, max_iter, vcpus, mem_mib
        FROM soul_templates WHERE id = $2`,
       [spec.handle, spec.soulTemplateID],
     );
