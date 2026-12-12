@@ -1,0 +1,33 @@
+[Unit]
+Description=Cloudflare named tunnel for the maquinista dashboard (outbound-only public HTTPS)
+Documentation=file:///home/barceloneta/code/maquinista/arch/dashboard.md
+Wants=network-online.target maquinista-dashboard.service
+After=network-online.target maquinista-dashboard.service
+
+[Service]
+Type=simple
+# The token is read from TUNNEL_TOKEN in this root-owned EnvironmentFile.
+# Never put it in the repository .env or on the ExecStart command line.
+EnvironmentFile=/etc/maquinista/cloudflared.env
+ExecStart=/usr/local/bin/cloudflared tunnel --no-autoupdate --edge-ip-version auto run
+Restart=always
+RestartSec=5s
+TimeoutStopSec=20s
+
+# cloudflared only needs outbound connectivity (TCP/UDP 7844) and loopback.
+# It never binds a public listener, so no inbound firewall rule is involved.
+DynamicUser=yes
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
