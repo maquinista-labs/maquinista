@@ -4,10 +4,13 @@
 //
 // RO (reviewer — read-only surface, VERDICT parsed host-side):
 //
-//	worktree.tar — `git archive HEAD`: the committed tree of the task
-//	  branch, expanded by the guest init into /work. Only COMMITTED content
-//	  crosses — untracked scratch (.env files, plan notes, credentials) can
-//	  never reach a VM, which is also the credential-hygiene story.
+//	worktree.tar — `git archive <authoritative tip>`: the committed tree of
+//	  the task branch, expanded by the guest init into /work. Only COMMITTED
+//	  content crosses — untracked scratch (.env files, plan notes,
+//	  credentials) can never reach a VM, which is also the
+//	  credential-hygiene story. The tip is origin/<branch> when guest pushes
+//	  are ahead of the host worktree (same rule as the write-back family):
+//	  a reviewer must see the branch the relay carries, not a stale HEAD.
 //
 //	task.bundle — a self-contained git bundle of the task branch: enough
 //	  state for the guest to see the branch structure and compute the
@@ -156,22 +159,6 @@ func commonGitDir(worktree string) (string, error) {
 	return abs, nil
 }
 
-// resolveBaseRef finds the base branch the task branch forked from and
-// returns its merge-base commit with HEAD.
-func resolveBaseRef(worktree string) (string, error) {
-	for _, ref := range baseRefCandidates {
-		if _, err := gitOut(worktree, "rev-parse", "--verify", "--quiet", ref+"^{commit}"); err != nil {
-			continue
-		}
-		base, err := gitOut(worktree, "merge-base", "HEAD", ref)
-		if err != nil {
-			return "", fmt.Errorf("stage: merge-base HEAD %s: %w", ref, err)
-		}
-		return base, nil
-	}
-	return "", fmt.Errorf("stage: no base ref found (tried %s) — a guest reviewer without a base cannot compute the review diff", strings.Join(baseRefCandidates, ", "))
-}
-
 // BuildStageBundle produces the stage artifacts from the task worktree.
 // The map is keyed by /stage basename; values are in-memory copies (the
 // stage seam takes bytes — tens of MB transient per guest spawn). The role
@@ -193,16 +180,35 @@ func buildReplayStage(worktree string) (map[string][]byte, error) {
 	if inside, err := gitOut(worktree, "rev-parse", "--is-inside-work-tree"); err != nil || inside != "true" {
 		return nil, fmt.Errorf("stage: %s is not a git worktree", worktree)
 	}
-	base, err := resolveBaseRef(worktree)
+	// The review surface is the task BRANCH, not the host worktree's local
+	// HEAD: a guest implementor/fixer pushes through the relay and the host
+	// worktree never receives those commits. Snapshot the authoritative tip
+	// (origin/<branch> when strictly ahead) exactly like the write-back
+	// family. A detached worktree has no branch to resolve and keeps HEAD.
+	tip, err := gitOut(worktree, "rev-parse", "HEAD")
+	if err != nil {
+		return nil, fmt.Errorf("stage: rev-parse HEAD: %w", err)
+	}
+	if branch, berr := gitOut(worktree, "branch", "--show-current"); berr == nil && branch != "" {
+		var fromOrigin bool
+		tip, fromOrigin, err = authoritativeTip(worktree, branch)
+		if err != nil {
+			return nil, err
+		}
+		if fromOrigin {
+			log.Printf("stage: %s: guest pushes detected — snapshotting origin/%s (%s), not the stale worktree HEAD", worktree, branch, tip)
+		}
+	}
+	base, err := resolveBaseRefAt(worktree, tip)
 	if err != nil {
 		return nil, err
 	}
 
-	// 1. Committed tree tar. git archive reads HEAD only — the untracked
-	// surface (and everything in it) stays host-side.
-	tarBuf, err := gitBytes(worktree, "archive", "--format=tar", "HEAD")
+	// 1. Committed tree tar. git archive reads the resolved tip only — the
+	// untracked surface (and everything in it) stays host-side.
+	tarBuf, err := gitBytes(worktree, "archive", "--format=tar", tip)
 	if err != nil {
-		return nil, fmt.Errorf("stage: archive HEAD: %w", err)
+		return nil, fmt.Errorf("stage: archive %s: %w", tip, err)
 	}
 
 	// 2. Seed repo → replayed bundle. alternates gives the seed READ access
@@ -238,15 +244,15 @@ func buildReplayStage(worktree string) (map[string][]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("stage: base tree: %w", err)
 	}
-	tip, err := commitTree(seed, stageIdent, baseTree, "", fmt.Sprintf("stage-in: base %s", base))
+	stageTip, err := commitTree(seed, stageIdent, baseTree, "", fmt.Sprintf("stage-in: base %s", base))
 	if err != nil {
 		return nil, err
 	}
-	baseRef := tip
+	baseRef := stageTip
 
 	// Replay every task-branch commit in order: original tree, original
 	// subject, linear chain.
-	commits, err := gitOut(worktree, "rev-list", "--reverse", base+"..HEAD")
+	commits, err := gitOut(worktree, "rev-list", "--reverse", base+".."+tip)
 	if err != nil {
 		return nil, fmt.Errorf("stage: list task commits: %w", err)
 	}
@@ -262,13 +268,13 @@ func buildReplayStage(worktree string) (map[string][]byte, error) {
 		if err != nil {
 			return nil, fmt.Errorf("stage: subject of %s: %w", c, err)
 		}
-		tip, err = commitTree(seed, stageIdent, tree, tip, subject)
+		stageTip, err = commitTree(seed, stageIdent, tree, stageTip, subject)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	if out, err := gitOut(seed, "update-ref", "refs/heads/task", tip); err != nil {
+	if out, err := gitOut(seed, "update-ref", "refs/heads/task", stageTip); err != nil {
 		return nil, fmt.Errorf("stage: ref task: %w (%s)", err, out)
 	}
 	if out, err := gitOut(seed, "update-ref", "refs/heads/origin/main", baseRef); err != nil {
