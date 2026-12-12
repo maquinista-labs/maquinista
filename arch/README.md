@@ -32,5 +32,6 @@ three monorepo slices — `maquinista-ui` (stateless, brisakube) /
 gateway + Postgres, movable tier) — behind a public cloudflared named
 tunnel. Decisions: [ADR-0019](../ADRs/0019-monorepo-vertical-slices.md),
 [ADR-0020](../ADRs/0020-edge-delivery-topology.md). Files above keep
-describing the current state until each slice task (MAQ-84–91) lands, at
-which point the covering file is rewritten.
+describing the current state until each remaining slice task (MAQ-85–91)
+lands, at which point the covering file is rewritten (the named-tunnel half
+of MAQ-84 is already documented in [dashboard.md](dashboard.md)).
