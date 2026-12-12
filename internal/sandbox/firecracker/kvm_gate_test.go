@@ -102,7 +102,7 @@ func gateKillAll() {
 // the test binary mid-session must not leave an FC process behind. Non-gate
 // runs (unit tests) keep the stock behavior — no signal handler installed.
 func TestMain(m *testing.M) {
-	if os.Getenv("MAQUINISTA_KVM_GATE") != "" || os.Getenv("MAQUINISTA_E2_GATE") != "" || os.Getenv("MAQUINISTA_GITRELAY_PROOF") != "" {
+	if os.Getenv("MAQUINISTA_KVM_GATE") != "" || os.Getenv("MAQUINISTA_E2_GATE") != "" || os.Getenv("MAQUINISTA_GITRELAY_PROOF") != "" || os.Getenv("MAQUINISTA_SIZING_GATE") != "" {
 		ch := make(chan os.Signal, 1)
 		signal.Notify(ch, syscall.SIGTERM, syscall.SIGINT)
 		done := make(chan int, 1)

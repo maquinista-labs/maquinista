@@ -36,8 +36,10 @@ means "use the sandbox backend default" (currently 2 vCPU / 512 MiB),
 so existing rows keep their historical behavior with no backfill. A
 light agent can set `1` / `256` and a heavy agent `4` / `1024` without
 changing the fleet default; the clone-at-spawn path carries the pair
-like the rest of the identity, and `soul import` / `export` round-trip
-it through `## VM vcpus` / `## VM mem_mib`. Spawn and reconcile hand the
+like the rest of the identity. Operators set a template with
+`maquinista soul template set-vm <id> <vcpus> <mem_mib>` (0 = backend
+default), per-agent via `soul import`, and `soul import` / `export`
+round-trip it through `## VM vcpus` / `## VM mem_mib`. Spawn and reconcile hand the
 pair to the optional `sandbox.SizedProvider` capability
 (`firecracker.Provider.SpawnSized`); a backend without it (tmux)
 ignores the hint and uses the plain `Spawn` contract.

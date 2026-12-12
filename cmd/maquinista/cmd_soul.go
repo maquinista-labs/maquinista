@@ -105,11 +105,28 @@ var soulTemplateSetDefaultCmd = &cobra.Command{
 	},
 }
 
+var soulTemplateSetVMCmd = &cobra.Command{
+	Use:   "set-vm <id> <vcpus> <mem_mib>",
+	Short: "Set a template's optional per-agent VM shape (0 = backend default)",
+	Args:  cobra.ExactArgs(3),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		vcpus, err := strconv.Atoi(args[1])
+		if err != nil || vcpus < 0 {
+			return fmt.Errorf("vcpus must be a non-negative integer, got %q", args[1])
+		}
+		memMib, err := strconv.Atoi(args[2])
+		if err != nil || memMib < 0 {
+			return fmt.Errorf("mem_mib must be a non-negative integer, got %q", args[2])
+		}
+		return runSoulTemplateSetVM(args[0], vcpus, memMib)
+	},
+}
+
 func init() {
 	soulRenderCmd.Flags().IntVar(&soulRenderMaxChars, "max-chars", 32000, "truncate rendered output to this many chars (0=no truncation)")
 	soulImportCmd.Flags().BoolVar(&soulImportForce, "force", false, "proceed despite warn-severity prompt-injection findings")
 
-	soulTemplateCmd.AddCommand(soulTemplateListCmd, soulTemplateShowCmd, soulTemplateSetDefaultCmd)
+	soulTemplateCmd.AddCommand(soulTemplateListCmd, soulTemplateShowCmd, soulTemplateSetDefaultCmd, soulTemplateSetVMCmd)
 	soulCmd.AddCommand(soulRenderCmd, soulShowCmd, soulImportCmd, soulExportCmd, soulTemplateCmd)
 	rootCmd.AddCommand(soulCmd)
 }
@@ -238,6 +255,23 @@ func runSoulTemplateShow(id string) error {
 		Continuity: tpl.Continuity, Extras: tpl.Extras,
 		VCPUs: tpl.VCPUs, MemMib: tpl.MemMib,
 	}, 0))
+	return nil
+}
+
+func runSoulTemplateSetVM(id string, vcpus, memMib int) error {
+	if err := connectDB(); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	tag, err := pool.Exec(ctx, `UPDATE soul_templates SET vcpus=$2, mem_mib=$3 WHERE id=$1`, id, vcpus, memMib)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("no template: %s", id)
+	}
+	fmt.Printf("Template %s VM shape → %d vCPU / %d MiB (0 = backend default)\n", id, vcpus, memMib)
 	return nil
 }
 
