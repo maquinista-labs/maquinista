@@ -93,7 +93,8 @@ make build` to refresh the embedded release bundle.
 | Variable | Default | Purpose |
 |---|---|---|
 | `MAQUINISTA_DASHBOARD_LISTEN` | `127.0.0.1:8900` | Listen address |
-| `MAQUINISTA_DASHBOARD_AUTH` | `none` | Auth mode (`none` / `password` / `telegram`) |
+| `MAQUINISTA_DASHBOARD_AUTH` | `password` | Auth mode (`none` / `password` / `telegram`); the public tunnel path requires `password` |
+| `MAQUINISTA_DASHBOARD_AUTO_TUNNEL` | `1` | Legacy Quick Tunnel at orchestrator boot; set `0` on boxes using the named tunnel |
 | `MAQUINISTA_DASHBOARD_THEME` | `system` | Default theme (`system` / `dark` / `light`) |
 | `MAQUINISTA_DASHBOARD_NODE_BIN` | `node` | Node executable path (override for nvm/asdf shims) |
 | `MAQUINISTA_DASHBOARD_DB_MAX` | `5` | Max pg pool connections on the Next side |
@@ -101,11 +102,11 @@ make build` to refresh the embedded release bundle.
 
 ## Auth modes
 
-### `none` (default)
+### `none`
 
-No auth. Fine for loopback-only deployments where the network layer
-(e.g. Tailscale) provides the trust boundary. Bind to `127.0.0.1`
-and don't expose externally.
+No auth. Only for loopback-only deployments where the network layer
+(e.g. Tailscale) provides the trust boundary. Never use it behind the
+public named tunnel; the tunnel path is `password`-only.
 
 ### `password`
 
@@ -141,6 +142,16 @@ Account locks for 15 min after 5 failed attempts. Logout via
 Deferred. `/auth` currently renders a stub banner. See
 [`plans/active/dashboard-telegram-auth.md`](../plans/active/dashboard-telegram-auth.md)
 for the magic-link-via-bot implementation plan.
+
+## Public access (named tunnel)
+
+The public URL is served by a Cloudflare named tunnel supervised by
+`maquinista-tunnel.service`, never by an inbound port on the host. Setup,
+token location, mobile verification and rollback live in the architecture
+runbook: [`arch/dashboard.md`](../arch/dashboard.md#tunnel--named-public-https-edge-maq-84-adr-0020-fase-0).
+
+The Telegram `/dashboard` Quick Tunnel remains an ephemeral fallback for a
+quick loopback peek; it is not the stable product URL.
 
 ## Running tests
 
