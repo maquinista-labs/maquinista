@@ -178,11 +178,21 @@ mkdir -p "$STAGE/work"
 # No networking stack of any kind: vsock only.
 rm -rf "$STAGE/etc/network"
 
-echo "== install guest runners: node + pi (z.ai) + git + curl"
+echo "== install guest runners: node + pi (z.ai) + git + curl + probes"
 # P4-7: the default runner is pi on z.ai GLM (Otavio 03/12 — pi instead of
 # claude/anthropic). The build host needs network here: apk (Alpine CDN)
 # and npm (registry). pi-coding-agent 0.73.1 is the deployed box version —
 # do NOT bump until fork/session equivalence is verified (pi skill).
+#
+# MAQ-351 guest tooling contract: jq + ripgrep are baked because legs use
+# them constantly for JSON/regex probes and they are tiny (Alpine 3.21
+# package payload / installed: jq 152K/348K + oniguruma 181K/535K +
+# ripgrep 1.39M/3.26M ≈ 1.7 MiB download / 4.1 MiB installed; libgcc and
+# libpcre2 are already present as curl/git/node deps). A Go toolchain is
+# deliberately NOT baked: the repo gate stays host-side on the pushed tree
+# (merge quality gate + reviewer round), per ADR-0021 condition 3. Do not
+# add it here without a new weight/ownership decision — it is 250-400 MB
+# uncompressed and taxes every per-VM disk copy.
 APK="$STAGE/sbin/apk"
 # Alpine ≥3.21 ships a DYNAMIC apk (musl + libcrypto) that can't run on the
 # glibc build host — execute it through the stage's own musl loader with the
@@ -195,10 +205,13 @@ fi
 # --no-scripts: post-install/trigger scripts need chroot (unprivileged build
 # can't). The only lossy one is update-ca-certificates — regenerate the bundle
 # by hand right after (guest git does its own TLS inside the CONNECT tunnel).
-LD_LIBRARY_PATH="$STAGE/usr/lib" "$LOADER" "$APK" --root "$STAGE" --arch x86_64 --initdb --no-scripts add nodejs npm git curl iproute2
+STAGE_BYTES_BEFORE_APK=$(du -sb "$STAGE" | cut -f1)
+LD_LIBRARY_PATH="$STAGE/usr/lib" "$LOADER" "$APK" --root "$STAGE" --arch x86_64 --initdb --no-scripts add nodejs npm git curl iproute2 jq ripgrep
+STAGE_BYTES_AFTER_APK=$(du -sb "$STAGE" | cut -f1)
+echo "== guest packages: stage content ${STAGE_BYTES_BEFORE_APK} -> ${STAGE_BYTES_AFTER_APK} B (+$((STAGE_BYTES_AFTER_APK - STAGE_BYTES_BEFORE_APK)))"
 mkdir -p "$STAGE/etc/ssl/certs"
 cat "$STAGE"/usr/share/ca-certificates/mozilla/*.crt > "$STAGE/etc/ssl/certs/ca-certificates.crt" 2>/dev/null || true
-for bin in node git curl; do
+for bin in node git curl jq rg; do
   if [ ! -x "$STAGE/usr/bin/$bin" ]; then
     echo "mkrootfs: $bin missing or not executable in stage — refusing to bake" >&2
     exit 1
@@ -322,5 +335,8 @@ chmod 755 "$STAGE/usr/bin/pi"
 echo "== build image ($SIZE) via mke2fs -d"
 rm -f "$OUT"
 MKE2FS=$(command -v mke2fs || echo /sbin/mke2fs)  # ssh non-login shells often miss /sbin in PATH
+FINAL_STAGE_BYTES=$(du -sb "$STAGE" | cut -f1)
+echo "== final stage content: ${FINAL_STAGE_BYTES} B"
 "$MKE2FS" -q -t ext4 -d "$STAGE" "$OUT" "$SIZE"
 echo "== OK: $OUT ($(du -h "$OUT" | cut -f1))"
+echo "== image size: apparent $(stat -c '%s' "$OUT" 2>/dev/null || echo unknown) B, allocated $(du -B1 "$OUT" | cut -f1) B"
