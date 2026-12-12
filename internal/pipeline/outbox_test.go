@@ -20,25 +20,39 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/db"
 )
 
-// seedOutboxWorktree creates a temp git repo with one commit on a known
-// branch so git.CurrentBranch resolves deterministically.
+// seedOutboxWorktree creates a temp git repo with an origin remote, main
+// pushed, and a task branch one commit ahead so git.CurrentBranch resolves
+// deterministically AND the MAQ-350 delivery gate sees a real artifact.
 func seedOutboxWorktree(t *testing.T) string {
 	t.Helper()
-	dir := t.TempDir()
-	run := func(args ...string) {
+	root := t.TempDir()
+	origin := filepath.Join(root, "origin.git")
+	dir := filepath.Join(root, "work")
+	runIn := func(in string, args ...string) {
 		t.Helper()
-		cmd := exec.Command("git", args...)
-		cmd.Dir = dir
+		cmd := exec.Command("git", append([]string{"-C", in}, args...)...)
 		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %v: %s", args, err, out)
+			t.Fatalf("git %v in %s: %v: %s", args, in, err, out)
 		}
 	}
-	run("init", "-b", "feat/outbox-task")
+	runIn(root, "init", "--bare", "-b", "main", origin)
+	runIn(root, "init", "-b", "main", dir)
+	runIn(dir, "config", "user.email", "test@maquinista")
+	runIn(dir, "config", "user.name", "test")
 	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("outbox\n"), 0o644); err != nil {
 		t.Fatalf("write readme: %v", err)
 	}
-	run("add", ".")
-	run("-c", "user.email=test@maquinista", "-c", "user.name=test", "commit", "-m", "init")
+	runIn(dir, "add", ".")
+	runIn(dir, "commit", "-m", "init")
+	runIn(dir, "remote", "add", "origin", origin)
+	runIn(dir, "push", "-u", "origin", "main")
+	runIn(dir, "checkout", "-b", "feat/outbox-task")
+	if err := os.WriteFile(filepath.Join(dir, "task.txt"), []byte("task\n"), 0o644); err != nil {
+		t.Fatalf("write task: %v", err)
+	}
+	runIn(dir, "add", ".")
+	runIn(dir, "commit", "-m", "task work")
+	runIn(dir, "push", "-u", "origin", "feat/outbox-task")
 	return dir
 }
 
@@ -295,6 +309,50 @@ func TestOutbox_GuestOpenPR_CreatesWithoutStatusFlip(t *testing.T) {
 	}
 	if gh.prCreateCalls != 1 || len(gh.createdPRs) != 1 || gh.createdPRs[0] != "feat/outbox-task" {
 		t.Fatalf("gh calls = %d %v, want one create on the worktree's branch", gh.prCreateCalls, gh.createdPRs)
+	}
+}
+
+// TestOutbox_OpenPR_RefusesNothingDelivered (MAQ-350): the outbox is the
+// other door that opens a PR. A branch with no commits past origin/main
+// must fail BEFORE gh create/adopt, leaving the task's state untouched.
+func TestOutbox_OpenPR_RefusesNothingDelivered(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	worktree := seedOutboxWorktree(t)
+	// Rewind the task branch to main and publish that: zero delivered
+	// commits, the exact MAQ-350 shape.
+	for _, args := range [][]string{
+		{"reset", "--hard", "origin/main"},
+		{"push", "--force", "origin", "feat/outbox-task"},
+	} {
+		cmd := exec.Command("git", append([]string{"-C", worktree}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	execOK(t, pool, `INSERT INTO tasks (id, title, status, worktree_path)
+		VALUES ('ob-empty', 'empty delivery', 'ready_to_merge', $1)`, worktree)
+	execOK(t, pool, `INSERT INTO task_outbox (task_id, kind) VALUES ('ob-empty', 'open_pr')`)
+
+	gh := &fakeGh{prCreateURL: "https://github.com/o/r/pull/404"}
+	it := claimOne(t, pool, "ob-empty")
+	if err := runIntent(ctx, pool, gh, DefaultOutboxConfig(), it); err != nil {
+		t.Fatalf("runIntent: %v", err)
+	}
+	if gh.prCreateCalls != 0 {
+		t.Fatalf("PRCreate called %d times on an empty branch, want 0", gh.prCreateCalls)
+	}
+	var status, prURL string
+	if err := pool.QueryRow(ctx,
+		`SELECT status, COALESCE(pr_url, '') FROM tasks WHERE id='ob-empty'`).
+		Scan(&status, &prURL); err != nil {
+		t.Fatal(err)
+	}
+	if status != "ready_to_merge" || prURL != "" {
+		t.Fatalf("task after refusal: status=%q pr_url=%q, want ready_to_merge/NULL", status, prURL)
+	}
+	if s := intentStatus(t, pool, it.ID); s != "pending" {
+		t.Fatalf("intent status = %s, want pending (retryable, not completed)", s)
 	}
 }
 

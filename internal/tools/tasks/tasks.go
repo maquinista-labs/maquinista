@@ -12,6 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	gitrepo "github.com/maquinista-labs/maquinista/internal/git"
 	"github.com/maquinista-labs/maquinista/internal/pipeline"
 )
 
@@ -103,9 +104,49 @@ func ValidateDAG(ctx context.Context, pool *pgxpool.Pool) error {
 // instead of costing a full reviewer round to re-derive an approval it
 // already has; the note says "PR linked". Fresh tasks (and any other
 // status) keep the first-open behavior: flip to 'review' + announce.
+//
+// Delivery is an artifact fact, not a URL claim (MAQ-350): before any
+// transition fires, the task branch is fetched and must carry commits past
+// origin/main with a non-empty diff. A URL for an empty/absent branch keeps
+// the task out of review and is refused loudly with the typed
+// git.NothingDeliveredError; idempotent re-sets bypass the check (the
+// transition already happened).
 func SetPRUrl(ctx context.Context, pool *pgxpool.Pool, taskID, url string) error {
 	var title, status string
+	var prURL, prState, worktree *string
 	err := pool.QueryRow(ctx, `
+		SELECT title, status, pr_url, pr_state, worktree_path
+		FROM tasks WHERE id = $1
+	`, taskID).Scan(&title, &status, &prURL, &prState, &worktree)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("no task %q", taskID)
+	}
+	if err != nil {
+		return err
+	}
+
+	// The guarded UPDATE below would be a no-op: this exact PR state is
+	// already recorded on a task in a target state. Keep MAQ-22 idempotence
+	// (silent re-set) without re-verifying an artifact that may have since
+	// been cleaned up.
+	if prURL != nil && *prURL == url && prState != nil && *prState == "open" &&
+		(status == "review" || status == "ready_to_merge") {
+		return nil
+	}
+
+	// MAQ-350: verify delivery BEFORE the state transition. A failure leaves
+	// the task exactly where it was and announces the refusal verbatim.
+	wt := ""
+	if worktree != nil {
+		wt = *worktree
+	}
+	if _, derr := gitrepo.CheckDelivery(wt, "", "origin/main"); derr != nil {
+		_ = pipeline.NotifyTaskf(ctx, pool, taskID,
+			"⛔ %s: set-pr refused — %v. Task stays %s.", title, derr, status)
+		return derr
+	}
+
+	err = pool.QueryRow(ctx, `
 		UPDATE tasks
 		SET pr_url = $2, pr_state = 'open',
 		    status = CASE WHEN status = 'ready_to_merge' THEN status ELSE 'review' END
@@ -117,8 +158,7 @@ func SetPRUrl(ctx context.Context, pool *pgxpool.Pool, taskID, url string) error
 		RETURNING title, status
 	`, taskID, url).Scan(&title, &status)
 	if errors.Is(err, pgx.ErrNoRows) {
-		// Either the task does not exist, or this exact PR state is already
-		// recorded (idempotent re-set — transition already announced).
+		// Raced into the target state after the read above (idempotent).
 		var exists bool
 		if qerr := pool.QueryRow(ctx,
 			`SELECT EXISTS (SELECT 1 FROM tasks WHERE id = $1)`, taskID).Scan(&exists); qerr != nil {

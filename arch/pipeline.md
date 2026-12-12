@@ -1149,8 +1149,15 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
   (`tools.SetPRUrl`'s guarded flip; a new URL re-announces, an idempotent
   re-set does not, and a task already in `ready_to_merge` keeps that
   status — the URL stamps in with a "PR linked" note instead of a review
-  downgrade, so the merge enqueue pass picks it up immediately — MAQ-325), gate red (CI below cap), and requeue-after-heal (the
-  stale-claim reaper). Cross-package arms use the exported `Notifyf` /
+  downgrade, so the merge enqueue pass picks it up immediately — MAQ-325).
+  The flip is gated on the artifact (MAQ-350): `SetPRUrl` fetches origin/
+  `<branch>` and requires `origin/main..origin/<branch>` non-empty with a
+  non-empty three-dot diff; otherwise the typed `git.NothingDeliveredError`
+  leaves the task untouched and a ⛔ note names the refusal. The outbox's
+  `openPRForTask` runs the same gate before adopt/create, so neither door
+  can buy a reviewer round on an empty branch. The same journey covers
+  gate red (CI below cap) and requeue-after-heal (the stale-claim reaper).
+  Cross-package arms use the exported `Notifyf` /
   `TaskTitle`; the dead-Telegram contract holds — a failed note is logged
   and never fails the transition it reports.
 - GitHub is behind `pipeline.GhRunner` (interface: `PRChecks`,
