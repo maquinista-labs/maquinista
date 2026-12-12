@@ -38,6 +38,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/maquinista-labs/maquinista/internal/db"
+	gitrepo "github.com/maquinista-labs/maquinista/internal/git"
 	"github.com/maquinista-labs/maquinista/internal/mailbox"
 )
 
@@ -268,6 +269,13 @@ func RunDispatch(ctx context.Context, pool *pgxpool.Pool, cfg DispatchConfig, sp
 		}
 		if err := promptPass(ctx, pool, cfg.Gh); err != nil {
 			log.Printf("pipeline: dispatch: prompt pass: %v", err)
+		}
+		// MAQ-92: a fixer turn end with new commits is a completed fix
+		// missing only the done verb — re-review immediately instead of
+		// re-fixing the same findings. Runs before the nudge so the guard
+		// (turn_end_nudged) is still free.
+		if err := fixerTurnEndReReviewPass(ctx, pool, cfg.SessionName, killWindow); err != nil {
+			log.Printf("pipeline: dispatch: fixer turn-end re-review pass: %v", err)
 		}
 		// ADR-0008 F3: one-shot completion nudges for review legs — runs
 		// before the verdict pass so a turn-ended reviewer is re-prompted
@@ -916,6 +924,7 @@ func enqueueReviewPrompt(ctx context.Context, pool *pgxpool.Pool, g GhRunner, ag
 // reads it; verdictPass scans past it.
 const liveReviewersSQL = `
 SELECT a.id, a.tmux_session, a.tmux_window, t.id, t.title, t.review_rounds,
+       COALESCE(t.worktree_path, ''),
        ` + FreezeCauseSelectSQL + `
 FROM agents a
 JOIN tasks t ON t.id = a.task_id
@@ -1073,6 +1082,7 @@ type liveReviewer struct {
 	agentID, session, window, taskID string
 	taskTitle                        string
 	round                            int
+	worktree                         string
 	cause                            string
 }
 
@@ -1081,6 +1091,7 @@ type liveReviewer struct {
 // expression as liveReviewersSQL (ADR-0008 watchdog classification).
 const liveFixersSQL = `
 SELECT a.id, a.tmux_session, a.tmux_window, t.id, t.title, t.review_rounds,
+       COALESCE(t.worktree_path, ''),
        ` + FreezeCauseSelectSQL + `
 FROM agents a
 JOIN tasks t ON t.id = a.task_id
@@ -1360,6 +1371,7 @@ func recordFixEpisode(ctx context.Context, pool *pgxpool.Pool, agentID, taskID s
 	`, taskID, agentID); err != nil {
 		return fmt.Errorf("claim task for fixer: %w", err)
 	}
+	recordFixBase(ctx, pool, taskID, round, taskWorktree(ctx, pool, taskID))
 	// MAQ-22: the episode marker above is the exactly-once guard — it is
 	// what fixerCandidatesSQL keys on — so the round-started one-liner
 	// fires exactly once per fixer episode. Task-stamped (MAQ-37): links
@@ -1375,6 +1387,181 @@ func recordFixEpisode(ctx context.Context, pool *pgxpool.Pool, agentID, taskID s
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+// ---- fixer episode progress (MAQ-92) --------------------------------
+//
+// A fixer can push its commits and still end the turn without
+// maquinista-done (silent success). Re-arming the SAME episode forever is
+// the churn loop: no new work, no round advance, no terminal park. The
+// watchdog therefore asks one question before re-arming — did the branch
+// actually move during the episode?
+//
+// The baseline is recorded when the round's FIRST fixer spawns (a
+// fix_base task_context row, kind-scoped to the round) and preserved across
+// watchdog re-arms, so a later leg cannot hide an earlier push by
+// re-recording the tip. Both the local HEAD and the remote-tracking branch
+// are compared: guest fixers push through the relay while the host worktree
+// stays stale (the MAQ-304 shape), so local-HEAD-only detection misses the
+// evidence. Legacy episodes without a baseline fall back to the commit
+// timestamp vs the fix row's start time.
+
+const fixBaseKind = "fix_base"
+
+// taskWorktree resolves a task's worktree path ("" when unset).
+func taskWorktree(ctx context.Context, q queryRow, taskID string) string {
+	var wt *string
+	if err := q.QueryRow(ctx, `SELECT worktree_path FROM tasks WHERE id = $1`, taskID).Scan(&wt); err != nil || wt == nil {
+		return ""
+	}
+	return *wt
+}
+
+// fixRemoteSHA resolves origin/<current-branch> in a worktree, best effort.
+func fixRemoteSHA(worktree string) string {
+	branch, err := gitrepo.CurrentBranch(worktree)
+	if err != nil || branch == "" || branch == "HEAD" {
+		return ""
+	}
+	sha, err := gitrepo.RevParse(worktree, "origin/"+branch)
+	if err != nil {
+		return ""
+	}
+	return sha
+}
+
+// recordFixBase records the episode's starting tip once per round. The NOT
+// EXISTS guard is deliberate: watchdog re-arms re-use the same round and
+// must keep the original baseline, otherwise a pushed commit from an
+// earlier leg is forgotten and the next retire re-fixes from scratch.
+func recordFixBase(ctx context.Context, pool *pgxpool.Pool, taskID string, round int, worktree string) {
+	wt := strings.TrimSpace(worktree)
+	if wt == "" {
+		return
+	}
+	if st, err := os.Stat(wt); err != nil || !st.IsDir() {
+		return
+	}
+	local, err := gitrepo.RevParse(wt, "HEAD")
+	if err != nil || local == "" {
+		return
+	}
+	content := fmt.Sprintf("round %d %s %s", round, local, fixRemoteSHA(wt))
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO task_context (task_id, agent_id, kind, content)
+		SELECT $1, 'pipeline', $2, $3
+		WHERE NOT EXISTS (
+		      SELECT 1 FROM task_context
+		      WHERE task_id = $1 AND kind = $2 AND content LIKE $4)
+	`, taskID, fixBaseKind, content, fmt.Sprintf("round %d %%", round)); err != nil {
+		log.Printf("pipeline: dispatch: record fix baseline %s round %d: %v", taskID, round, err)
+	}
+}
+
+// loadFixBaseline reads the round's recorded local/remote tips.
+func loadFixBaseline(ctx context.Context, pool *pgxpool.Pool, taskID string, round int) (local, remote string, ok bool, err error) {
+	var content string
+	err = pool.QueryRow(ctx, `
+		SELECT content FROM task_context
+		WHERE task_id = $1 AND kind = $2 AND content LIKE $3
+		ORDER BY created_at ASC LIMIT 1
+	`, taskID, fixBaseKind, fmt.Sprintf("round %d %%", round)).Scan(&content)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", "", false, nil
+	}
+	if err != nil {
+		return "", "", false, err
+	}
+	fields := strings.Fields(content)
+	if len(fields) < 3 || fields[2] == "" {
+		return "", "", false, nil
+	}
+	if len(fields) >= 4 {
+		remote = fields[3]
+	}
+	return fields[2], remote, true, nil
+}
+
+// fixEpisodeAdvanced reports whether the task branch moved since the fixer
+// episode began. Best-effort by design: an unreadable worktree/git failure
+// reads false (the caller then applies the churn budget rather than
+// silently trusting a phantom push).
+func fixEpisodeAdvanced(ctx context.Context, pool *pgxpool.Pool, taskID string, round int, worktree string) bool {
+	wt := strings.TrimSpace(worktree)
+	if wt == "" {
+		return false
+	}
+	if st, err := os.Stat(wt); err != nil || !st.IsDir() {
+		return false
+	}
+	// Guest pushes land on origin, not in the host worktree; refresh before
+	// comparing. Failure is harmless (offline/relay hiccup → local check).
+	_ = gitrepo.Fetch(wt, "origin")
+	local, err := gitrepo.RevParse(wt, "HEAD")
+	if err != nil || local == "" {
+		return false
+	}
+	remote := fixRemoteSHA(wt)
+
+	baseLocal, baseRemote, ok, err := loadFixBaseline(ctx, pool, taskID, round)
+	if err == nil && ok {
+		if baseLocal != "" && baseLocal != local {
+			return true
+		}
+		if remote != "" {
+			// A branch that had no remote tip at episode start, or whose
+			// remote tip moved, carries the fixer's push.
+			if baseRemote == "" || baseRemote != remote {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Legacy episode (no baseline row): compare the branch tip's commit time
+	// with the fix row that launched the episode.
+	var started time.Time
+	if err := pool.QueryRow(ctx, `
+		SELECT created_at FROM task_context
+		WHERE task_id = $1 AND kind = 'fix' AND content = $2
+		ORDER BY created_at DESC LIMIT 1
+	`, taskID, fmt.Sprintf("round %d", round)).Scan(&started); err != nil {
+		return false
+	}
+	if t, err := gitrepo.CommitTime(wt, "HEAD"); err == nil && !t.Before(started) {
+		return true
+	}
+	branch, berr := gitrepo.CurrentBranch(wt)
+	if berr == nil && branch != "" && branch != "HEAD" {
+		if t, err := gitrepo.CommitTime(wt, "origin/"+branch); err == nil && !t.Before(started) {
+			return true
+		}
+	}
+	return false
+}
+
+// reReviewFixerTx is the silent-success-with-push transition: the fixer's
+// work is on the branch, only the done verb went missing. Send the task to
+// review (the MarkDone done-path shape) instead of re-running the fixer on
+// findings it already resolved. Guarded on changes_requested; a raced row
+// leaves the retire as the only write.
+func reReviewFixerTx(ctx context.Context, tx pgx.Tx, taskID, agentID string, round int) error {
+	tag, err := tx.Exec(ctx, `
+		UPDATE tasks
+		SET status = 'review', done_at = NOW(), claimed_by = NULL, claimed_at = NULL
+		WHERE id = $1 AND status = 'changes_requested'
+	`, taskID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return nil
+	}
+	_, err = tx.Exec(ctx, `
+		INSERT INTO task_context (task_id, agent_id, kind, content)
+		VALUES ($1, $2, 'verdict', $3)
+	`, taskID, agentID, fmt.Sprintf("silent_success: fixer pushed new commits in round %d but ended its turn without maquinista-done; task sent straight to review (no respawn budget burned)", round))
+	return err
 }
 
 // fixerPromptBody is the per-episode briefing. The fixer soul carries the
@@ -1429,7 +1616,7 @@ func scanReviewers(ctx context.Context, pool *pgxpool.Pool, sql string, args []a
 	defer rows.Close()
 	for rows.Next() {
 		var r liveReviewer
-		if err := rows.Scan(&r.agentID, &r.session, &r.window, &r.taskID, &r.taskTitle, &r.round, &r.cause); err != nil {
+		if err := rows.Scan(&r.agentID, &r.session, &r.window, &r.taskID, &r.taskTitle, &r.round, &r.worktree, &r.cause); err != nil {
 			return err
 		}
 		*out = append(*out, r)

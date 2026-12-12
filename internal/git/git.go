@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // ConflictError is returned when a merge has conflicts.
@@ -215,6 +217,22 @@ func SymbolicRefRemoteHead(dir, remote string) (string, error) {
 // RevParse returns the full SHA for a ref in the given directory.
 func RevParse(dir, ref string) (string, error) {
 	return revParse(dir, ref)
+}
+
+// CommitTime returns a ref's commit time (git log -1 --format=%ct). Used by
+// pipeline freeze heuristics to tell whether an episode start predates the
+// branch tip when no explicit baseline was recorded (legacy episodes).
+func CommitTime(dir, ref string) (time.Time, error) {
+	cmd := exec.Command("git", "-C", dir, "log", "-1", "--format=%ct", ref)
+	out, err := cmd.Output()
+	if err != nil {
+		return time.Time{}, fmt.Errorf("git log -1 --format=%%ct %s in %s: %w", ref, dir, err)
+	}
+	secs, err := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("parse commit time for %s in %s: %w", ref, dir, err)
+	}
+	return time.Unix(secs, 0), nil
 }
 
 // RemoteURL returns the fetch URL configured for the given remote

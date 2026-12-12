@@ -29,8 +29,9 @@
 // On freeze: retire the row (the guarded UPDATE is the exactly-once 🆘
 // dedup), kill the pane, re-dispatch per role — reviewer → fresh -rN
 // reviewer in-round (task stays 'review'; dispatchPass mints), fixer →
-// episode re-armed (fix row released; fixerPass mints — or, for episodes
-// the fixer pass cannot re-derive, a ready requeue; MAQ-54), implementor →
+// straight to review when its branch moved (MAQ-92) or an episode re-arm
+// (fix row released; fixerPass mints — or, for episodes the fixer pass
+// cannot re-derive, a ready requeue; MAQ-54), implementor →
 // claim requeued to 'ready' (taskscheduler.RetireFrozenClaims + the
 // stale-claim reaper). Mergers keep their needs-human park: the money path
 // keeps a human gate. Every auto-retire notifies; a heal is never silent.
@@ -119,8 +120,18 @@ const (
 	// after it — the agent finished speaking and never called
 	// `maquinista-done` (the 08/10 MAQ-37 r8 incident shape). Retires
 	// WITHOUT burning respawn budget; the implementor phase goes straight
-	// to review when the artifacts allow (open PR + branch up to date).
+	// to review when the artifacts allow (open PR + branch up to date),
+	// and a fixer that actually pushed commits is sent straight to review
+	// (MAQ-92) instead of re-fixing resolved findings.
 	CauseSilentSuccess = "silent_success"
+	// CauseSilentSuccessNoWork: a silent-success FIXER whose branch did not
+	// move during the episode — the turn ended without the done verb and
+	// without the work the episode exists to do. Unlike a real silent
+	// success this is a churn failure: re-arming it for free (MAQ-92's PR
+	// #77 loop) never advances the round or reaches the terminal park. The
+	// retire DOES spend the respawn budget, so a commit-less re-arm loop
+	// ends in pending_approval + the operator card after the cap.
+	CauseSilentSuccessNoWork = "silent_success_no_work"
 	// CauseTrueFreeze: no turn end observed (crash, hang mid-turn — the
 	// transcript grew after the last turn end, or never showed one).
 	// Counts against the respawn cap.
@@ -199,25 +210,25 @@ func FreezeRespawnCapFromEnv() int {
 
 // CountFreezeRetires counts one arm's prior respawn-burning retirements for
 // a task — the observation rows each guarded retire writes are the respawn
-// budget's ledger. Only 'true_freeze' burns budget: a leg that streamed and
+// budget's ledger. 'true_freeze' burns budget: a leg that streamed and
 // then hung (the MAQ-31 silent-worker class) may have lost work, so its
-// retries are bounded by the cap. 'silent_success' retires free (turn end
-// observed, no done verb — completed work is not a freeze failure), and
-// since MAQ-343 'first_token_stall' retires free too: a leg that never
-// streamed did no work, so three infrastructure retries must requeue rather
-// than park needs-human. The prefix is arm- and round-scoped ('watchdog:
-// reviewer frozen (round 2)'), so each new round starts with a fresh
-// budget. Rows from before the cause column existed carry NULL and stop
-// counting — a deploy-time budget reset per task+round, bounded and
-// harmless (the systemic-outage loop the cap guards against re-parks within
-// ~2h at the default bounds).
+// retries are bounded by the cap. Since MAQ-92 a fixer silent success that
+// produced NO new commit ('silent_success_no_work') burns budget too: the
+// turn ended without work and without the done verb, and a free re-arm is
+// exactly the churn loop that never reaches the terminal park. A silent
+// success WITH work and 'first_token_stall' retires stay free: completed
+// work is not a freeze failure, and a leg that never streamed did no work.
+// The prefix is arm- and round-scoped ('watchdog: reviewer frozen (round
+// 2)'), so each new round starts with a fresh budget. Rows from before the
+// cause column existed carry NULL and stop counting — a deploy-time budget
+// reset per task+round, bounded and harmless.
 func CountFreezeRetires(ctx context.Context, pool *pgxpool.Pool, taskID, prefix string) (int, error) {
 	var n int
 	err := pool.QueryRow(ctx, `
 		SELECT COUNT(*) FROM task_context
 		WHERE task_id = $1 AND kind = 'observation'
-		  AND content LIKE $2 || '%' AND cause = $3
-	`, taskID, prefix, CauseTrueFreeze).Scan(&n)
+		  AND content LIKE $2 || '%' AND cause IN ($3, $4)
+	`, taskID, prefix, CauseTrueFreeze, CauseSilentSuccessNoWork).Scan(&n)
 	return n, err
 }
 
@@ -272,6 +283,60 @@ func ParkEpisodeTx(ctx context.Context, tx pgx.Tx, taskID, fromStatus, why strin
 	_, err = tx.Exec(ctx,
 		`INSERT INTO task_context (task_id, kind, content) VALUES ($1, 'verdict', $2)`, taskID, why)
 	return err
+}
+
+// fixerTurnEndCandidatesSQL is the turn-end trigger for MAQ-92: a live
+// fixer whose clean turn end has not been checked yet. The pass runs before
+// nudgePass, so a fixer that pushed its commits is re-reviewed immediately
+// instead of waiting out the freeze bound. The fix_turn_check marker dedups
+// per turn end (and, unlike turn_end_nudged, does not miss a second turn
+// end after the one-shot nudge: the evidence's nudge-then-commit sequence).
+const fixerTurnEndCandidatesSQL = liveFixersSQL + `
+  AND a.last_turn_end_at IS NOT NULL
+  AND NOT EXISTS (
+        SELECT 1 FROM task_context c
+        WHERE c.task_id = t.id AND c.kind = 'fix_turn_check'
+          AND c.created_at >= a.last_turn_end_at)`
+
+// fixerTurnEndReReviewPass turns a pushed-but-undone fixer's turn end into
+// a re-review transition (MAQ-92). It never completes on the fixer's
+// behalf: when the branch did not move, the normal nudge/watchdog path
+// still owns the episode.
+func fixerTurnEndReReviewPass(ctx context.Context, pool *pgxpool.Pool, sessionName string, killWindow func(session, windowID string) error) error {
+	var fixers []liveReviewer
+	if err := scanReviewers(ctx, pool, fixerTurnEndCandidatesSQL, nil, &fixers); err != nil {
+		return err
+	}
+	for _, r := range fixers {
+		if !fixEpisodeAdvanced(ctx, pool, r.taskID, r.round, r.worktree) {
+			// Remember that this turn end was checked without a new commit;
+			// a later turn end (the nudge-then-commit shape) is a fresh
+			// candidate and may still re-review.
+			if _, err := pool.Exec(ctx, `
+				INSERT INTO task_context (task_id, agent_id, kind, content)
+				VALUES ($1, $2, 'fix_turn_check', 'turn end checked: no new commit yet')
+			`, r.taskID, r.agentID); err != nil {
+				log.Printf("pipeline: dispatch: fixer turn-end check %s: %v", r.agentID, err)
+			}
+			continue
+		}
+		note := fmt.Sprintf("watchdog: fixer turn-ended without done (round %d) — new commits landed on the branch; auto-retired, task sent straight to review (no respawn budget burned)", r.round)
+		human := "the fixer finished its work and pushed it without signalling done — retired it and sent the changes straight to review. No action needed."
+		applied, err := RetireFrozenAgentCause(ctx, pool, r.agentID, r.taskID, note, human, CauseSilentSuccess, func(tx pgx.Tx) error {
+			if err := releaseFixEpisodeTx(ctx, tx, r.taskID); err != nil {
+				return err
+			}
+			return reReviewFixerTx(ctx, tx, r.taskID, r.agentID, r.round)
+		})
+		if err != nil {
+			return err
+		}
+		if applied {
+			log.Printf("pipeline: dispatch: fixer %s on %s ended its turn with new commits — sent straight to review", r.agentID, r.taskID)
+			killReviewerPane(sessionName, r.session, r.window, killWindow)
+		}
+	}
+	return nil
 }
 
 // watchdogPass retires frozen reviewers and fixers. Unlike the pre-MAQ-31
@@ -506,32 +571,81 @@ func watchdogPass(ctx context.Context, pool *pgxpool.Pool, idle, spawn time.Dura
 		return err
 	}
 	for _, r := range fixers {
-		// ADR-0008: a silent-success fixer (turn ended without done) re-arms
-		// its episode for free — no park, no budget burn. A true freeze
-		// keeps the circuit breaker.
+		// ADR-0008/MAQ-92: a silent-success fixer (turn ended without done)
+		// needs a different disposition depending on whether its work landed.
 		//
-		// MAQ-54: the re-arm is a STATE TRANSITION, not a log line. Where the
-		// fixer pass can re-derive the episode (newest verdict =
-		// request_changes), releasing the fix row IS the transition — the
-		// next fixerPass mints a fresh fixer. Where it cannot (a
-		// comment-reround episode born from a park: the newest verdict is
-		// approve/needs_human, so fixerCandidatesSQL never re-selects the
-		// task — the MAQ-46 a00c5d33 wedge that sat 28 min on
-		// changes_requested with zero live agents until an operator reset),
-		// the same tx requeues the task to ready with the claim released, and
-		// the task scheduler re-derives the leg within its normal tick.
+		//   - commits on the branch (local or pushed): the findings are
+		//     resolved; re-running the same fixer churns forever because the
+		//     done verb, not the work, went missing. Send the task straight to
+		//     review (the MarkDone done-path shape) so the next round judges
+		//     the push. This is the PR #77 loop's real exit.
+		//   - no new commit: the episode did nothing AND lost its completion
+		//     verb. Re-arming it for free is the churn loop (round never
+		//     advances, budget never moves, terminal park unreachable), so
+		//     this retire carries CauseSilentSuccessNoWork and spends the
+		//     respawn budget. Past the cap the task parks needs-human with the
+		//     standard fan-out/operator card.
+		//
+		// MAQ-54 still decides how a BELOW-cap re-arm reaches its leg: a
+		// standard episode (newest verdict request_changes) releases the fix
+		// row for fixerPass; a superseded comment-reround episode requeues to
+		// ready for the scheduler.
 		if r.cause == CauseSilentSuccess {
+			if fixEpisodeAdvanced(ctx, pool, r.taskID, r.round, r.worktree) {
+				note := fmt.Sprintf("watchdog: fixer frozen (round %d) — turn ended without done but new commits landed on the branch; auto-retired, task sent straight to review (no respawn budget burned)", r.round)
+				human := "the fixer finished its work and pushed it without signalling done — retired it and sent the changes straight to review. No action needed."
+				applied, err := RetireFrozenAgentCause(ctx, pool, r.agentID, r.taskID, note, human, CauseSilentSuccess, func(tx pgx.Tx) error {
+					if err := releaseFixEpisodeTx(ctx, tx, r.taskID); err != nil {
+						return err
+					}
+					return reReviewFixerTx(ctx, tx, r.taskID, r.agentID, r.round)
+				})
+				if err != nil {
+					return err
+				}
+				if applied {
+					log.Printf("pipeline: dispatch: watchdog retired silent-success fixer %s on %s — new commits found, sent to review (budget untouched)", r.agentID, r.taskID)
+					killReviewerPane(sessionName, r.session, r.window, killWindow)
+				}
+				continue
+			}
+
 			superseded, err := fixerEpisodeSuperseded(ctx, pool, r.taskID)
 			if err != nil {
 				return err
 			}
-			note := fmt.Sprintf("watchdog: fixer turn-ended without done (round %d) — %s; auto-retired, fix episode re-armed (no respawn budget burned)", r.round, freezeCause(idle, spawn))
-			human := "the fixer finished its turn without signalling done — retired it and re-armed the fix round with a fresh fixer. No action needed."
-			if superseded {
-				note = fmt.Sprintf("watchdog: fixer turn-ended without done (round %d) — %s; auto-retired, episode re-armed via ready requeue (no request_changes verdict behind it — the fixer leg cannot re-derive; no respawn budget burned)", r.round, freezeCause(idle, spawn))
-				human = "the fixer finished its turn without signalling done — retired it and returned the task to the ready queue; a fresh worker picks it up and re-derives the round. No action needed."
+			prefix := fmt.Sprintf("watchdog: fixer frozen (round %d)", r.round)
+			spent, err := CountFreezeRetires(ctx, pool, r.taskID, prefix)
+			if err != nil {
+				return err
 			}
-			applied, err := RetireFrozenAgentCause(ctx, pool, r.agentID, r.taskID, note, human, CauseSilentSuccess, func(tx pgx.Tx) error {
+			if spent >= respawnCap {
+				note := fmt.Sprintf("watchdog: fixer frozen (round %d) — turn ended without done and no new commit landed; %d commit-less re-arms already spent, parking needs-human", r.round, spent)
+				human := fmt.Sprintf("the fixer ended its turn %d times without pushing a fix or signalling done — the machine gave up and is waiting for you.", spent)
+				applied, err := RetireFrozenAgentCause(ctx, pool, r.agentID, r.taskID, note, human, CauseSilentSuccessNoWork, func(tx pgx.Tx) error {
+					if err := releaseFixEpisodeTx(ctx, tx, r.taskID); err != nil {
+						return err
+					}
+					return ParkEpisodeTx(ctx, tx, r.taskID, "changes_requested", note)
+				})
+				if err != nil {
+					return err
+				}
+				if applied {
+					log.Printf("pipeline: dispatch: watchdog retired silent-success fixer %s on %s — commit-less churn cap (%d) reached, parked needs-human", r.agentID, r.taskID, respawnCap)
+					killReviewerPane(sessionName, r.session, r.window, killWindow)
+					fan.notify(ctx, pool, r.taskID, fmt.Sprintf("The fixer ended its turn without a push or done verb %d times (round %d, churn cap %d) — the machine gave up and is waiting for you.", spent, r.round, respawnCap))
+				}
+				continue
+			}
+
+			note := fmt.Sprintf("watchdog: fixer frozen (round %d) — turn ended without done and no new commit landed; commit-less churn budget %d/%d spent, fix episode re-armed", r.round, spent+1, respawnCap)
+			human := "the fixer ended its turn without pushing a fix or signalling done — retired it and re-armed the fix round with a fresh fixer. No action needed yet."
+			if superseded {
+				note += " via ready requeue (no request_changes verdict behind it — the fixer leg cannot re-derive)"
+				human = "the fixer ended its turn without pushing a fix or signalling done — retired it and returned the task to the ready queue; a fresh worker picks it up and re-derives the round. No action needed yet."
+			}
+			applied, err := RetireFrozenAgentCause(ctx, pool, r.agentID, r.taskID, note, human, CauseSilentSuccessNoWork, func(tx pgx.Tx) error {
 				if err := releaseFixEpisodeTx(ctx, tx, r.taskID); err != nil {
 					return err
 				}
@@ -544,11 +658,7 @@ func watchdogPass(ctx context.Context, pool *pgxpool.Pool, idle, spawn time.Dura
 				return err
 			}
 			if applied {
-				if superseded {
-					log.Printf("pipeline: dispatch: watchdog retired silent-success fixer %s on %s — episode re-armed via ready (fixer leg cannot re-derive: no request_changes verdict; scheduler re-claims)", r.agentID, r.taskID)
-				} else {
-					log.Printf("pipeline: dispatch: watchdog retired silent-success fixer %s on %s — episode re-armed (budget untouched)", r.agentID, r.taskID)
-				}
+				log.Printf("pipeline: dispatch: watchdog retired commit-less silent-success fixer %s on %s — episode re-armed (churn budget %d/%d)", r.agentID, r.taskID, spent+1, respawnCap)
 				killReviewerPane(sessionName, r.session, r.window, killWindow)
 			}
 			continue
@@ -705,6 +815,31 @@ func retireFrozenAgentTx(ctx context.Context, pool *pgxpool.Pool, agentID, taskI
 		return false, err
 	}
 	defer tx.Rollback(ctx)
+	applied, err := retireAgentRowTx(ctx, tx, agentID, taskID, note, cause, extra)
+	if err != nil {
+		return false, err
+	}
+	if !applied {
+		return false, nil // raced to dead elsewhere — no notification
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	// MAQ-22/MAQ-31: the guarded retire above fired exactly once, so the
+	// 🆘 does too — inside the applied branch, never on a raced no-op.
+	// The note (ids, timings) went to the task_context ledger above; the
+	// notification carries only the human sentence (MAQ-37). Links ride
+	// via NotifyTask's decoration.
+	notifyTaskf(ctx, pool, taskID, "🆘 %s: %s", TaskTitle(ctx, pool, taskID), human)
+	return true, nil
+}
+
+// retireAgentRowTx is the transaction-scoped retire shared by the watchdog
+// and the --force state transition: guarded status→dead, observation,
+// undriven task prompts dropped, stall card resolved. It does not commit,
+// notify or kill the pane — callers own those steps so the force arm can
+// retire every live fixer inside ONE transaction with the task transition.
+func retireAgentRowTx(ctx context.Context, tx pgx.Tx, agentID, taskID, note, cause string, extra func(pgx.Tx) error) (bool, error) {
 	// MAQ-38: the retire also releases the tmux_window binding. A dead row
 	// holding @N is a collision timebomb — tmux window ids restart with the
 	// tmux server, and the next pane to draw that id would share it with a
@@ -747,14 +882,5 @@ func retireFrozenAgentTx(ctx context.Context, pool *pgxpool.Pool, agentID, taskI
 			return false, err
 		}
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return false, err
-	}
-	// MAQ-22/MAQ-31: the guarded retire above fired exactly once, so the
-	// 🆘 does too — inside the applied branch, never on a raced no-op.
-	// The note (ids, timings) went to the task_context ledger above; the
-	// notification carries only the human sentence (MAQ-37). Links ride
-	// via NotifyTask's decoration.
-	notifyTaskf(ctx, pool, taskID, "🆘 %s: %s", TaskTitle(ctx, pool, taskID), human)
 	return true, nil
 }

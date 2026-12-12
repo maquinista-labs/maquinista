@@ -257,6 +257,12 @@ func approveCommentHandler(ctx context.Context, hc CommentContext) error {
 		`SELECT status FROM tasks WHERE id = $1`, hc.TaskID).Scan(&status); err != nil {
 		return fmt.Errorf("pipeline: approve comment: loading task %s: %w", hc.TaskID, err)
 	}
+	forceRequested := false
+	for _, arg := range hc.Args {
+		if arg == "--force" {
+			forceRequested = true
+		}
+	}
 	switch {
 	case status == "ready_to_merge":
 		if hc.Merge.Mode != MergeModeGH {
@@ -270,6 +276,25 @@ func approveCommentHandler(ctx context.Context, hc CommentContext) error {
 		// the merge synchronously by the time this posts.
 		notifyTaskf(ctx, hc.Pool, hc.TaskID, "👍 %s: approved via PR #%d comment by @%s — merge completed.",
 			taskTitle(ctx, hc.Pool, hc.TaskID), hc.PR, hc.Actor)
+		hc.ack(ctx)
+		return nil
+	case status == "changes_requested" && forceRequested:
+		// MAQ-92 operator escape: the fixer loop can stall in
+		// changes_requested with the work already pushed, and plain approve
+		// refuses that state. --force lifts it to ready_to_merge (guarded)
+		// and, in gh mode, runs the same merge flow as any other approve.
+		out, err := ApproveRefForce(ctx, hc.Pool, hc.Merge, hc.Prov, hc.TeamID, hc.TaskID,
+			fmt.Sprintf("force-approved via PR #%d comment by @%s", hc.PR, hc.Actor))
+		if err != nil {
+			return err
+		}
+		if out.Ran {
+			notifyTaskf(ctx, hc.Pool, hc.TaskID, "👍 %s: force-approved via PR #%d comment by @%s — merge completed.",
+				taskTitle(ctx, hc.Pool, hc.TaskID), hc.PR, hc.Actor)
+		} else if out.Forced {
+			notifyTaskf(ctx, hc.Pool, hc.TaskID, "👍 %s: force-approved via PR #%d comment by @%s — changes_requested lifted to ready_to_merge.",
+				taskTitle(ctx, hc.Pool, hc.TaskID), hc.PR, hc.Actor)
+		}
 		hc.ack(ctx)
 		return nil
 	case status == "pending_approval":

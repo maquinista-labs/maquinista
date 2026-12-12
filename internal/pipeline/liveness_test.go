@@ -84,8 +84,8 @@ func TestWatchdog_SilentSuccessFixerSupersededRequeuesReady(t *testing.T) {
 	if got := taskCol(t, pool, taskID, "COALESCE(claimed_by, '')"); got != "" {
 		t.Fatalf("claimed_by = %q, want empty (dead fixer's claim released)", got)
 	}
-	if got := latestObservationCause(t, pool, taskID); got != CauseSilentSuccess {
-		t.Fatalf("observation cause = %q, want silent_success (no budget burn)", got)
+	if got := latestObservationCause(t, pool, taskID); got != CauseSilentSuccessNoWork {
+		t.Fatalf("observation cause = %q, want %s (commit-less churn burns budget)", got, CauseSilentSuccessNoWork)
 	}
 	var fixRows int
 	if err := pool.QueryRow(ctx,
