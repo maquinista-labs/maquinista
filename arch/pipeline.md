@@ -17,13 +17,15 @@ provider implementation (`linear.go` for Linear).
   **pipeline** label — via `TicketProvider.IntakeIssues` (provider chosen by
   `MAQUINISTA_TICKETS_PROVIDER`, default `linear`); since ADR-0016 R-01 the
   same query also selects `labels { nodes { name } }`, surfaced as
-  `Issue.Labels` (the `repo:<slug>` pointer travels here; claim code is
-  blind to it)
+  `Issue.Labels`; the `repo:<slug>` pointer travels here and drives per-task
+  worktree provisioning (R-03)
 - `ClaimIssue` inserts, in ONE transaction:
   - a `tasks` row — status `ready`, project `MAQUINISTA_TICKETS_PROJECT`
     (fallback `MAQUINISTA_PROJECT`), title `[<Key>] <title>`, metadata
     `ticket_issue_id` + `ticket_url`, and — since MAQ-13 — `worktree_path`
-    pointing at the issue's sibling worktree
+    pointing at the issue's sibling worktree. A refused claim (unknown
+    `repo:<slug>`) inserts status `pending_approval` plus a `task_context`
+    observation naming the slug instead (R-03)
   - a `ticket_issue_map` row — `pending_state` = "In Progress"
 - the map row's primary key is the provider issue ID, so the INSERT **is**
   the claim: `ON CONFLICT DO NOTHING` + rollback makes re-claims no-ops
@@ -35,20 +37,27 @@ provider implementation (`linear.go` for Linear).
   for bad JSON/gate/path; `UnknownRepoError` for a label with no entry) —
   never guessed around. Unset env = zero-config: `ResolveOrDefault("")` → the
   deployment repo (`WorktreeRepo`), identical to pre-ADR behavior.
-- **Sibling worktree provisioning (MAQ-13):** before claiming, the bridge
-  provisions the issue's worktree (`EnsureIssueWorktree`,
-  `internal/pipeline/worktree.go`) — house convention: `<repoBase>.<slug>`
-  sibling of the repo root (e.g. `~/code/maquinista.maq13`), branch `<slug>`
-  (`maq13`), branched from `origin/main` (fallback `origin/HEAD`, `HEAD`);
-  slug = lowercased issue key with non-alphanumerics stripped. Idempotent:
-  existing worktrees are reused, existing branches are attached, non-git
-  directories at the target path are refused. The repo root comes from
-  `MAQUINISTA_TICKETS_REPO`, defaulting to the orchestrator cwd's git root;
-  unresolvable is logged once at startup. Provisioning is best effort: a
+- **Per-task sibling worktree provisioning (MAQ-13, ADR-0016 R-03):**
+  before claiming, the bridge resolves the ticket's repo and provisions the
+  issue's worktree (`EnsureIssueWorktreeFrom`, `internal/pipeline/worktree.go`)
+  — house convention unchanged, now per repo: `<repoBase>.<slug>` sibling of
+  the task repo root (e.g. `~/code/maquinista.maq13`,
+  `~/code/arapuka.maq62`), branch `<slug>` (`maq13`), branched from the
+  registry entry's `base` (`origin/main` default; fallback `origin/HEAD`,
+  `HEAD` only for the default base). A configured foreign base is
+  authoritative — missing means provisioning fails loudly, never a different
+  branch. Slug = lowercased issue key with non-alphanumerics stripped.
+  Idempotent: existing worktrees are reused, existing branches are attached,
+  non-git directories at the target path are refused. A label-free ticket
+  uses the deployment repo (`MAQUINISTA_TICKETS_REPO`, defaulting to the
+  orchestrator cwd's git root) exactly as before. An unknown `repo:<slug>`
+  (or malformed registry/bad base) is **never guessed**: the claim lands
+  `pending_approval` with one precise observation naming the slug, so a human
+  can add the registry entry. Provisioning otherwise remains best effort: a
   failure claims the task WITHOUT `worktree_path` and the task scheduler
   parks it needs-human (below) — the loud path, never a spawn wedge. This
   replaces the manual `git worktree add` + SQL fix the MAQ-9..12 incident
-  needed
+  needed and closes the MAQ-62 wrong-repo worktree
 - claimed tasks flow through the task-scheduler → EnsureAgent → agent_inbox
   path (wired in `orchestrator start` since EX-07, see "Task scheduler"
   below); bridge tasks carry no `metadata.role` and claim as default

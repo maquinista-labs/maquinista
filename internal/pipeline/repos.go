@@ -33,6 +33,26 @@ import (
 // ReposEnv is the env var carrying the registry: inline JSON or @file.
 const ReposEnv = "MAQUINISTA_REPOS"
 
+// RepoLabelPrefix is the intake convention for the target-repo pointer:
+// a ticket label named `repo:<slug>`. A label without the prefix is an
+// ordinary label; no such label means the deployment repo (back-compat).
+const RepoLabelPrefix = "repo:"
+
+// RepoSlugFromLabels returns the slug carried by the first `repo:<slug>`
+// label, and whether such a label was present at all. The bool matters:
+// no label (false) is the deployment-repo default, while an empty or
+// malformed `repo:` label (true with an empty slug) is a bad pointer that
+// must be refused, never treated as label-free.
+func RepoSlugFromLabels(labels []string) (slug string, labeled bool) {
+	for _, label := range labels {
+		label = strings.TrimSpace(label)
+		if strings.HasPrefix(label, RepoLabelPrefix) {
+			return strings.TrimSpace(strings.TrimPrefix(label, RepoLabelPrefix)), true
+		}
+	}
+	return "", false
+}
+
 // RepoBaseDefault is the merge base when an entry (or the deployment
 // default) configures none.
 const RepoBaseDefault = "origin/main"
