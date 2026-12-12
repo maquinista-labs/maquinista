@@ -39,8 +39,8 @@ All consumers use `LISTEN` + a poll fallback (10 s) so a missed `NOTIFY`
 | `agent_turn_costs` | Per-turn token usage from runner usage events (monitor `CaptureTurn`); usd_cents frozen at insert time from `model_rates` |
 | `model_rates` | USD-cents per million tokens per model, versioned by `effective_from`; `v_model_rates_current` exposes the latest row per model |
 | `cost_ledger` | MAQ-47 cost-per-task ledger (ADR-0009 F0): trigger-maintained session×model rollup of `agent_turn_costs` + turn-end events, with `user_id`/`task_id` snapshotted at turn time so totals survive agent deletion (both raw tables cascade-delete with agents). Read via `maquinista ledger --by session\|task\|user`. No billing |
-| `agent_souls` | Per-agent identity / system prompt fields |
-| `soul_templates` | Reusable soul blueprints |
+| `agent_souls` | Per-agent identity / system prompt fields; optional `vcpus` / `mem_mib` are the per-agent VM shape (0 = backend default, MAQ-292) |
+| `soul_templates` | Reusable soul blueprints (same optional VM sizing hints) |
 | `agent_memory` | Key/value memory blocks appended to soul render |
 | `agent_inbox` | Inbound messages to agents |
 | `agent_outbox` | Outbound responses from agents |

@@ -120,10 +120,11 @@ type Provider struct {
 // Compile-time proof this backend satisfies the seam the orchestrator codes
 // against: swapping tmux → firecracker must not need a call-site change.
 var (
-	_ sandbox.Provider  = (*Provider)(nil)
-	_ sandbox.Instance  = (*Instance)(nil)
-	_ sandbox.Submitter = (*Instance)(nil)
-	_ sandbox.Destroyer = (*Provider)(nil)
+	_ sandbox.Provider      = (*Provider)(nil)
+	_ sandbox.SizedProvider = (*Provider)(nil)
+	_ sandbox.Instance      = (*Instance)(nil)
+	_ sandbox.Submitter     = (*Instance)(nil)
+	_ sandbox.Destroyer     = (*Provider)(nil)
 )
 
 // NewProvider builds a provider. launcher is injectable for tests; nil uses
@@ -159,6 +160,20 @@ func (p *Provider) EnsureSession(session string) error {
 	return real.preflight(p.cfg)
 }
 
+// vmSize merges the per-spawn override with the provider default. The launcher
+// still owns the final fallback (2 vCPU / 512 MiB) when both are zero, so a
+// provider built with an empty Config keeps its historical behavior.
+func (p *Provider) vmSize(override sandbox.VMSize) sandbox.VMSize {
+	size := sandbox.VMSize{VCPUs: p.cfg.VCPUs, MemMib: p.cfg.MemMib}
+	if override.VCPUs > 0 {
+		size.VCPUs = override.VCPUs
+	}
+	if override.MemMib > 0 {
+		size.MemMib = override.MemMib
+	}
+	return size
+}
+
 // Spawn boots (or reuses) the agent's VM and PTY-spawns the command inside.
 // cmd is one shell line run as /bin/sh -c <cmd>; env replaces the guest
 // child environment entirely (guests hold no credentials — protocol doc).
@@ -172,6 +187,21 @@ func (p *Provider) EnsureSession(session string) error {
 // no agent_outbox rows, which is exactly the failure the P4 gate exists to
 // catch.
 func (p *Provider) Spawn(session, id, dir, cmd string, env map[string]string) (sandbox.Instance, error) {
+	return p.spawn(session, id, dir, cmd, env, sandbox.VMSize{})
+}
+
+// SpawnSized is the optional per-agent VM-sizing path (MAQ-292). A non-zero
+// VMSize field overrides the provider default for this boot only; zero keeps
+// the deployment default. The size is resolved before the launcher's disk
+// copy so an invalid/negative spec never reaches Firecracker.
+func (p *Provider) SpawnSized(session, id, dir, cmd string, env map[string]string, size sandbox.VMSize) (sandbox.Instance, error) {
+	if size.VCPUs < 0 || size.MemMib < 0 {
+		return nil, fmt.Errorf("firecracker: invalid VM size for %s (vcpus=%d mem_mib=%d)", id, size.VCPUs, size.MemMib)
+	}
+	return p.spawn(session, id, dir, cmd, env, size)
+}
+
+func (p *Provider) spawn(session, id, dir, cmd string, env map[string]string, size sandbox.VMSize) (sandbox.Instance, error) {
 	if !vmIDRe.MatchString(id) {
 		return nil, fmt.Errorf("firecracker: bad instance id %q", id)
 	}
@@ -241,9 +271,10 @@ func (p *Provider) Spawn(session, id, dir, cmd string, env map[string]string) (s
 		specStage = stageDir
 		defer os.RemoveAll(stageDir)
 	}
+	vmSize := p.vmSize(size)
 	proc, err := p.launcher.Launch(VMSpec{
 		ID: id, RunDir: runDir, GuestCID: cid,
-		VCPUs: p.cfg.VCPUs, MemMib: p.cfg.MemMib,
+		VCPUs: vmSize.VCPUs, MemMib: vmSize.MemMib,
 		StageDir: specStage,
 	})
 	if err != nil {

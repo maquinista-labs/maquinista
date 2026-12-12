@@ -40,6 +40,12 @@ type Soul struct {
 	MaxIter         int
 	RespectContext  bool
 	Version         int
+	// VCPUs and MemMib are optional per-agent VM sizing hints (MAQ-292).
+	// Zero means "use the sandbox backend default" — a light agent can run
+	// smaller and a heavy agent can ask for more without changing the fleet
+	// default. The pair is inherited from the soul template at clone time.
+	VCPUs  int
+	MemMib int
 }
 
 // Template mirrors a row in soul_templates.
@@ -58,6 +64,10 @@ type Template struct {
 	AllowDelegation bool
 	MaxIter         int
 	IsDefault       bool
+	// VCPUs and MemMib are optional VM sizing hints cloned into every
+	// agent soul (MAQ-292). Zero means the backend default.
+	VCPUs  int
+	MemMib int
 }
 
 // Overrides capture CLI / spawn flags that replace individual sections
@@ -72,6 +82,8 @@ type Overrides struct {
 	Vibe       *string
 	Continuity *string
 	Extras     map[string]string
+	VCPUs      *int
+	MemMib     *int
 }
 
 // Querier is the minimal pgx interface this package uses. Allows both
@@ -92,11 +104,11 @@ func LoadTemplate(ctx context.Context, q Querier, id string) (*Template, error) 
 	err := q.QueryRow(ctx, `
 		SELECT id, name, COALESCE(tagline,''), role, goal,
 		       core_truths, boundaries, a2a_envelope, vibe, continuity,
-		       extras, allow_delegation, max_iter, is_default
+		       extras, allow_delegation, max_iter, is_default, vcpus, mem_mib
 		FROM soul_templates WHERE id = $1
 	`, id).Scan(&t.ID, &t.Name, &t.Tagline, &t.Role, &t.Goal,
 		&t.CoreTruths, &t.Boundaries, &t.A2AEnvelope, &t.Vibe, &t.Continuity,
-		&extras, &t.AllowDelegation, &t.MaxIter, &t.IsDefault)
+		&extras, &t.AllowDelegation, &t.MaxIter, &t.IsDefault, &t.VCPUs, &t.MemMib)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -123,11 +135,11 @@ func loadDefaultOrByID(ctx context.Context, q Querier) (*Template, error) {
 	err := q.QueryRow(ctx, `
 		SELECT id, name, COALESCE(tagline,''), role, goal,
 		       core_truths, boundaries, a2a_envelope, vibe, continuity,
-		       extras, allow_delegation, max_iter, is_default
+		       extras, allow_delegation, max_iter, is_default, vcpus, mem_mib
 		FROM soul_templates WHERE is_default LIMIT 1
 	`).Scan(&t.ID, &t.Name, &t.Tagline, &t.Role, &t.Goal,
 		&t.CoreTruths, &t.Boundaries, &t.A2AEnvelope, &t.Vibe, &t.Continuity,
-		&extras, &t.AllowDelegation, &t.MaxIter, &t.IsDefault)
+		&extras, &t.AllowDelegation, &t.MaxIter, &t.IsDefault, &t.VCPUs, &t.MemMib)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -183,6 +195,8 @@ func CreateFromTemplate(ctx context.Context, q Querier, agentID, templateID stri
 		s.Extras = tpl.Extras
 		s.AllowDelegation = tpl.AllowDelegation
 		s.MaxIter = tpl.MaxIter
+		s.VCPUs = tpl.VCPUs
+		s.MemMib = tpl.MemMib
 	}
 	applyOverrides(&s, ov)
 	return Upsert(ctx, q, s)
@@ -202,8 +216,8 @@ func Upsert(ctx context.Context, q Querier, s Soul) error {
 		INSERT INTO agent_souls
 			(agent_id, template_id, name, tagline, role, goal,
 			 core_truths, boundaries, a2a_envelope, vibe, continuity, extras,
-			 allow_delegation, max_iter, respect_context, version)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13, $14, $15, $16)
+			 allow_delegation, max_iter, respect_context, version, vcpus, mem_mib)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13, $14, $15, $16, $17, $18)
 		ON CONFLICT (agent_id) DO UPDATE SET
 			template_id      = EXCLUDED.template_id,
 			name             = EXCLUDED.name,
@@ -220,10 +234,12 @@ func Upsert(ctx context.Context, q Querier, s Soul) error {
 			max_iter         = EXCLUDED.max_iter,
 			respect_context  = EXCLUDED.respect_context,
 			version          = agent_souls.version + 1,
+			vcpus            = EXCLUDED.vcpus,
+			mem_mib          = EXCLUDED.mem_mib,
 			updated_at       = NOW()
 	`, s.AgentID, templateID, s.Name, nullIfEmpty(s.Tagline), s.Role, s.Goal,
 		s.CoreTruths, s.Boundaries, s.A2AEnvelope, s.Vibe, s.Continuity, extrasJSON,
-		s.AllowDelegation, s.MaxIter, s.RespectContext, s.Version)
+		s.AllowDelegation, s.MaxIter, s.RespectContext, s.Version, s.VCPUs, s.MemMib)
 	if err != nil {
 		return fmt.Errorf("upsert agent_souls: %w", err)
 	}
@@ -239,11 +255,13 @@ func Load(ctx context.Context, q Querier, agentID string) (*Soul, error) {
 	err := q.QueryRow(ctx, `
 		SELECT template_id, name, tagline, role, goal,
 		       core_truths, boundaries, a2a_envelope, vibe, continuity,
-		       extras, allow_delegation, max_iter, respect_context, version
+		       extras, allow_delegation, max_iter, respect_context, version,
+		       vcpus, mem_mib
 		FROM agent_souls WHERE agent_id = $1
 	`, agentID).Scan(&templateID, &s.Name, &tagline, &s.Role, &s.Goal,
 		&s.CoreTruths, &s.Boundaries, &s.A2AEnvelope, &s.Vibe, &s.Continuity,
-		&extras, &s.AllowDelegation, &s.MaxIter, &s.RespectContext, &s.Version)
+		&extras, &s.AllowDelegation, &s.MaxIter, &s.RespectContext, &s.Version,
+		&s.VCPUs, &s.MemMib)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -344,6 +362,12 @@ func applyOverrides(s *Soul, ov Overrides) {
 	}
 	if ov.Continuity != nil {
 		s.Continuity = *ov.Continuity
+	}
+	if ov.VCPUs != nil {
+		s.VCPUs = *ov.VCPUs
+	}
+	if ov.MemMib != nil {
+		s.MemMib = *ov.MemMib
 	}
 	for k, v := range ov.Extras {
 		if s.Extras == nil {

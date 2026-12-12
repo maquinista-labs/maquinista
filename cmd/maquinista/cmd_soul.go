@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -147,6 +148,14 @@ func runSoulImport(agentID, path string) error {
 		parsed.AllowDelegation = cur.AllowDelegation
 		parsed.MaxIter = cur.MaxIter
 		parsed.RespectContext = cur.RespectContext
+		// VM sizing is deployment config, not prose: an older markdown import
+		// must not silently wipe a per-agent shape back to the fleet default.
+		if parsed.VCPUs == 0 {
+			parsed.VCPUs = cur.VCPUs
+		}
+		if parsed.MemMib == 0 {
+			parsed.MemMib = cur.MemMib
+		}
 		// ADR-0018 D1: the envelope section is protocol, never dropped by
 		// an import of older-format markdown; clearing it is a deliberate
 		// SQL edit, not an import side effect.
@@ -227,6 +236,7 @@ func runSoulTemplateShow(id string) error {
 		CoreTruths: tpl.CoreTruths, Boundaries: tpl.Boundaries,
 		A2AEnvelope: tpl.A2AEnvelope, Vibe: tpl.Vibe,
 		Continuity: tpl.Continuity, Extras: tpl.Extras,
+		VCPUs: tpl.VCPUs, MemMib: tpl.MemMib,
 	}, 0))
 	return nil
 }
@@ -323,6 +333,14 @@ func parseSoulMarkdown(md string) soul.Soul {
 			s.Continuity = body
 		case "your goal", "goal":
 			s.Goal = body
+		case "vcpus", "vm vcpus":
+			if n, err := strconv.Atoi(body); err == nil {
+				s.VCPUs = n
+			}
+		case "mem_mib", "mem mib", "vm mem mib":
+			if n, err := strconv.Atoi(body); err == nil {
+				s.MemMib = n
+			}
 		default:
 			if currentHeader != "" {
 				s.Extras[currentHeader] = body
@@ -374,6 +392,12 @@ func renderSoulMarkdown(s soul.Soul) string {
 	}
 	if s.Continuity != "" {
 		fmt.Fprintf(&b, "## Continuity\n\n%s\n\n", s.Continuity)
+	}
+	if s.VCPUs > 0 {
+		fmt.Fprintf(&b, "## VM vcpus\n\n%d\n\n", s.VCPUs)
+	}
+	if s.MemMib > 0 {
+		fmt.Fprintf(&b, "## VM mem_mib\n\n%d\n\n", s.MemMib)
 	}
 	for k, v := range s.Extras {
 		fmt.Fprintf(&b, "## %s\n\n%s\n\n", k, v)

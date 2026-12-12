@@ -338,7 +338,7 @@ func respawnAgent(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, b
 			}
 		}
 	}
-	inst, err := prov.Spawn(cfg.TmuxSessionName, agentID, cwd, runnerCmd, env)
+	inst, err := agentspawn.SpawnSized(ctx, pool, prov, cfg.TmuxSessionName, agentID, cwd, runnerCmd, env)
 	if err != nil {
 		return fmt.Errorf("sandbox spawn %s: %w", agentID, err)
 	}
