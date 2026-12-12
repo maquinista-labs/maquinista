@@ -205,3 +205,33 @@ type Stats struct {
 type Stager interface {
 	StageIn(id string, files map[string][]byte) error
 }
+
+// Hibernator is the optional snapshot/park capability (MAQ-290): write a
+// VM's full memory+device state to its run dir, stop the Firecracker process
+// (frees the guest RAM), and restore it later on demand. Unlike PauseVM
+// (CPU paused, RAM still held), a hibernated session holds no live process —
+// that is what lets a 15 GiB host keep many more dormant sessions than live
+// ones. The tmux backend does not implement it; the firecracker backend does.
+//
+// All methods are idempotent by id: live/suspended/absent states are each
+// valid inputs to Suspend/Resume/Discard, because the idle sweeper, the
+// on-demand resume path and terminal reaping race each other by design.
+type Hibernator interface {
+	// Suspend snapshots id's VM and stops its process, keeping the per-VM
+	// disk and snapshot artifacts restorable under the run dir.
+	Suspend(id string) error
+
+	// Resume loads id's snapshot, starts a Firecracker process and reopens
+	// the host-side PTY/egress/completion/transcript services. A live VM or
+	// a session with no snapshot is a no-op.
+	Resume(id string) error
+
+	// Hibernated lists ids with restorable snapshot artifacts under the
+	// backend's run dir (no live process bound).
+	Hibernated() ([]string, error)
+
+	// Discard removes a hibernated session's snapshot artifacts and then
+	// tears the leg down like Destroy, so terminal rows do not leave a
+	// restorable disk+memory copy behind forever.
+	Discard(id string) error
+}

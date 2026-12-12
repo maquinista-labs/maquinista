@@ -44,8 +44,25 @@ type Launcher interface {
 	Launch(spec VMSpec) (VMProcess, error)
 }
 
+// RestoreSpec is one snapshot restore: the run dir already holds disk.img,
+// config.json, snapshot-state and snapshot-memory. Restore starts the FC
+// process with a fresh API socket; the provider then loads the snapshot
+// through that socket and reattaches the host-side channels.
+type RestoreSpec struct {
+	ID     string
+	RunDir string
+}
+
+// Restorer is the optional launcher capability used by Provider.Resume.
+// Keeping it separate from Launcher means fake/test launchers that only boot
+// fresh VMs do not have to implement restore.
+type Restorer interface {
+	Restore(spec RestoreSpec) (VMProcess, error)
+}
+
 type firecrackerLauncher struct {
 	assetsDir string
+	bootWait  time.Duration
 }
 
 // preflight verifies the machine can run Firecracker before any Spawn.
@@ -101,6 +118,74 @@ func (l *firecrackerLauncher) rootfs() (string, error) {
 		return "", fmt.Errorf("firecracker: rootfs %s: %w (build with scripts/mkrootfs.sh)", path, err)
 	}
 	return path, nil
+}
+
+// Restore starts an FC process against an existing run dir so the provider
+// can PUT /snapshot/load. Unlike Launch it must NOT materialize or touch
+// disk.img (that file is the hibernated guest's filesystem), and it does not
+// write config.json (the snapshot's device state replaces the boot config).
+func (l *firecrackerLauncher) Restore(spec RestoreSpec) (VMProcess, error) {
+	if spec.RunDir == "" {
+		return nil, fmt.Errorf("firecracker: restore %s: empty run dir", spec.ID)
+	}
+	bin, err := l.fcBinary()
+	if err != nil {
+		return nil, err
+	}
+	apiSock := filepath.Join(spec.RunDir, "api.sock")
+	vmuxSock := filepath.Join(spec.RunDir, "vmux.sock")
+	for _, stale := range []string{apiSock, vmuxSock} {
+		if err := os.Remove(stale); err != nil && !os.IsNotExist(err) {
+			return nil, fmt.Errorf("stale socket %s: %w", stale, err)
+		}
+	}
+	serialPath := filepath.Join(spec.RunDir, "serial.log")
+	serial, err := os.OpenFile(serialPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return nil, fmt.Errorf("serial log: %w", err)
+	}
+	defer serial.Close()
+
+	cmd := exec.Command(bin, "--api-sock", apiSock)
+	cmd.Stdout = serial
+	cmd.Stderr = serial
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("start FC restore: %w", err)
+	}
+	p := &fcProcess{cmd: cmd, uds: vmuxSock, disk: filepath.Join(spec.RunDir, "disk.img"), done: make(chan struct{})}
+	go func() {
+		p.waitErr = cmd.Wait()
+		close(p.done)
+	}()
+	wait := l.bootWait
+	if wait <= 0 {
+		wait = 10 * time.Second
+	}
+	// FC creates api.sock during early init; poll until it exists so the
+	// provider's snapshot-load call has something to dial. A process that
+	// exits here (corrupt snapshot / missing asset) fails loud immediately.
+	deadline := time.Now().Add(wait)
+	for {
+		if fileExists(apiSock) {
+			return p, nil
+		}
+		select {
+		case <-p.done:
+			tail, _ := os.ReadFile(serialPath)
+			msg := string(tail)
+			if len(msg) > 400 {
+				msg = msg[len(msg)-400:]
+			}
+			return nil, fmt.Errorf("FC exited during restore boot: %v; serial tail: %s", p.waitErr, msg)
+		default:
+		}
+		if time.Now().After(deadline) {
+			p.StopKeepDisk() // snapshot is still valid; do not delete its disk
+			return nil, fmt.Errorf("FC restore api socket did not appear within %s", wait)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }
 
 // materializeDisk gives the VM its own writable copy of the rootfs image.
@@ -238,6 +323,16 @@ func (p *fcProcess) Done() <-chan struct{} { return p.done }
 // after the process is reaped — callers can rely on "no orphan FC".
 // The per-VM disk copy goes with it: no orphans on storage either.
 func (p *fcProcess) Stop() error {
+	return p.stop(true)
+}
+
+// StopKeepDisk stops the FC process but leaves disk.img in place — the
+// hibernation path (MAQ-290) needs the per-VM filesystem for Resume.
+func (p *fcProcess) StopKeepDisk() error {
+	return p.stop(false)
+}
+
+func (p *fcProcess) stop(removeDisk bool) error {
 	if p.cmd.Process == nil {
 		return nil
 	}
@@ -248,6 +343,8 @@ func (p *fcProcess) Stop() error {
 		_ = p.cmd.Process.Kill()
 		<-p.done
 	}
-	os.Remove(p.disk)
+	if removeDisk {
+		os.Remove(p.disk)
+	}
 	return nil
 }
