@@ -24,12 +24,18 @@ type fakeSpawner struct {
 	pool           *pgxpool.Pool
 	spawns         []ReviewSpawnParams
 	insertRow      bool
-	failUniqueLive bool // surface the uq_agents_task_live INSERT failure
+	failUniqueLive bool  // surface the uq_agents_task_live INSERT failure
+	failErr        error // surface an arbitrary spawn failure
+	attempts       int
 }
 
 func (f *fakeSpawner) SpawnReviewer(_ context.Context, p ReviewSpawnParams) error {
+	f.attempts++
 	if f.failUniqueLive {
 		return fmt.Errorf("insert agent row: ERROR: duplicate key value violates unique constraint %q (SQLSTATE 23505)", "uq_agents_task_live")
+	}
+	if f.failErr != nil {
+		return f.failErr
 	}
 	f.spawns = append(f.spawns, p)
 	if f.insertRow {
@@ -311,6 +317,232 @@ func TestZeroAuthor_RejectsSelfReview(t *testing.T) {
 	}
 	if got := taskCol(t, pool, "tz", "status"); got != "pending_approval" {
 		t.Fatalf("task status = %q, want pending_approval", got)
+	}
+}
+
+// TestTaskAuthor_MissingIsNotAnError is the MAQ-297 root regression: a
+// review task whose result row is gone (silent-success retire, manual
+// MarkReview, purged history) must not make the author lookup fail on every
+// tick. The fallback reads task history; with no history at all it returns
+// the empty author, which only makes the zero-author guard vacuous.
+func TestTaskAuthor_MissingIsNotAnError(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	seedReviewTask(t, pool, "tau", "uuid-au", "/tmp/wt-au")
+
+	author, err := taskAuthor(ctx, pool, "tau")
+	if err != nil {
+		t.Fatalf("taskAuthor with no history: %v", err)
+	}
+	if author != "" {
+		t.Fatalf("author = %q, want empty", author)
+	}
+
+	// History fallback: an observation/verdict row still names the worker.
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, agent_id, kind, content)
+		VALUES ('tau', 'impl-tau', 'observation', 'silent success')
+	`)
+	author, err = taskAuthor(ctx, pool, "tau")
+	if err != nil {
+		t.Fatalf("taskAuthor with history fallback: %v", err)
+	}
+	if author != "impl-tau" {
+		t.Fatalf("author = %q, want impl-tau (history fallback)", author)
+	}
+}
+
+// TestTaskAuthor_NullResultFallsBack: a result row whose agent_id was nulled
+// (the agent row is gone but the ledger row survived) is not a usable author.
+// History still names the worker, so dispatch must not treat the null result
+// as a terminal "no author" answer.
+func TestTaskAuthor_NullResultFallsBack(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	seedReviewTask(t, pool, "tan", "uuid-an", "/tmp/wt-an")
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, agent_id, kind, content)
+		VALUES ('tan', NULL, 'result', 'done')
+	`)
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, agent_id, kind, content)
+		VALUES ('tan', 'impl-tan', 'observation', 'silent success')
+	`)
+
+	author, err := taskAuthor(ctx, pool, "tan")
+	if err != nil {
+		t.Fatalf("taskAuthor with null result: %v", err)
+	}
+	if author != "impl-tan" {
+		t.Fatalf("author = %q, want impl-tan (history fallback)", author)
+	}
+}
+
+// TestTaskAuthor_EmptyResultFallsBack: the done path can leave a result row
+// whose agent id is blank (a retired row's reference cleared). That is just as
+// unusable as a null id — the history fallback still names the worker instead
+// of treating the blank result as the author.
+func TestTaskAuthor_EmptyResultFallsBack(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	seedReviewTask(t, pool, "tae", "uuid-ae", "/tmp/wt-ae")
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, agent_id, kind, content)
+		VALUES ('tae', '', 'result', 'done')
+	`)
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, agent_id, kind, content)
+		VALUES ('tae', 'impl-tae', 'observation', 'silent success')
+	`)
+
+	author, err := taskAuthor(ctx, pool, "tae")
+	if err != nil {
+		t.Fatalf("taskAuthor with empty result: %v", err)
+	}
+	if author != "impl-tae" {
+		t.Fatalf("author = %q, want impl-tae (history fallback)", author)
+	}
+}
+
+// TestTaskAuthor_WhitespaceOnlyRowsIgnored: whitespace is not an identity —
+// neither a whitespace-only result nor a newer whitespace-only history row may
+// become the author. The lookup falls through to the newest real worker id
+// (or none), exactly like a blank row.
+func TestTaskAuthor_WhitespaceOnlyRowsIgnored(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	seedReviewTask(t, pool, "taw", "uuid-aw", "/tmp/wt-aw")
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, agent_id, kind, content)
+		VALUES ('taw', '   ', 'result', 'done')
+	`)
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, agent_id, kind, content)
+		VALUES ('taw', E'  \t ', 'observation', 'blank worker')
+	`)
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, agent_id, kind, content)
+		VALUES ('taw', ' impl-taw ', 'observation', 'implemented')
+	`)
+
+	author, err := taskAuthor(ctx, pool, "taw")
+	if err != nil {
+		t.Fatalf("taskAuthor with whitespace rows: %v", err)
+	}
+	if author != "impl-taw" {
+		t.Fatalf("author = %q, want impl-taw (skip whitespace-only rows, trim id)", author)
+	}
+}
+
+// TestTaskAuthor_FallbackSkipsReviewerAndMarkerRows: history fallback must
+// not adopt a reviewer identity (the zero-author guard compares against that
+// mint space) or an internal marker row. The newest usable worker wins.
+func TestTaskAuthor_FallbackSkipsReviewerAndMarkerRows(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	seedReviewTask(t, pool, "tas", "uuid-as", "/tmp/wt-as")
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, agent_id, kind, content)
+		VALUES ('tas', 'impl-tas', 'observation', 'implemented'),
+		       ('tas', 'reviewer-tas', 'observation', 'reviewed'),
+		       ('tas', NULL, 'dispatch_failure', 'spawn failed')
+	`)
+
+	author, err := taskAuthor(ctx, pool, "tas")
+	if err != nil {
+		t.Fatalf("taskAuthor fallback: %v", err)
+	}
+	if author != "impl-tas" {
+		t.Fatalf("author = %q, want impl-tas (skip reviewer/marker rows)", author)
+	}
+}
+
+// TestDispatch_MissingAuthorStillSpawns proves the missing author row no
+// longer blocks the reviewer leg: dispatch mints + spawns exactly as on a
+// task with a recorded result.
+func TestDispatch_MissingAuthorStillSpawns(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	seedReviewTask(t, pool, "tma", "uuid-ma", "/tmp/wt-ma")
+
+	sp := &fakeSpawner{t: t, pool: pool, insertRow: true}
+	if err := dispatchPass(ctx, pool, nil, sp, DefaultImplementorIdleAfter); err != nil {
+		t.Fatalf("dispatchPass: %v", err)
+	}
+	if len(sp.spawns) != 1 || sp.spawns[0].AgentID != "reviewer-tma" {
+		t.Fatalf("spawns = %+v, want exactly reviewer-tma", sp.spawns)
+	}
+	if got := taskCol(t, pool, "tma", "status"); got != "review" {
+		t.Fatalf("status = %q, want review (spawned, not parked)", got)
+	}
+	if got := taskCol(t, pool, "tma", "review_rounds"); got != "1" {
+		t.Fatalf("review_rounds = %q, want 1", got)
+	}
+}
+
+// TestDispatchFailureCap_Parks: a persistent spawn failure burns at most the
+// configured retry budget, then the task parks pending_approval with one
+// observation — no endless tick loop, no round-cap fiction.
+func TestDispatchFailureCap_Parks(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	seedReviewTask(t, pool, "tdf", "uuid-df", "/tmp/wt-df")
+
+	const maxAttempts = 3
+	sp := &fakeSpawner{t: t, pool: pool, failErr: errors.New("worktree vanished")}
+	for i := 0; i < maxAttempts; i++ {
+		if err := dispatchPassWith(ctx, pool, nil, sp, DefaultImplementorIdleAfter, maxAttempts, parkFanout{}); err != nil {
+			t.Fatalf("dispatchPassWith %d: %v", i, err)
+		}
+		if got := taskCol(t, pool, "tdf", "status"); i < maxAttempts-1 && got != "review" {
+			t.Fatalf("status after %d failures = %q, want review", i+1, got)
+		}
+	}
+	if sp.attempts != maxAttempts {
+		t.Fatalf("spawn attempts = %d, want %d", sp.attempts, maxAttempts)
+	}
+	if got := taskCol(t, pool, "tdf", "status"); got != "pending_approval" {
+		t.Fatalf("status after cap = %q, want pending_approval", got)
+	}
+	if n := count(t, pool, `SELECT count(*) FROM task_context
+		WHERE task_id='tdf' AND kind='dispatch_failure'`); n != 0 {
+		t.Fatalf("failure markers after park = %d, want 0 (fresh budget on requeue)", n)
+	}
+	if n := count(t, pool, `SELECT count(*) FROM task_context
+		WHERE task_id='tdf' AND kind='observation' AND content LIKE 'dispatch_failure:%'`); n != 1 {
+		t.Fatalf("park observation rows = %d, want 1", n)
+	}
+
+	// The park is terminal for the dispatch pass: further ticks are no-ops.
+	if err := dispatchPassWith(ctx, pool, nil, sp, DefaultImplementorIdleAfter, maxAttempts, parkFanout{}); err != nil {
+		t.Fatalf("post-park dispatchPassWith: %v", err)
+	}
+	if sp.attempts != maxAttempts {
+		t.Fatalf("post-park spawn attempts = %d, want still %d", sp.attempts, maxAttempts)
+	}
+}
+
+// TestDispatchFailureBudget_ResetsOnSuccess: a transient failure streak does
+// not poison a later successful spawn — the markers are cleared.
+func TestDispatchFailureBudget_ResetsOnSuccess(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	seedReviewTask(t, pool, "tds", "uuid-ds", "/tmp/wt-ds")
+
+	sp := &fakeSpawner{t: t, pool: pool, insertRow: true, failErr: errors.New("transient")}
+	if err := dispatchPassWith(ctx, pool, nil, sp, DefaultImplementorIdleAfter, 3, parkFanout{}); err != nil {
+		t.Fatalf("failing pass: %v", err)
+	}
+	sp.failErr = nil
+	if err := dispatchPassWith(ctx, pool, nil, sp, DefaultImplementorIdleAfter, 3, parkFanout{}); err != nil {
+		t.Fatalf("successful pass: %v", err)
+	}
+	if len(sp.spawns) != 1 {
+		t.Fatalf("spawns = %d, want 1", len(sp.spawns))
+	}
+	if n := count(t, pool, `SELECT count(*) FROM task_context
+		WHERE task_id='tds' AND kind='dispatch_failure'`); n != 0 {
+		t.Fatalf("failure markers after success = %d, want 0", n)
 	}
 }
 
