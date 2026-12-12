@@ -1308,8 +1308,47 @@ func TestDispatch_FreshImplementor_KeepsWaiting(t *testing.T) {
 	}
 }
 
-// A non-implementor blocker (e.g. a live reviewer row from a cross-process
-// race) must NOT be auto-retired — the generic retry path stays.
+// A non-worker blocker (a live fixer row, e.g. a cross-process race) is not
+// the stuck-worker self-heal's to retire, but it must still reach the dispatch
+// retry cap: before MAQ-297 the unique-live branch returned "handled" for any
+// blocker, so a persistent fixer row looped the 10 s tick forever. Regression
+// proof that a non-worker blocker burns the retry budget and parks.
+func TestDispatch_NonWorkerBlocker_CountsTowardCap(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	seedReviewTask(t, pool, "tx", "uuid-x", "/tmp/wt-tx")
+	seedWorker(t, pool, "fixer-tx", "tx", `NOW() - interval '1 hour'`, "fixer")
+	seedOutboxRow(t, pool, "fixer-tx", "30 minutes")
+
+	const maxAttempts = 2
+	sp := &fakeSpawner{t: t, pool: pool, failUniqueLive: true}
+	for i := 0; i < maxAttempts; i++ {
+		if err := dispatchPassWith(ctx, pool, nil, sp, DefaultImplementorIdleAfter, maxAttempts, parkFanout{}); err != nil {
+			t.Fatalf("dispatchPassWith %d: %v", i, err)
+		}
+	}
+	if sp.attempts != maxAttempts {
+		t.Fatalf("spawn attempts = %d, want %d", sp.attempts, maxAttempts)
+	}
+	if got := taskCol(t, pool, "tx", "status"); got != "pending_approval" {
+		t.Fatalf("status after cap = %q, want pending_approval", got)
+	}
+	if got := agentStatus(t, pool, "fixer-tx"); got != "running" {
+		t.Fatalf("fixer blocker status = %q, want running (not the self-heal's row)", got)
+	}
+	if n := count(t, pool, `SELECT count(*) FROM task_context
+		WHERE task_id='tx' AND kind='dispatch_failure'`); n != 0 {
+		t.Fatalf("failure markers after park = %d, want 0", n)
+	}
+	if n := count(t, pool, `SELECT count(*) FROM task_context
+		WHERE task_id='tx' AND kind='observation' AND content LIKE 'dispatch_failure:%'`); n != 1 {
+		t.Fatalf("park observation rows = %d, want 1", n)
+	}
+}
+
+// A live reviewer blocker from a cross-process race is excluded by the
+// candidate query itself (a live reviewer means the task is already being
+// reviewed) — it must not be auto-retired either.
 func TestDispatch_NonImplementorBlocker_NotRetired(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()

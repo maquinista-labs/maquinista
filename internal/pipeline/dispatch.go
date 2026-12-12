@@ -610,21 +610,27 @@ func retireStuckWorker(ctx context.Context, pool *pgxpool.Pool, taskID string, i
 // handleUniqueLiveBlocker classifies a spawn failure. When it is the
 // unique-live violation it runs the stuck-worker self-heal and reports
 // whether the caller should stay silent (retired, or worker still fresh);
-// false means "not our case, log the error generically".
+// false means "not our case, log the error generically". A blocker that is
+// not one of the task's workers (reviewer/fixer/merger rows) is not ours to
+// retire, so it must reach the caller's retry accounting — otherwise a
+// persistent non-worker blocker silently loops the tick forever, the same
+// escape-free class as MAQ-297.
 func handleUniqueLiveBlocker(ctx context.Context, pool *pgxpool.Pool, taskID string, err error, idleAfter time.Duration, arm string) bool {
 	if !isUniqueLiveErr(err) {
 		return false
 	}
-	retired, _, herr := retireStuckWorker(ctx, pool, taskID, idleAfter)
+	retired, live, herr := retireStuckWorker(ctx, pool, taskID, idleAfter)
 	if herr != nil {
 		log.Printf("pipeline: dispatch: stuck-implementor check %s: %v", taskID, herr)
-		return true
+		return false
 	}
 	if retired {
 		log.Printf("pipeline: dispatch: auto-retired stuck implementor on %s (%s spawn was uq_agents_task_live-blocked) — spawns next tick", taskID, arm)
 	}
-	// Fresh implementor or handled retire: silent retry until the idle bound.
-	return true
+	// Fresh worker or handled retire: silent retry until the idle bound. A
+	// non-worker blocker has no worker row (live=false) and falls through to
+	// the caller's generic failure path.
+	return live
 }
 
 // taskAuthor returns the agent whose output is under review. The canonical
