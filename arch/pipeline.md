@@ -973,7 +973,11 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
   profile: `go` (default, including zero-config/undeclared repos) runs the
   legs byte-identically; `none` is an explicit operator opt-out that skips
   both legs and logs at claim + merge (the claim also writes a task
-  observation, so the opt-out is a visible per-task fact); an undeclared
+  observation, so the opt-out is a visible per-task fact). Claim-time
+  resolution reads the ticket label while the gate itself is
+  worktree-authoritative; until R-03 provisions worktrees from the label's
+  registry entry, a label/worktree mismatch is logged and records no skip
+  observation (R-03 makes the two agree by construction). An undeclared
   non-Go worktree keeps the interim vacuous pass, now with a loud log.
   Both legs materialize `origin/<branch>` — the
   exact tree a squash-merge takes, rebase included — in a detached

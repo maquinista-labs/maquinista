@@ -654,7 +654,7 @@ func TestRunMergeGate_UndeclaredNonGoVacuousAndLoud(t *testing.T) {
 	if err != nil || !passed {
 		t.Fatalf("undeclared non-Go worktree must pass vacuously: passed=%v err=%v", passed, err)
 	}
-	for _, want := range []string{"no go.mod", "passing vacuously", ReposEnv} {
+	for _, want := range []string{"no go.mod", "passes vacuously", ReposEnv} {
 		if !strings.Contains(logs, want) {
 			t.Errorf("vacuous-pass log %q missing %q", logs, want)
 		}

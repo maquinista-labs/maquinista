@@ -322,6 +322,32 @@ func TestClaim_GateNoneObservation(t *testing.T) {
 	}
 }
 
+// TestClaimGateProfile_WorktreeMismatchIsNotObserved: R-04's claim profile
+// comes from the label, but the merge gate reads the actual worktree. In this
+// base (before R-03 provisions labeled repos) a `none` label over a
+// deployment-repo worktree must not record a skip the gate will contradict;
+// a matching worktree (or no worktree yet) still surfaces the label profile.
+func TestClaimGateProfile_WorktreeMismatchIsNotObserved(t *testing.T) {
+	repo := initTestRepo(t)
+	foreign := t.TempDir()
+	iss := seedIssue(22)
+	iss.Labels = []string{"pipeline", "repo:arapuka"}
+
+	t.Setenv(ReposEnv, fmt.Sprintf(`{"arapuka":{"path":%q,"gate":"none"}}`, foreign))
+	if slug, profile := claimGateProfile(iss, &repo); slug != "arapuka" || profile != GateProfileGo {
+		t.Errorf("mismatched worktree: slug=%q profile=%q, want arapuka/go (worktree wins)", slug, profile)
+	}
+
+	t.Setenv(ReposEnv, fmt.Sprintf(`{"arapuka":{"path":%q,"gate":"none"}}`, repo))
+	if _, profile := claimGateProfile(iss, &repo); profile != GateProfileNone {
+		t.Errorf("matching worktree: profile=%q, want %s", profile, GateProfileNone)
+	}
+
+	if _, profile := claimGateProfile(iss, nil); profile != GateProfileNone {
+		t.Errorf("worktree not provisioned yet: profile=%q, want the label-declared %s", profile, GateProfileNone)
+	}
+}
+
 func TestClaim_SetsWorktreePath(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()

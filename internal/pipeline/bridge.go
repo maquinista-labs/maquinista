@@ -12,11 +12,13 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/maquinista-labs/maquinista/internal/git"
 )
 
 // TicketsConfig is the operator env contract for the bridge (ADR-0006).
@@ -131,7 +133,7 @@ func ClaimIssue(ctx context.Context, pool *pgxpool.Pool, iss Issue, teamID, proj
 	// SAME claim transaction; unknown slugs/config errors are left for the
 	// worktree provisioning path (R-03) to refuse loudly — this leg never
 	// changes the claim into a failure.
-	gateSlug, gateProfile := claimGateProfile(iss)
+	gateSlug, gateProfile := claimGateProfile(iss, worktree)
 	if gateProfile == GateProfileNone {
 		gateNote := fmt.Sprintf("Repo %q has gate profile %q in %s: the merge build/test legs are explicitly skipped for this task; the independent review round is the gate. This is per-repo operator config, not a global off-switch.", gateSlug, GateProfileNone, ReposEnv)
 		if _, err := tx.Exec(ctx, `
@@ -155,7 +157,15 @@ func ClaimIssue(ctx context.Context, pool *pgxpool.Pool, iss Issue, teamID, proj
 // Config errors do NOT fail the claim here: R-03's worktree resolver owns the
 // loud unknown-slug/config refusal; this helper only surfaces the explicit
 // `none` opt-out as a claim observation.
-func claimGateProfile(iss Issue) (slug, profile string) {
+//
+// The merge gate is worktree-authoritative (gateProfileForWorktree). Until
+// R-03 provisions worktrees from the label's registry entry, this base can
+// hand a labeled ticket a deployment-repo worktree: recording "gate none"
+// then would be a per-task fact the merge gate immediately contradicts. So a
+// `none` label is observed only when the actual worktree belongs to the same
+// repo; a mismatch is logged loudly and the gate follows the worktree (R-03
+// makes the two agree by construction).
+func claimGateProfile(iss Issue, worktree *string) (slug, profile string) {
 	slug = iss.RepoSlug()
 	if slug == "" {
 		return "", GateProfileGo
@@ -170,6 +180,16 @@ func claimGateProfile(iss Issue) (slug, profile string) {
 		// Unknown slug: R-03 refuses at worktree provisioning with a precise
 		// observation. Here the claim stays unchanged.
 		return slug, ""
+	}
+	if e.Gate == GateProfileNone && worktree != nil {
+		root, err := git.CommonDir(*worktree)
+		switch {
+		case err != nil:
+			log.Printf("pipeline: claim %s: repo %q declares gate profile %s, but worktree %s is not resolvable (%v) — recording the label-declared skip; the merge gate follows the actual worktree", iss.Key, slug, GateProfileNone, *worktree, err)
+		case filepath.Clean(root) != filepath.Clean(e.Path):
+			log.Printf("pipeline: claim %s: repo %q declares gate profile %s, but worktree %s belongs to %s — not recording a gate-skip observation; the merge gate follows the actual worktree (R-03 aligns provisioning)", iss.Key, slug, GateProfileNone, *worktree, root)
+			return slug, GateProfileGo
+		}
 	}
 	return slug, e.Gate
 }
