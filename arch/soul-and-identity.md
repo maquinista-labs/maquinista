@@ -28,6 +28,20 @@ agent_souls        — one row per agent, cloned from a template at spawn time
 cloning, the agent's soul is independent of the template — template
 changes do not propagate to existing agents.
 
+### VM sizing hints (MAQ-292)
+
+`soul_templates.vcpus` / `soul_templates.mem_mib` and their
+`agent_souls` counterparts are optional Firecracker shape hints. `0`
+means "use the sandbox backend default" (currently 2 vCPU / 512 MiB),
+so existing rows keep their historical behavior with no backfill. A
+light agent can set `1` / `256` and a heavy agent `4` / `1024` without
+changing the fleet default; the clone-at-spawn path carries the pair
+like the rest of the identity, and `soul import` / `export` round-trip
+it through `## VM vcpus` / `## VM mem_mib`. Spawn and reconcile hand the
+pair to the optional `sandbox.SizedProvider` capability
+(`firecracker.Provider.SpawnSized`); a backend without it (tmux)
+ignores the hint and uses the plain `Spawn` contract.
+
 ## A2A envelope section (ADR-0018 D1)
 
 Every soul carries a fixed `a2a_envelope` section (one envelope per

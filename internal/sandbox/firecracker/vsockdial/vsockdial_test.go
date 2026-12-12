@@ -4,18 +4,42 @@ import (
 	"bufio"
 	"io"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
 
+// shortTempDir keeps the muxer socket path under sockaddr_un.sun_path even
+// when TMPDIR is a deep merge-gate clone path. See the firecracker package's
+// shortTempDir for the same rationale.
+func shortTempDir(t *testing.T) string {
+	t.Helper()
+	const relative = "/vmux.sock_5004"
+	const sunPathMax = 108 // Linux sockaddr_un.sun_path, including trailing NUL
+
+	for _, base := range []string{os.TempDir(), "/tmp"} {
+		if len(base)+len("/maq-0123456789")+len(relative) >= sunPathMax {
+			continue
+		}
+		dir, err := os.MkdirTemp(base, "maq-")
+		if err != nil {
+			continue
+		}
+		t.Cleanup(func() { os.RemoveAll(dir) })
+		return dir
+	}
+	t.Fatalf("shortTempDir: no temp root leaves room for a unix socket path")
+	return ""
+}
+
 // fakeMuxer is a stand-in for FC's vsock UDS muxer: it verifies the exact
 // CONNECT line (the wire contract), replies OK, then echoes bytes so the
 // test can prove the stream passes through after the handshake.
 func fakeMuxer(t *testing.T, reply string, requireConnect bool) string {
 	t.Helper()
-	dir := t.TempDir()
+	dir := shortTempDir(t)
 	path := filepath.Join(dir, "vmux.sock")
 	ln, err := net.Listen("unix", path)
 	if err != nil {
@@ -90,7 +114,7 @@ func TestDialUDSBadReply(t *testing.T) {
 }
 
 func TestDialUDSStaleSocket(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "gone.sock")
+	path := filepath.Join(shortTempDir(t), "gone.sock")
 	if _, err := DialUDS(path, 5002); err == nil {
 		t.Fatal("missing socket accepted")
 	}
@@ -99,7 +123,7 @@ func TestDialUDSStaleSocket(t *testing.T) {
 // TestDialUDSHandshakeLine pins the exact wire bytes: FC's muxer parser is
 // strict (P3 burned a binary-frame variant and an empty-line variant).
 func TestDialUDSHandshakeLine(t *testing.T) {
-	dir := t.TempDir()
+	dir := shortTempDir(t)
 	path := filepath.Join(dir, "vmux.sock")
 	ln, err := net.Listen("unix", path)
 	if err != nil {
