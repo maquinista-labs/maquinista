@@ -141,7 +141,7 @@ func SetPRUrl(ctx context.Context, pool *pgxpool.Pool, taskID, url string) error
 		wt = *worktree
 	}
 	if _, derr := gitrepo.CheckDelivery(wt, "", "origin/main"); derr != nil {
-		_ = pipeline.NotifyTaskf(ctx, pool, taskID,
+		pipeline.NotifyTaskf(ctx, pool, taskID,
 			"⛔ %s: set-pr refused — %v. Task stays %s.", title, derr, status)
 		return derr
 	}
