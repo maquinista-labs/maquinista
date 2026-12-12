@@ -13,6 +13,14 @@
 > flipped. The host-bound PIN SURVIVES as default-deny for new roles
 > (healer and arbiter remain host-bound); the body below is preserved as
 > the record of the original decision.
+>
+> **Update (2026-12-12, MAQ-351).** Condition 3 (guest proofs) remains
+> host-side by decision, now explicit in the guest tooling contract: the
+> image bakes no Go toolchain, so a leg validates by pushing and the host
+> gates (`go build ./...` + `go test` on `origin/<branch>`) execute on the
+> pushed tree. `jq` and `ripgrep` are baked (≈4 MiB installed) because the
+> probes need them and they carry no material boot/disk cost. Bake list:
+> `scripts/mkrootfs.sh`; record: `docs/run-logs/2026-12-12-maq351-guest-tooling.md`.
 
 - **Status:** Accepted (2026-12-07); Amended (2026-12-10, MAQ-304 — worker roles guest-capable)
 - **Date:** 2026-12-07
