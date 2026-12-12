@@ -31,7 +31,8 @@ provider implementation (`linear.go` for Linear).
   maps a ticket's `repo:<slug>` label to the repo it targets — slug →
   `{path, base, gate}` (inline JSON env value or `@/path/to/file`). Defaults:
   base `origin/main`, gate `go`; `none` is the one explicit per-repo opt-out
-  (loud downstream, R-04). Validation is eager and typed (`ReposConfigError`
+  (R-04: a claim-time task observation + claim/merge log lines — never a
+  global off-switch). Validation is eager and typed (`ReposConfigError`
   for bad JSON/gate/path; `UnknownRepoError` for a label with no entry) —
   never guessed around. Unset env = zero-config: `ResolveOrDefault("")` → the
   deployment repo (`WorktreeRepo`), identical to pre-ADR behavior.
@@ -965,9 +966,16 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
   `MAQUINISTA_MERGE_ATTEMPTS_MAX`) the entry fails, the task parks
   `pending_approval`, and the Pipeline topic gets the question (EX-06).
   No checks configured counts as green.
-- **Quality gate (MAQ-20 build + MAQ-21 tests)** — between the CI gate and
-  the squash, two legs in order (`runMergeGate`): the branch is never
-  merged uncompiled or red. Both legs materialize `origin/<branch>` — the
+- **Quality gate (MAQ-20 build + MAQ-21 tests, per-repo profile ADR-0016
+  R-04)** — between the CI gate and the squash, two legs in order
+  (`runMergeGate`): the branch is never merged uncompiled or red. The
+  registry entry whose path is the task worktree's repo supplies the gate
+  profile: `go` (default, including zero-config/undeclared repos) runs the
+  legs byte-identically; `none` is an explicit operator opt-out that skips
+  both legs and logs at claim + merge (the claim also writes a task
+  observation, so the opt-out is a visible per-task fact); an undeclared
+  non-Go worktree keeps the interim vacuous pass, now with a loud log.
+  Both legs materialize `origin/<branch>` — the
   exact tree a squash-merge takes, rebase included — in a detached
   worktree of a throwaway `--shared` clone under `os.TempDir()`
   (`maquinista-gateclone-*`, own refs and own worktree registry — never a

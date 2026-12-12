@@ -157,6 +157,45 @@ func TestParseRepoRegistry_Errors(t *testing.T) {
 	}
 }
 
+func TestRepoSlugFromLabels(t *testing.T) {
+	cases := []struct {
+		labels []string
+		want   string
+	}{
+		{nil, ""},
+		{[]string{"pipeline"}, ""},
+		{[]string{"pipeline", "repo:arapuka"}, "arapuka"},
+		{[]string{"repo:", "repo:maquinista"}, "maquinista"},
+		{[]string{"repo:a", "repo:b"}, "a"},
+	}
+	for _, tc := range cases {
+		if got := RepoSlugFromLabels(tc.labels); got != tc.want {
+			t.Errorf("RepoSlugFromLabels(%v) = %q, want %q", tc.labels, got, tc.want)
+		}
+	}
+	if got := (Issue{Labels: []string{"repo:arapuka"}}).RepoSlug(); got != "arapuka" {
+		t.Errorf("Issue.RepoSlug() = %q, want arapuka", got)
+	}
+}
+
+func TestEntryForRepoRoot(t *testing.T) {
+	reg, err := ParseRepoRegistry(`{"arapuka":{"path":"/srv/arapuka","gate":"none"}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, ok := reg.EntryForRepoRoot("/srv/arapuka/")
+	if !ok || e.Gate != GateProfileNone {
+		t.Errorf("EntryForRepoRoot = %+v, %v; want the none entry", e, ok)
+	}
+	if _, ok := reg.EntryForRepoRoot("/srv/other"); ok {
+		t.Error("undeclared repo root matched a registry entry")
+	}
+	var nilReg *RepoRegistry
+	if _, ok := nilReg.EntryForRepoRoot("/srv/arapuka"); ok {
+		t.Error("nil registry matched an entry")
+	}
+}
+
 func TestResolve_UnknownSlug(t *testing.T) {
 	reg, err := ParseRepoRegistry(`{"arapuka":{"path":"/srv/arapuka"}}`)
 	if err != nil {

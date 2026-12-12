@@ -23,8 +23,13 @@ package pipeline
 // (DATABASE_URL, bot tokens, pipeline knobs) must never leak into a test
 // run — a gate that behaves differently from a developer shell or CI gates
 // nothing.
-// Deliberately no config knob: a gate that could be switched off in the
-// default deployment would reintroduce the bug it exists to prevent.
+// Deliberately no GLOBAL config knob: a gate that could be switched off in
+// the default deployment would reintroduce the bug it exists to prevent.
+// ADR-0016 decision 3 (R-04) adds a per-repo registry profile instead:
+// `gate: "go"` is the default and runs these legs byte-identically;
+// `gate: "none"` is an explicit operator-authored opt-out that logs at
+// claim AND at merge, never a deployment-wide switch. An undeclared
+// non-Go worktree keeps the vacuous pass — now with a loud log.
 
 import (
 	"context"
@@ -348,6 +353,15 @@ func gateLeaks(root, cwd string, prefixes ...string) (leaks, skipped []string) {
 // payload (step ∈ {build, test}); err is infrastructure trouble (the caller
 // fails the queue entry — nothing merges, a re-approve retries).
 func runMergeGate(ctx context.Context, worktreeDir, ref, baseRef string) (passed bool, step, gateCmd, output string, err error) {
+	profile, repoRoot := gateProfileForWorktree(worktreeDir)
+	if profile == GateProfileNone {
+		// ADR-0016 decision 3 (R-04): the operator explicitly opted this repo
+		// out of the Go-shaped legs (`gate: "none"` in MAQUINISTA_REPOS). The
+		// no-kill-switch law is respected because this is per-repo, deliberate
+		// config — not a global off-switch — and it is loud at claim and here.
+		log.Printf("pipeline: merge gate: repo %s gate profile %s (%s) — build/test legs skipped; review is the gate", repoRoot, GateProfileNone, ReposEnv)
+		return true, "", "", "", nil
+	}
 	ok, out, err := runBuildGate(ctx, worktreeDir, ref)
 	if err != nil || !ok {
 		return ok, buildGateStep, strings.Join(buildGateCmd, " "), out, err
@@ -379,7 +393,10 @@ func runBuildGate(ctx context.Context, worktreeDir, ref string) (passed bool, ou
 		if !os.IsNotExist(err) {
 			return false, "", fmt.Errorf("build gate: stat go.mod: %w", err)
 		}
-		// Non-Go branch: nothing to compile — vacuous pass.
+		// Non-Go branch: nothing to compile — vacuous pass. Loud because a
+		// foreign repo that forgot its registry entry still merges without a
+		// real gate (interim ADR-0016 R-04 behavior); the log names the gap.
+		log.Printf("pipeline: build gate: no go.mod in %s — non-Go worktree passes vacuously; declare an explicit gate profile in %s when a real gate exists (interim behavior)", dir, ReposEnv)
 		return true, "", nil
 	}
 
@@ -424,7 +441,9 @@ func runTestGate(ctx context.Context, worktreeDir, ref, baseRef string) (passed 
 		if !os.IsNotExist(err) {
 			return false, "", "", fmt.Errorf("test gate: stat go.mod: %w", err)
 		}
-		// Non-Go branch: the build leg already passed vacuously.
+		// Non-Go branch: the build leg already passed vacuously. Log so the
+		// vacuous green is visible per task, not silent (ADR-0016 R-04).
+		log.Printf("pipeline: test gate: no go.mod in %s — non-Go worktree passes vacuously; declare an explicit gate profile in %s when a real gate exists (interim behavior)", dir, ReposEnv)
 		return true, "", "", nil
 	}
 	pkgs, err := touchedPackages(dir, baseRef)

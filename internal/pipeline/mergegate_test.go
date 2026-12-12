@@ -8,9 +8,11 @@ package pipeline
 // in merge_test.go.
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -555,6 +557,109 @@ func TestRunTestGate_PackageSelection(t *testing.T) {
 			t.Errorf("renderGateCmd = %q, want capped list with a count", got)
 		}
 	})
+}
+
+// ---- per-repo gate profile (ADR-0016 R-04) ----
+
+// captureLog redirects the standard logger for the duration of fn and
+// returns everything written. Tests asserting the loud profiles need the
+// actual log line, not just the pass/fail outcome.
+func captureLog(t *testing.T, fn func()) string {
+	t.Helper()
+	var buf bytes.Buffer
+	oldWriter := log.Writer()
+	oldFlags := log.Flags()
+	log.SetOutput(&buf)
+	log.SetFlags(0)
+	defer func() {
+		log.SetOutput(oldWriter)
+		log.SetFlags(oldFlags)
+	}()
+	fn()
+	return buf.String()
+}
+
+// TestRunMergeGate_GoProfileByteIdentical: an explicit `gate: "go"` registry
+// entry must drive the exact same legs as the default — the broken branch is
+// still rejected by the build leg (AC 1).
+func TestRunMergeGate_GoProfileByteIdentical(t *testing.T) {
+	repo, base := gateRepoAtBase(t,
+		map[string]string{"go.mod": gateGoMod, "main.go": gateMain},
+		map[string]string{"dup.go": gateDup})
+	t.Setenv(ReposEnv, fmt.Sprintf(`{"maquinista":{"path":%q,"gate":"go"}}`, repo))
+
+	passed, step, gateCmd, out, err := runMergeGate(context.Background(), repo, "HEAD", base)
+	if err != nil {
+		t.Fatalf("go profile is an infra error, not a rejection: %v", err)
+	}
+	if passed {
+		t.Fatal("gate: go must reject the duplicate-const branch (same legs as today)")
+	}
+	if step != buildGateStep {
+		t.Errorf("failing step = %q, want %q", step, buildGateStep)
+	}
+	if !strings.HasPrefix(gateCmd, "go build") {
+		t.Errorf("gate cmd = %q, want the stock build command", gateCmd)
+	}
+	if !strings.Contains(out, "GateSym") {
+		t.Errorf("compiler output should name the redeclared symbol, got %q", out)
+	}
+	assertNoGateLeak(t, repo)
+}
+
+// TestRunMergeGate_NoneProfileSkipsLegs: `gate: "none"` is the explicit
+// per-repo opt-out — both legs are skipped (a branch that would fail the Go
+// build passes), and the skip is logged loudly (AC 2).
+func TestRunMergeGate_NoneProfileSkipsLegs(t *testing.T) {
+	repo, base := gateRepoAtBase(t,
+		map[string]string{"go.mod": gateGoMod, "main.go": gateMain},
+		map[string]string{"dup.go": gateDup})
+	t.Setenv(ReposEnv, fmt.Sprintf(`{"arapuka":{"path":%q,"gate":"none"}}`, repo))
+
+	var passed bool
+	var step, gateCmd, out string
+	var err error
+	logs := captureLog(t, func() {
+		passed, step, gateCmd, out, err = runMergeGate(context.Background(), repo, "HEAD", base)
+	})
+	if err != nil {
+		t.Fatalf("none profile must be a skip, not infra: %v", err)
+	}
+	if !passed {
+		t.Fatal("gate: none must skip the legs (vacuous pass)")
+	}
+	if step != "" || gateCmd != "" || out != "" {
+		t.Errorf("skipped gate must report no failing leg, got step=%q cmd=%q out=%q", step, gateCmd, out)
+	}
+	for _, want := range []string{"gate profile none", ReposEnv, "build/test legs skipped"} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("none-profile log %q missing %q", logs, want)
+		}
+	}
+	// The gate must not even materialize a throwaway tree on a skip.
+	assertNoGateLeak(t, repo)
+}
+
+// TestRunMergeGate_UndeclaredNonGoVacuousAndLoud: an undeclared non-Go
+// worktree keeps the interim vacuous pass but now logs it loudly (AC 3).
+func TestRunMergeGate_UndeclaredNonGoVacuousAndLoud(t *testing.T) {
+	repo := initGateRepo(t, map[string]string{"README.md": "# no go here\n"})
+	t.Setenv(ReposEnv, "")
+
+	var passed bool
+	var err error
+	logs := captureLog(t, func() {
+		passed, _, _, _, err = runMergeGate(context.Background(), repo, "HEAD", "HEAD")
+	})
+	if err != nil || !passed {
+		t.Fatalf("undeclared non-Go worktree must pass vacuously: passed=%v err=%v", passed, err)
+	}
+	for _, want := range []string{"no go.mod", "passing vacuously", ReposEnv} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("vacuous-pass log %q missing %q", logs, want)
+		}
+	}
+	assertNoGateLeak(t, repo)
 }
 
 // ---- helpers ----

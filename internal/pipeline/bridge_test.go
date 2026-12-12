@@ -278,6 +278,50 @@ func TestEnsureIssueWorktree_AttachesExistingBranch(t *testing.T) {
 	}
 }
 
+// TestClaim_GateNoneObservation (ADR-0016 R-04 AC 2): a ticket pointing at
+// a repo explicitly configured `gate: "none"` must get a task observation
+// AT CLAIM — the opt-out is a visible per-task fact, not a silent config
+// flip. A `gate: "go"` (or label-free) claim writes no such observation.
+func TestClaim_GateNoneObservation(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	t.Setenv(ReposEnv, `{"arapuka":{"path":"/srv/arapuka","gate":"none"},"maquinista":{"path":"/srv/maquinista","gate":"go"}}`)
+
+	claim := func(n int, slug string) (taskID, observation string) {
+		t.Helper()
+		iss := seedIssue(n)
+		iss.Labels = []string{"pipeline", "repo:" + slug}
+		if _, err := ClaimIssue(ctx, pool, iss, "team-maq", "brisa", nil); err != nil {
+			t.Fatalf("ClaimIssue(%s): %v", slug, err)
+		}
+		if err := pool.QueryRow(ctx,
+			`SELECT id FROM tasks WHERE metadata->>'ticket_issue_id' = $1`, iss.ID,
+		).Scan(&taskID); err != nil {
+			t.Fatalf("task for %s: %v", slug, err)
+		}
+		err := pool.QueryRow(ctx, `
+			SELECT COALESCE(string_agg(content, '\n'), '')
+			FROM task_context WHERE task_id = $1 AND agent_id = 'pipeline'`, taskID,
+		).Scan(&observation)
+		if err != nil {
+			t.Fatalf("observation for %s: %v", slug, err)
+		}
+		return taskID, observation
+	}
+
+	_, obs := claim(20, "arapuka")
+	for _, want := range []string{"gate profile", GateProfileNone, ReposEnv, "explicitly skipped"} {
+		if !strings.Contains(obs, want) {
+			t.Errorf("gate-none claim observation %q missing %q", obs, want)
+		}
+	}
+
+	_, obs = claim(21, "maquinista")
+	if obs != "" {
+		t.Errorf("gate-go claim must not record an opt-out observation, got %q", obs)
+	}
+}
+
 func TestClaim_SetsWorktreePath(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()

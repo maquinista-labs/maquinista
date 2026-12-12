@@ -125,10 +125,53 @@ func ClaimIssue(ctx context.Context, pool *pgxpool.Pool, iss Issue, teamID, proj
 	if tag.RowsAffected() == 0 {
 		return false, nil // already claimed; task insert rolls back
 	}
+	// ADR-0016 R-04: a repo explicitly configured with `gate: "none"` must
+	// be visible as a PER-TASK fact at claim time, not a silent config flip.
+	// Resolve from the ticket's repo label and record one observation in the
+	// SAME claim transaction; unknown slugs/config errors are left for the
+	// worktree provisioning path (R-03) to refuse loudly — this leg never
+	// changes the claim into a failure.
+	gateSlug, gateProfile := claimGateProfile(iss)
+	if gateProfile == GateProfileNone {
+		gateNote := fmt.Sprintf("Repo %q has gate profile %q in %s: the merge build/test legs are explicitly skipped for this task; the independent review round is the gate. This is per-repo operator config, not a global off-switch.", gateSlug, GateProfileNone, ReposEnv)
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO task_context (task_id, agent_id, kind, content)
+			VALUES ($1, 'pipeline', 'observation', $2)
+		`, taskID, gateNote); err != nil {
+			return false, fmt.Errorf("pipeline: recording gate profile observation: %w", err)
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return false, fmt.Errorf("pipeline: commit claim: %w", err)
 	}
+	if gateProfile == GateProfileNone {
+		log.Printf("pipeline: claim %s: repo %q gate profile %s (%s) — merge build/test legs will be skipped (explicit per-repo config)", iss.Key, gateSlug, GateProfileNone, ReposEnv)
+	}
 	return true, nil
+}
+
+// claimGateProfile resolves the merge-gate profile named by the ticket's
+// `repo:<slug>` label. Label-free tickets use the deployment default (`go`).
+// Config errors do NOT fail the claim here: R-03's worktree resolver owns the
+// loud unknown-slug/config refusal; this helper only surfaces the explicit
+// `none` opt-out as a claim observation.
+func claimGateProfile(iss Issue) (slug, profile string) {
+	slug = iss.RepoSlug()
+	if slug == "" {
+		return "", GateProfileGo
+	}
+	reg, err := RepoRegistryFromEnv()
+	if err != nil {
+		log.Printf("pipeline: claim %s: gate profile: %v — claim continues; worktree provisioning is the loud config path", iss.Key, err)
+		return slug, ""
+	}
+	e, err := reg.Resolve(slug)
+	if err != nil {
+		// Unknown slug: R-03 refuses at worktree provisioning with a precise
+		// observation. Here the claim stays unchanged.
+		return slug, ""
+	}
+	return slug, e.Gate
 }
 
 // RunBridge polls the ticket system on cfg.Interval and claims every
