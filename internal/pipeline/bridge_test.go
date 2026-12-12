@@ -358,166 +358,175 @@ func repoWithForeignBase(t *testing.T) (repo, trunkSHA string) {
 	return repo, trunkSHA
 }
 
-func TestClaimReady_LabeledTicketProvisionsForeignSibling(t *testing.T) {
+// TestClaimReady_RepoLabels pins the R-03 claim paths end to end with one
+// disposable Postgres: a labeled ticket provisions the foreign repo's sibling
+// (registry base wins), an unknown label is refused into pending_approval with
+// one observation, and a label-free ticket keeps the deployment repo. One pool
+// keeps this addition to the container-per-test suite's churn bounded.
+func TestClaimReady_RepoLabels(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
 
-	foreign, trunkSHA := repoWithForeignBase(t)
-	deployment := initTestRepo(t)
-	t.Setenv(ReposEnv, fmt.Sprintf(`{"arapuka":{"path":%q,"base":"origin/trunk"}}`, foreign))
+	t.Run("labeled ticket provisions foreign sibling", func(t *testing.T) {
+		foreign, trunkSHA := repoWithForeignBase(t)
+		deployment := initTestRepo(t)
+		t.Setenv(ReposEnv, fmt.Sprintf(`{"arapuka":{"path":%q,"base":"origin/trunk"}}`, foreign))
 
-	iss := seedIssue(30)
-	iss.Labels = []string{"pipeline", "repo:arapuka"}
-	cfg := TicketsConfig{TeamID: "team-maq", Project: "brisa", Repo: deployment}
+		iss := seedIssue(30)
+		iss.Labels = []string{"pipeline", "repo:arapuka"}
+		cfg := TicketsConfig{TeamID: "team-maq", Project: "brisa", Repo: deployment}
 
-	seen, claimed, err := claimReady(ctx, pool, &fakeTickets{todo: []Issue{iss}}, cfg)
-	if err != nil {
-		t.Fatalf("claimReady: %v", err)
-	}
-	if seen != 1 || claimed != 1 {
-		t.Fatalf("seen/claimed = %d/%d, want 1/1", seen, claimed)
-	}
-
-	var status string
-	var wt *string
-	if err := pool.QueryRow(ctx, `
-		SELECT status, worktree_path FROM tasks
-		WHERE metadata->>'ticket_issue_id' = $1`, iss.ID,
-	).Scan(&status, &wt); err != nil {
-		t.Fatalf("task row: %v", err)
-	}
-	if status != "ready" {
-		t.Errorf("status = %q, want ready", status)
-	}
-	wantWT := SiblingDir(foreign, "maq130")
-	if wt == nil || *wt != wantWT {
-		t.Fatalf("worktree_path = %v, want foreign sibling %q", wt, wantWT)
-	}
-	if fi, err := os.Stat(filepath.Join(wantWT, ".git")); err != nil || fi == nil {
-		t.Fatalf("foreign worktree missing .git: %v", err)
-	}
-	if branch := strings.TrimSpace(string(mustOut(t, ctx, "git", "-C", *wt, "branch", "--show-current"))); branch != "maq130" {
-		t.Errorf("branch = %q, want maq130", branch)
-	}
-	if head := strings.TrimSpace(string(mustOut(t, ctx, "git", "-C", *wt, "rev-parse", "HEAD"))); head != trunkSHA {
-		t.Errorf("worktree HEAD = %s, want origin/trunk %s (registry base must win)", head, trunkSHA)
-	}
-	// Never the deployment repo: its sibling is a different directory.
-	if _, err := os.Stat(SiblingDir(deployment, "maq130")); !os.IsNotExist(err) {
-		t.Errorf("deployment sibling exists (err=%v) — foreign label fell back to deployment", err)
-	}
-}
-
-func TestClaimReady_UnknownRepoSlugParksPendingApproval(t *testing.T) {
-	pool := testPool(t)
-	ctx := context.Background()
-
-	deployment := initTestRepo(t)
-	t.Setenv(ReposEnv, fmt.Sprintf(`{"arapuka":{"path":%q}}`, deployment))
-
-	iss := seedIssue(31)
-	iss.Labels = []string{"pipeline", "repo:missing"}
-	cfg := TicketsConfig{TeamID: "team-maq", Project: "brisa", Repo: deployment}
-	prov := &fakeTickets{todo: []Issue{iss}}
-
-	seen, claimed, err := claimReady(ctx, pool, prov, cfg)
-	if err != nil {
-		t.Fatalf("claimReady: %v", err)
-	}
-	if seen != 1 || claimed != 1 {
-		t.Fatalf("seen/claimed = %d/%d, want 1/1 (claim is recorded as refused)", seen, claimed)
-	}
-
-	var status string
-	var wt *string
-	var taskID string
-	if err := pool.QueryRow(ctx, `
-		SELECT id, status, worktree_path FROM tasks
-		WHERE metadata->>'ticket_issue_id' = $1`, iss.ID,
-	).Scan(&taskID, &status, &wt); err != nil {
-		t.Fatalf("task row: %v", err)
-	}
-	if status != "pending_approval" {
-		t.Errorf("status = %q, want pending_approval (unknown slug must never be guessed)", status)
-	}
-	if wt != nil {
-		t.Errorf("worktree_path = %v, want NULL (no worktree for a refused claim)", wt)
-	}
-	var observation string
-	if err := pool.QueryRow(ctx, `
-		SELECT content FROM task_context
-		WHERE task_id = $1 AND kind = 'observation'
-		ORDER BY created_at DESC LIMIT 1`, taskID,
-	).Scan(&observation); err != nil {
-		t.Fatalf("claim observation: %v", err)
-	}
-	for _, want := range []string{"missing", ReposEnv} {
-		if !strings.Contains(observation, want) {
-			t.Errorf("observation %q must name %q (precise refusal)", observation, want)
+		seen, claimed, err := claimReady(ctx, pool, &fakeTickets{todo: []Issue{iss}}, cfg)
+		if err != nil {
+			t.Fatalf("claimReady: %v", err)
 		}
-	}
-	// No fallback sibling in the deployment repo.
-	if _, err := os.Stat(SiblingDir(deployment, "maq131")); !os.IsNotExist(err) {
-		t.Errorf("deployment sibling exists (err=%v) — unknown slug was guessed", err)
-	}
-	// The map row still makes this claim single-owner: re-ticks create nothing.
-	seen2, claimed2, err := claimReady(ctx, pool, prov, cfg)
-	if err != nil {
-		t.Fatalf("re-claim: %v", err)
-	}
-	if seen2 != 1 || claimed2 != 0 {
-		t.Errorf("re-claim seen/claimed = %d/%d, want 1/0", seen2, claimed2)
-	}
-	var tasks, observations int
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM tasks WHERE metadata->>'ticket_issue_id' = $1`, iss.ID).Scan(&tasks); err != nil || tasks != 1 {
-		t.Errorf("tasks rows = %d (err=%v), want 1", tasks, err)
-	}
-	if err := pool.QueryRow(ctx, `
-		SELECT count(*) FROM task_context
-		WHERE task_id = $1 AND kind = 'observation'`, taskID).Scan(&observations); err != nil || observations != 1 {
-		t.Errorf("observation rows = %d (err=%v), want 1 (exactly-once refusal)", observations, err)
-	}
-}
+		if seen != 1 || claimed != 1 {
+			t.Fatalf("seen/claimed = %d/%d, want 1/1", seen, claimed)
+		}
 
-func TestClaimReady_LabelFreeBackCompat(t *testing.T) {
-	pool := testPool(t)
-	ctx := context.Background()
+		var status string
+		var wt *string
+		if err := pool.QueryRow(ctx, `
+			SELECT status, worktree_path FROM tasks
+			WHERE metadata->>'ticket_issue_id' = $1`, iss.ID,
+		).Scan(&status, &wt); err != nil {
+			t.Fatalf("task row: %v", err)
+		}
+		if status != "ready" {
+			t.Errorf("status = %q, want ready", status)
+		}
+		wantWT := SiblingDir(foreign, "maq130")
+		if wt == nil || *wt != wantWT {
+			t.Fatalf("worktree_path = %v, want foreign sibling %q", wt, wantWT)
+		}
+		t.Cleanup(func() {
+			_ = exec.Command("git", "-C", foreign, "worktree", "remove", "--force", wantWT).Run()
+			_ = exec.Command("git", "-C", foreign, "branch", "-D", "maq130").Run()
+		})
+		if fi, err := os.Stat(filepath.Join(wantWT, ".git")); err != nil || fi == nil {
+			t.Fatalf("foreign worktree missing .git: %v", err)
+		}
+		if branch := strings.TrimSpace(string(mustOut(t, ctx, "git", "-C", *wt, "branch", "--show-current"))); branch != "maq130" {
+			t.Errorf("branch = %q, want maq130", branch)
+		}
+		if head := strings.TrimSpace(string(mustOut(t, ctx, "git", "-C", *wt, "rev-parse", "HEAD"))); head != trunkSHA {
+			t.Errorf("worktree HEAD = %s, want origin/trunk %s (registry base must win)", head, trunkSHA)
+		}
+		// Never the deployment repo: its sibling is a different directory.
+		if _, err := os.Stat(SiblingDir(deployment, "maq130")); !os.IsNotExist(err) {
+			t.Errorf("deployment sibling exists (err=%v) — foreign label fell back to deployment", err)
+		}
+	})
 
-	deployment := initTestRepo(t)
-	// A populated registry must not affect a label-free ticket.
-	t.Setenv(ReposEnv, `{"arapuka":{"path":"/srv/arapuka","base":"origin/trunk"}}`)
+	t.Run("unknown slug parks pending_approval", func(t *testing.T) {
+		deployment := initTestRepo(t)
+		t.Setenv(ReposEnv, fmt.Sprintf(`{"arapuka":{"path":%q}}`, deployment))
 
-	iss := seedIssue(32) // no Labels at all
-	cfg := TicketsConfig{TeamID: "team-maq", Project: "brisa", Repo: deployment}
+		iss := seedIssue(31)
+		iss.Labels = []string{"pipeline", "repo:missing"}
+		cfg := TicketsConfig{TeamID: "team-maq", Project: "brisa", Repo: deployment}
+		prov := &fakeTickets{todo: []Issue{iss}}
 
-	seen, claimed, err := claimReady(ctx, pool, &fakeTickets{todo: []Issue{iss}}, cfg)
-	if err != nil {
-		t.Fatalf("claimReady: %v", err)
-	}
-	if seen != 1 || claimed != 1 {
-		t.Fatalf("seen/claimed = %d/%d, want 1/1", seen, claimed)
-	}
+		seen, claimed, err := claimReady(ctx, pool, prov, cfg)
+		if err != nil {
+			t.Fatalf("claimReady: %v", err)
+		}
+		if seen != 1 || claimed != 1 {
+			t.Fatalf("seen/claimed = %d/%d, want 1/1 (claim is recorded as refused)", seen, claimed)
+		}
 
-	var status string
-	var wt *string
-	if err := pool.QueryRow(ctx, `
-		SELECT status, worktree_path FROM tasks
-		WHERE metadata->>'ticket_issue_id' = $1`, iss.ID,
-	).Scan(&status, &wt); err != nil {
-		t.Fatalf("task row: %v", err)
-	}
-	if status != "ready" {
-		t.Errorf("status = %q, want ready", status)
-	}
-	wantWT := SiblingDir(deployment, "maq132")
-	if wt == nil || *wt != wantWT {
-		t.Fatalf("worktree_path = %v, want deployment sibling %q", wt, wantWT)
-	}
-	if branch := strings.TrimSpace(string(mustOut(t, ctx, "git", "-C", *wt, "branch", "--show-current"))); branch != "maq132" {
-		t.Errorf("branch = %q, want maq132", branch)
-	}
-	wantBase := strings.TrimSpace(string(mustOut(t, ctx, "git", "-C", deployment, "rev-parse", "refs/remotes/origin/main")))
-	if head := strings.TrimSpace(string(mustOut(t, ctx, "git", "-C", *wt, "rev-parse", "HEAD"))); head != wantBase {
-		t.Errorf("label-free worktree HEAD = %s, want deployment origin/main %s", head, wantBase)
-	}
+		var status string
+		var wt *string
+		var taskID string
+		if err := pool.QueryRow(ctx, `
+			SELECT id, status, worktree_path FROM tasks
+			WHERE metadata->>'ticket_issue_id' = $1`, iss.ID,
+		).Scan(&taskID, &status, &wt); err != nil {
+			t.Fatalf("task row: %v", err)
+		}
+		if status != "pending_approval" {
+			t.Errorf("status = %q, want pending_approval (unknown slug must never be guessed)", status)
+		}
+		if wt != nil {
+			t.Errorf("worktree_path = %v, want NULL (no worktree for a refused claim)", wt)
+		}
+		var observation string
+		if err := pool.QueryRow(ctx, `
+			SELECT content FROM task_context
+			WHERE task_id = $1 AND kind = 'observation'
+			ORDER BY created_at DESC LIMIT 1`, taskID,
+		).Scan(&observation); err != nil {
+			t.Fatalf("claim observation: %v", err)
+		}
+		for _, want := range []string{"missing", ReposEnv} {
+			if !strings.Contains(observation, want) {
+				t.Errorf("observation %q must name %q (precise refusal)", observation, want)
+			}
+		}
+		// No fallback sibling in the deployment repo.
+		if _, err := os.Stat(SiblingDir(deployment, "maq131")); !os.IsNotExist(err) {
+			t.Errorf("deployment sibling exists (err=%v) — unknown slug was guessed", err)
+		}
+		// The map row still makes this claim single-owner: re-ticks create nothing.
+		seen2, claimed2, err := claimReady(ctx, pool, prov, cfg)
+		if err != nil {
+			t.Fatalf("re-claim: %v", err)
+		}
+		if seen2 != 1 || claimed2 != 0 {
+			t.Errorf("re-claim seen/claimed = %d/%d, want 1/0", seen2, claimed2)
+		}
+		var tasks, observations int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM tasks WHERE metadata->>'ticket_issue_id' = $1`, iss.ID).Scan(&tasks); err != nil || tasks != 1 {
+			t.Errorf("tasks rows = %d (err=%v), want 1", tasks, err)
+		}
+		if err := pool.QueryRow(ctx, `
+			SELECT count(*) FROM task_context
+			WHERE task_id = $1 AND kind = 'observation'`, taskID).Scan(&observations); err != nil || observations != 1 {
+			t.Errorf("observation rows = %d (err=%v), want 1 (exactly-once refusal)", observations, err)
+		}
+	})
+
+	t.Run("label-free ticket keeps deployment repo", func(t *testing.T) {
+		deployment := initTestRepo(t)
+		// A populated registry must not affect a label-free ticket.
+		t.Setenv(ReposEnv, `{"arapuka":{"path":"/srv/arapuka","base":"origin/trunk"}}`)
+
+		iss := seedIssue(32) // no Labels at all
+		cfg := TicketsConfig{TeamID: "team-maq", Project: "brisa", Repo: deployment}
+
+		seen, claimed, err := claimReady(ctx, pool, &fakeTickets{todo: []Issue{iss}}, cfg)
+		if err != nil {
+			t.Fatalf("claimReady: %v", err)
+		}
+		if seen != 1 || claimed != 1 {
+			t.Fatalf("seen/claimed = %d/%d, want 1/1", seen, claimed)
+		}
+
+		var status string
+		var wt *string
+		if err := pool.QueryRow(ctx, `
+			SELECT status, worktree_path FROM tasks
+			WHERE metadata->>'ticket_issue_id' = $1`, iss.ID,
+		).Scan(&status, &wt); err != nil {
+			t.Fatalf("task row: %v", err)
+		}
+		if status != "ready" {
+			t.Errorf("status = %q, want ready", status)
+		}
+		wantWT := SiblingDir(deployment, "maq132")
+		if wt == nil || *wt != wantWT {
+			t.Fatalf("worktree_path = %v, want deployment sibling %q", wt, wantWT)
+		}
+		t.Cleanup(func() {
+			_ = exec.Command("git", "-C", deployment, "worktree", "remove", "--force", wantWT).Run()
+			_ = exec.Command("git", "-C", deployment, "branch", "-D", "maq132").Run()
+		})
+		if branch := strings.TrimSpace(string(mustOut(t, ctx, "git", "-C", *wt, "branch", "--show-current"))); branch != "maq132" {
+			t.Errorf("branch = %q, want maq132", branch)
+		}
+		wantBase := strings.TrimSpace(string(mustOut(t, ctx, "git", "-C", deployment, "rev-parse", "refs/remotes/origin/main")))
+		if head := strings.TrimSpace(string(mustOut(t, ctx, "git", "-C", *wt, "rev-parse", "HEAD"))); head != wantBase {
+			t.Errorf("label-free worktree HEAD = %s, want deployment origin/main %s", head, wantBase)
+		}
+	})
 }

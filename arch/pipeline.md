@@ -51,11 +51,12 @@ provider implementation (`linear.go` for Linear).
   non-git directories at the target path are refused. A label-free ticket
   uses the deployment repo (`MAQUINISTA_TICKETS_REPO`, defaulting to the
   orchestrator cwd's git root) exactly as before. An unknown `repo:<slug>`
-  (or malformed registry/bad base) is **never guessed**: the claim lands
+  (or malformed registry) is **never guessed**: the claim lands
   `pending_approval` with one precise observation naming the slug, so a human
   can add the registry entry. Provisioning otherwise remains best effort: a
-  failure claims the task WITHOUT `worktree_path` and the task scheduler
-  parks it needs-human (below) — the loud path, never a spawn wedge. This
+  failure (including a configured `base` that does not resolve) claims the
+  task WITHOUT `worktree_path` and the task scheduler parks it needs-human
+  (below) — the loud path, never a spawn wedge. This
   replaces the manual `git worktree add` + SQL fix the MAQ-9..12 incident
   needed and closes the MAQ-62 wrong-repo worktree
 - claimed tasks flow through the task-scheduler → EnsureAgent → agent_inbox

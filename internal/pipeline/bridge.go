@@ -258,9 +258,11 @@ type claimPlan struct {
 
 // planClaimWorktree resolves and provisions the ticket's worktree (ADR-0016
 // R-03). A `repo:<slug>` label resolves through MAQUINISTA_REPOS; an unknown
-// slug (or malformed registry/bad base) is NEVER guessed around — it becomes
-// a pending_approval claim with the precise observation. Label-free tickets
-// keep the deployment repo + MAQ-13 behavior byte-for-byte.
+// slug (or malformed registry) is NEVER guessed around — it becomes a
+// pending_approval claim with the precise observation. A configured base that
+// does not resolve is an ordinary provisioning failure (best effort: claim
+// without a worktree, scheduler parks needs-human). Label-free tickets keep
+// the deployment repo + MAQ-13 behavior byte-for-byte.
 func planClaimWorktree(cfg TicketsConfig, iss Issue) claimPlan {
 	slug, labeled := iss.RepoSlug()
 	if !labeled {
@@ -293,11 +295,4 @@ func planClaimWorktree(cfg TicketsConfig, iss Issue) claimPlan {
 		return claimPlan{}
 	}
 	return claimPlan{worktree: &dir}
-}
-
-// ensureClaimWorktree is the older helper shape (worktree only); kept for
-// callers/tests that only care about provisioning. Refusals surface as nil
-// here — claimReady uses planClaimWorktree to carry the park observation.
-func ensureClaimWorktree(cfg TicketsConfig, iss Issue) *string {
-	return planClaimWorktree(cfg, iss).worktree
 }
