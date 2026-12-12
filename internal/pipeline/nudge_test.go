@@ -246,10 +246,10 @@ func TestWatchdog_TrueFreezeReviewerStillParks(t *testing.T) {
 	}
 }
 
-// TestWatchdog_SilentSuccessFixerReArms: a silent-success fixer's episode
-// re-arms without burning budget — the fix row releases, task stays
-// changes_requested.
-func TestWatchdog_SilentSuccessFixerReArms(t *testing.T) {
+// TestWatchdog_CommitlessSilentSuccessFixerBurnsBudget: a fixer turn that
+// ended without done AND without a new commit is churn, not silent success —
+// it spends the respawn budget so the loop can terminate (MAQ-92).
+func TestWatchdog_CommitlessSilentSuccessFixerBurnsBudget(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
 	seedFixEpisode(t, pool, "nz2", "uuid-nz2", "/tmp/wt", 1)
@@ -261,13 +261,6 @@ func TestWatchdog_SilentSuccessFixerReArms(t *testing.T) {
 		    last_transcript_at = NOW() - interval '45 minutes'
 		WHERE id = 'fixer-nz2'
 	`)
-	// Budget spent — a true freeze would park here.
-	for i := 0; i < 3; i++ {
-		execOK(t, pool, `
-			INSERT INTO task_context (task_id, agent_id, kind, content, cause)
-			VALUES ('nz2', 'fixer-nz2', 'observation', 'watchdog: fixer frozen (round 1)', 'true_freeze')
-		`)
-	}
 
 	if err := watchdogPass(ctx, pool, 30*time.Minute, 10*time.Minute, 3, "sess", nil, parkFanout{}); err != nil {
 		t.Fatal(err)
@@ -276,20 +269,54 @@ func TestWatchdog_SilentSuccessFixerReArms(t *testing.T) {
 		t.Fatalf("fixer status = %q, want dead", got)
 	}
 	if got := taskCol(t, pool, "nz2", "status"); got != "changes_requested" {
-		t.Fatalf("task status = %q, want changes_requested (episode re-armed, NOT parked)", got)
+		t.Fatalf("task status = %q, want changes_requested below the churn cap", got)
 	}
-	if got := latestObservationCause(t, pool, "nz2"); got != CauseSilentSuccess {
-		t.Fatalf("observation cause = %q, want silent_success", got)
+	if got := latestObservationCause(t, pool, "nz2"); got != CauseSilentSuccessNoWork {
+		t.Fatalf("observation cause = %q, want %s", got, CauseSilentSuccessNoWork)
 	}
-	// The episode's fix row was released for the next fixerPass.
-	var fixRows int
-	if err := pool.QueryRow(ctx, `
-		SELECT COUNT(*) FROM task_context WHERE task_id='nz2' AND kind='fix'
-	`).Scan(&fixRows); err != nil {
+	// The commit-less retire spent one churn-budget unit.
+	spent, err := CountFreezeRetires(ctx, pool, "nz2", "watchdog: fixer frozen (round 1)")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if fixRows != 0 {
-		t.Fatalf("fix rows = %d, want 0 (episode re-armed)", fixRows)
+	if spent != 1 {
+		t.Fatalf("churn budget spent = %d, want 1", spent)
+	}
+}
+
+// TestWatchdog_CommitlessSilentSuccessFixerParksAtCap: once the
+// commit-less re-arm budget is spent, the next silent turn parks the task
+// needs-human instead of minting another identical fixer.
+func TestWatchdog_CommitlessSilentSuccessFixerParksAtCap(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	seedFixEpisode(t, pool, "nz3", "uuid-nz3", "/tmp/wt", 1)
+	seedFixer(t, pool, "fixer-nz3", "nz3")
+	execOK(t, pool, `
+		UPDATE agents
+		SET started_at = NOW() - interval '40 minutes',
+		    last_turn_end_at = NOW() - interval '40 minutes',
+		    last_transcript_at = NOW() - interval '45 minutes'
+		WHERE id = 'fixer-nz3'
+	`)
+	for i := 0; i < 3; i++ {
+		execOK(t, pool, `
+			INSERT INTO task_context (task_id, agent_id, kind, content, cause)
+			VALUES ('nz3', 'fixer-nz3', 'observation', 'watchdog: fixer frozen (round 1)', 'silent_success_no_work')
+		`)
+	}
+
+	if err := watchdogPass(ctx, pool, 30*time.Minute, 10*time.Minute, 3, "sess", nil, parkFanout{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := agentStatus(t, pool, "fixer-nz3"); got != "dead" {
+		t.Fatalf("fixer status = %q, want dead", got)
+	}
+	if got := taskCol(t, pool, "nz3", "status"); got != "pending_approval" {
+		t.Fatalf("task status = %q, want pending_approval (churn cap reached)", got)
+	}
+	if got := latestObservationCause(t, pool, "nz3"); got != CauseSilentSuccessNoWork {
+		t.Fatalf("observation cause = %q, want %s", got, CauseSilentSuccessNoWork)
 	}
 }
 
