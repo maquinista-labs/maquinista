@@ -323,10 +323,11 @@ type fakeLauncher struct {
 	startGuest   bool
 	followScript []followStep // stamped on every guest Launch creates
 
-	mu       sync.Mutex
-	guests   []*fakeGuest
-	launches []VMSpec
-	stops    int
+	mu            sync.Mutex
+	guests        []*fakeGuest
+	launches      []VMSpec
+	stops         int
+	keepDiskStops int
 }
 
 func (l *fakeLauncher) Launch(spec VMSpec) (VMProcess, error) {
@@ -353,6 +354,12 @@ func (l *fakeLauncher) stopCount() int {
 	return l.stops
 }
 
+func (l *fakeLauncher) keepDiskStopCount() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.keepDiskStops
+}
+
 func (l *fakeLauncher) launchSpecs() []VMSpec {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -370,9 +377,20 @@ func (p *fakeProc) VsockUDS() string      { return p.uds }
 func (p *fakeProc) Done() <-chan struct{} { return p.done }
 
 func (p *fakeProc) Stop() error {
+	return p.stop(false)
+}
+
+func (p *fakeProc) StopKeepDisk() error {
+	return p.stop(true)
+}
+
+func (p *fakeProc) stop(keepDisk bool) error {
 	p.once.Do(func() {
 		p.l.mu.Lock()
 		p.l.stops++
+		if keepDisk {
+			p.l.keepDiskStops++
+		}
 		p.l.mu.Unlock()
 		close(p.done)
 	})
