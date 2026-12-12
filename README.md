@@ -2,9 +2,26 @@
 
 Unified agent orchestration platform. Combines Telegram bot management, pull-based task coordination via PostgreSQL, and pluggable agent runners into a single CLI.
 
+## Repository layout
+
+This is a monorepo of three vertical slices (ADR-0019):
+
+| Slice | Path | Build / test |
+|---|---|---|
+| `maquinista-ui` | `maquinista-ui/` | `npm run lint`, `npm test`, `npm run build` (or `make ui-lint`, `make ui-build`) |
+| `maquinista-router` | `maquinista-router/` | own Go module; `cd maquinista-router && go test ./...` (or `make router-test`) |
+| `maquinista-agent` | repo root (`.`), `cmd/`, `internal/` | root Go module; `make test`, `make vet`, `make build` |
+
+`maquinista-agent` is the existing root module — the import path stays
+`github.com/maquinista-labs/maquinista/...`; `internal/` is not physically
+moved. During migration, `make build` packages the `maquinista-ui` build into
+`internal/dashboard/standalone.tgz`, which the agent binary still embeds.
+Run `make ci` for all slice gates. See [`arch/slices.md`](arch/slices.md) for
+the full mapping and migration seam.
+
 ## Prerequisites
 
-- Go 1.21+
+- Go 1.25+
 - Docker and Docker Compose
 - tmux
 - [Claude Code CLI](https://docs.anthropic.com/en/docs/claude-code) (or another supported agent runner)

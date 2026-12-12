@@ -15,9 +15,9 @@ import (
 )
 
 // standaloneTarball holds the gzipped tarball of the Next.js
-// .next/standalone bundle. It's populated at build time by
-// `make dashboard-web-package`; the committed version is a tiny
-// placeholder (NOT_BUILT.txt) so `go build` succeeds without a
+// .next/standalone bundle built from the maquinista-ui slice. It's
+// populated at build time by `make build`; the committed version is a
+// tiny placeholder (NOT_BUILT.txt) so `go build` succeeds without a
 // prior npm build.
 //
 // Commit 1.5 introduces this wiring; Commit 1.6 teaches the
@@ -92,7 +92,7 @@ func ExtractStandalone(dest string) (bool, error) {
 // to exercise the extraction path against synthetic bundles.
 func extractTarball(data []byte, dest string, placeholderGuard bool) (bool, error) {
 	if placeholderGuard && tarballIsPlaceholder(data) {
-		return false, errors.New("dashboard: embedded bundle is a placeholder; run `make dashboard-web-package` before releasing")
+		return false, errors.New("dashboard: embedded bundle is a placeholder; run `make build` before releasing")
 	}
 	if err := os.MkdirAll(dest, 0o755); err != nil {
 		return false, fmt.Errorf("mkdir %s: %w", dest, err)

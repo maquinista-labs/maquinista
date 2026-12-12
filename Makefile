@@ -3,8 +3,10 @@ BUILD_DIR := ./cmd/maquinista
 VERSION := $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
 LDFLAGS := -ldflags "-X main.version=$(VERSION)"
 
-# Dashboard (Next.js) project. See plans/active/dashboard.md.
-DASHBOARD_WEB_DIR  := internal/dashboard/web
+# Dashboard UI slice (ADR-0019). The Next.js app lives in maquinista-ui/;
+# the agent binary still embeds its packaged build output via
+# internal/dashboard/standalone.tgz until MAQ-89 decommissions the serve path.
+DASHBOARD_WEB_DIR  := maquinista-ui
 DASHBOARD_NODE_MODULES := $(DASHBOARD_WEB_DIR)/node_modules
 DASHBOARD_STANDALONE_TGZ := internal/dashboard/standalone.tgz
 
@@ -24,7 +26,9 @@ DASHBOARD_WEB_SRC := \
 # Every Go source file the binary depends on. This keeps `make build`
 # a true no-op when nothing changed and avoids false relinks when
 # only tests under testdata/ touched.
-GO_SRC := $(shell find . -type f -name '*.go' -not -path './$(DASHBOARD_WEB_DIR)/*' 2>/dev/null)
+GO_SRC := $(shell find . -type f -name '*.go' \
+  -not -path './$(DASHBOARD_WEB_DIR)/*' \
+  -not -path './maquinista-router/*' 2>/dev/null)
 
 # Skip the Next.js pipeline entirely (operator opt-out — the committed
 # placeholder tarball at $(DASHBOARD_STANDALONE_TGZ) is used instead,
@@ -32,7 +36,7 @@ GO_SRC := $(shell find . -type f -name '*.go' -not -path './$(DASHBOARD_WEB_DIR)
 #   make build SKIP_DASHBOARD=1
 SKIP_DASHBOARD ?=
 
-.PHONY: build build-go test vet clean up down \
+.PHONY: build build-go test vet ci router-test ui-lint ui-build clean up down \
         dashboard-test dashboard-web-dev dashboard-web-test \
         dashboard-e2e dashboard-e2e-install mcp-maquinista brisar-bridge \
         guest-binaries
@@ -121,6 +125,26 @@ test:
 
 vet:
 	go vet ./...
+
+# --- slice gates (ADR-0019 / MAQ-85) ---------------------------------------
+
+# maquinista-router is a separate Go module, so the root `go test ./...`
+# does not descend into it.
+router-test:
+	cd maquinista-router && go test ./...
+
+# maquinista-ui owns its lint/build pipeline. `make build` additionally
+# packages the standalone output into the agent's go:embed tarball.
+ui-lint: $(DASHBOARD_NODE_MODULES)
+	cd $(DASHBOARD_WEB_DIR) && npm run lint
+
+ui-build: $(DASHBOARD_NODE_MODULES)
+	cd $(DASHBOARD_WEB_DIR) && npm run build
+
+# Aggregate slice gate. The pipeline harness / CI runner invokes the same
+# per-slice targets independently; the agent gate itself stays `make test` +
+# `make vet` and is not weakened by this alias.
+ci: test vet router-test ui-lint ui-build
 
 clean:
 	rm -f $(BINARY)

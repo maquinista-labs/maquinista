@@ -259,6 +259,6 @@ message — useful when the same agent is reachable from multiple topics.
 | `internal/inboxecho/dispatch.go` | Sends `inbox_echoes` rows to Telegram as `👤 sender: text` |
 | `internal/bot/topic_provisioner.go` | Creates Telegram topics + bindings for dashboard agents |
 | `internal/bot/handlers_inbox.go` | Telegram → `agent_inbox` ingestion |
-| `internal/dashboard/web/src/app/api/agents/[id]/inbox/route.ts` | Dashboard → `agent_inbox` ingestion |
-| `internal/dashboard/web/src/app/api/agents/[id]/outbox/route.ts` | Dashboard reads `agent_outbox` directly |
+| `maquinista-ui/src/app/api/agents/[id]/inbox/route.ts` | Dashboard → `agent_inbox` ingestion |
+| `maquinista-ui/src/app/api/agents/[id]/outbox/route.ts` | Dashboard reads `agent_outbox` directly |
 | `internal/db/migrations/009_mailbox.sql` | Schema for all mailbox tables |

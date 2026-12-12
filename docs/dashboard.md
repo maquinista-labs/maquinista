@@ -26,28 +26,27 @@ Deferred follow-ups:
 # 1. Boot Postgres (same container the main daemon uses).
 docker compose -f docker/docker-compose.yml up -d
 
-# 2. Apply migrations.
+# 2. Build the agent binary and the `maquinista-ui` slice. This builds
+#    maquinista-ui/.next/standalone, packages it into
+#    internal/dashboard/standalone.tgz (~50 MiB), then links the agent.
 make build
 ./maquinista migrate
 
-# 3. Install the dashboard's npm deps + build the standalone bundle
-#    the Go binary embeds (~50 MiB).
-make dashboard-web-install
-make dashboard-web-package    # npm build + tar → internal/dashboard/standalone.tgz
-
-# 4. Rebuild the Go binary so //go:embed picks up the new tarball.
-make build
+# 3. Optional UI-only iteration: lint/build without re-linking the agent.
+make ui-lint
+make ui-build
 ```
 
-After step 4 the binary contains the Next.js bundle. The Go
+After step 2 the binary contains the Next.js bundle. The Go
 `dashboard start` command extracts it into
 `~/.maquinista/dashboard/<sha>/` on first run (cached across
 subsequent starts) and spawns `node server.js` against it.
 
-If you skip step 3, `dashboard start` still works — it falls back
-to a Node healthcheck stub and logs a loud "run `make
-dashboard-web-package` for the real Next server" hint on stderr.
-Useful for testing the CLI surface without building the frontend.
+`SKIP_DASHBOARD=1 make build` reuses the committed tarball. If that
+tarball is the placeholder, `dashboard start` still works — it falls
+back to a Node healthcheck stub and logs a loud "run `make build` for
+the real Next server" hint on stderr. Useful for testing the CLI
+surface without building the frontend.
 
 ## Running the dashboard
 
@@ -60,7 +59,7 @@ Useful for testing the CLI surface without building the frontend.
 
 # Against a pre-built bundle in the working tree (dev/CI shortcut —
 # skips the extract step).
-./maquinista dashboard start --no-embed internal/dashboard/web/.next/standalone
+./maquinista dashboard start --no-embed maquinista-ui/.next/standalone
 
 # In another terminal:
 ./maquinista dashboard status        # running (PID N)
@@ -80,13 +79,13 @@ a second via SSE.
 ./maquinista start
 
 # Terminal 2 — Vite-style hot-reload on the Next.js side.
-cd internal/dashboard/web
+cd maquinista-ui
 DATABASE_URL=postgres://maquinista:maquinista@localhost:5434/maquinistadb?sslmode=disable npm run dev
 ```
 
 `npm run dev` serves on `127.0.0.1:3000` with full HMR and the same
-Postgres. Once you're happy, re-run `make dashboard-web-package &&
-make build` to refresh the embedded release bundle.
+Postgres. Once you're happy, re-run `make build` to refresh the embedded
+release bundle.
 
 ## Environment variables
 
@@ -163,7 +162,7 @@ make dashboard-test
 MAQUINISTA_DASHBOARD_NEXT_E2E=1 go test -run RealNext ./cmd/maquinista/ -v
 
 # Next side: Vitest (pg pool, SQL helpers, SSE encoder, auth, rate limiter).
-cd internal/dashboard/web && npm test
+cd maquinista-ui && npm test
 
 # Playwright E2E. First time on a host:
 make dashboard-e2e-install    # Chromium + WebKit + OS deps (sudo)
@@ -189,9 +188,10 @@ Integration tests skip cleanly when Docker or Node is missing.
   supervisor gives up after 5 crashes in 60 s and exits with the
   budget error. The log file is appended across runs.
 - **"embedded bundle is the NOT_BUILT placeholder"** on stderr —
-  you forgot `make dashboard-web-package`. The fallback Node stub
-  still serves `/api/healthz` so the lifecycle integration test
-  stays green.
+  you built with `SKIP_DASHBOARD=1` and the committed tarball is a
+  placeholder. Run `make build` with Node available. The fallback
+  Node stub still serves `/api/healthz` so the lifecycle integration
+  test stays green.
 - **Playwright specs all skipped** — the Postgres container failed
   to come up or the orphan from a previous run is wedged. Clean
   up with `docker rm -f $(docker ps -aq --filter name=maquinista-e2e)`
