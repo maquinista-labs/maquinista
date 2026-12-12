@@ -105,8 +105,34 @@ func reconcileAgentPanes(ctx context.Context, cfg *config.Config, pool *pgxpool.
 		}
 	}
 
+	// MAQ-290: hibernated sessions have no live FC process by design. The
+	// reconcile probe below would see "dead" and respawn them fresh,
+	// destroying the snapshot + disk and undoing the RAM saving on every
+	// 5 s tick. Keep them parked; the sidecar's first inbox drive resumes
+	// them on demand, and the botState mapping below keeps the VM
+	// transcript source covering the handle after a daemon restart.
+	hibernated := map[string]bool{}
+	if h, ok := prov.(sandbox.Hibernator); ok {
+		if ids, herr := h.Hibernated(); herr != nil {
+			log.Printf("reconcile: list hibernated VMs: %v", herr)
+		} else {
+			for _, id := range ids {
+				hibernated[id] = true
+			}
+		}
+	}
+
 	respawned := 0
 	for _, a := range agents {
+		if hibernated[a.ID] {
+			// Restore only the monitor's handle→runner mapping; do NOT spawn
+			// or resume. adoptLiveAgent's status promotion is a no-op for a
+			// running row, so this purely re-wires the vm source.
+			if a.TmuxWindow != "" {
+				adoptLiveAgent(ctx, cfg, pool, botState, prov, a.ID, a.TmuxWindow)
+			}
+			continue
+		}
 		// Already live? The DB-tracked tmux_window may be stale after a
 		// daemon restart — the tmux session was torn down, so the id we
 		// remembered won't resolve. tmuxWindowExists guards against that.
@@ -532,6 +558,22 @@ func sweepRetiredVMLegs(ctx context.Context, pool *pgxpool.Pool, prov sandbox.Pr
 		log.Printf("reconcile: VM sweep: enumerate booted legs: %v", err)
 		return
 	}
+	// MAQ-290: hibernated legs are not "live" (no process), but they hold a
+	// disk + snapshot. Terminal rows must collect them too, or every
+	// suspended session that is later retired leaks its disk forever.
+	hib := map[string]bool{}
+	if h, ok := prov.(sandbox.Hibernator); ok {
+		if ids, herr := h.Hibernated(); herr != nil {
+			log.Printf("reconcile: VM sweep: enumerate hibernated legs: %v", herr)
+		} else {
+			for _, id := range ids {
+				hib[id] = true
+				if !containsString(legs, id) {
+					legs = append(legs, id)
+				}
+			}
+		}
+	}
 	if len(legs) == 0 {
 		return
 	}
@@ -574,10 +616,31 @@ func sweepRetiredVMLegs(ctx context.Context, pool *pgxpool.Pool, prov sandbox.Pr
 				reason += ", stop_requested"
 			}
 		}
+		if hib[leg] {
+			// Terminal row + restorable snapshot: collect BOTH the snapshot
+			// and the disk (Discard), not just stop a nonexistent process.
+			if h, ok := prov.(sandbox.Hibernator); ok {
+				if err := h.Discard(leg); err != nil {
+					log.Printf("reconcile: VM sweep: discard hibernated %s (%s): %v", leg, reason, err)
+					continue
+				}
+				log.Printf("reconcile: VM sweep: discarded hibernated leg %s (%s)", leg, reason)
+				continue
+			}
+		}
 		if err := d.Destroy(leg); err != nil {
 			log.Printf("reconcile: VM sweep: destroy %s (%s): %v", leg, reason, err)
 			continue
 		}
 		log.Printf("reconcile: VM sweep: destroyed leaked leg %s (%s)", leg, reason)
 	}
+}
+
+func containsString(xs []string, want string) bool {
+	for _, x := range xs {
+		if x == want {
+			return true
+		}
+	}
+	return false
 }

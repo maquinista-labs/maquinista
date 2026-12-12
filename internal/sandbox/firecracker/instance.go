@@ -313,6 +313,14 @@ func (i *Instance) CapturePane(withAnsi bool) (string, error) {
 // best-effort power off the guest — the VM itself is unmanaged until the
 // P5+ reconcile owns it.
 func (i *Instance) Kill() error {
+	return i.shutdown(false)
+}
+
+// shutdown tears the PTY side down and stops the underlying VM. keepDisk is
+// the hibernation variant: the FC process exits but disk.img stays for the
+// snapshot to resume from. killOnce keeps Kill and Suspend idempotent.
+func (i *Instance) shutdown(keepDisk bool) error {
+	var err error
 	i.killOnce.Do(func() {
 		i.markDead(-1)
 		i.mu.Lock()
@@ -329,13 +337,21 @@ func (i *Instance) Kill() error {
 		// with the instance: a stale unix socket would block the next boot of
 		// this agent, and a live listener would outlive its VM.
 		for _, c := range closers {
-			if err := c.Close(); err != nil {
-				log.Printf("firecracker: %s: close: %v", i.id, err)
+			if cerr := c.Close(); cerr != nil {
+				log.Printf("firecracker: %s: close: %v", i.id, cerr)
 			}
 		}
 		switch {
 		case proc != nil:
-			proc.Stop()
+			if keepDisk {
+				if keeper, ok := proc.(interface{ StopKeepDisk() error }); ok {
+					err = keeper.StopKeepDisk()
+				} else {
+					err = proc.Stop()
+				}
+			} else {
+				err = proc.Stop()
+			}
 		case closeVM:
 			go func() {
 				if !powerOffGuest(i.vmuxUDS()) {
@@ -344,7 +360,7 @@ func (i *Instance) Kill() error {
 			}()
 		}
 	})
-	return nil
+	return err
 }
 
 // addCloser registers a host-side resource that must be released when this
