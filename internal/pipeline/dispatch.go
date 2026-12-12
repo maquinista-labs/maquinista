@@ -646,15 +646,18 @@ func taskAuthor(ctx context.Context, pool *pgxpool.Pool, taskID string) (string,
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return "", err
 	}
-	if author != nil && strings.TrimSpace(*author) != "" {
-		return *author, nil
+	if author != nil {
+		if a := strings.TrimSpace(*author); a != "" {
+			return a, nil
+		}
 	}
 
 	err = pool.QueryRow(ctx, `
 		SELECT agent_id FROM task_context
-		WHERE task_id = $1 AND agent_id IS NOT NULL AND agent_id <> ''
+		WHERE task_id = $1 AND agent_id IS NOT NULL
+		  AND agent_id !~ '^[[:space:]]*$'
 		  AND kind NOT IN ('dispatch_failure', 'liveness', 'parkfanout')
-		  AND agent_id NOT LIKE 'reviewer-%'
+		  AND agent_id !~ '^[[:space:]]*reviewer-'
 		ORDER BY created_at DESC LIMIT 1
 	`, taskID).Scan(&author)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -666,7 +669,7 @@ func taskAuthor(ctx context.Context, pool *pgxpool.Pool, taskID string) (string,
 	if author == nil {
 		return "", nil
 	}
-	return *author, nil
+	return strings.TrimSpace(*author), nil
 }
 
 // mintAgentID mints <role>-<taskID>[-rN] ids for pipeline workers. The id

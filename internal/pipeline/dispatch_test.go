@@ -404,6 +404,36 @@ func TestTaskAuthor_EmptyResultFallsBack(t *testing.T) {
 	}
 }
 
+// TestTaskAuthor_WhitespaceOnlyRowsIgnored: whitespace is not an identity —
+// neither a whitespace-only result nor a newer whitespace-only history row may
+// become the author. The lookup falls through to the newest real worker id
+// (or none), exactly like a blank row.
+func TestTaskAuthor_WhitespaceOnlyRowsIgnored(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	seedReviewTask(t, pool, "taw", "uuid-aw", "/tmp/wt-aw")
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, agent_id, kind, content)
+		VALUES ('taw', '   ', 'result', 'done')
+	`)
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, agent_id, kind, content)
+		VALUES ('taw', E'  \t ', 'observation', 'blank worker')
+	`)
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, agent_id, kind, content)
+		VALUES ('taw', ' impl-taw ', 'observation', 'implemented')
+	`)
+
+	author, err := taskAuthor(ctx, pool, "taw")
+	if err != nil {
+		t.Fatalf("taskAuthor with whitespace rows: %v", err)
+	}
+	if author != "impl-taw" {
+		t.Fatalf("author = %q, want impl-taw (skip whitespace-only rows, trim id)", author)
+	}
+}
+
 // TestTaskAuthor_FallbackSkipsReviewerAndMarkerRows: history fallback must
 // not adopt a reviewer identity (the zero-author guard compares against that
 // mint space) or an internal marker row. The newest usable worker wins.
