@@ -35,11 +35,14 @@ package pipeline
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -57,6 +60,69 @@ func ghPoster(g GhRunner) PRCommentPoster {
 
 // parkFanoutKind is the task_context kind stamping fan-out dedup markers.
 const parkFanoutKind = "parkfanout"
+
+// failFanoutKind stamps the marker that dedupes a merge-FAILURE fan-out by
+// the failure's own signature instead of by row id (see claimFailureFanout).
+const failFanoutKind = "failfanout"
+
+// defaultFailureFanoutWindow is how long an identical merge-failure signature
+// stays quiet after it fanned out once (12/12: the drain loop re-failed one
+// already-merged PR every 20 s for 12 h and each terminal entry posted its own
+// Approvals card — 1324 cards). A distinct failure fans out immediately;
+// MAQUINISTA_MERGE_FAIL_FANOUT_WINDOW overrides the window.
+const defaultFailureFanoutWindow = 30 * time.Minute
+
+// failureSignature is the dedup key of a merge failure: the hash of its
+// reason. Stable across queue entries, so the same cause repeating on entry
+// 1621 and entry 1622 is ONE signature. A message that embeds per-entry noise
+// hashes differently (the dedup then simply does not engage — fail open, the
+// enqueue cap still bounds the loop).
+func failureSignature(msg string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(msg)))
+	return hex.EncodeToString(sum[:8])
+}
+
+// failureFanoutWindow resolves the suppression window.
+func failureFanoutWindow() time.Duration {
+	def := defaultFailureFanoutWindow
+	v := strings.TrimSpace(os.Getenv("MAQUINISTA_MERGE_FAIL_FANOUT_WINDOW"))
+	if v == "" {
+		return def
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d < 0 {
+		log.Printf("pipeline: invalid MAQUINISTA_MERGE_FAIL_FANOUT_WINDOW %q — using %s", v, def)
+		return def
+	}
+	return d
+}
+
+// claimFailureFanout reports — and claims — the right to fan out failure sig
+// for the task. Same claim trick as claimParkFanout: the marker row IS the
+// claim, keyed on the signature in content, so a repeat loses. Markers older
+// than the window do not count, so a human re-approve that fails the same way
+// half an hour later still gets a fresh card. State-based (a row), so it holds
+// across daemon restarts — an in-process flag would reset on every deploy.
+func claimFailureFanout(ctx context.Context, pool *pgxpool.Pool, taskID, sig string) (bool, error) {
+	var claimed int
+	if err := pool.QueryRow(ctx, `
+		WITH fresh AS (
+				SELECT 1
+				WHERE NOT EXISTS (
+						SELECT 1 FROM task_context m
+						WHERE  m.task_id = $1 AND m.kind = $2 AND m.content = $3
+								AND  m.created_at > now() - ($4::bigint * interval '1 second'))
+		), claim AS (
+				INSERT INTO task_context (task_id, kind, content)
+				SELECT $1, $2, $3 FROM fresh
+				RETURNING 1
+		)
+		SELECT count(*) FROM claim
+	`, taskID, failFanoutKind, sig, int64(failureFanoutWindow()/time.Second)).Scan(&claimed); err != nil {
+		return false, fmt.Errorf("pipeline: failure fanout claim: %w", err)
+	}
+	return claimed > 0, nil
+}
 
 // ApprovalCardPoster posts the Approve/Revise/Reject card for a parked task
 // to the Telegram Approvals topic (MAQ-333). Implemented by the bot's
