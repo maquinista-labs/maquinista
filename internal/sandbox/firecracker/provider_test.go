@@ -409,7 +409,7 @@ func waitCond(t *testing.T, cond func() bool, why string) {
 
 func testProvider(t *testing.T, l *fakeLauncher) (*Provider, string) {
 	t.Helper()
-	runDir := t.TempDir()
+	runDir := shortTempDir(t)
 	p := NewProvider(Config{
 		RunDir:      runDir,
 		VCPUs:       1,
@@ -506,7 +506,7 @@ func TestSpawnProbeFailureStopsVM(t *testing.T) {
 }
 
 func TestAttachAdoptsRunningVM(t *testing.T) {
-	runDir := t.TempDir()
+	runDir := shortTempDir(t)
 	// A previous process owns this VM: muxer socket + a live child.
 	g := newFakeGuest(t, filepath.Join(runDir, "a3", "vmux.sock"))
 	g.mu.Lock()
@@ -613,7 +613,7 @@ func (r *recordingSink) snapshot() ([]string, string) {
 }
 
 func TestTailTranscriptPassthrough(t *testing.T) {
-	tmp := t.TempDir()
+	tmp := shortTempDir(t)
 	g := newFakeGuest(t, filepath.Join(tmp, "vmux.sock"))
 	g.setFollow("{\"type\":\"assistant\"}\n")
 
