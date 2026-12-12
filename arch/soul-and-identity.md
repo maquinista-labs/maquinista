@@ -42,7 +42,9 @@ default), per-agent via `soul import`, and `soul import` / `export`
 round-trip it through `## VM vcpus` / `## VM mem_mib`. Spawn and reconcile hand the
 pair to the optional `sandbox.SizedProvider` capability
 (`firecracker.Provider.SpawnSized`); a backend without it (tmux)
-ignores the hint and uses the plain `Spawn` contract.
+ignores the hint and uses the plain `Spawn` contract. The dashboard's
+spawn clone carries the same columns, so a light template also boots
+light when the agent is created from the UI.
 
 ## A2A envelope section (ADR-0018 D1)
 
