@@ -146,31 +146,76 @@ func (c *LinearClient) gql(ctx context.Context, doc string, vars map[string]any,
 	return nil
 }
 
-// TodoIssues returns the team's issues in workflow state "Todo" carrying the
-// "pipeline" label — the intake queue for the claim loop.
-func (c *LinearClient) TodoIssues(ctx context.Context, teamID string) ([]linearIssue, error) {
-	var out struct {
-		Issues struct {
-			Nodes []linearIssue `json:"nodes"`
-		} `json:"issues"`
+// linearIssuePage is one page of a Linear issues connection. The API
+// silently truncates a connection at its default first page (50) when the
+// query omits `first`; an old card beyond that page then sits in Todo
+// forever while the bridge reports a clean heartbeat. The intake/operator
+// queries page explicitly (250) and follow pageInfo to make the bridge's
+// view equal the board.
+type linearIssuePage struct {
+	Nodes    []linearIssue `json:"nodes"`
+	PageInfo struct {
+		HasNextPage bool   `json:"hasNextPage"`
+		EndCursor   string `json:"endCursor"`
+	} `json:"pageInfo"`
+}
+
+// pagedIssues runs a paged issues connection to completion. doc must accept
+// `$t: ID!` (team) and `$after: String`; vars carries the team plus any
+// filter-specific values. A malformed page (hasNextPage with no cursor, or a
+// repeated cursor) stops rather than looping forever — the partial snapshot
+// is still usable and a broken cursor is a provider bug, not an intake stall.
+func (c *LinearClient) pagedIssues(ctx context.Context, doc string, vars map[string]any) ([]linearIssue, error) {
+	var all []linearIssue
+	after := ""
+	for {
+		pageVars := make(map[string]any, len(vars)+1)
+		for k, v := range vars {
+			pageVars[k] = v
+		}
+		if after != "" {
+			pageVars["after"] = after
+		}
+		var out struct {
+			Issues linearIssuePage `json:"issues"`
+		}
+		if err := c.gql(ctx, doc, pageVars, &out); err != nil {
+			return nil, err
+		}
+		all = append(all, out.Issues.Nodes...)
+		if !out.Issues.PageInfo.HasNextPage {
+			return all, nil
+		}
+		next := out.Issues.PageInfo.EndCursor
+		if next == "" || next == after {
+			return all, nil
+		}
+		after = next
 	}
+}
+
+// TodoIssues returns the team's issues in workflow state "Todo" carrying the
+// "pipeline" label — the intake queue for the claim loop. The connection is
+// paged to exhaustion: an unpaged query only ever sees Linear's first page,
+// which is exactly how an old card can sit in Todo with no task while every
+// newer one is claimed.
+func (c *LinearClient) TodoIssues(ctx context.Context, teamID string) ([]linearIssue, error) {
 	// TeamFilter.id is a strict ID comparator (String! here 400s live);
 	// top-level args elsewhere in this file are String! — the asymmetry is
 	// real, verified against api.linear.app 02/10/2026.
-	doc := `query($t: ID!) { issues(
+	doc := `query($t: ID!, $after: String) { issues(
 	  filter: {
 	    team:   { id: { eq: $t } },
 	    state:  { name: { eq: "Todo" } },
 	    labels: { some: { name: { in: ["pipeline", "heal"] } } }
-	  }
-	) { nodes { id identifier title description url labels { nodes { name } } } } }`
+	  },
+	  first: 250, after: $after
+	) { nodes { id identifier title description url labels { nodes { name } } }
+	    pageInfo { hasNextPage endCursor } } }`
 	// labels { nodes { name } } rides the SAME query shape (ADR-0016 R-01,
 	// R-00 spike MAQ-63/PR #73 proved it live, filter unchanged); the target-
 	// repo pointer travels as a plain label name on Issue.Labels.
-	if err := c.gql(ctx, doc, map[string]any{"t": teamID}, &out); err != nil {
-		return nil, err
-	}
-	return out.Issues.Nodes, nil
+	return c.pagedIssues(ctx, doc, map[string]any{"t": teamID})
 }
 
 // OperatorQueueIssues returns the operator watcher's snapshot (ADR-0017
@@ -181,25 +226,17 @@ func (c *LinearClient) TodoIssues(ctx context.Context, teamID string) ([]linearI
 // shape the intake query already proved live.
 func (c *LinearClient) OperatorQueueIssues(ctx context.Context, teamID string) ([]linearIssue, error) {
 	const fields = `id identifier title description url createdAt updatedAt state { name } labels { nodes { name } }`
-	todoDoc := `query($t: ID!) { issues(
+	todoDoc := `query($t: ID!, $after: String) { issues(
 	  filter: { team: { id: { eq: $t } }, state: { name: { eq: "Todo" } } },
-	  first: 250
-	) { nodes { ` + fields + ` } } }`
-	operatorDoc := `query($t: ID!) { issues(
+	  first: 250, after: $after
+	) { nodes { ` + fields + ` } pageInfo { hasNextPage endCursor } } }`
+	operatorDoc := `query($t: ID!, $after: String) { issues(
 	  filter: { team: { id: { eq: $t } }, labels: { some: { name: { eq: "operator" } } } },
-	  first: 250
-	) { nodes { ` + fields + ` } } }`
+	  first: 250, after: $after
+	) { nodes { ` + fields + ` } pageInfo { hasNextPage endCursor } } }`
 
 	fetch := func(doc string) ([]linearIssue, error) {
-		var out struct {
-			Issues struct {
-				Nodes []linearIssue `json:"nodes"`
-			} `json:"issues"`
-		}
-		if err := c.gql(ctx, doc, map[string]any{"t": teamID}, &out); err != nil {
-			return nil, err
-		}
-		return out.Issues.Nodes, nil
+		return c.pagedIssues(ctx, doc, map[string]any{"t": teamID})
 	}
 
 	todo, err := fetch(todoDoc)
