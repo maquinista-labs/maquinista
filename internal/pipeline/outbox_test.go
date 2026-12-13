@@ -319,15 +319,13 @@ func TestOutbox_OpenPR_RefusesNothingDelivered(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
 	worktree := seedOutboxWorktree(t)
-	// Rewind the task branch to main and publish that: zero delivered
-	// commits, the exact MAQ-350 shape.
+	// Publish a second branch rooted exactly at origin/main: zero delivered
+	// commits, the exact MAQ-350 shape. A fresh branch avoids the
+	// reset+force-push dance (and its stale remote-tracking-ref edge): the
+	// empty tip exists on the remote the moment it is pushed.
 	for _, args := range [][]string{
-		{"reset", "--hard", "origin/main"},
-		{"push", "--force", "origin", "feat/outbox-task"},
-		// Refresh the tracking ref explicitly: the gate must see the
-		// force-pushed empty tip even on git versions that do not update
-		// remote-tracking refs from a non-fast-forward push.
-		{"fetch", "origin"},
+		{"checkout", "-b", "empty/outbox-task", "origin/main"},
+		{"push", "-u", "origin", "empty/outbox-task"},
 	} {
 		cmd := exec.Command("git", append([]string{"-C", worktree}, args...)...)
 		if out, err := cmd.CombinedOutput(); err != nil {
