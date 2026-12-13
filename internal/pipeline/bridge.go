@@ -214,7 +214,7 @@ func claimIssue(ctx context.Context, pool *pgxpool.Pool, iss Issue, teamID, proj
 // repo; a mismatch is logged loudly and the gate follows the worktree (R-03
 // makes the two agree by construction).
 func claimGateProfile(iss Issue, worktree *string) (slug, profile string) {
-	slug = iss.RepoSlug()
+	slug, _ = iss.RepoSlug()
 	if slug == "" {
 		return "", GateProfileGo
 	}

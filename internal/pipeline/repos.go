@@ -64,30 +64,7 @@ const (
 	// 3): legal only when configured, loudly logged downstream — never a
 	// silent default.
 	GateProfileNone = "none"
-
-	// RepoLabelPrefix is the intake label convention (ADR-0016 decision 2):
-	// `repo:<slug>` points a ticket at a registry entry. No label = the
-	// deployment repo (today's zero-config behavior).
-	RepoLabelPrefix = "repo:"
 )
-
-// RepoSlugFromLabels returns the slug from the first `repo:<slug>` label,
-// or "" when none is present. Labels are provider data (ADR-0016 R-01) and
-// travel on Issue.Labels.
-func RepoSlugFromLabels(labels []string) string {
-	for _, l := range labels {
-		if slug, ok := strings.CutPrefix(strings.TrimSpace(l), RepoLabelPrefix); ok {
-			if slug = strings.TrimSpace(slug); slug != "" {
-				return slug
-			}
-		}
-	}
-	return ""
-}
-
-// RepoSlug reports the issue's target repo slug (`repo:<slug>` label), or
-// "" for the deployment repo default.
-func (i Issue) RepoSlug() string { return RepoSlugFromLabels(i.Labels) }
 
 // RepoEntry is one registry row: what a `repo:<slug>` label points at.
 type RepoEntry struct {

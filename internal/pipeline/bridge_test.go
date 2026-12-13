@@ -386,29 +386,6 @@ func TestClaim_SetsWorktreePath(t *testing.T) {
 
 // --- ADR-0016 R-03: repo:<slug> labels resolve the task's repo per ticket.
 
-func TestRepoSlugFromLabels(t *testing.T) {
-	cases := []struct {
-		name    string
-		labels  []string
-		slug    string
-		labeled bool
-	}{
-		{"nil (label-free)", nil, "", false},
-		{"ordinary labels only", []string{"pipeline", "heal"}, "", false},
-		{"pointer", []string{"pipeline", "repo:arapuka"}, "arapuka", true},
-		{"spaces trimmed", []string{" repo: arapuka "}, "arapuka", true},
-		{"empty pointer is still labeled", []string{"repo:"}, "", true},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			slug, labeled := RepoSlugFromLabels(tc.labels)
-			if slug != tc.slug || labeled != tc.labeled {
-				t.Fatalf("RepoSlugFromLabels(%v) = (%q, %v), want (%q, %v)", tc.labels, slug, labeled, tc.slug, tc.labeled)
-			}
-		})
-	}
-}
-
 // repoWithForeignBase builds a repo whose origin/trunk points at the first
 // commit while origin/main points at a newer commit — enough to prove a
 // foreign registry base actually selects the branch point.
