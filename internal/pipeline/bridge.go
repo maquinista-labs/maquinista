@@ -12,11 +12,13 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/maquinista-labs/maquinista/internal/git"
 )
 
 // TicketsConfig is the operator env contract for the bridge (ADR-0006).
@@ -173,10 +175,88 @@ func claimIssue(ctx context.Context, pool *pgxpool.Pool, iss Issue, teamID, proj
 	if tag.RowsAffected() == 0 {
 		return false, nil // already claimed; task insert rolls back
 	}
+	// ADR-0016 R-04: a repo explicitly configured with `gate: "none"` must
+	// be visible as a PER-TASK fact at claim time, not a silent config flip.
+	// Resolve from the ticket's repo label and record one observation in the
+	// SAME claim transaction; unknown slugs/config errors are left for the
+	// worktree provisioning path (R-03) to refuse loudly — this leg never
+	// changes the claim into a failure.
+	gateSlug, gateProfile := claimGateProfile(iss, worktree)
+	if gateProfile == GateProfileNone {
+		gateNote := fmt.Sprintf("Repo %q has gate profile %q in %s: the merge build/test legs are explicitly skipped for this task; the independent review round is the gate. This is per-repo operator config, not a global off-switch.", gateSlug, GateProfileNone, ReposEnv)
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO task_context (task_id, agent_id, kind, content)
+			VALUES ($1, 'pipeline', 'observation', $2)
+		`, taskID, gateNote); err != nil {
+			return false, fmt.Errorf("pipeline: recording gate profile observation: %w", err)
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return false, fmt.Errorf("pipeline: commit claim: %w", err)
 	}
+	if gateProfile == GateProfileNone {
+		log.Printf("pipeline: claim %s: repo %q gate profile %s (%s) — merge build/test legs will be skipped (explicit per-repo config)", iss.Key, gateSlug, GateProfileNone, ReposEnv)
+	}
 	return true, nil
+}
+
+// claimGateProfile resolves the merge-gate profile named by the ticket's
+// `repo:<slug>` label. Label-free tickets use the deployment default (`go`).
+// Config errors do NOT fail the claim here: R-03's worktree resolver owns the
+// loud unknown-slug/config refusal; this helper only surfaces the explicit
+// `none` opt-out as a claim observation.
+//
+// The merge gate is worktree-authoritative (gateProfileForWorktree). Until
+// R-03 provisions worktrees from the label's registry entry, this base can
+// hand a labeled ticket a deployment-repo worktree: recording "gate none"
+// then would be a per-task fact the merge gate immediately contradicts. So a
+// `none` label is observed only when the actual worktree belongs to the same
+// repo; a mismatch is logged loudly and the gate follows the worktree (R-03
+// makes the two agree by construction).
+func claimGateProfile(iss Issue, worktree *string) (slug, profile string) {
+	slug = iss.RepoSlug()
+	if slug == "" {
+		return "", GateProfileGo
+	}
+	reg, err := RepoRegistryFromEnv()
+	if err != nil {
+		log.Printf("pipeline: claim %s: gate profile: %v — claim continues; worktree provisioning is the loud config path", iss.Key, err)
+		return slug, ""
+	}
+	e, err := reg.Resolve(slug)
+	if err != nil {
+		// Unknown slug: R-03 refuses at worktree provisioning with a precise
+		// observation. Here the claim stays unchanged.
+		return slug, ""
+	}
+	if e.Gate == GateProfileNone && worktree != nil {
+		root, err := git.CommonDir(*worktree)
+		switch {
+		case err != nil:
+			log.Printf("pipeline: claim %s: repo %q declares gate profile %s, but worktree %s is not resolvable (%v) — recording the label-declared skip; the merge gate follows the actual worktree", iss.Key, slug, GateProfileNone, *worktree, err)
+		case !sameRepoRoot(root, e.Path):
+			log.Printf("pipeline: claim %s: repo %q declares gate profile %s, but worktree %s belongs to %s — not recording a gate-skip observation; the merge gate follows the actual worktree (R-03 aligns provisioning)", iss.Key, slug, GateProfileNone, *worktree, root)
+			return slug, GateProfileGo
+		}
+	}
+	return slug, e.Gate
+}
+
+// sameRepoRoot compares a worktree's common dir with a registry path after
+// canonicalizing both. The registry path is operator-authored and may be a
+// symlink or carry a trailing slash; the worktree root comes from git and
+// may already be resolved. A non-git/unreadable path falls back to a clean
+// string compare so a mismatch is still a mismatch (never a silent match).
+func sameRepoRoot(a, b string) bool {
+	if filepath.Clean(a) == filepath.Clean(b) {
+		return true
+	}
+	if root, err := git.CommonDir(b); err == nil && filepath.Clean(root) == filepath.Clean(a) {
+		return true
+	}
+	ra, errA := filepath.EvalSymlinks(a)
+	rb, errB := filepath.EvalSymlinks(b)
+	return errA == nil && errB == nil && ra == rb
 }
 
 // RunBridge polls the ticket system on cfg.Interval and claims every

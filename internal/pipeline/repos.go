@@ -64,7 +64,30 @@ const (
 	// 3): legal only when configured, loudly logged downstream — never a
 	// silent default.
 	GateProfileNone = "none"
+
+	// RepoLabelPrefix is the intake label convention (ADR-0016 decision 2):
+	// `repo:<slug>` points a ticket at a registry entry. No label = the
+	// deployment repo (today's zero-config behavior).
+	RepoLabelPrefix = "repo:"
 )
+
+// RepoSlugFromLabels returns the slug from the first `repo:<slug>` label,
+// or "" when none is present. Labels are provider data (ADR-0016 R-01) and
+// travel on Issue.Labels.
+func RepoSlugFromLabels(labels []string) string {
+	for _, l := range labels {
+		if slug, ok := strings.CutPrefix(strings.TrimSpace(l), RepoLabelPrefix); ok {
+			if slug = strings.TrimSpace(slug); slug != "" {
+				return slug
+			}
+		}
+	}
+	return ""
+}
+
+// RepoSlug reports the issue's target repo slug (`repo:<slug>` label), or
+// "" for the deployment repo default.
+func (i Issue) RepoSlug() string { return RepoSlugFromLabels(i.Labels) }
 
 // RepoEntry is one registry row: what a `repo:<slug>` label points at.
 type RepoEntry struct {
@@ -251,14 +274,34 @@ func ResolveWorkspaceTmpRoot(perRepo string) string {
 // registry entry whose path is that repo wins (its workspace_tmp_dir), else
 // the deployment default. A nil registry is the zero-config case.
 func (r *RepoRegistry) WorkspaceTmpRootFor(repoRoot string) string {
-	if r != nil {
-		for _, e := range r.repos {
-			if e.Path != "" && filepath.Clean(e.Path) == filepath.Clean(repoRoot) {
-				return ResolveWorkspaceTmpRoot(e.WorkspaceTmpDir)
-			}
-		}
+	if e, ok := r.EntryForRepoRoot(repoRoot); ok {
+		return ResolveWorkspaceTmpRoot(e.WorkspaceTmpDir)
 	}
 	return ResolveWorkspaceTmpRoot("")
+}
+
+// EntryForRepoRoot returns the registry entry whose configured path is
+// repoRoot. The merge gate resolves the per-repo gate profile this way: the
+// task worktree is already the right repo (ADR-0016 R-03), so its git common
+// dir identifies the registry row without trusting ambient config per task.
+//
+// Both sides go through sameRepoRoot — the same canonicalization the claim
+// uses — because a registry path is operator-authored and may be a symlinked
+// checkout (`~/code/arapuka` → `/data/arapuka`) while repoRoot comes from git
+// already resolved. Comparing them with a bare filepath.Clean made a
+// symlinked entry miss silently: the merge gate then fell back to `go` for a
+// repo that had declared `none`, which is the silent wrong-profile failure
+// this lookup exists to prevent. A nil registry has no entries.
+func (r *RepoRegistry) EntryForRepoRoot(repoRoot string) (RepoEntry, bool) {
+	if r == nil || repoRoot == "" {
+		return RepoEntry{}, false
+	}
+	for _, e := range r.repos {
+		if e.Path != "" && sameRepoRoot(repoRoot, e.Path) {
+			return e, true
+		}
+	}
+	return RepoEntry{}, false
 }
 
 // workspaceTmpRoot resolves the throwaway-tree root for worktreeDir's repo.
@@ -275,6 +318,30 @@ func workspaceTmpRoot(worktreeDir string) string {
 		reg = nil
 	}
 	return reg.WorkspaceTmpRootFor(root)
+}
+
+// gateProfileForWorktree resolves the merge-gate profile for worktreeDir's
+// repo (ADR-0016 decision 3, R-04): the registry `gate` field of the entry
+// whose path is the repo's common dir. No matching entry (zero-config, the
+// deployment repo, or an undeclared worktree) is the `go` default — the
+// legs stay byte-identical to pre-ADR behavior. Config rot falls back to
+// `go` with a loud log: the gate never silently disappears because the
+// registry failed to parse. `none` is returned only from explicit,
+// validated registry config; callers log it loudly.
+func gateProfileForWorktree(worktreeDir string) (profile, repoRoot string) {
+	repoRoot = worktreeDir
+	if admin, err := git.CommonDir(worktreeDir); err == nil {
+		repoRoot = admin
+	}
+	reg, err := RepoRegistryFromEnv()
+	if err != nil {
+		log.Printf("pipeline: gate profile: %v — falling back to %s", err, GateProfileGo)
+		return GateProfileGo, repoRoot
+	}
+	if e, ok := reg.EntryForRepoRoot(repoRoot); ok {
+		return e.Gate, repoRoot
+	}
+	return GateProfileGo, repoRoot
 }
 
 // ensureWorkspaceTmpRoot creates the resolved throwaway-tree root 0700 on
