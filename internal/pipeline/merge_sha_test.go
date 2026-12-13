@@ -9,6 +9,21 @@ import (
 
 // ---- MAQ-352: the gate is pinned to an immutable SHA ----
 
+// stubGateCmds replaces both gate legs with no-op commands for tests that
+// exercise SHA pinning rather than the gate itself. The real gate (build +
+// tests, including the nested go-test worktree) is covered by
+// mergegate_test.go; running it here only adds nondeterministic toolchain and
+// container work to a test whose subject is the pinned SHA. The globals are
+// restored via t.Cleanup so a failure inside ProcessMergeGH cannot leak the
+// stub into a later test.
+func stubGateCmds(t *testing.T) {
+	t.Helper()
+	prevBuild, prevTest := buildGateCmd, testGateCmd
+	buildGateCmd = []string{"/bin/sh", "-c", "exit 0"}
+	testGateCmd = []string{"/bin/sh", "-c", "exit 0"}
+	t.Cleanup(func() { buildGateCmd, testGateCmd = prevBuild, prevTest })
+}
+
 // resolveRemoteTip must report the SHA the REMOTE has, not whatever the local
 // branch copy (which may be hours behind) still points at: the gate has to
 // build the tree a squash-merge would actually take.
@@ -21,10 +36,9 @@ func TestResolveRemoteTip_ReturnsRemoteTipNotStaleLocalRef(t *testing.T) {
 	// A second clone stands in for any other writer (fixer, human, the
 	// implementor) that pushes while this box is not looking.
 	other := t.TempDir()
-	gitRun(t, other, "clone", origin, ".")
+	gitRun(t, other, "clone", "-b", branch, origin, ".")
 	gitRun(t, other, "config", "user.email", "other@test.com")
 	gitRun(t, other, "config", "user.name", "Other")
-	gitRun(t, other, "checkout", branch)
 	gitCommitFile(t, other, "late.txt", "pushed mid-gate\n")
 	gitRun(t, other, "push", "origin", branch)
 	freshTip := gitRun(t, other, "rev-parse", "HEAD")
@@ -126,6 +140,7 @@ func TestProcessMergeGH_TipMovedDuringGate_DiscardsVerdict(t *testing.T) {
 		gitRun(t, mover, "push", "origin", "HEAD:refs/heads/"+branch)
 		return gitRun(t, mover, "rev-parse", "HEAD"), nil
 	}
+	entry := seedReadyTask(t, pool, worktree)
 	cfg := MergeConfig{Mode: MergeModeGH, AutoMerge: true, Gh: gh}
 
 	if err := ProcessMergeGH(context.Background(), pool, cfg, &fakeProvider{}, "team-1", entry); err != nil {

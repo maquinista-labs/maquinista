@@ -31,7 +31,8 @@ provider implementation (`linear.go` for Linear).
   maps a ticket's `repo:<slug>` label to the repo it targets — slug →
   `{path, base, gate}` (inline JSON env value or `@/path/to/file`). Defaults:
   base `origin/main`, gate `go`; `none` is the one explicit per-repo opt-out
-  (loud downstream, R-04). Validation is eager and typed (`ReposConfigError`
+  (R-04: a claim-time task observation + claim/merge log lines — never a
+  global off-switch). Validation is eager and typed (`ReposConfigError`
   for bad JSON/gate/path; `UnknownRepoError` for a label with no entry) —
   never guessed around. Unset env = zero-config: `ResolveOrDefault("")` → the
   deployment repo (`WorktreeRepo`), identical to pre-ADR behavior.
@@ -1021,11 +1022,22 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
   and the next pass gates the new tip — a commit no gate saw is never
   merged (fail-forward, same shape as the CI-pending leg). A runner without
   the head-SHA surface falls back to resolving `origin/<branch>`.
-- **Quality gate (MAQ-20 build + MAQ-21 tests)** — between the CI gate and
-  the squash, two legs in order (`runMergeGate`): the branch is never
-  merged uncompiled or red. Both legs materialize the pinned SHA (see the
-  verdict pin above) — the exact tree a squash-merge takes, rebase included
-  — in a detached
+- **Quality gate (MAQ-20 build + MAQ-21 tests, per-repo profile ADR-0016
+  R-04)** — between the CI gate and the squash, two legs in order
+  (`runMergeGate`): the branch is never merged uncompiled or red. The
+  registry entry whose path is the task worktree's repo supplies the gate
+  profile: `go` (default, including zero-config/undeclared repos) runs the
+  legs byte-identically; `none` is an explicit operator opt-out that skips
+  both legs and logs at claim + merge (the claim also writes a task
+  observation, so the opt-out is a visible per-task fact; the verdict pin
+  above still records `commit_sha`, it just has no leg to consume it).
+  Claim-time resolution reads the ticket label while the gate itself is
+  worktree-authoritative; until R-03 provisions worktrees from the label's
+  registry entry, a label/worktree mismatch is logged and records no skip
+  observation (R-03 makes the two agree by construction). An undeclared
+  non-Go worktree keeps the interim vacuous pass, now with a loud log.
+  Both legs materialize the pinned SHA (see the verdict pin above) — the
+  exact tree a squash-merge takes, rebase included — in a detached
   worktree of a throwaway `--shared` clone under `os.TempDir()`
   (`maquinista-gateclone-*`, own refs and own worktree registry — never a
   worktree of the task repo: the suite's own leak checks run inside the
@@ -1078,10 +1090,19 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
   question and a `merger` observation name the FAILING STEP
   (`go build ./...` or the exact `go test <pkgs>` command, paths capped
   at 8 + count) and carry ~20 output lines — the build leg's FIRST lines
-  (the compiler reports the first error first) or the test leg's LAST
-  lines (go test prints its `--- FAIL` blocks at the very end, after all
-  suites' log output; keeping the head buried failures under the
-  ellipsis — 2026-10-06 gates). Gate subprocesses
+  (the compiler reports the first error first) or the test leg's FAILURE DIGEST: every `--- FAIL: Test…` header together with
+  the assertion lines go test prints above it, plus panic/fatal/race markers
+  (`failureDigest`). 2026-12-13 (maq67): a plain tail of 20 lines landed on
+  the ~500 log lines the suite printed AFTER the failing test and named no
+  test at all — the queue said only "fails" — while keeping the head had
+  buried failures just the same (2026-10-06 gates). The digest is what
+  `merge_queue.error_msg` now carries under its header, so a red entry is
+  self-explanatory from one table read. A test binary killed by a SIGNAL (OOM
+  sweep, SIGKILL on a co-tenanted box) exits non-zero with a bare `FAIL` and
+  NO `--- FAIL` block; that is infrastructure, not a verdict
+  (`signalKilledErr`), so the entry fails and a re-approve retries rather
+  than the branch being charged a gate-fix round for a run that never judged
+  it. Gate subprocesses
   run under a strict env allowlist (`gateEnv`): the orchestrator's
   runtime config (`DATABASE_URL`, bot tokens, `MAQUINISTA_*`/`PIPELINE_*`
   knobs) never leaks into a gate run — a gate that behaves differently

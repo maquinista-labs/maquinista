@@ -278,6 +278,87 @@ func TestEnsureIssueWorktree_AttachesExistingBranch(t *testing.T) {
 	}
 }
 
+// TestClaim_GateNoneObservation (ADR-0016 R-04 AC 2): a ticket pointing at
+// a repo explicitly configured `gate: "none"` must get a task observation
+// AT CLAIM — the opt-out is a visible per-task fact, not a silent config
+// flip. A `gate: "go"` (or label-free) claim writes no such observation.
+func TestClaim_GateNoneObservation(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	t.Setenv(ReposEnv, `{"arapuka":{"path":"/srv/arapuka","gate":"none"},"maquinista":{"path":"/srv/maquinista","gate":"go"}}`)
+
+	claim := func(n int, slug string) (taskID, observation string) {
+		t.Helper()
+		iss := seedIssue(n)
+		iss.Labels = []string{"pipeline", "repo:" + slug}
+		if _, err := ClaimIssue(ctx, pool, iss, "team-maq", "brisa", nil); err != nil {
+			t.Fatalf("ClaimIssue(%s): %v", slug, err)
+		}
+		if err := pool.QueryRow(ctx,
+			`SELECT id FROM tasks WHERE metadata->>'ticket_issue_id' = $1`, iss.ID,
+		).Scan(&taskID); err != nil {
+			t.Fatalf("task for %s: %v", slug, err)
+		}
+		err := pool.QueryRow(ctx, `
+			SELECT COALESCE(string_agg(content, '\n'), '')
+			FROM task_context WHERE task_id = $1 AND agent_id = 'pipeline'`, taskID,
+		).Scan(&observation)
+		if err != nil {
+			t.Fatalf("observation for %s: %v", slug, err)
+		}
+		return taskID, observation
+	}
+
+	_, obs := claim(20, "arapuka")
+	for _, want := range []string{"gate profile", GateProfileNone, ReposEnv, "explicitly skipped"} {
+		if !strings.Contains(obs, want) {
+			t.Errorf("gate-none claim observation %q missing %q", obs, want)
+		}
+	}
+
+	_, obs = claim(21, "maquinista")
+	if obs != "" {
+		t.Errorf("gate-go claim must not record an opt-out observation, got %q", obs)
+	}
+}
+
+// TestClaimGateProfile_WorktreeMismatchIsNotObserved: R-04's claim profile
+// comes from the label, but the merge gate reads the actual worktree. In this
+// base (before R-03 provisions labeled repos) a `none` label over a
+// deployment-repo worktree must not record a skip the gate will contradict;
+// a matching worktree (or no worktree yet) still surfaces the label profile.
+func TestClaimGateProfile_WorktreeMismatchIsNotObserved(t *testing.T) {
+	repo := initTestRepo(t)
+	foreign := t.TempDir()
+	iss := seedIssue(22)
+	iss.Labels = []string{"pipeline", "repo:arapuka"}
+
+	t.Setenv(ReposEnv, fmt.Sprintf(`{"arapuka":{"path":%q,"gate":"none"}}`, foreign))
+	if slug, profile := claimGateProfile(iss, &repo); slug != "arapuka" || profile != GateProfileGo {
+		t.Errorf("mismatched worktree: slug=%q profile=%q, want arapuka/go (worktree wins)", slug, profile)
+	}
+
+	t.Setenv(ReposEnv, fmt.Sprintf(`{"arapuka":{"path":%q,"gate":"none"}}`, repo))
+	if _, profile := claimGateProfile(iss, &repo); profile != GateProfileNone {
+		t.Errorf("matching worktree: profile=%q, want %s", profile, GateProfileNone)
+	}
+
+	// Operator config may name the same repo through a symlink; the common
+	// dir and the registry path must still be recognized as one repo.
+	link := filepath.Join(t.TempDir(), "arapuka")
+	if err := os.Symlink(repo, link); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	t.Setenv(ReposEnv, fmt.Sprintf(`{"arapuka":{"path":%q,"gate":"none"}}`, link))
+	if _, profile := claimGateProfile(iss, &repo); profile != GateProfileNone {
+		t.Errorf("symlinked registry path: profile=%q, want %s", profile, GateProfileNone)
+	}
+
+	if _, profile := claimGateProfile(iss, nil); profile != GateProfileNone {
+		t.Errorf("worktree not provisioned yet: profile=%q, want the label-declared %s", profile, GateProfileNone)
+	}
+}
+
 func TestClaim_SetsWorktreePath(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
