@@ -8,12 +8,18 @@ import (
 	"time"
 )
 
+// maxRateLimitKeys bounds memory when clients rotate addresses. Stale keys are
+// swept at most once per window; if a flood still fills the map inside one
+// window, the least-recently-used key is evicted to make room.
+const maxRateLimitKeys = 10_000
+
 type RateLimiter struct {
-	mu      sync.Mutex
-	limit   int
-	window  time.Duration
-	buckets map[string][]time.Time
-	now     func() time.Time
+	mu        sync.Mutex
+	limit     int
+	window    time.Duration
+	buckets   map[string][]time.Time
+	lastSweep time.Time
+	now       func() time.Time
 }
 
 func NewRateLimiter(limit int, per time.Duration) *RateLimiter {
@@ -36,6 +42,11 @@ func (l *RateLimiter) Allow(key string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
+	if l.lastSweep.IsZero() || now.Before(l.lastSweep) || now.Sub(l.lastSweep) >= l.window {
+		l.sweepLocked(cutoff)
+		l.lastSweep = now
+	}
+
 	b := l.buckets[key]
 	fresh := make([]time.Time, 0, len(b)+1)
 	for _, t := range b {
@@ -47,14 +58,57 @@ func (l *RateLimiter) Allow(key string) bool {
 		l.buckets[key] = fresh
 		return false
 	}
+	if _, exists := l.buckets[key]; !exists && len(l.buckets) >= maxRateLimitKeys {
+		l.evictOldestLocked()
+	}
 	fresh = append(fresh, now)
 	l.buckets[key] = fresh
 	return true
+}
+
+// sweepLocked drops buckets with no timestamp left in the current window.
+func (l *RateLimiter) sweepLocked(cutoff time.Time) {
+	for key, b := range l.buckets {
+		fresh := b[:0]
+		for _, t := range b {
+			if t.After(cutoff) {
+				fresh = append(fresh, t)
+			}
+		}
+		if len(fresh) == 0 {
+			delete(l.buckets, key)
+			continue
+		}
+		l.buckets[key] = fresh
+	}
+}
+
+// evictOldestLocked removes the bucket whose most recent hit is oldest. This
+// is a hard memory bound; evicting an active bucket can only make the limiter
+// more permissive for that key, never lock out unrelated clients.
+func (l *RateLimiter) evictOldestLocked() {
+	var oldestKey string
+	var oldest time.Time
+	for key, b := range l.buckets {
+		if len(b) == 0 {
+			delete(l.buckets, key)
+			continue
+		}
+		last := b[len(b)-1]
+		if oldestKey == "" || last.Before(oldest) {
+			oldestKey = key
+			oldest = last
+		}
+	}
+	if oldestKey != "" {
+		delete(l.buckets, oldestKey)
+	}
 }
 
 // Reset is for tests and explicit operator resets only.
 func (l *RateLimiter) Reset() {
 	l.mu.Lock()
 	l.buckets = make(map[string][]time.Time)
+	l.lastSweep = time.Time{}
 	l.mu.Unlock()
 }

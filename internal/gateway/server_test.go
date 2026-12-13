@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -575,6 +576,48 @@ func TestAudit_RecordsRequestNotValue(t *testing.T) {
 		SELECT ok FROM gateway_audit WHERE error = 'scope_denied:inbox:write' LIMIT 1
 	`).Scan(&ok); err != nil || ok {
 		t.Fatalf("denial not audited (err=%v ok=%v)", err, ok)
+	}
+}
+
+// ────────────────────────────────────────────────────────────────────
+// GET /stream — SSE passthrough proof
+
+func TestServer_StreamSSE(t *testing.T) {
+	pool := setup(t)
+	token, _, srv := harness(t, pool, []string{ScopeEventsRead})
+	defer pool.Close()
+
+	// Auth is enforced before the stream opens.
+	resp, _ := doJSON(t, http.MethodGet, srv.URL+"/stream", "", nil)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated /stream = %d; want 401", resp.StatusCode)
+	}
+
+	req, err := http.NewRequest(http.MethodGet, srv.URL+"/stream", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d; want 200", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); ct != "text/event-stream" {
+		t.Fatalf("Content-Type = %q; want text/event-stream", ct)
+	}
+
+	reader := bufio.NewReader(resp.Body)
+	line, err := reader.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read ready frame: %v", err)
+	}
+	if !strings.Contains(line, "event: ready") {
+		t.Fatalf("first frame = %q; want event: ready", line)
 	}
 }
 

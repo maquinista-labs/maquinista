@@ -1,7 +1,7 @@
 // The router's HTTP surface: local probes + operator auth + the gateway proxy.
 //
-// The proxy is deliberately boring. It forwards the request path/method/body
-// and strips browser credentials; the router's own mqn_ token is the only
+// The proxy is deliberately boring. It maps /api/* to the gateway's canonical
+// paths and strips browser credentials; the router's own mqn_ token is the only
 // upstream credential. SSE needs no special endpoint: FlushInterval=-1 keeps
 // proxy writes unbuffered and the client sees frames as the gateway emits them.
 package main
@@ -17,11 +17,11 @@ import (
 )
 
 type Server struct {
-	cfg       *Config
-	sessions  *SessionManager
-	apiLimit  *RateLimiter
+	cfg        *Config
+	sessions   *SessionManager
+	apiLimit   *RateLimiter
 	loginLimit *RateLimiter
-	proxy     *httputil.ReverseProxy
+	proxy      *httputil.ReverseProxy
 }
 
 func newHandler(cfg *Config) http.Handler {
@@ -42,6 +42,17 @@ func newProxy(cfg *Config) *httputil.ReverseProxy {
 	p := &httputil.ReverseProxy{}
 	p.Rewrite = func(pr *httputil.ProxyRequest) {
 		pr.SetURL(cfg.Upstream)
+
+		// The browser surface is /api/*; the gateway's canonical API has no
+		// /api prefix. Keep the proxy mapping explicit so /api/healthz reaches
+		// the gateway /healthz probe and /api/stream reaches its SSE route.
+		if pr.Out.URL.Path == "/api" || strings.HasPrefix(pr.Out.URL.Path, "/api/") {
+			pr.Out.URL.Path = strings.TrimPrefix(pr.Out.URL.Path, "/api")
+			if pr.Out.URL.Path == "" {
+				pr.Out.URL.Path = "/"
+			}
+			pr.Out.URL.RawPath = ""
+		}
 
 		// Browser credentials stop at the edge. The gateway speaks only mqn_.
 		pr.Out.Header.Del("Cookie")
@@ -87,7 +98,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ip := clientIP(r)
+	ip := clientIP(r, s.cfg.TrustedProxies)
 	if !s.apiLimit.Allow("api:"+ip) {
 		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many requests"})
 		return
@@ -108,6 +119,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) writeHealth(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "GET required"})
+		return
+	}
 	status := "ok"
 	if r.URL.Path == "/readyz" {
 		status = "ready"
@@ -123,7 +139,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
 		return
 	}
-	ip := clientIP(r)
+	ip := clientIP(r, s.cfg.TrustedProxies)
 	if !s.loginLimit.Allow("login:"+ip) {
 		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many attempts; try again in a minute"})
 		return
@@ -183,22 +199,55 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-func clientIP(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		if first := strings.TrimSpace(strings.Split(xff, ",")[0]); first != "" {
-			return first
+// clientIP resolves the client from the forwarding chain only when the direct
+// peer is a configured trusted proxy. It walks X-Forwarded-For from the right:
+// a client-supplied leftmost value cannot spoof the rate-limit key because the
+// chain is trusted hop by hop, not by its first element.
+func clientIP(r *http.Request, trusted []*net.IPNet) string {
+	peer := strings.TrimSpace(r.RemoteAddr)
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil && host != "" {
+		peer = host
+	}
+	peerIP := net.ParseIP(peer)
+	if peerIP == nil || !ipInNets(peerIP, trusted) {
+		if peer != "" {
+			return peer
+		}
+		return "unknown"
+	}
+
+	var chain []string
+	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+		for _, part := range strings.Split(xff, ",") {
+			part = strings.TrimSpace(part)
+			if part != "" {
+				chain = append(chain, part)
+			}
 		}
 	}
-	if real := strings.TrimSpace(r.Header.Get("X-Real-IP")); real != "" {
-		return real
+	chain = append(chain, peer)
+
+	for i := len(chain) - 1; i >= 0; i-- {
+		ip := net.ParseIP(chain[i])
+		if ip == nil {
+			continue
+		}
+		if !ipInNets(ip, trusted) {
+			return chain[i]
+		}
 	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err == nil && host != "" {
-		return host
+	if len(chain) > 0 {
+		return chain[0]
 	}
-	if r.RemoteAddr != "" {
-		return r.RemoteAddr
+	return peer
+}
+
+func ipInNets(ip net.IP, nets []*net.IPNet) bool {
+	for _, n := range nets {
+		if n.Contains(ip) {
+			return true
+		}
 	}
-	return "unknown"
+	return false
 }
 

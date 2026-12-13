@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -72,10 +73,11 @@ func TestHealthRejectsNonGET(t *testing.T) {
 	rec := httptest.NewRecorder()
 	newHandler(cfg).ServeHTTP(rec, req)
 
-	// The health switch answers every method; probes are GET-only in k8s. A
-	// POST still gets a truthful health answer rather than being proxied.
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d; want %d", rec.Code, http.StatusOK)
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("status = %d; want %d", rec.Code, http.StatusMethodNotAllowed)
+	}
+	if got := rec.Header().Get("Allow"); !strings.Contains(got, "GET") {
+		t.Fatalf("Allow = %q; want GET", got)
 	}
 }
 
@@ -90,10 +92,11 @@ func TestPasswordLoginSetsSessionAndProxyInjectsBearer(t *testing.T) {
 		"operator": {Username: "operator", Salt: salt, Hash: hash, Iter: 1000},
 	}
 
-	var gotAuth, gotCookie string
+	var gotAuth, gotCookie, gotPath string
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotAuth = r.Header.Get("Authorization")
 		gotCookie = r.Header.Get("Cookie")
+		gotPath = r.URL.Path
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"from":"gateway"}`))
 	}))
@@ -145,6 +148,9 @@ func TestPasswordLoginSetsSessionAndProxyInjectsBearer(t *testing.T) {
 	if gotCookie != "" {
 		t.Errorf("upstream received browser cookie %q; want stripped", gotCookie)
 	}
+	if gotPath != "/agents" {
+		t.Errorf("upstream path = %q; want /agents (api prefix stripped)", gotPath)
+	}
 	if got := rec.Body.String(); !strings.Contains(got, `"from":"gateway"`) {
 		t.Errorf("body = %q; want gateway body", got)
 	}
@@ -153,6 +159,9 @@ func TestPasswordLoginSetsSessionAndProxyInjectsBearer(t *testing.T) {
 func TestProxyStreamsSSEWithoutBuffering(t *testing.T) {
 	release := make(chan struct{})
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/stream" {
+			t.Errorf("upstream SSE path = %q; want /stream", r.URL.Path)
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-store, no-transform")
 		w.WriteHeader(http.StatusOK)
@@ -199,6 +208,93 @@ func TestProxyStreamsSSEWithoutBuffering(t *testing.T) {
 	rest, _ := io.ReadAll(resp.Body)
 	if !strings.Contains(string(rest), "agent_outbox_new") {
 		t.Fatalf("second SSE frame missing: %q", rest)
+	}
+}
+
+// TestGateFlowThroughRouter exercises the public gate sequence against an
+// upstream shaped like the gateway's canonical (prefix-free) routes.
+func TestGateFlowThroughRouter(t *testing.T) {
+	var mu sync.Mutex
+	var saw []string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		saw = append(saw, r.URL.Path)
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/healthz":
+			w.WriteHeader(http.StatusOK)
+		case "/stream":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("event: ready\ndata: {\"status\":\"ready\"}\n\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	cfg := testConfig(upstream.URL)
+	cfg.AuthMode = "password"
+	cfg.Operators = map[string]Operator{
+		"operator": {Username: "operator", Password: "pw"},
+	}
+	router := httptest.NewServer(newHandler(cfg))
+	defer router.Close()
+
+	// Unauthenticated API request is stopped at the router.
+	resp, err := http.Get(router.URL + "/api/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated /api/healthz = %d; want 401", resp.StatusCode)
+	}
+
+	// Login, then reuse the session cookie for the gate's REST and SSE steps.
+	resp, err = http.Post(router.URL+"/api/auth/login", "application/json",
+		strings.NewReader(`{"username":"operator","password":"pw"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("login = %d; want 200", resp.StatusCode)
+	}
+	cookies := resp.Cookies()
+	if len(cookies) != 1 {
+		t.Fatalf("login cookies = %v", cookies)
+	}
+	cookie := cookies[0].Name + "=" + cookies[0].Value
+
+	healthReq, _ := http.NewRequest(http.MethodGet, router.URL+"/api/healthz", nil)
+	healthReq.Header.Set("Cookie", cookie)
+	resp, err = http.DefaultClient.Do(healthReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("authenticated /api/healthz = %d; want 200", resp.StatusCode)
+	}
+
+	streamReq, _ := http.NewRequest(http.MethodGet, router.URL+"/api/stream", nil)
+	streamReq.Header.Set("Cookie", cookie)
+	resp, err = http.DefaultClient.Do(streamReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(string(body), "event: ready") {
+		t.Fatalf("SSE body = %q; want ready frame", body)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	want := []string{"/healthz", "/stream"}
+	if len(saw) != len(want) || saw[0] != want[0] || saw[1] != want[1] {
+		t.Fatalf("upstream paths = %v; want %v", saw, want)
 	}
 }
 

@@ -10,20 +10,20 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
+	"net/url"
 	"os"
 	"strings"
 	"time"
-
-	"net/url"
 )
 
 const (
-	defaultListen          = ":8080"
-	defaultAuthMode        = "password"
-	defaultSessionTTL      = 12 * time.Hour
-	defaultAPILimitPerMin  = 600
+	defaultListen           = ":8080"
+	defaultAuthMode         = "password"
+	defaultSessionTTL       = 12 * time.Hour
+	defaultAPILimitPerMin   = 600
 	defaultLoginLimitPerMin = 60
-	defaultPBKDF2Iter      = 600_000
+	defaultPBKDF2Iter       = 600_000
 )
 
 // Operator is one password credential. Hash/salt/iter use the exact layout of
@@ -43,16 +43,20 @@ type Operator struct {
 }
 
 type Config struct {
-	Listen             string
-	Upstream           *url.URL
-	UpstreamToken      string
-	AuthMode           string
-	Operators          map[string]Operator
-	SessionSecret      string
-	SessionTTL         time.Duration
-	CookieSecure       bool
-	APILimitPerMinute  int
+	Listen              string
+	Upstream            *url.URL
+	UpstreamToken       string
+	AuthMode            string
+	Operators           map[string]Operator
+	SessionSecret       string
+	SessionTTL          time.Duration
+	CookieSecure        bool
+	APILimitPerMinute   int
 	LoginLimitPerMinute int
+	// TrustedProxies are the ingress/load-balancer networks whose
+	// X-Forwarded-For chain the router may believe. Empty means trust the
+	// direct peer only (never a client-supplied forwarding header).
+	TrustedProxies []*net.IPNet
 }
 
 // LoadConfig parses the process environment. It fails closed on an invalid
@@ -93,6 +97,12 @@ func LoadConfig() (*Config, error) {
 	}
 	cfg.Upstream = u
 
+	proxies, err := parseTrustedProxies(strings.TrimSpace(os.Getenv("ROUTER_TRUSTED_PROXIES")))
+	if err != nil {
+		return nil, err
+	}
+	cfg.TrustedProxies = proxies
+
 	ops, err := loadOperators()
 	if err != nil {
 		return nil, err
@@ -114,6 +124,36 @@ func LoadConfig() (*Config, error) {
 	}
 
 	return cfg
+}
+
+// parseTrustedProxies accepts a comma-separated list of CIDRs (bare IPs are
+// treated as /32 or /128). The list is explicit: an unset value trusts no
+// forwarding header, so a public client cannot choose its own rate-limit key.
+func parseTrustedProxies(raw string) ([]*net.IPNet, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	var out []*net.IPNet
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if _, n, err := net.ParseCIDR(part); err == nil {
+			out = append(out, n)
+			continue
+		}
+		ip := net.ParseIP(part)
+		if ip == nil {
+			return nil, fmt.Errorf("ROUTER_TRUSTED_PROXIES: %q is not an IP or CIDR", part)
+		}
+		bits := 128
+		if ip.To4() != nil {
+			bits = 32
+		}
+		out = append(out, &net.IPNet{IP: ip, Mask: net.CIDRMask(bits, bits)})
+	}
+	return out, nil
 }
 
 // loadOperators supports three shapes, in order:

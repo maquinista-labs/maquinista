@@ -33,9 +33,11 @@ token with `dashboard:read` / `dashboard:act` scopes (minted in MAQ-87).
 | `GET /api/auth/session` | cookie | `{username}` or 401 |
 | everything else | operator cookie | reverse proxy to `ROUTER_UPSTREAM_URL`, `Authorization: Bearer <router mqn_>` |
 
-The proxy strips incoming `Cookie` / `Authorization` before forwarding.
+The proxy strips incoming `Cookie` / `Authorization` before forwarding and
+maps the browser's `/api/*` surface onto the gateway's canonical prefix-free
+routes (`/api/healthz` → `/healthz`, `/api/stream` → `/stream`).
 `FlushInterval=-1` gives SSE immediate passthrough; there is no separate SSE
-endpoint and no WriteTimeout on the HTTP server.
+endpoint on the router and no WriteTimeout on its HTTP server.
 
 ## Configuration
 
@@ -51,6 +53,7 @@ endpoint and no WriteTimeout on the HTTP server.
 | `ROUTER_COOKIE_SECURE` | `true` | Secure cookie flag |
 | `ROUTER_RATE_LIMIT_PER_MIN` | `600` | general requests per IP |
 | `ROUTER_LOGIN_RATE_LIMIT_PER_MIN` | `60` | login attempts per IP |
+| `ROUTER_TRUSTED_PROXIES` | none | comma-separated ingress CIDRs/IPs allowed to set `X-Forwarded-For`; empty trusts the direct peer only |
 
 Generate `ROUTER_OPERATORS` from the existing table:
 

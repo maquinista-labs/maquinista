@@ -48,12 +48,16 @@ Create the Secret (replace every value; never commit it):
 export ROUTER_UPSTREAM_URL='https://gateway.46-225-43-58.sslip.io'
 export ROUTER_UPSTREAM_TOKEN='mqn_...'
 export ROUTER_SESSION_SECRET="$(openssl rand -hex 32)"
+# Traefik's pod source range (k3s default pod CIDR); adjust to the cluster's
+# actual pod network so X-Forwarded-For is trusted hop by hop, not blindly.
+export ROUTER_TRUSTED_PROXIES='10.42.0.0/16'
 export ROUTER_OPERATORS='[{"username":"...","salt":"...","hash":"...","iter":600000}]'
 
 kubectl create secret generic maquinista-router \
   --from-literal=ROUTER_UPSTREAM_URL="$ROUTER_UPSTREAM_URL" \
   --from-literal=ROUTER_UPSTREAM_TOKEN="$ROUTER_UPSTREAM_TOKEN" \
   --from-literal=ROUTER_SESSION_SECRET="$ROUTER_SESSION_SECRET" \
+  --from-literal=ROUTER_TRUSTED_PROXIES="$ROUTER_TRUSTED_PROXIES" \
   --from-literal=ROUTER_OPERATORS="$ROUTER_OPERATORS"
 ```
 
@@ -90,8 +94,11 @@ maquinista-router/deploy/gate.sh
 
 The script checks both probes, rejects an unauthenticated API call, logs in
 through the router, proxies a real authenticated REST request, and holds an
-SSE connection long enough to receive a frame/keepalive. Run it from outside
-the tailnet (or via the public URL) so the tunnel leg is real.
+SSE connection long enough to receive a frame/keepalive. The router strips the
+browser `/api` prefix, so `/api/healthz` reaches the gateway's unauthenticated
+`/healthz` and `/api/stream` reaches the gateway's authenticated SSE `/stream`.
+Run the gate from outside the tailnet (or via the public URL) so the tunnel
+leg is real.
 
 ## Local smoke test
 
