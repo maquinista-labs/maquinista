@@ -91,6 +91,12 @@ func TestLinearProvider_FetchTodoDocument(t *testing.T) {
 			t.Errorf("query missing %s in: %s", want, cap.query)
 		}
 	}
+	// ADR-0017 §1 (OC-1): `operator` is the human queue class and must
+	// never enter the intake filter — labelling a card operator can never
+	// make it machine-claimable.
+	if strings.Contains(cap.query, `"`+OperatorLabelName+`"`) {
+		t.Errorf("intake query must not select the operator label: %s", cap.query)
+	}
 	if cap.vars["t"] != "team-maq" {
 		t.Errorf("team variable = %v", cap.vars["t"])
 	}
@@ -158,6 +164,22 @@ func TestLinearProvider_FetchTodoDocument_Labels(t *testing.T) {
 	}
 	if issues[1].Labels != nil {
 		t.Errorf("Issue.Labels[1] = %v, want nil", issues[1].Labels)
+	}
+}
+
+// TestIssueHasLabel_QueueClasses pins the label predicate the queue-class
+// routing reads (ADR-0017 §1): operator is recognized, machine labels do not
+// bleed into it, and a label-free issue matches nothing (nil-safe).
+func TestIssueHasLabel_QueueClasses(t *testing.T) {
+	operator := Issue{Labels: []string{OperatorLabelName, "repo:maquinista"}}
+	if !operator.HasLabel(OperatorLabelName) {
+		t.Error("operator card did not match its queue-class label")
+	}
+	if operator.HasLabel(HealLabelName) || operator.HasLabel("pipeline") {
+		t.Error("operator card matched a machine queue-class label")
+	}
+	if (Issue{}).HasLabel(OperatorLabelName) {
+		t.Error("label-free issue matched operator; has-label must be nil-safe")
 	}
 }
 
