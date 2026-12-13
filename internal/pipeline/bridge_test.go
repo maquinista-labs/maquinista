@@ -362,7 +362,7 @@ func repoWithForeignBase(t *testing.T) (repo, trunkSHA string) {
 // disposable Postgres: a labeled ticket provisions the foreign repo's sibling
 // (registry base wins), an unknown label is refused into pending_approval with
 // one observation, and a label-free ticket keeps the deployment repo. One pool
-// keeps this addition to the container-per-test suite's churn bounded.
+// keeps this addition to the package's test-database churn bounded.
 func TestClaimReady_RepoLabels(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
