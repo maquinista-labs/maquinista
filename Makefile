@@ -12,8 +12,10 @@ DASHBOARD_STANDALONE_TGZ := internal/dashboard/standalone.tgz
 DASHBOARD_SOURCE_HASH := scripts/dashboard-source-hash.sh
 
 # Freshness is content-based, NOT mtime-based: the tarball carries a
-# SOURCE.sha stamp computed over the tracked UI sources. Renames with
-# identical bytes leave the fingerprint (and the bundle) alone; a real
+# SOURCE.sha stamp computed over every tracked UI source and build config.
+# For content-only files a rename with identical bytes leaves the
+# fingerprint (and the bundle) alone; src/app/ and public/ also hash their
+# paths because those paths determine routes and served URLs. Any real
 # source edit makes `dashboard-check` (and therefore `make ci` / deploy)
 # fail until the bundle is repacked.
 

@@ -47,9 +47,11 @@ subsequent starts) and spawns `node server.js` against it.
 
 `SKIP_DASHBOARD=1 make build` reuses the committed tarball, but it is
 not a way to ship stale UI: the tarball carries a `SOURCE.sha` fingerprint
-of the tracked `maquinista-ui/{src,public,package-lock.json}` content, and
-the target refuses to continue when that stamp differs from the current
-tree. If the tarball is the placeholder, `dashboard start` still works —
+of the tracked `maquinista-ui/{src,public}` content plus the root build
+config (`package.json`, `package-lock.json`, `next.config.ts`,
+`tsconfig.json`, `postcss.config.mjs`, `components.json`), and the target
+refuses to continue when that stamp differs from the current tree. If the
+tarball is the placeholder, `dashboard start` still works —
 it falls back to a Node healthcheck stub and logs a loud "run `make build`
 for the real Next server" hint on stderr.
 
@@ -62,9 +64,11 @@ make dashboard-repack   # rebuild + restamp the tgz when stale (Node 22+)
 
 `make ci` and `scripts/deploy-barceloneta.sh` run `dashboard-check`; a
 source edit fails with the two hashes and the repack command. Freshness is
-content-based, not mtime-based: renaming a UI file with identical bytes
-does not invalidate the bundle. `deploy-barceloneta.sh` refuses a stale
-bundle unless `MAQ_DEPLOY_ALLOW_STALE_DASHBOARD=1` is set explicitly.
+content-based, not mtime-based: renaming a content-only UI file with
+identical bytes does not invalidate the bundle, while renaming anything
+under `src/app/` or `public/` does because the path is part of the
+fingerprint (routes and served URLs). `deploy-barceloneta.sh` refuses a
+stale bundle unless `MAQ_DEPLOY_ALLOW_STALE_DASHBOARD=1` is set explicitly.
 
 ## Running the dashboard
 

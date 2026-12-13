@@ -60,7 +60,9 @@ Execution order:
    `internal/dashboard/standalone.tgz` is committed. Compare its
    `SOURCE.sha` stamp with the tracked UI source fingerprint; refuse a
    stale bundle (`MAQ_DEPLOY_ALLOW_STALE_DASHBOARD=1` is the explicit
-   override). Renames with identical bytes do not trip it.
+   override). Renames with identical bytes do not trip it for content-only
+   files; `src/app/` and `public/` paths are hashed because they determine
+   routes and served URLs.
 3. `SKIP_DASHBOARD=1 make build-go BINARY=.maquinista.deploy-next` —
    staged so the running binary is never touched before the swap (§9).
    PATH is augmented with `/usr/local/go/bin` (go is not on the

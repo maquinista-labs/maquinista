@@ -251,14 +251,14 @@ func (dc *deployCtx) execute() error {
 		return fmt.Errorf("build: %w\n%s", err, out)
 	}
 
-	// 3. migrate — migrations only ever ADD files, so running the staged
+	// 4. migrate — migrations only ever ADD files, so running the staged
 	// binary before the swap is safe and idempotent.
 	fmt.Println("==> migrating")
 	if out, err := runCaptureDir(dc.repoDir, "./"+deployStagingName, "migrate"); err != nil {
 		return fmt.Errorf("migrate: %w\n%s", err, out)
 	}
 
-	// 4–7. binary swap, runbook §9 order.
+	// 5–8. binary swap, runbook §9 order.
 	fmt.Printf("==> swapping binary (stop → wait → cp → start)\n")
 	startAt := time.Now()
 	if out, err := runCapture("sudo", "-n", "systemctl", "stop", dc.unit); err != nil {
@@ -278,7 +278,7 @@ func (dc *deployCtx) execute() error {
 	}
 	_ = os.Remove(staging)
 
-	// 8. health check — gates the exit code (criterion 1: exit 0 only on green).
+	// 9. health check — gates the exit code (criterion 1: exit 0 only on green).
 	return dc.healthCheck(startAt, head)
 }
 
