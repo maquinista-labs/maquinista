@@ -7,7 +7,6 @@ package pipeline
 
 import (
 	"context"
-	"time"
 	"errors"
 	"fmt"
 	"os"
@@ -15,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/maquinista-labs/maquinista/internal/db"
@@ -130,12 +130,12 @@ func (f *fakeProvider) IntakeIssues(ctx context.Context, teamID string) ([]Issue
 }
 func (f *fakeProvider) Columns(ctx context.Context, teamID string) (map[Column]string, error) {
 	return map[Column]string{
-		ColInProgress:      "col-ip",
-		ColInReview:        "col-ir",
+		ColInProgress:       "col-ip",
+		ColInReview:         "col-ir",
 		ColChangesRequested: "col-cr",
-		ColNeedsHuman:      "col-nh",
-		ColReadyToMerge:    "col-rtm",
-		ColDone:            "col-done",
+		ColNeedsHuman:       "col-nh",
+		ColReadyToMerge:     "col-rtm",
+		ColDone:             "col-done",
 	}, nil
 }
 func (f *fakeProvider) SetIssueColumn(ctx context.Context, issueID, columnID string) error {
@@ -427,7 +427,7 @@ func mergeableStalenessFixture(t *testing.T, admin, worktree, branch string) {
 	gitCommitFile(t, admin, "feature.txt", "line1\nline2\n") // merge-base v0
 	gitRun(t, admin, "push", "origin", "main")
 	gitRun(t, worktree, "fetch", "origin")
-	gitRun(t, worktree, "rebase", "origin/main") // ff the branch onto v0
+	gitRun(t, worktree, "rebase", "origin/main")                       // ff the branch onto v0
 	gitCommitFile(t, worktree, "feature.txt", "branch-line1\nline2\n") // C1: rebase-conflicts
 	gitCommitFile(t, worktree, "feature.txt", "line1\nline2\nextra\n") // C2: merge-clean final tree
 	gitRun(t, worktree, "push", "origin", branch)
@@ -1118,6 +1118,18 @@ func insertMergingEntry(t *testing.T, pool *pgxpool.Pool, taskID, worktree strin
 	return id
 }
 
+// armBefore backdates the arming the enqueue pass judges (tasks.status_since,
+// normally written by the tasks_status_since trigger). The seed inserts the task
+// straight into ready_to_merge, so its arming would postdate the failure the
+// test wants the cooldown to hold — production order is always arming, then
+// failure.
+func armBefore(t *testing.T, pool *pgxpool.Pool, taskID string, age time.Duration) {
+	t.Helper()
+	execOK(t, pool,
+		`UPDATE tasks SET status_since = NOW() - $2::bigint * interval '1 second' WHERE id = $1`,
+		taskID, int64(age/time.Second))
+}
+
 func TestMergeEnqueuePass_HoldsRetryInsideCooldown(t *testing.T) {
 	t.Setenv("MAQUINISTA_MERGE_RETRY_COOLDOWN", "")
 	t.Setenv("MAQUINISTA_MERGE_FAILS_MAX", "")
@@ -1125,6 +1137,7 @@ func TestMergeEnqueuePass_HoldsRetryInsideCooldown(t *testing.T) {
 	_, worktree := initRemoteTrio(t, "hold1")
 	taskID := seedQueuedTask(t, pool, worktree, "https://github.com/maquinista-labs/maquinista/pull/97")
 	insertFailedEntry(t, pool, taskID, worktree, branchTip(t, worktree), 20*time.Second)
+	armBefore(t, pool, taskID, 10*time.Minute)
 
 	n, err := RunMergeEnqueuePass(context.Background(), pool, MergeConfig{Mode: MergeModeGH})
 	if err != nil {
@@ -1146,6 +1159,44 @@ func TestMergeEnqueuePass_HoldsRetryInsideCooldown(t *testing.T) {
 	}
 	if n != 1 {
 		t.Fatalf("enqueued %d entries after the cooldown, want 1", n)
+	}
+}
+
+// A failure the task has already recovered from must not hold the re-enqueue.
+// Any re-arming — a push that goes back through the gate, a fresh verdict, a
+// human approve, a healed conflict — moves the task out of ready_to_merge and
+// back in, bumping tasks.status_since. The tree that failed is gone; the new one
+// has never been judged, so the old failure's cooldown clock must not gate it.
+// Live 13/12: a green #165 waited 23 minutes behind the 19:55 failure's 30m
+// clock while nothing was wrong with the head.
+func TestMergeEnqueuePass_CooldownDoesNotHoldReArmedTask(t *testing.T) {
+	t.Setenv("MAQUINISTA_MERGE_RETRY_COOLDOWN", "")
+	t.Setenv("MAQUINISTA_MERGE_FAILS_MAX", "")
+	pool := testPool(t)
+	_, worktree := initRemoteTrio(t, "rearm1")
+	taskID := seedQueuedTask(t, pool, worktree, "https://github.com/maquinista-labs/maquinista/pull/95")
+	insertFailedEntry(t, pool, taskID, worktree, branchTip(t, worktree), 20*time.Second)
+	armBefore(t, pool, taskID, 10*time.Minute)
+
+	n, err := RunMergeEnqueuePass(context.Background(), pool, MergeConfig{Mode: MergeModeGH})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("enqueued %d entries inside the cooldown of the arming that failed, want 0", n)
+	}
+
+	// Same failure, new arming: the task bounced out of ready_to_merge and back,
+	// which is what a failed merge gate plus a fresh approve looks like.
+	execOK(t, pool, `UPDATE tasks SET status = 'changes_requested' WHERE id = $1`, taskID)
+	execOK(t, pool, `UPDATE tasks SET status = 'ready_to_merge' WHERE id = $1`, taskID)
+
+	n, err = RunMergeEnqueuePass(context.Background(), pool, MergeConfig{Mode: MergeModeGH})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("enqueued %d entries after re-arming, want 1", n)
 	}
 }
 
