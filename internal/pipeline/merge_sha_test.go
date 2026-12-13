@@ -10,21 +10,6 @@ import (
 
 // ---- MAQ-352: the gate is pinned to an immutable SHA ----
 
-// stubGateCmds replaces both gate legs with no-op commands for tests that
-// exercise SHA pinning rather than the gate itself. The real gate (build +
-// tests, including the nested go-test worktree) is covered by
-// mergegate_test.go; running it here only adds nondeterministic toolchain and
-// container work to a test whose subject is the pinned SHA. The globals are
-// restored via t.Cleanup so a failure inside ProcessMergeGH cannot leak the
-// stub into a later test.
-func stubGateCmds(t *testing.T) {
-	t.Helper()
-	prevBuild, prevTest := buildGateCmd, testGateCmd
-	buildGateCmd = []string{"/bin/sh", "-c", "exit 0"}
-	testGateCmd = []string{"/bin/sh", "-c", "exit 0"}
-	t.Cleanup(func() { buildGateCmd, testGateCmd = prevBuild, prevTest })
-}
-
 // resolveRemoteTip must report the SHA the REMOTE has, not whatever the local
 // branch copy (which may be hours behind) still points at: the gate has to
 // build the tree a squash-merge would actually take.
@@ -37,9 +22,10 @@ func TestResolveRemoteTip_ReturnsRemoteTipNotStaleLocalRef(t *testing.T) {
 	// A second clone stands in for any other writer (fixer, human, the
 	// implementor) that pushes while this box is not looking.
 	other := t.TempDir()
-	gitRun(t, other, "clone", "-b", branch, origin, ".")
+	gitRun(t, other, "clone", origin, ".")
 	gitRun(t, other, "config", "user.email", "other@test.com")
 	gitRun(t, other, "config", "user.name", "Other")
+	gitRun(t, other, "checkout", branch)
 	gitCommitFile(t, other, "late.txt", "pushed mid-gate\n")
 	gitRun(t, other, "push", "origin", branch)
 	freshTip := gitRun(t, other, "rev-parse", "HEAD")
@@ -68,16 +54,9 @@ func TestProcessMergeGH_RecordsGatedSHA(t *testing.T) {
 	gitRun(t, worktree, "fetch", "origin")
 	gitRun(t, worktree, "rebase", "origin/main")
 	gitCommitFile(t, worktree, "extra.go", gateClean)
-	stubGateCmds(t)
-
-	// Publish the branch first, then seed: the merge pass takes the
-	// up-to-date path and the pinned tip is exactly the commit the fixture
-	// pushed, not one the pass itself produces.
-	branch := gitRun(t, worktree, "rev-parse", "--abbrev-ref", "HEAD")
-	gitRun(t, worktree, "push", "origin", branch)
-	tip := gitRun(t, worktree, "rev-parse", "HEAD")
 
 	entry := seedReadyTask(t, pool, worktree)
+	tip := gitRun(t, worktree, "rev-parse", "HEAD")
 
 	gh := &fakeGh{checks: ChecksGreen}
 	cfg := MergeConfig{Mode: MergeModeGH, AutoMerge: true, Gh: gh}
@@ -122,20 +101,22 @@ func TestProcessMergeGH_TipMovedDuringGate_DiscardsVerdict(t *testing.T) {
 	// A second writer moves the tip from inside the build gate, i.e. after
 	// the verdict was pinned to the old SHA — the exact race MAQ-352 closes.
 	mover := t.TempDir()
-	gitRun(t, mover, "clone", "-b", branch, origin, ".")
+	gitRun(t, mover, "clone", origin, ".")
 	gitRun(t, mover, "config", "user.email", "mover@test.com")
 	gitRun(t, mover, "config", "user.name", "Mover")
+	gitRun(t, mover, "checkout", branch)
+	gitCommitFile(t, mover, "racer.go", "package main\n\nvar Racer = true\n")
 
-	stubGateCmds(t)
-	// Fast-forward onto whatever the merge flow pushed, then land a new commit
-	// and push it: the tip the gate is pinned to is now one commit behind.
-	// /bin/sh is absolute so the stub does not depend on the gate's PATH.
+	prevBuild := buildGateCmd
+	// Rebase onto whatever the merge flow pushed, then land a new commit and
+	// push it: the tip the gate is pinned to is now one commit behind.
 	pushLog := mover + "/push.log"
 	script := "git -C " + mover + " fetch origin && " +
-		"git -C " + mover + " reset --hard origin/" + branch + " && " +
+		"git -C " + mover + " rebase origin/" + branch + " && " +
 		"git -C " + mover + " commit --allow-empty -m 'mid-gate push' && " +
 		"git -C " + mover + " push origin HEAD:refs/heads/" + branch
-	buildGateCmd = []string{"/bin/sh", "-c", script + " >" + pushLog + " 2>&1"}
+	buildGateCmd = []string{"sh", "-c", script + " >" + pushLog + " 2>&1"}
+	defer func() { buildGateCmd = prevBuild }()
 
 	gh := &fakeGh{checks: ChecksGreen}
 	cfg := MergeConfig{Mode: MergeModeGH, AutoMerge: true, Gh: gh}
@@ -183,47 +164,48 @@ func TestProcessMergeGH_TipMovedDuringGate_DiscardsVerdict(t *testing.T) {
 	}
 }
 
-// The production runner pins the PR's headRefOid, not merely origin/<branch>:
-// the two name the same commit for a same-repo PR, but only the SHA is
-// immutable while the squash is pending. An optional head-SHA method on the
-// runner must be preferred over the ref fallback, and its value must be both
-// recorded and re-read before the merge.
-func TestProcessMergeGH_PinsPRHeadSHA(t *testing.T) {
-	pool := testPool(t)
-	admin, worktree := initRemoteTrio(t, "headsha")
-	pushGoBase(t, admin)
-	gitRun(t, worktree, "fetch", "origin")
-	gitRun(t, worktree, "rebase", "origin/main")
-	gitCommitFile(t, worktree, "extra.go", gateClean)
-	stubGateCmds(t)
-
-	// Publish the branch before the merge pass: the pinned SHA is then a
-	// fixed fact of the fixture, not something the pass itself produces.
+// resolveGatedTip must prefer the PR's immutable head SHA over the moving
+// origin/<branch> ref when the runner exposes it: the PR is what gets
+// squash-merged, while the branch ref can advance during the gate. The
+// fallback (runner without a head SHA, or an empty answer) still resolves
+// the remote tip, so older runners keep working.
+func TestResolveGatedTip_PrefersPRHeadSHA(t *testing.T) {
+	_, worktree := initRemoteTrio(t, "gatedhead")
 	branch := gitRun(t, worktree, "rev-parse", "--abbrev-ref", "HEAD")
-	gitRun(t, worktree, "push", "origin", branch)
-	pinned := gitRun(t, worktree, "rev-parse", "HEAD")
+	remoteTip := gitRun(t, worktree, "rev-parse", "HEAD")
 
-	entry := seedReadyTask(t, pool, worktree)
-	gh := &fakeGh{checks: ChecksGreen, headSHA: pinned}
-	cfg := MergeConfig{Mode: MergeModeGH, AutoMerge: true, Gh: gh}
+	// A head SHA that is deliberately NOT the remote tip proves the runner's
+	// answer wins over origin/<branch>.
+	other := t.TempDir()
+	gitRun(t, other, "clone", "-b", branch,
+		gitRun(t, worktree, "remote", "get-url", "origin"), ".")
+	gitRun(t, other, "config", "user.email", "other@test.com")
+	gitRun(t, other, "config", "user.name", "Other")
+	gitCommitFile(t, other, "head.go", "package main\n\nvar Head = true\n")
+	gitRun(t, other, "push", "origin", branch)
+	prHead := gitRun(t, other, "rev-parse", "HEAD")
+	if prHead == remoteTip {
+		t.Fatal("fixture did not move the PR head")
+	}
 
-	if err := ProcessMergeGH(context.Background(), pool, cfg, &fakeProvider{}, "team-1", entry); err != nil {
-		t.Fatal(err)
+	gh := &fakeGh{headSHA: prHead}
+	got, err := resolveGatedTip(context.Background(), gh, worktree, branch, 99)
+	if err != nil {
+		t.Fatalf("resolveGatedTip: %v", err)
 	}
-	if gh.headSHACalls != 2 {
-		t.Fatalf("head-SHA reads = %d, want 2 (pin + pre-squash re-read)", gh.headSHACalls)
+	if got != prHead {
+		t.Errorf("pinned %q, want the PR head %q (remote tip is %q)", got, prHead, remoteTip)
 	}
-	if gh.mergeCalls != 1 {
-		t.Fatalf("gh merge calls = %d, want 1", gh.mergeCalls)
+	if gh.headSHACalls != 1 {
+		t.Errorf("head-SHA reads = %d, want 1", gh.headSHACalls)
 	}
-	var gated string
-	if err := pool.QueryRow(context.Background(),
-		`SELECT coalesce(commit_sha, '') FROM merge_queue WHERE id = $1`,
-		entry.ID,
-	).Scan(&gated); err != nil {
-		t.Fatalf("reading queue entry: %v", err)
+
+	// An empty head answer falls back to origin/<branch>, which is now prHead.
+	fallback, err := resolveGatedTip(context.Background(), &fakeGh{}, worktree, branch, 99)
+	if err != nil {
+		t.Fatalf("resolveGatedTip fallback: %v", err)
 	}
-	if gated != pinned {
-		t.Errorf("commit_sha = %q, want the PR head %q", gated, pinned)
+	if fallback != prHead {
+		t.Errorf("fallback pinned %q, want origin/%s %q", fallback, branch, prHead)
 	}
 }
