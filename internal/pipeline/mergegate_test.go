@@ -102,45 +102,58 @@ func assertNoGateLeak(t *testing.T, admin string) {
 			t.Errorf("gate worktree(s) leaked under %s: %v", root, leaks)
 		}
 	}
-	if out := gitRun(t, admin, "worktree", "list", "--porcelain"); len(gateRegistryLeaks(out, cwdForLeakCheck(t))) != 0 {
+	if out := gitRun(t, admin, "worktree", "list", "--porcelain"); gateWorktreeRegistered(out, cwdForLeakCheck(t), mergeGateDirPrefix, gateCloneDirPrefix) {
 		t.Errorf("gate worktree still registered in the repo:\n%s", out)
 	}
 }
 
-// gateRegistryLeaks reports worktree paths in `git worktree list --porcelain`
-// output that belong to a throwaway gate clone. It cannot be a plain prefix
-// match on the whole output: when the suite itself runs INSIDE a gate (the
-// normal case for a gate on a pipeline-touching branch), every fixture lives
-// under the host gate clone, so admin and task-worktree paths contain
-// gateCloneDirPrefix even though they are legitimate worktrees of the task
-// repo. Only a gate-prefixed path component whose root is NOT the host tree
-// (cwd or its ancestor) is a leak.
-func gateRegistryLeaks(porcelain, cwd string) []string {
-	cwd = filepath.Clean(cwd)
-	var leaks []string
+// gateWorktreeRegistered reports whether a `git worktree list --porcelain`
+// output registers a gate tree. Matching the raw output with
+// strings.Contains is wrong whenever the suite itself runs inside a gate
+// clone: gateEnv hands the test binary TMPDIR=<clone root>, so every
+// t.TempDir() — including the task repo itself, whose main worktree is
+// always listed — lives under a maquinista-gateclone-* ancestor and used to
+// read as a leak (138 false reds in one round). Only a path whose nearest
+// prefix-named ancestor is a DIFFERENT gate root is a leak; the host clone
+// root that contains cwd is excluded.
+func gateWorktreeRegistered(porcelain, cwd string, prefixes ...string) bool {
+	host := make(map[string]string, len(prefixes))
+	for _, prefix := range prefixes {
+		host[prefix] = gatePrefixAncestor(cwd, prefix)
+	}
 	for _, line := range strings.Split(porcelain, "\n") {
-		if !strings.HasPrefix(line, "worktree ") {
+		path, ok := strings.CutPrefix(line, "worktree ")
+		if !ok {
 			continue
 		}
-		p := strings.TrimSpace(strings.TrimPrefix(line, "worktree "))
-		if unq, err := strconv.Unquote(p); err == nil {
-			p = unq
-		}
-		p = filepath.Clean(p)
-		parts := strings.Split(p, string(filepath.Separator))
-		for i, part := range parts {
-			if !strings.HasPrefix(part, mergeGateDirPrefix) && !strings.HasPrefix(part, gateCloneDirPrefix) {
+		for _, prefix := range prefixes {
+			owner := gatePrefixAncestor(path, prefix)
+			if owner == "" || owner == host[prefix] {
 				continue
 			}
-			root := strings.Join(parts[:i+1], string(filepath.Separator))
-			if cwd == root || strings.HasPrefix(cwd, root+string(filepath.Separator)) {
-				continue // host gate tree; keep scanning for a nested leaked tree
-			}
-			leaks = append(leaks, p)
-			break
+			return true
 		}
 	}
-	return leaks
+	return false
+}
+
+// gatePrefixAncestor returns the nearest ancestor of path (including path
+// itself) whose basename starts with prefix, or "" when none does. Using the
+// nearest ancestor — not any substring match — lets a nested gate clone (a
+// real leak) stay distinguishable from the host clone root the whole suite
+// runs inside.
+func gatePrefixAncestor(path, prefix string) string {
+	path = filepath.Clean(path)
+	for {
+		if strings.HasPrefix(filepath.Base(path), prefix) {
+			return path
+		}
+		parent := filepath.Dir(path)
+		if parent == path {
+			return ""
+		}
+		path = parent
+	}
 }
 
 // cwdForLeakCheck returns the test binary's working directory (the host
@@ -157,39 +170,34 @@ func cwdForLeakCheck(t *testing.T) string {
 	return cwd
 }
 
-// TestGateRegistryLeaks_HostCloneIsNotALeak (MAQ-85 round 10): the suite
-// usually runs inside a gate clone, so its own admin/task worktree paths
-// contain gateCloneDirPrefix. Those are legitimate; only a gate-prefixed
-// tree outside the host's ancestry is a registry leak.
-func TestGateRegistryLeaks_HostCloneIsNotALeak(t *testing.T) {
-	host := filepath.Join(string(filepath.Separator), "tmp", gateCloneDirPrefix+"host")
-	cwd := filepath.Join(host, "tree", "internal", "pipeline")
-	admin := filepath.Join(host, "TestGateRegistryLeaks/003")
-	taskWT := filepath.Join(host, "TestGateRegistryLeaks/004")
-	leaked := filepath.Join(host, "TestGateRegistryLeaks/001", gateCloneDirPrefix+"inner", "tree")
-	foreign := filepath.Join(string(filepath.Separator), "tmp", gateCloneDirPrefix+"other", "tree")
-
+// TestGateWorktreeRegistered_HostCloneAncestor (2026-12-13 gate red
+// regression): the suite running inside a gate clone has every t.TempDir()
+// under a maquinista-gateclone-* ancestor, including the task repo's own
+// main worktree. That is the host, not a leak — but a gate tree nested under
+// the host (or a legacy mergegate tree anywhere) must still be flagged.
+func TestGateWorktreeRegistered_HostCloneAncestor(t *testing.T) {
+	host := filepath.FromSlash("/box/tmp/maquinista-gateclone-123")
+	cwd := filepath.Join(host, "tree")
 	porcelain := strings.Join([]string{
-		"worktree " + admin,
-		"HEAD abc",
+		"worktree " + filepath.Join(host, "TestSuite", "003"),
+		"HEAD deadbeef",
 		"branch refs/heads/main",
 		"",
-		"worktree " + taskWT,
-		"HEAD def",
-		"branch refs/heads/t-test/feature",
-		"",
-		"worktree " + leaked,
-		"HEAD 123",
-		"detached",
-		"",
-		"worktree " + foreign,
-		"HEAD 456",
-		"detached",
+		"worktree " + cwd,
+		"HEAD deadbeef",
+		"HEAD=detached",
 	}, "\n")
+	if gateWorktreeRegistered(porcelain, cwd, mergeGateDirPrefix, gateCloneDirPrefix) {
+		t.Errorf("host clone resident paths flagged as a gate leak:\n%s", porcelain)
+	}
 
-	leaks := gateRegistryLeaks(porcelain, cwd)
-	if len(leaks) != 2 || leaks[0] != leaked || leaks[1] != foreign {
-		t.Fatalf("registry leaks = %v, want exactly [%s %s] (host fixtures are not leaks)", leaks, leaked, foreign)
+	nested := "worktree " + filepath.Join(host, "TestSuite", "001", "maquinista-gateclone-456", "tree")
+	if !gateWorktreeRegistered(nested, cwd, mergeGateDirPrefix, gateCloneDirPrefix) {
+		t.Error("a gate clone nested under the host clone must still be a leak")
+	}
+	legacy := "worktree " + filepath.FromSlash("/box/tmp/maquinista-mergegate-789")
+	if !gateWorktreeRegistered(legacy, cwd, mergeGateDirPrefix, gateCloneDirPrefix) {
+		t.Error("a legacy mergegate worktree must still be a leak")
 	}
 }
 

@@ -10,10 +10,14 @@ package pipeline
 //	branch <slug>                       e.g. maq13
 //	base   origin/main                  (fallbacks: origin/HEAD, HEAD)
 //
-// The worktree is a sibling of the repo root, never inside it. Provisioning
-// is best effort by design: a failure claims the task WITHOUT a worktree and
-// the task scheduler parks it needs-human with one notification — the loud
-// path, never a spawn wedge.
+// The worktree is a sibling of the repo root, never inside it. Since
+// ADR-0016 R-03 the repo root and base are per task: the bridge resolves a
+// ticket's `repo:<slug>` label through MAQUINISTA_REPOS and calls
+// EnsureIssueWorktreeFrom with that entry; label-free tickets keep the
+// deployment repo + default base (today's behavior). Provisioning is best
+// effort by design: a failure claims the task WITHOUT a worktree and the task
+// scheduler parks it needs-human with one notification — the loud path, never
+// a spawn wedge.
 
 import (
 	"fmt"
@@ -56,11 +60,36 @@ func SiblingDir(repoRoot, slug string) string {
 	return filepath.Join(filepath.Dir(repoRoot), filepath.Base(repoRoot)+"."+slug)
 }
 
-// EnsureIssueWorktree returns a usable sibling worktree for iss, creating it
-// on first use (branch <slug> from origin/main). Idempotent: an existing
-// worktree is reused, an existing branch is attached (worktree removed but
-// branch kept). Refuses to touch a non-git directory at the target path.
+// EnsureIssueWorktree returns a usable sibling worktree for iss, resolving
+// the task repo from the issue itself: a `repo:<slug>` label goes through
+// MAQUINISTA_REPOS, no label uses repoRoot (the deployment repo, unchanged).
+// An unknown slug/malformed registry returns the typed error — callers must
+// refuse the claim, never fall back to repoRoot (ADR-0016 R-03).
 func EnsureIssueWorktree(repoRoot string, iss Issue) (string, error) {
+	slug, labeled := iss.RepoSlug()
+	if !labeled {
+		return EnsureIssueWorktreeFrom(repoRoot, "", iss)
+	}
+	reg, err := RepoRegistryFromEnv()
+	if err != nil {
+		return "", err
+	}
+	entry, err := reg.Resolve(slug)
+	if err != nil {
+		return "", err
+	}
+	return EnsureIssueWorktreeFrom(entry.Path, entry.Base, iss)
+}
+
+// EnsureIssueWorktreeFrom returns a usable sibling worktree for iss in the
+// task repo, creating it on first use (branch <slug> from base). An empty
+// base (or the default origin/main) keeps MAQ-13's fallback ladder;
+// an explicitly configured foreign base is authoritative — if it does not
+// resolve, provisioning fails loudly instead of guessing another branch.
+// Idempotent: an existing worktree is reused, an existing branch is attached
+// (worktree removed but branch kept). Refuses to touch a non-git directory at
+// the target path.
+func EnsureIssueWorktreeFrom(repoRoot, base string, iss Issue) (string, error) {
 	slug := SlugFromKey(iss.Key)
 	if slug == "" {
 		return "", fmt.Errorf("pipeline: issue %s: no slug from key %q", iss.ID, iss.Key)
@@ -75,13 +104,9 @@ func EnsureIssueWorktree(repoRoot string, iss Issue) (string, error) {
 		return "", fmt.Errorf("pipeline: %s exists but is not a git worktree — refusing to touch it", dir)
 	}
 
-	base := "origin/main"
-	switch {
-	case git.RefExistsQuiet(repoRoot, base):
-	case git.RefExistsQuiet(repoRoot, "origin/HEAD"):
-		base = "origin/HEAD"
-	default:
-		base = "HEAD"
+	base, err := resolveWorktreeBase(repoRoot, base)
+	if err != nil {
+		return "", err
 	}
 
 	if err := git.WorktreeAddFrom(repoRoot, dir, slug, base); err != nil {
@@ -92,4 +117,27 @@ func EnsureIssueWorktree(repoRoot string, iss Issue) (string, error) {
 		}
 	}
 	return dir, nil
+}
+
+// resolveWorktreeBase applies the per-task base contract: the deployment
+// default (empty or origin/main) retains MAQ-13's origin/main → origin/HEAD
+// → HEAD fallback ladder; a registry-configured base must exist and is used
+// verbatim.
+func resolveWorktreeBase(repoRoot, base string) (string, error) {
+	base = strings.TrimSpace(base)
+	if base != "" && base != RepoBaseDefault {
+		if !git.RefExistsQuiet(repoRoot, base) {
+			return "", fmt.Errorf("pipeline: worktree base %q not found in %s", base, repoRoot)
+		}
+		return base, nil
+	}
+	base = RepoBaseDefault
+	switch {
+	case git.RefExistsQuiet(repoRoot, base):
+	case git.RefExistsQuiet(repoRoot, "origin/HEAD"):
+		base = "origin/HEAD"
+	default:
+		base = "HEAD"
+	}
+	return base, nil
 }
