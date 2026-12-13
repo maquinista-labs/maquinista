@@ -246,14 +246,20 @@ func (r *RepoRegistry) WorkspaceTmpRootFor(repoRoot string) string {
 // repoRoot. The merge gate resolves the per-repo gate profile this way: the
 // task worktree is already the right repo (ADR-0016 R-03), so its git common
 // dir identifies the registry row without trusting ambient config per task.
-// A nil registry has no entries.
+//
+// Both sides go through sameRepoRoot — the same canonicalization the claim
+// uses — because a registry path is operator-authored and may be a symlinked
+// checkout (`~/code/arapuka` → `/data/arapuka`) while repoRoot comes from git
+// already resolved. Comparing them with a bare filepath.Clean made a
+// symlinked entry miss silently: the merge gate then fell back to `go` for a
+// repo that had declared `none`, which is the silent wrong-profile failure
+// this lookup exists to prevent. A nil registry has no entries.
 func (r *RepoRegistry) EntryForRepoRoot(repoRoot string) (RepoEntry, bool) {
 	if r == nil || repoRoot == "" {
 		return RepoEntry{}, false
 	}
-	want := filepath.Clean(repoRoot)
 	for _, e := range r.repos {
-		if e.Path != "" && filepath.Clean(e.Path) == want {
+		if e.Path != "" && sameRepoRoot(repoRoot, e.Path) {
 			return e, true
 		}
 	}

@@ -196,6 +196,32 @@ func TestEntryForRepoRoot(t *testing.T) {
 	}
 }
 
+// A registry path is operator-authored and routinely a symlink into another
+// volume (`~/code/arapuka` → `/data/arapuka`); the worktree root arrives from
+// git already resolved. The lookup must not depend on which spelling the
+// operator used — a miss here silently downgrades the merge gate to `go`.
+func TestEntryForRepoRoot_SymlinkedPath(t *testing.T) {
+	real := t.TempDir()
+	link := filepath.Join(t.TempDir(), "arapuka-link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+	reg, err := ParseRepoRegistry(`{"arapuka":{"path":"` + link + `","gate":"none"}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e, ok := reg.EntryForRepoRoot(real); !ok || e.Gate != GateProfileNone {
+		t.Errorf("EntryForRepoRoot(%s) = %+v, %v; want the none entry behind the symlink", real, e, ok)
+	}
+	if e, ok := reg.EntryForRepoRoot(link); !ok || e.Gate != GateProfileNone {
+		t.Errorf("EntryForRepoRoot(%s) = %+v, %v; want the none entry by its own spelling", link, e, ok)
+	}
+	// Symlinks must not turn a genuine mismatch into a match.
+	if _, ok := reg.EntryForRepoRoot(filepath.Join(t.TempDir(), "other")); ok {
+		t.Error("unrelated repo root matched a symlinked entry")
+	}
+}
+
 func TestResolve_UnknownSlug(t *testing.T) {
 	reg, err := ParseRepoRegistry(`{"arapuka":{"path":"/srv/arapuka"}}`)
 	if err != nil {
