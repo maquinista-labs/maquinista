@@ -30,9 +30,18 @@ make dashboard-e2e        # Playwright (Postgres fixture via Docker)
 
 The agent binary still embeds this app until MAQ-89 decommissions the serve
 path. Root `make build` runs the standalone build here, copies `public/` and
-`.next/static/` into `.next/standalone/`, packages that directory into
-`internal/dashboard/standalone.tgz`, then links the agent binary with
-`//go:embed`. `SKIP_DASHBOARD=1 make build` reuses the committed tarball.
+`.next/static/` into `.next/standalone/`, stamps the bundle with
+`SOURCE.sha` (a content fingerprint of the tracked UI sources), packages that
+directory into `internal/dashboard/standalone.tgz`, then links the agent
+binary with `//go:embed`. `SKIP_DASHBOARD=1 make build` reuses the committed
+tarball only when its stamp matches the sources.
+
+Node 22+ is required to rebuild the bundle (see `.nvmrc` / `.tool-versions`):
+
+```sh
+make dashboard-check    # verify committed tgz matches the UI sources
+make dashboard-repack   # rebuild + restamp the tgz
+```
 
 `src/app/api/*` remains the current dashboard API-route code in this phase.
 The API routes move behind gateway endpoints in MAQ-87, not into this slice's

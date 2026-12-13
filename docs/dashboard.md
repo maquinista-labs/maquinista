@@ -12,9 +12,12 @@ Deferred follow-ups:
 ## Prerequisites
 
 - **Go 1.25+** (for building `maquinista`)
-- **Node 22+** on `$PATH` (operator's Claude Code install already
-  provides this; override with `MAQUINISTA_DASHBOARD_NODE_BIN` if
-  it lives outside PATH)
+- **Node 22+** on `$PATH` (pinned in `maquinista-ui/.nvmrc` and
+  `maquinista-ui/.tool-versions`; override the runtime executable with
+  `MAQUINISTA_DASHBOARD_NODE_BIN` if it lives outside PATH). Without
+  Node 22 the embedded bundle cannot be rebuilt — build it on a dev/CI
+  host, commit `standalone.tgz` + `maquinista-ui/SOURCE.sha`, and deploy
+  that commit.
 - **Docker** (running Postgres — the daemon and the dashboard share
   the same `DATABASE_URL`)
 - **Playwright browsers** are only needed for E2E tests, not for
@@ -42,11 +45,30 @@ After step 2 the binary contains the Next.js bundle. The Go
 `~/.maquinista/dashboard/<sha>/` on first run (cached across
 subsequent starts) and spawns `node server.js` against it.
 
-`SKIP_DASHBOARD=1 make build` reuses the committed tarball. If that
-tarball is the placeholder, `dashboard start` still works — it falls
-back to a Node healthcheck stub and logs a loud "run `make build` for
-the real Next server" hint on stderr. Useful for testing the CLI
-surface without building the frontend.
+`SKIP_DASHBOARD=1 make build` reuses the committed tarball, but it is
+not a way to ship stale UI: the tarball carries a `SOURCE.sha` fingerprint
+of the tracked `maquinista-ui/{src,public}` content plus the root build
+config (`package.json`, `package-lock.json`, `next.config.ts`,
+`tsconfig.json`, `postcss.config.mjs`, `components.json`), and the target
+refuses to continue when that stamp differs from the current tree. If the
+tarball is the placeholder, `dashboard start` still works —
+it falls back to a Node healthcheck stub and logs a loud "run `make build`
+for the real Next server" hint on stderr.
+
+### Bundle freshness and repacking
+
+```sh
+make dashboard-check    # compare UI source content with the committed tgz
+make dashboard-repack   # rebuild + restamp the tgz when stale (Node 22+)
+```
+
+`make ci` and `scripts/deploy-barceloneta.sh` run `dashboard-check`; a
+source edit fails with the two hashes and the repack command. Freshness is
+content-based, not mtime-based: renaming a content-only UI file with
+identical bytes does not invalidate the bundle, while renaming anything
+under `src/app/` or `public/` does because the path is part of the
+fingerprint (routes and served URLs). `deploy-barceloneta.sh` refuses a
+stale bundle unless `MAQ_DEPLOY_ALLOW_STALE_DASHBOARD=1` is set explicitly.
 
 ## Running the dashboard
 
@@ -192,6 +214,11 @@ Integration tests skip cleanly when Docker or Node is missing.
   placeholder. Run `make build` with Node available. The fallback
   Node stub still serves `/api/healthz` so the lifecycle integration
   test stays green.
+- **`dashboard bundle is stale — UI source hash mismatch`** — the UI
+  changed without repacking. With Node 22 (`nvm use 22`), run
+  `make dashboard-repack` and commit both `internal/dashboard/standalone.tgz`
+  and `maquinista-ui/SOURCE.sha`. On a box without Node, do this on the
+  dev/CI host and deploy that commit.
 - **Playwright specs all skipped** — the Postgres container failed
   to come up or the orphan from a previous run is wedged. Clean
   up with `docker rm -f $(docker ps -aq --filter name=maquinista-e2e)`

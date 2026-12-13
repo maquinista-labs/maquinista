@@ -21,7 +21,7 @@ make dashboard-e2e        # Playwright end-to-end (requires make dashboard-e2e-i
 make dashboard-test       # Go-side dashboard tests (supervisor, config, CLI)
 ```
 
-`SKIP_DASHBOARD=1 make build` skips the Next.js pipeline and uses the committed `standalone.tgz` tarball.
+`SKIP_DASHBOARD=1 make build` skips the Next.js pipeline and uses the committed `standalone.tgz` tarball, but refuses when the tarball's `SOURCE.sha` stamp does not match the tracked UI sources. Run `make dashboard-check` to verify; repack stale bundles with Node 22 via `make dashboard-repack`.
 
 ## State machine first (no manual case coverage)
 
