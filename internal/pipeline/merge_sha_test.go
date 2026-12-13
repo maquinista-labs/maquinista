@@ -105,14 +105,13 @@ func TestProcessMergeGH_TipMovedDuringGate_DiscardsVerdict(t *testing.T) {
 	gitRun(t, mover, "config", "user.email", "mover@test.com")
 	gitRun(t, mover, "config", "user.name", "Mover")
 	gitRun(t, mover, "checkout", branch)
-	gitCommitFile(t, mover, "racer.go", "package main\n\nvar Racer = true\n")
 
 	prevBuild := buildGateCmd
-	// Rebase onto whatever the merge flow pushed, then land a new commit and
-	// push it: the tip the gate is pinned to is now one commit behind.
+	// Fast-forward onto whatever the merge flow pushed, then land a new commit
+	// and push it: the tip the gate is pinned to is now one commit behind.
 	pushLog := mover + "/push.log"
 	script := "git -C " + mover + " fetch origin && " +
-		"git -C " + mover + " rebase origin/" + branch + " && " +
+		"git -C " + mover + " reset --hard origin/" + branch + " && " +
 		"git -C " + mover + " commit --allow-empty -m 'mid-gate push' && " +
 		"git -C " + mover + " push origin HEAD:refs/heads/" + branch
 	buildGateCmd = []string{"sh", "-c", script + " >" + pushLog + " 2>&1"}
@@ -177,19 +176,14 @@ func TestProcessMergeGH_PinsPRHeadSHA(t *testing.T) {
 	gitRun(t, worktree, "rebase", "origin/main")
 	gitCommitFile(t, worktree, "extra.go", gateClean)
 
+	// Publish the branch before the merge pass: the pinned SHA is then a
+	// fixed fact of the fixture, not something the pass itself produces.
+	branch := gitRun(t, worktree, "rev-parse", "--abbrev-ref", "HEAD")
+	gitRun(t, worktree, "push", "origin", branch)
+	pinned := gitRun(t, worktree, "rev-parse", "HEAD")
+
 	entry := seedReadyTask(t, pool, worktree)
-	pinned := ""
-	gh := &fakeGh{checks: ChecksGreen}
-	gh.headSHAFn = func() (string, error) {
-		if pinned == "" {
-			sha, err := resolveRemoteTip(worktree, entry.Branch)
-			if err != nil {
-				return "", err
-			}
-			pinned = sha
-		}
-		return pinned, nil
-	}
+	gh := &fakeGh{checks: ChecksGreen, headSHA: pinned}
 	cfg := MergeConfig{Mode: MergeModeGH, AutoMerge: true, Gh: gh}
 
 	if err := ProcessMergeGH(context.Background(), pool, cfg, &fakeProvider{}, "team-1", entry); err != nil {
