@@ -25,14 +25,19 @@ trap 'rm -f "$tmp"' EXIT
 # `public/` is optional; listing a non-existent path is a no-op for
 # git ls-files. A tracked-but-deleted file contributes a MISSING marker so
 # deleting source without staging still changes the fingerprint.
+#
+# xargs keeps this POSIX-sh clean: `read -d` is a bash extension and is not
+# understood by dash (the default /bin/sh on the runtime box).
 git ls-files -z -- maquinista-ui/src maquinista-ui/public maquinista-ui/package-lock.json |
-  while IFS= read -r -d '' path; do
-    if [ -f "$path" ]; then
-      sha256sum "$path" | cut -d' ' -f1
-    else
-      printf 'MISSING\t%s\n' "$path"
-    fi
-  done >"$tmp"
+  xargs -0 sh -c '
+    for path do
+      if [ -f "$path" ]; then
+        sha256sum "$path" | cut -d" " -f1
+      else
+        printf "MISSING\t%s\n" "$path"
+      fi
+    done
+  ' sh >"$tmp"
 
 if [ ! -s "$tmp" ]; then
   echo "dashboard-source-hash: no tracked UI sources found under maquinista-ui/{src,public,package-lock.json}" >&2

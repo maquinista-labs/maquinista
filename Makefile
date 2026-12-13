@@ -41,7 +41,7 @@ FORCE:
         dashboard-e2e dashboard-e2e-install mcp-maquinista brisar-bridge \
         guest-binaries
 
-# Default target: one-shot fresh build. Re-runs npm install only when
+# Default target: one-shot fresh build. Re-runs npm ci only when
 # package-lock.json changed; re-packages the standalone tarball only when
 # the source fingerprint differs from the bundle's stamp; re-links the Go
 # binary only when any .go changed. Zero wasted work on a no-op rebuild.
@@ -192,8 +192,9 @@ else
 	echo ">>> SKIP_DASHBOARD set — bundle is fresh ($$want), leaving $$tgz untouched"
 endif
 
-# npm install guard. A sentinel file under node_modules tracks whether
-# we've already run `npm install` for the current package-lock.json.
+# npm ci guard. A sentinel file under node_modules tracks whether
+# we've already installed the current package-lock.json. `npm ci` (not
+# `npm install`) keeps the lockfile immutable during a build.
 $(DASHBOARD_NODE_MODULES): $(DASHBOARD_WEB_DIR)/package-lock.json $(DASHBOARD_WEB_DIR)/package.json
 	@if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then \
 		echo "error: Node/npm not on PATH; Node 22+ is required for the UI build." >&2; \
@@ -206,8 +207,8 @@ $(DASHBOARD_NODE_MODULES): $(DASHBOARD_WEB_DIR)/package-lock.json $(DASHBOARD_WE
 		echo "       Install with: nvm install 22 && nvm use 22 (or asdf install nodejs 22.23.5)" >&2; \
 		exit 1; \
 	fi
-	@echo ">>> npm install in $(DASHBOARD_WEB_DIR)"
-	@cd $(DASHBOARD_WEB_DIR) && npm install --silent
+	@echo ">>> npm ci in $(DASHBOARD_WEB_DIR)"
+	@cd $(DASHBOARD_WEB_DIR) && npm ci --silent
 	@touch $@
 
 test:
