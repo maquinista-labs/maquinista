@@ -236,11 +236,11 @@ func mergeFailsMax() int {
 }
 
 // parkExhaustedMerge parks a ready_to_merge task whose merge failed maxFails
-// times since the last successful merge: status → pending_approval behind the
-// usual guarded single-winner UPDATE, one observation, one 🆘 in the pipeline
-// topic, ONE Approvals-topic card. Returns false when the task was no longer
+// times against the same commit: status → pending_approval behind the usual
+// guarded single-winner UPDATE, one observation, one 🆘 in the pipeline topic,
+// ONE Approvals-topic card. Returns false when the task was no longer
 // ready_to_merge (already parked, merged, or claimed elsewhere).
-func parkExhaustedMerge(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfig, taskID string, fails int, lastFail time.Time) (bool, error) {
+func parkExhaustedMerge(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfig, taskID string, fails int, lastFail time.Time, sha string) (bool, error) {
 	tag, err := pool.Exec(ctx, `
 		UPDATE tasks
 		SET    status = 'pending_approval'
@@ -252,13 +252,20 @@ func parkExhaustedMerge(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfig
 	if tag.RowsAffected() == 0 {
 		return false, nil
 	}
-	summary := fmt.Sprintf("The merge failed %d times in a row (last attempt %s); the queue stopped auto-retrying.",
-		fails, lastFail.UTC().Format(time.RFC3339))
+	// Name the tree the budget was spent on (MAQ-353): "3 failures" alone read
+	// as a permanent verdict on the task, and humans re-approved a branch whose
+	// counter had nothing left to spend.
+	tree := "this branch (tip unpinned)"
+	if sha != "" {
+		tree = "commit " + shortSHA(sha)
+	}
+	summary := fmt.Sprintf("The merge failed %d times against %s (last attempt %s); the queue stopped auto-retrying.",
+		fails, tree, lastFail.UTC().Format(time.RFC3339))
 	db.AddObservation(pool, taskID, "merger", "Merge retry cap hit. "+summary)
-	notifyTaskf(ctx, pool, taskID, "🆘 %s: %s Re-approve to retry the merge — that enqueues a fresh entry.",
+	notifyTaskf(ctx, pool, taskID, "🆘 %s: %s Re-approve to retry the merge — that enqueues a fresh entry with a fresh budget; pushing a fix starts one too.",
 		taskTitle(ctx, pool, taskID), summary)
 	parkFanout{card: cfg.Card}.notify(ctx, pool, taskID, summary)
-	log.Printf("pipeline: merge %s parked after %d consecutive failures", taskID, fails)
+	log.Printf("pipeline: merge %s parked after %d failures against %s", taskID, fails, tree)
 	return true, nil
 }
 
@@ -273,13 +280,6 @@ func RunMergeEnqueuePass(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfi
 	rows, err := pool.Query(ctx, `
 		SELECT t.id,
 		       COALESCE(t.worktree_path, ''),
-		       (SELECT count(*) FROM merge_queue f
-		        WHERE f.task_id = t.id
-		          AND f.status = 'failed'
-		          AND f.completed_at > COALESCE(
-		                (SELECT max(m.completed_at) FROM merge_queue m
-		                  WHERE m.task_id = t.id AND m.status = 'merged'),
-		                'epoch'::timestamptz)) AS fails_since_merge,
 		       COALESCE((SELECT max(f.completed_at) FROM merge_queue f
 		                 WHERE f.task_id = t.id AND f.status = 'failed'),
 		               'epoch'::timestamptz) AS last_fail_at
@@ -299,13 +299,12 @@ func RunMergeEnqueuePass(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfi
 
 	type candidate struct {
 		id, worktree string
-		fails        int
 		lastFail     time.Time
 	}
 	var candidates []candidate
 	for rows.Next() {
 		var c candidate
-		if err := rows.Scan(&c.id, &c.worktree, &c.fails, &c.lastFail); err != nil {
+		if err := rows.Scan(&c.id, &c.worktree, &c.lastFail); err != nil {
 			return 0, fmt.Errorf("pipeline: merge enqueue scan: %w", err)
 		}
 		candidates = append(candidates, c)
@@ -319,20 +318,19 @@ func RunMergeEnqueuePass(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfi
 	for _, c := range candidates {
 		// Two state-based guards keep a failing merge from being re-enqueued on
 		// every drain tick (both survive restarts: the queue rows are the state).
-		//   1. maxFails consecutive terminal failures park the task for a human
-		//      (ONE card) instead of feeding the loop forever; and
+		//   1. maxFails terminal failures against the SAME tree park the task for
+		//      a human (ONE card) instead of feeding the loop forever; and
 		//   2. below the cap, a failure younger than the cooldown holds the
 		//      re-enqueue, so a persistent failure retries on a slow cadence
 		//      instead of a 20 s hot loop.
 		// Live-found 12/12: one already-merged PR's entry kept failing, the pass
 		// re-enqueued it every 20 s for 12 h and every terminal entry fanned out
 		// a fresh Approvals card — 1324 identical cards, one per tick.
-		if c.fails >= maxFails {
-			if _, err := parkExhaustedMerge(ctx, pool, cfg, c.id, c.fails, c.lastFail); err != nil {
-				return enqueued, err
-			}
-			continue
-		}
+		//
+		// MAQ-353: the cap is spent against a COMMIT, not against the task's
+		// lifetime (see db.CountMergeFailuresForCommit), so the cooldown is
+		// checked first and the budget last — resolving the tip costs a fetch
+		// and a held retry must not pay for it.
 		if time.Since(c.lastFail) < cooldown {
 			log.Printf("pipeline: merge enqueue %s held — last failure %s ago (< %s cooldown)",
 				c.id, time.Since(c.lastFail).Round(time.Second), cooldown)
@@ -343,11 +341,34 @@ func RunMergeEnqueuePass(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfi
 			log.Printf("pipeline: merge enqueue %s: worktree %s unreadable: %v", c.id, c.worktree, err)
 			continue
 		}
+		// The tree this attempt would merge. Unresolved (failed fetch, deleted
+		// branch) counts the unscoped failures instead: the pass holds no basis
+		// to judge a commit it could not read, and the cooldown still throttles.
+		sha, shaErr := resolveRemoteTip(c.worktree, branch)
+		if shaErr != nil {
+			log.Printf("pipeline: merge enqueue %s: pinning tip of %s: %v — counting failures without a commit",
+				c.id, branch, shaErr)
+			sha = ""
+		}
+		fails, err := db.CountMergeFailuresForCommit(pool, c.id, sha)
+		if err != nil {
+			return enqueued, fmt.Errorf("pipeline: merge enqueue %s: %w", c.id, err)
+		}
+		if fails >= maxFails {
+			if _, err := parkExhaustedMerge(ctx, pool, cfg, c.id, fails, c.lastFail, sha); err != nil {
+				return enqueued, err
+			}
+			continue
+		}
 		base, err := defaultBranch(c.worktree)
 		if err != nil {
 			base = "main"
 		}
-		if err := db.EnqueueMerge(pool, c.id, "merger", branch, c.worktree, base, ""); err != nil {
+		// The PIN is stamped here as well as at claim time (MAQ-352): the entry
+		// records the commit it was enqueued for, so a failure recorded on the
+		// CI or rebase leg — both of which run before the gate pins the tip —
+		// still lands against a commit and spends the right budget.
+		if err := db.EnqueueMerge(pool, c.id, "merger", branch, c.worktree, base, sha); err != nil {
 			return enqueued, fmt.Errorf("pipeline: merge enqueue %s: %w", c.id, err)
 		}
 		enqueued++
