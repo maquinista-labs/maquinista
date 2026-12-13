@@ -17,8 +17,9 @@ package pipeline
 // queue again), parking needs-human only after maxGateFixRounds failures.
 // The question names the failing step and carries ~20 lines of output — the
 // build leg keeps the compiler's FIRST lines (errors lead), the test leg
-// `go test`'s LAST lines (--- FAIL blocks print at the end; the head is test
-// log noise). The worktree is removed on every outcome. Gate subprocesses run
+// a failure digest: every --- FAIL header with the assertion lines above it,
+// and the tail only when the run carries no failure block at all (plain
+// tails landed on log noise from tests that ran later — 2026-12-13). The worktree is removed on every outcome. Gate subprocesses run
 // under a strict env allowlist (gateEnv): the orchestrator's runtime config
 // (DATABASE_URL, bot tokens, pipeline knobs) must never leak into a test
 // run — a gate that behaves differently from a developer shell or CI gates
@@ -425,6 +426,16 @@ func runBuildGate(ctx context.Context, worktreeDir, ref string) (passed bool, ou
 	}
 }
 
+// signalKilledErr reports whether a gate subprocess died from a signal
+// instead of exiting on its own — the OOM killer, a SIGKILL sweep, a SIGSEGV
+// inside the test binary. Such a run exits non-zero with a bare `FAIL` and no
+// `--- FAIL` block, which by exit code alone is indistinguishable from a red
+// suite: the branch gets charged for infrastructure.
+func signalKilledErr(err *exec.ExitError) bool {
+	ws, ok := err.Sys().(syscall.WaitStatus)
+	return ok && ws.Signaled()
+}
+
 // runTestGate is the test leg (MAQ-21, decision C(b)): `go test` on the Go
 // packages the branch touches (touchedPackages), inside its own materialized
 // tree. Same outcome shapes as runBuildGate; gateCmd is the exact command
@@ -475,12 +486,24 @@ func runTestGate(ctx context.Context, worktreeDir, ref, baseRef string) (passed 
 		return false, gateCmd, "", fmt.Errorf("test gate: timed out after %s", testGateTimeout)
 	case testCtx.Err() != nil:
 		return false, gateCmd, "", fmt.Errorf("test gate: cancelled: %w", testCtx.Err())
+	case errors.As(err, &exitErr) && signalKilledErr(exitErr):
+		// Infrastructure, not a verdict: a signal-killed binary exits non-zero
+		// with a bare `FAIL` and no `--- FAIL` block, so by exit code alone it
+		// looks like a red suite and the branch is charged for it (2026-12-13:
+		// four PRs bounced on ./internal/pipeline in one afternoon, each going
+		// green when the same commit ran alone on an idle box — the co-tenanted
+		// container churn had SIGKILLed the binary). The caller fails the queue
+		// entry and a re-approve retries; the task keeps its gate-fix rounds.
+		ws, _ := exitErr.Sys().(syscall.WaitStatus)
+		digest := trimGateFailure(string(out), maxBuildErrLines)
+		return false, gateCmd, digest, fmt.Errorf("test gate: test binary killed by %s — infrastructure, not a deterministic red: %s", ws.Signal(), digest)
 	case errors.As(err, &exitErr):
-		// Deterministic red — the branch's fault, not infra's. The tail
-		// carries the --- FAIL blocks: go test prints them after all test
-		// log output, so keeping the head would bury the failure (and its
-		// test name) under the ellipsis.
-		return false, gateCmd, trimTailLines(string(out), maxBuildErrLines), nil
+		// Deterministic red — the branch's fault, not infra's. The digest names
+		// the failing test (failureDigest): go test interleaves suite log
+		// output with its `--- FAIL` blocks, and a plain tail lands on whatever
+		// tests happened to log last (2026-12-13: 500 log lines after the
+		// failing test left the tail naming nobody).
+		return false, gateCmd, trimGateFailure(string(out), maxBuildErrLines), nil
 	default:
 		return false, gateCmd, "", fmt.Errorf("test gate: run %v: %w: %s", cmd.Args, err, string(out))
 	}
@@ -587,6 +610,70 @@ func trimTailLines(s string, n int) string {
 	return fmt.Sprintf("… (-%d earlier lines)\n%s", len(lines)-n, strings.Join(lines[len(lines)-n:], "\n"))
 }
 
+// failureDigest renders the failure-shaped blocks of a go test run: every
+// `--- FAIL: Test…` header together with the indented assertion lines go test
+// prints above it, plus any panic/fatal/race marker. The plain tail is NOT
+// enough (2026-12-13, maq67): the pipeline suite printed ~500 lines of its own
+// log after the test that failed, so the tail-20 landed on tests that ran
+// later and named nothing — the queue said only "fails" and the --- FAIL block
+// sat above the cut. An empty digest means the output carries no recognisable
+// failure block (compile error, missing binary, bare exit); callers then fall
+// back to the tail.
+func failureDigest(s string, maxLines int) string {
+	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
+	var blocks []string
+	seen := map[int]bool{}
+	for i, ln := range lines {
+		t := strings.TrimSpace(ln)
+		header := strings.HasPrefix(t, "--- FAIL:")
+		crash := strings.HasPrefix(t, "panic:") || strings.HasPrefix(t, "fatal error:") ||
+			strings.HasPrefix(t, "runtime: ") || strings.Contains(t, "DATA RACE")
+		if !header && !crash {
+			continue
+		}
+		// The reason sits on BOTH sides of the header: a message streamed
+		// while the test ran prints above it, and the failure report's
+		// indented lines (`red_test.go:12: test gate rejects this branch`)
+		// print below it — taking only one side loses the reason, which is
+		// precisely what the tail was doing before.
+		start := i
+		for start > 0 && start > i-8 {
+			prev := lines[start-1]
+			if strings.TrimSpace(prev) == "" || prev == strings.TrimLeft(prev, " \t") {
+				break
+			}
+			start--
+		}
+		if seen[start] {
+			continue
+		}
+		seen[start] = true
+		end := i + 1
+		for end < len(lines) && end < i+1+8 {
+			next := lines[end]
+			if strings.TrimSpace(next) == "" || next == strings.TrimLeft(next, " \t") {
+				break
+			}
+			end++
+		}
+		blocks = append(blocks, strings.Join(lines[start:end], "\n"))
+	}
+	if len(blocks) == 0 {
+		return ""
+	}
+	return trimLines(strings.Join(blocks, "\n"), maxLines)
+}
+
+// trimGateFailure is the test leg's output policy: name the failing test
+// first (failureDigest), and only fall back to the tail when the run produced
+// no failure block at all.
+func trimGateFailure(s string, n int) string {
+	if d := failureDigest(s, n); d != "" {
+		return d
+	}
+	return trimTailLines(s, n)
+}
+
 // gateEnv allowlists the environment handed to gate subprocesses (both
 // legs). The orchestrator process carries runtime config and secrets
 // (DATABASE_URL, TELEGRAM_BOT_TOKEN, MAQUINISTA_*/PIPELINE_* knobs, API
@@ -664,9 +751,17 @@ func parkGateFailure(ctx context.Context, pool *pgxpool.Pool, fan parkFanout, ta
 		fmt.Sprintf("Compiler output (first %d lines)", maxBuildErrLines), "Build"
 	if step == testGateStep {
 		cause, outLabel, stepHead = "fails",
-			fmt.Sprintf("Test output (last %d lines)", maxBuildErrLines), "Test"
+			fmt.Sprintf("Test failure digest (%d lines)", maxBuildErrLines), "Test"
 	}
-	if err := db.FailMerge(pool, entry.ID, fmt.Sprintf("%s gate failed on branch %s: `%s` %s", step, entry.Branch, gateCmd, cause)); err != nil {
+	// The queue row is the first place an operator looks, and the only
+	// durable record of WHY this branch was refused: the header alone made
+	// every red entry identical (2026-12-13, four PRs failed
+	// ./internal/pipeline and merge_queue named no test for any of them).
+	failMsg := fmt.Sprintf("%s gate failed on branch %s: `%s` %s", step, entry.Branch, gateCmd, cause)
+	if output != "" {
+		failMsg += "\n" + output
+	}
+	if err := db.FailMerge(pool, entry.ID, failMsg); err != nil {
 		return fmt.Errorf("pipeline: failing %d: %w", entry.ID, err)
 	}
 	// One atomic state-machine transition: the failure count is decided

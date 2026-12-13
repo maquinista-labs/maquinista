@@ -1088,10 +1088,19 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
   question and a `merger` observation name the FAILING STEP
   (`go build ./...` or the exact `go test <pkgs>` command, paths capped
   at 8 + count) and carry ~20 output lines — the build leg's FIRST lines
-  (the compiler reports the first error first) or the test leg's LAST
-  lines (go test prints its `--- FAIL` blocks at the very end, after all
-  suites' log output; keeping the head buried failures under the
-  ellipsis — 2026-10-06 gates). Gate subprocesses
+  (the compiler reports the first error first) or the test leg's FAILURE DIGEST: every `--- FAIL: Test…` header together with
+  the assertion lines go test prints above it, plus panic/fatal/race markers
+  (`failureDigest`). 2026-12-13 (maq67): a plain tail of 20 lines landed on
+  the ~500 log lines the suite printed AFTER the failing test and named no
+  test at all — the queue said only "fails" — while keeping the head had
+  buried failures just the same (2026-10-06 gates). The digest is what
+  `merge_queue.error_msg` now carries under its header, so a red entry is
+  self-explanatory from one table read. A test binary killed by a SIGNAL (OOM
+  sweep, SIGKILL on a co-tenanted box) exits non-zero with a bare `FAIL` and
+  NO `--- FAIL` block; that is infrastructure, not a verdict
+  (`signalKilledErr`), so the entry fails and a re-approve retries rather
+  than the branch being charged a gate-fix round for a run that never judged
+  it. Gate subprocesses
   run under a strict env allowlist (`gateEnv`): the orchestrator's
   runtime config (`DATABASE_URL`, bot tokens, `MAQUINISTA_*`/`PIPELINE_*`
   knobs) never leaks into a gate run — a gate that behaves differently

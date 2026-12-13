@@ -979,3 +979,55 @@ func mustRemoteURL(t *testing.T, admin string) string {
 	t.Helper()
 	return gitRun(t, admin, "remote", "get-url", "origin")
 }
+
+func TestFailureDigestNamesTheFailingTest(t *testing.T) {
+	out := strings.Join([]string{
+		"2026/12/13 14:13:47 pipeline: dispatch: posted pickup marker on PR #99",
+		"=== RUN   TestProcessMergeGH",
+		"    mergegate_test.go:318: want status ready_to_merge, got pending_approval",
+		"--- FAIL: TestProcessMergeGH (1.20s)",
+		"2026/12/13 14:14:04 pipeline: pr-link uuid-uncertain: linear api error",
+		"2026/12/13 14:14:15 pipeline: dispatch: nudge: fixer fixer-v3 on v3",
+		"FAIL",
+		"FAIL\tgithub.com/maquinista-labs/maquinista/internal/pipeline\t374.798s",
+	}, "\n")
+	got := trimGateFailure(out, 20)
+	if !strings.Contains(got, "--- FAIL: TestProcessMergeGH") {
+		t.Fatalf("digest lost the failing test: %q", got)
+	}
+	if !strings.Contains(got, "mergegate_test.go:318") {
+		// The assertion sits ABOVE the --- FAIL header; the header alone
+		// names the test but not the reason.
+		t.Fatalf("digest lost the assertion above the header: %q", got)
+	}
+	if strings.Contains(got, "fixer-v3") {
+		t.Fatalf("digest kept log noise from tests that ran after the failure: %q", got)
+	}
+}
+
+func TestTrimGateFailureFallsBackToTail(t *testing.T) {
+	out := "compile: cannot use x\nbuild failed\n"
+	if got, want := trimGateFailure(out, 20), "compile: cannot use x\nbuild failed"; got != want {
+		t.Fatalf("trimGateFailure fallback = %q, want %q", got, want)
+	}
+}
+
+func TestSignalKilledErrDistinguishesSignals(t *testing.T) {
+	// A gate subprocess killed by a signal (OOM sweep, SIGKILL) exits
+	// non-zero exactly like a red suite; only the wait status tells them
+	// apart, and the difference decides whether the BRANCH is charged a
+	// gate-fix round or the queue entry just fails as infrastructure.
+	var exitErr *exec.ExitError
+	if err := exec.Command("sh", "-c", "kill -KILL $$").Run(); !errors.As(err, &exitErr) {
+		t.Fatalf("SIGKILL run: want *exec.ExitError, got %v", err)
+	}
+	if !signalKilledErr(exitErr) {
+		t.Fatalf("SIGKILL run not classified as signal-killed")
+	}
+	if err := exec.Command("sh", "-c", "exit 3").Run(); !errors.As(err, &exitErr) {
+		t.Fatalf("exit 3 run: want *exec.ExitError, got %v", err)
+	}
+	if signalKilledErr(exitErr) {
+		t.Fatalf("plain exit 3 classified as signal-killed")
+	}
+}
