@@ -446,3 +446,56 @@ func TestLinearProvider_OperatorQueueSnapshot(t *testing.T) {
 		t.Errorf("timestamps not parsed: %+v", got[0])
 	}
 }
+
+// TestLinearProvider_TodoIssuesPaginates pins the intake pagination fix:
+// an unpaged issues connection silently stops at Linear's default first
+// page, leaving older Todo cards invisible to the bridge while the
+// heartbeat stays green (the MAQ-86 "Todo + pipeline label, no task"
+// shape). The query must page explicitly and follow pageInfo.endCursor.
+func TestLinearProvider_TodoIssuesPaginates(t *testing.T) {
+	var queries []string
+	var vars []map[string]any
+	page1 := `{"data": {"issues": {"nodes": [{
+		"id": "u1", "identifier": "MAQ-86", "title": "Old card",
+		"description": "", "url": "https://linear.app/maq/MAQ-86"
+	}], "pageInfo": {"hasNextPage": true, "endCursor": "cursor-1"}}}}`
+	page2 := `{"data": {"issues": {"nodes": [{
+		"id": "u2", "identifier": "MAQ-350", "title": "New card",
+		"description": "", "url": "https://linear.app/maq/MAQ-350"
+	}], "pageInfo": {"hasNextPage": false, "endCursor": "cursor-2"}}}}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Query     string         `json:"query"`
+			Variables map[string]any `json:"variables"`
+		}
+		b, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(b, &body)
+		queries = append(queries, body.Query)
+		vars = append(vars, body.Variables)
+		w.Header().Set("Content-Type", "application/json")
+		if body.Variables["after"] == nil {
+			_, _ = w.Write([]byte(page1))
+			return
+		}
+		_, _ = w.Write([]byte(page2))
+	}))
+	t.Cleanup(srv.Close)
+
+	c := &LinearClient{HTTPClient: srv.Client(), APIURL: srv.URL, APIKey: "k"}
+	nodes, err := c.TodoIssues(context.Background(), "team-maq")
+	if err != nil {
+		t.Fatalf("TodoIssues: %v", err)
+	}
+	if len(nodes) != 2 || nodes[0].Identifier != "MAQ-86" || nodes[1].Identifier != "MAQ-350" {
+		t.Fatalf("nodes = %+v, want both pages (MAQ-86 then MAQ-350)", nodes)
+	}
+	if len(queries) != 2 {
+		t.Fatalf("requests = %d, want 2 pages", len(queries))
+	}
+	if !strings.Contains(queries[0], "first: 250") || !strings.Contains(queries[0], "pageInfo") {
+		t.Errorf("first query must page explicitly and select pageInfo: %s", queries[0])
+	}
+	if vars[1]["after"] != "cursor-1" {
+		t.Errorf("second page after = %v, want cursor-1", vars[1]["after"])
+	}
+}

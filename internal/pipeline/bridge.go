@@ -9,6 +9,7 @@ package pipeline
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/maquinista-labs/maquinista/internal/git"
 )
@@ -136,7 +138,7 @@ const HealTaskPriority = 7
 // issues claim as healer-role tasks at HealTaskPriority; everything else
 // claims as a plain implementor task at the schema default.
 func ClaimIssue(ctx context.Context, pool *pgxpool.Pool, iss Issue, teamID, project string, worktree *string) (bool, error) {
-	return claimIssue(ctx, pool, iss, teamID, project, worktree, "ready", "")
+	return claimIssue(ctx, pool, iss, teamID, project, worktree, "ready", "", false)
 }
 
 // ClaimIssueParked claims the issue as a pending_approval task and records
@@ -148,18 +150,47 @@ func ClaimIssue(ctx context.Context, pool *pgxpool.Pool, iss Issue, teamID, proj
 // actually re-enter instead of parking again). The
 // map row still makes the INSERT the single-owner claim; re-ticks are no-ops.
 func ClaimIssueParked(ctx context.Context, pool *pgxpool.Pool, iss Issue, teamID, project, observation string) (bool, error) {
-	return claimIssue(ctx, pool, iss, teamID, project, nil, "pending_approval", observation)
+	return claimIssue(ctx, pool, iss, teamID, project, nil, "pending_approval", observation, false)
 }
 
 // claimIssue is the shared claim transaction. status is "ready" for ordinary
 // claims and "pending_approval" for a refused claim; observation is written
 // to task_context (kind observation) only when non-empty.
-func claimIssue(ctx context.Context, pool *pgxpool.Pool, iss Issue, teamID, project string, worktree *string, status, observation string) (bool, error) {
+//
+// reclaimCompleted is the intake pass's board-driven re-entry: when the issue
+// is already mapped to a task that reached Done, a human moving the card back
+// to Todo means "run this again". The map row is updated to a fresh task in
+// the same transaction (the completed task stays in the record); a mapping to
+// any non-terminal task keeps the single-owner claim semantics unchanged.
+func claimIssue(ctx context.Context, pool *pgxpool.Pool, iss Issue, teamID, project string, worktree *string, status, observation string, reclaimCompleted bool) (bool, error) {
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		return false, fmt.Errorf("pipeline: begin claim tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() // no-op after commit
+
+	reclaiming := false
+	oldTaskID := ""
+	if reclaimCompleted {
+		var mappedStatus string
+		err := tx.QueryRow(ctx, `
+			SELECT m.task_id, t.status
+			FROM   ticket_issue_map m
+			JOIN   tasks t ON t.id = m.task_id
+			WHERE  m.issue_id = $1
+			FOR UPDATE OF m`, iss.ID).Scan(&oldTaskID, &mappedStatus)
+		switch {
+		case err == nil:
+			if mappedStatus != "done" {
+				return false, nil // still owned by a live/terminal-needs-human task
+			}
+			reclaiming = true
+		case errors.Is(err, pgx.ErrNoRows):
+			// No mapping: the ordinary first-claim path below.
+		default:
+			return false, fmt.Errorf("pipeline: inspect existing claim: %w", err)
+		}
+	}
 
 	taskID := uuid.NewString()
 	priority := 5
@@ -197,17 +228,42 @@ func claimIssue(ctx context.Context, pool *pgxpool.Pool, iss Issue, teamID, proj
 			return false, fmt.Errorf("pipeline: insert claim observation: %w", err)
 		}
 	}
-	tag, err := tx.Exec(ctx, `
-		INSERT INTO ticket_issue_map (issue_id, issue_key, team_id, task_id, pending_state)
-		VALUES ($1, $2, $3, $4, $5)
-		ON CONFLICT (issue_id) DO NOTHING`,
-		iss.ID, iss.Key, teamID, taskID, ColInProgress.String(),
-	)
-	if err != nil {
-		return false, fmt.Errorf("pipeline: insert map row: %w", err)
-	}
-	if tag.RowsAffected() == 0 {
-		return false, nil // already claimed; task insert rolls back
+	if reclaiming {
+		tag, err := tx.Exec(ctx, `
+			UPDATE ticket_issue_map
+			SET    task_id = $2, issue_key = $3, team_id = $4, pending_state = $5,
+			       last_synced_state = NULL, attempts = 0, next_attempt_at = NOW(),
+			       synced_at = NULL, updated_at = NOW(),
+			       pr_url_synced = NULL, pr_url_sync_failed = NULL
+			WHERE  issue_id = $1`,
+			iss.ID, taskID, iss.Key, teamID, ColInProgress.String(),
+		)
+		if err != nil {
+			return false, fmt.Errorf("pipeline: update reclaimed map row: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			return false, nil // raced; the other writer owns the claim
+		}
+		note := fmt.Sprintf("re-entered the pipeline: the card moved back to Todo after its mapped task %s completed — claimed as a fresh task (the completed task remains in the record)", oldTaskID)
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO task_context (task_id, agent_id, kind, content)
+			VALUES ($1, 'bridge', 'observation', $2)`, taskID, note,
+		); err != nil {
+			return false, fmt.Errorf("pipeline: insert reclaim observation: %w", err)
+		}
+	} else {
+		tag, err := tx.Exec(ctx, `
+			INSERT INTO ticket_issue_map (issue_id, issue_key, team_id, task_id, pending_state)
+			VALUES ($1, $2, $3, $4, $5)
+			ON CONFLICT (issue_id) DO NOTHING`,
+			iss.ID, iss.Key, teamID, taskID, ColInProgress.String(),
+		)
+		if err != nil {
+			return false, fmt.Errorf("pipeline: insert map row: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			return false, nil // already claimed; task insert rolls back
+		}
 	}
 	// ADR-0016 R-04: a repo explicitly configured with `gate: "none"` must
 	// be visible as a PER-TASK fact at claim time, not a silent config flip.
@@ -360,11 +416,15 @@ func claimReady(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider, cf
 		plan := planClaimWorktree(cfg, iss)
 		var created bool
 		var err error
+		// Reclaim a completed mapping: a card moved back to Todo is intake
+		// again. This is the board-side re-entry transition — without it the
+		// map row (the single-owner claim) silently blocks the issue forever,
+		// exactly the MAQ-86 shape (Todo + pipeline label, no active task).
+		status, note := "ready", ""
 		if plan.parkNote != "" {
-			created, err = ClaimIssueParked(ctx, pool, iss, cfg.TeamID, cfg.Project, plan.parkNote)
-		} else {
-			created, err = ClaimIssue(ctx, pool, iss, cfg.TeamID, cfg.Project, plan.worktree)
+			status, note = "pending_approval", plan.parkNote
 		}
+		created, err = claimIssue(ctx, pool, iss, cfg.TeamID, cfg.Project, plan.worktree, status, note, true)
 		if err != nil {
 			log.Printf("pipeline: claim %s: %v", iss.Key, err)
 			continue

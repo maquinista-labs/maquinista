@@ -588,3 +588,68 @@ func TestClaimReady_RepoLabels(t *testing.T) {
 		}
 	})
 }
+
+// TestClaimReady_ReclaimsCompletedMapping pins the board-driven re-entry:
+// when a card is moved back to Todo after its mapped task reached Done, the
+// intake pass claims it as a FRESH task and repoints the map row. Before
+// this, the map row (the single-owner claim) considered the issue claimed
+// forever, so the card sat in Todo with no active task — the MAQ-86 shape.
+func TestClaimReady_ReclaimsCompletedMapping(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+
+	iss := seedIssue(5)
+	prov := &fakeTickets{todo: []Issue{iss}}
+	cfg := TicketsConfig{TeamID: "team-maq", Project: "brisa"}
+
+	seen, claimed, err := claimReady(ctx, pool, prov, cfg)
+	if err != nil || seen != 1 || claimed != 1 {
+		t.Fatalf("first claim: seen=%d claimed=%d err=%v, want 1/1", seen, claimed, err)
+	}
+	var oldTaskID string
+	if err := pool.QueryRow(ctx, `
+		SELECT task_id FROM ticket_issue_map WHERE issue_id = $1`, iss.ID).Scan(&oldTaskID); err != nil {
+		t.Fatalf("map row: %v", err)
+	}
+	execOK(t, pool, `UPDATE tasks SET status = 'done', done_at = NOW() WHERE id = $1`, oldTaskID)
+
+	// The card is back in Todo (the fake provider still lists it): intake
+	// must treat it as new work, not as an already-claimed no-op.
+	seen, claimed, err = claimReady(ctx, pool, prov, cfg)
+	if err != nil || seen != 1 || claimed != 1 {
+		t.Fatalf("reclaim: seen=%d claimed=%d err=%v, want 1/1", seen, claimed, err)
+	}
+	var newTaskID, status string
+	if err := pool.QueryRow(ctx, `
+		SELECT m.task_id, t.status
+		FROM   ticket_issue_map m JOIN tasks t ON t.id = m.task_id
+		WHERE  m.issue_id = $1`, iss.ID).Scan(&newTaskID, &status); err != nil {
+		t.Fatalf("remapped task: %v", err)
+	}
+	if newTaskID == oldTaskID {
+		t.Error("map row still points at the completed task; want a fresh task")
+	}
+	if status != "ready" {
+		t.Errorf("new task status = %q, want ready", status)
+	}
+	var oldStatus string
+	if err := pool.QueryRow(ctx, `SELECT status FROM tasks WHERE id = $1`, oldTaskID).Scan(&oldStatus); err != nil || oldStatus != "done" {
+		t.Errorf("completed task status = %q (err=%v), want done (history preserved)", oldStatus, err)
+	}
+	var note string
+	if err := pool.QueryRow(ctx, `
+		SELECT content FROM task_context
+		WHERE task_id = $1 AND kind = 'observation'
+		ORDER BY created_at DESC LIMIT 1`, newTaskID).Scan(&note); err != nil {
+		t.Fatalf("reclaim observation: %v", err)
+	}
+	if !strings.Contains(note, "re-entered the pipeline") || !strings.Contains(note, oldTaskID) {
+		t.Errorf("observation %q must name the re-entry and the completed task", note)
+	}
+
+	// A third tick sees the fresh task as the live claim: no duplicate.
+	seen, claimed, err = claimReady(ctx, pool, prov, cfg)
+	if err != nil || seen != 1 || claimed != 0 {
+		t.Fatalf("post-reclaim tick: seen=%d claimed=%d err=%v, want 1/0", seen, claimed, err)
+	}
+}

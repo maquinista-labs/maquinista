@@ -18,7 +18,11 @@ provider implementation (`linear.go` for Linear).
   `MAQUINISTA_TICKETS_PROVIDER`, default `linear`); since ADR-0016 R-01 the
   same query also selects `labels { nodes { name } }`, surfaced as
   `Issue.Labels`; the `repo:<slug>` pointer travels here and drives per-task
-  worktree provisioning (R-03)
+  worktree provisioning (R-03). **Intake pages the connection to exhaustion**
+  (`first: 250` + `pageInfo.endCursor`): an unpaged Linear connection stops at
+  its default first page, so an old Todo card beyond it was invisible to the
+  bridge while newer cards claimed and the heartbeat stayed green — the
+  MAQ-86 "Todo + pipeline label, no task" stall
 - `ClaimIssue` inserts, in ONE transaction:
   - a `tasks` row — status `ready`, project `MAQUINISTA_TICKETS_PROJECT`
     (fallback `MAQUINISTA_PROJECT`), title `[<Key>] <title>`, metadata
@@ -29,6 +33,13 @@ provider implementation (`linear.go` for Linear).
   - a `ticket_issue_map` row — `pending_state` = "In Progress"
 - the map row's primary key is the provider issue ID, so the INSERT **is**
   the claim: `ON CONFLICT DO NOTHING` + rollback makes re-claims no-ops
+- **board-driven re-entry:** a card moved back to Todo after its mapped task
+  reached `done` is intake again. The intake pass claims it as a fresh task
+  and repoints `ticket_issue_map.task_id` in the same transaction (the completed
+  task stays in the record, with a re-entry observation on the new row). A
+  mapping to any non-`done` task keeps the single-owner no-op. Without this the
+  map row would block the issue forever — the other MAQ-86 shape (Todo +
+  pipeline label, no active task)
 - **Repo registry (ADR-0016 R-02):** `MAQUINISTA_REPOS` (`internal/pipeline/repos.go`)
   maps a ticket's `repo:<slug>` label to the repo it targets — slug →
   `{path, base, gate}` (inline JSON env value or `@/path/to/file`). Defaults:
