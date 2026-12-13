@@ -658,6 +658,13 @@ func parkGateFailure(ctx context.Context, pool *pgxpool.Pool, fan parkFanout, ta
 	// request_changes verdict row commit TOGETHER: the verdict is what the
 	// fixer leg keys on, and writing it in a separate statement is exactly
 	// the MAQ-331 gap (a re-opened task no leg claims).
+	//
+	// MAQ-353: the round cap is spent against the SAME commit this entry was
+	// pinned to (commit_sha, written at the pin before the gate ran) and only by
+	// failures recorded after the human's last approve — same budget rule as
+	// db.CountMergeFailuresForCommit, which the enqueue pass uses. Counting the
+	// task's whole history parked branches whose failure was fixed two commits
+	// ago, and made re-approval a no-op against an already-spent counter.
 	var landed string
 	var failed int
 	tx, err := pool.Begin(ctx)
@@ -666,16 +673,27 @@ func parkGateFailure(ctx context.Context, pool *pgxpool.Pool, fan parkFanout, ta
 	}
 	defer tx.Rollback(ctx)
 	err = tx.QueryRow(ctx, `
-		WITH failures AS (
-			SELECT count(*)::int AS n FROM merge_queue
-			WHERE task_id = $1 AND status = 'failed')
+		WITH held AS (
+			SELECT COALESCE(q.commit_sha, '') AS sha
+			FROM   merge_queue q
+			WHERE  q.id = $3
+		), failures AS (
+			SELECT count(*)::int AS n
+			FROM   merge_queue f, held h, tasks t
+			WHERE  f.task_id = $1
+			  AND  t.id      = $1
+			  AND  f.status  = 'failed'
+			  AND  f.completed_at > COALESCE(t.approved_at, 'epoch'::timestamptz)
+			  AND  (f.commit_sha = NULLIF(h.sha, '')
+			        OR (NULLIF(h.sha, '') IS NULL AND COALESCE(f.commit_sha, '') = ''))
+		)
 		UPDATE tasks SET status = CASE
 			WHEN failures.n >= $2 THEN 'pending_approval'
 			ELSE 'changes_requested' END
 		FROM failures
 		WHERE tasks.id = $1 AND tasks.status = 'ready_to_merge'
 		RETURNING tasks.status, failures.n
-	`, taskID, maxGateFixRounds).Scan(&landed, &failed)
+	`, taskID, maxGateFixRounds, entry.ID).Scan(&landed, &failed)
 	if err != nil {
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return fmt.Errorf("pipeline: routing %s after %s gate: %w", taskID, step, err)
