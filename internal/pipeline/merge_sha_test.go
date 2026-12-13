@@ -105,14 +105,13 @@ func TestProcessMergeGH_TipMovedDuringGate_DiscardsVerdict(t *testing.T) {
 	gitRun(t, mover, "config", "user.email", "mover@test.com")
 	gitRun(t, mover, "config", "user.name", "Mover")
 	gitRun(t, mover, "checkout", branch)
-	gitCommitFile(t, mover, "racer.go", "package main\n\nvar Racer = true\n")
 
 	prevBuild := buildGateCmd
-	// Rebase onto whatever the merge flow pushed, then land a new commit and
-	// push it: the tip the gate is pinned to is now one commit behind.
+	// Fast-forward onto whatever the merge flow pushed, then land a new commit
+	// and push it: the tip the gate is pinned to is now one commit behind.
 	pushLog := mover + "/push.log"
 	script := "git -C " + mover + " fetch origin && " +
-		"git -C " + mover + " rebase origin/" + branch + " && " +
+		"git -C " + mover + " reset --hard origin/" + branch + " && " +
 		"git -C " + mover + " commit --allow-empty -m 'mid-gate push' && " +
 		"git -C " + mover + " push origin HEAD:refs/heads/" + branch
 	buildGateCmd = []string{"sh", "-c", script + " >" + pushLog + " 2>&1"}
