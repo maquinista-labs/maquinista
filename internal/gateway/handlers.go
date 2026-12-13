@@ -377,6 +377,47 @@ func (s *Server) serveEvents(w http.ResponseWriter, r *http.Request, client *Cli
 	return nil
 }
 
+// ────────────────────────────────────────────────────────────────────
+// GET /stream — scope events:read
+//
+// Transport-level SSE endpoint used by the UI edge to prove and maintain a
+// long-lived stream through the router. It emits one `ready` frame and then a
+// comment keepalive every 15s; conversation data remains on the poll surface
+// in v1. No server write timeout is set (newHTTPServer only bounds headers).
+func (s *Server) handleStream(w http.ResponseWriter, r *http.Request, client *Client) error {
+	h := w.Header()
+	h.Set("Content-Type", "text/event-stream")
+	h.Set("Cache-Control", "no-store, no-transform")
+	h.Set("Connection", "keep-alive")
+	h.Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	s.audit(r, client, "GET /stream", "", http.StatusOK, nil)
+	if _, err := io.WriteString(w, "event: ready\ndata: {\"status\":\"ready\"}\n\n"); err != nil {
+		return nil
+	}
+	rc := http.NewResponseController(w)
+	if err := rc.Flush(); err != nil {
+		return nil
+	}
+
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return nil
+		case <-ticker.C:
+			if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil {
+				return nil
+			}
+			if err := rc.Flush(); err != nil {
+				return nil
+			}
+		}
+	}
+}
+
 // textFromContent extracts the human text from a mailbox content JSONB
 // ({type:"text",text:...} or {parts:[{type:"text",text:...}]}).
 func textFromContent(content []byte) string {

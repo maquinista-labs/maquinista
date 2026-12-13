@@ -62,6 +62,7 @@ mcp-maquinista shim ──1:1 tool→endpoint──► internal/gateway  (authn,
 | `GET /conversations/{id}[/events]` | `events:read` | `agent_inbox` + `agent_outbox` merged read |
 | `POST /a2a/ask` | `ask:run` | `a2a.AskAgent` (synchronous, 1:1 wrapper) |
 | `POST /webhooks`, `GET /webhooks`, `DELETE /webhooks/{id}` | `webhooks:manage` | `gateway_webhooks` registration only |
+| `GET /stream` | `events:read` | SSE transport heartbeat (ready frame + keepalive every 15s) |
 | `GET /healthz` | — | unauthenticated |
 
 - **`POST /inbox`** returns `202 {inbox_id, conversation_id, inserted}`.
@@ -127,7 +128,7 @@ push receiver (P4); no dashboard changes.
 |------|------|
 | `internal/gateway/server.go` | Router, Bearer auth middleware, scope re-check, audit writer |
 | `internal/gateway/token.go` | Token mint/hash/verify, client CRUD for the CLI |
-| `internal/gateway/handlers.go` | /inbox, /conversations/{id}[/events], /a2a/ask, /webhooks |
+| `internal/gateway/handlers.go` | /inbox, /conversations/{id}[/events], /stream SSE, /a2a/ask, /webhooks |
 | `cmd/maquinista/cmd_gateway.go` | `gateway serve` + `gateway token` verbs, in-daemon wiring |
 | `cmd/mcp-maquinista/main.go` | Stdio MCP binary (env config) |
 | `internal/mcpshim/mcp.go` | JSON-RPC layer + tool→endpoint mapping (testable core) |

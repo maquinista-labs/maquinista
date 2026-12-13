@@ -90,6 +90,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.requireScope(w, r, client, action, ScopeEventsRead, s.handleConversationGet)
 	case r.Method == http.MethodGet && isEvents:
 		s.requireScope(w, r, client, action, ScopeEventsRead, s.handleEvents)
+	case r.Method == http.MethodGet && r.URL.Path == "/stream":
+		s.requireScope(w, r, client, action, ScopeEventsRead, s.handleStream)
 	case r.Method == http.MethodPost && r.URL.Path == "/a2a/ask":
 		s.requireScope(w, r, client, action, ScopeAskRun, s.handleAsk)
 	case r.Method == http.MethodPost && r.URL.Path == "/webhooks":

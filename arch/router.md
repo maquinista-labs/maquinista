@@ -1,0 +1,64 @@
+# Router — the UI tier's only backend (ADR-0020)
+
+`maquinista-router` is a separate Go module (slice, ADR-0019) running on
+brisakube. It is the only process the UI may call. It owns no database
+credentials and no business logic; the gateways's transport-only law binds it
+too: operator session, rate limit, proxy, SSE passthrough.
+
+```
+browser --HTTPS--> brisakube ingress (traefik) --> maquinista-router
+                                                      │ Bearer mqn_
+                                                      ▼
+                                         gateway (engine host)
+                                                      │
+                                                      ▼
+                                                  Postgres
+```
+
+## Invariants
+
+- **Zero DB credentials.** Operator credential rows and the router's own
+  `mqn_` token arrive as environment/Secret values. The router never opens a
+  PG connection; only the gateway does on the UI path.
+- **Stateless.** Session cookies are HMAC-signed (`ROUTER_SESSION_SECRET`),
+  not database rows. Horizontal replicas share the secret and need nothing
+  else. Logout drops the cookie; there is no server-side session table.
+- **Thin proxy.** The router forwards path/method/body to
+  `ROUTER_UPSTREAM_URL`, strips browser `Cookie`/`Authorization`, and injects
+  its own `Authorization: Bearer mqn_...`. It maps the browser `/api/*`
+  surface to the gateway's prefix-free routes (`/api/healthz` → `/healthz`,
+  `/api/stream` → `/stream`). A route needing real logic belongs in the agent
+  core behind a gateway endpoint, never here.
+- **SSE is ordinary HTTP.** `FlushInterval=-1` and no server `WriteTimeout`:
+  the gateway's frames reach the browser as written. The router does not
+  buffer, batch, or re-encode events.
+- **Two auth edges.** Browser -> router is the operator password flow (PBKDF2
+  salt/hash/iter compatible with `operator_credentials`); router -> gateway is
+  its `mqn_` token with `dashboard:read` / `dashboard:act` scopes. Both edges
+  log, never message bodies. The access log records method, path and operator;
+  `ModifyResponse` logs the upstream status separately after the response.
+- **Trusted forwarding chain.** Forwarding headers are believed only when the
+  direct peer is in `ROUTER_TRUSTED_PROXIES`; the client address is the
+  rightmost untrusted hop in `X-Forwarded-For`, never its leftmost value.
+
+## Surface
+
+`GET /healthz`, `/health` (liveness), `GET /readyz` (readiness),
+`POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/session`, and
+everything else proxied to the gateway (`/api/*` prefix stripped). Login is
+rate-limited per IP; proxied requests have a wider per-IP sliding window.
+Probes are unauthenticated. Gateway `GET /stream` is the SSE transport route
+used by the gate and the UI's live-update path.
+
+## Config and deployment
+
+`ROUTER_UPSTREAM_URL` is the gateway's **public tunnel hostname**, not an
+engine LAN address: moving the engine (MAQ-90) re-points the tunnel and leaves
+the router unchanged. Other values: `ROUTER_UPSTREAM_TOKEN`,
+`ROUTER_SESSION_SECRET`, `ROUTER_OPERATORS` (JSON, mountable file),
+`ROUTER_TRUSTED_PROXIES`, `ROUTER_AUTH_MODE`, rate-limit knobs. Deployment manifests and the public
+gate live in [`maquinista-router/deploy/`](../maquinista-router/deploy/):
+Deployment + Service + traefik Ingress on the interim sslip.io hostname.
+
+The k8s ingress gives the router `/api`, `/healthz`, `/readyz` on the public
+host; MAQ-88 adds the UI Deployment on `/` of the same hostname.

@@ -1,0 +1,73 @@
+# maquinista-router — the UI tier's only backend (ADR-0020 D2).
+#
+# All deployment-specific values live in the `maquinista-router` Secret, so
+# this manifest is safe to keep in git:
+#
+#   ROUTER_UPSTREAM_URL=https://gateway.<engine-ip>.sslip.io
+#   ROUTER_UPSTREAM_TOKEN=mqn_<router token with dashboard:read/dashboard:act>
+#   ROUTER_SESSION_SECRET=<32+ random bytes, stable across replicas>
+#   ROUTER_TRUSTED_PROXIES=<cluster pod CIDR, e.g. 10.42.0.0/16>
+#   ROUTER_OPERATORS=[{"username":"...","salt":"...","hash":"...","iter":600000}]
+#
+# See deploy/README.md for generating the operator JSON from operator_credentials.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: maquinista-router
+  labels:
+    app.kubernetes.io/name: maquinista-router
+    app.kubernetes.io/part-of: maquinista
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: maquinista-router
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: maquinista-router
+        app.kubernetes.io/part-of: maquinista
+    spec:
+      containers:
+        - name: router
+          image: ghcr.io/maquinista-labs/maquinista-router:latest
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: ROUTER_LISTEN
+              value: ":8080"
+            - name: ROUTER_AUTH_MODE
+              value: password
+          envFrom:
+            - secretRef:
+                name: maquinista-router
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              cpu: 500m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]
