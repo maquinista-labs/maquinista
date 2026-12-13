@@ -770,28 +770,47 @@ func finishMergeGH(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfig, fan
 		return parkGateFailure(ctx, pool, fan, taskID, entry, gateStep, gateCmd, gateOut)
 	}
 
-	// 4. The verdict covers gatedSHA and nothing else. If the PR head moved
-	// while the gate ran, this pass validated a tree that is no longer the PR
-	// head: discard the verdict and release the entry so the next pass gates
-	// the new tip (fail-forward, the same shape as the CI-pending leg). Never
-	// merge a commit no gate saw — that is the hole MAQ-352 closes.
-	if nowSHA, err := resolveGatedTip(ctx, cfg.Gh, wt, entry.Branch, pr); err != nil {
-		return failMerge(ctx, pool, fan, entry.ID, taskID, fmt.Sprintf("re-resolving PR head: %v", err))
-	} else if nowSHA != gatedSHA {
+	// discardMovedVerdict releases the entry when the PR head no longer
+	// equals gatedSHA: the verdict belongs to a tree that is not the merge
+	// target any more, so the next pass must gate the new tip (fail-forward,
+	// the same shape as the CI-pending leg). Never merge a commit no gate
+	// saw — that is the hole MAQ-352 closes.
+	discardMovedVerdict := func(nowSHA, when string) error {
 		db.AddObservation(pool, taskID, "merger",
-			fmt.Sprintf("Branch %s moved during the gate (%s → %s) — verdict discarded; re-gating the new tip.",
-				entry.Branch, shortSHA(gatedSHA), shortSHA(nowSHA)))
-		notifyTaskf(ctx, pool, taskID, "🔁 %s: the branch moved while the gate was running — re-gating %s. No action needed.",
-			taskTitle(ctx, pool, taskID), shortSHA(nowSHA))
+			fmt.Sprintf("Branch %s moved %s (%s → %s) — verdict discarded; re-gating the new tip.",
+				entry.Branch, when, shortSHA(gatedSHA), shortSHA(nowSHA)))
+		notifyTaskf(ctx, pool, taskID, "🔁 %s: the branch moved %s — re-gating %s. No action needed.",
+			taskTitle(ctx, pool, taskID), when, shortSHA(nowSHA))
 		if err := db.ReleaseMergeEntry(pool, entry.ID); err != nil {
 			return fmt.Errorf("pipeline: releasing %d: %w", entry.ID, err)
 		}
-		log.Printf("pipeline: merge %s tip moved during the gate (%s → %s) — re-gating", taskID, shortSHA(gatedSHA), shortSHA(nowSHA))
+		log.Printf("pipeline: merge %s tip moved %s (%s → %s) — re-gating", taskID, when, shortSHA(gatedSHA), shortSHA(nowSHA))
 		return nil
 	}
 
-	// 5. Squash-merge on the remote.
-	if err := cfg.Gh.PRMergeSquash(ctx, pr); err != nil {
+	// 4. The verdict covers gatedSHA and nothing else. If the PR head moved
+	// while the gate ran, this pass validated a tree that is no longer the PR
+	// head.
+	if nowSHA, err := resolveGatedTip(ctx, cfg.Gh, wt, entry.Branch, pr); err != nil {
+		return failMerge(ctx, pool, fan, entry.ID, taskID, fmt.Sprintf("re-resolving PR head: %v", err))
+	} else if nowSHA != gatedSHA {
+		return discardMovedVerdict(nowSHA, "during the gate")
+	}
+
+	// 5. Squash-merge on the remote, pinned to the SHA the gate validated.
+	// The re-read above closes the window up to here; --match-head-commit
+	// (when the runner supports it) closes the last gap between that read and
+	// GitHub applying the squash: a push that lands now makes gh refuse
+	// instead of merging a tree no gate saw. A refusal caused by that race
+	// re-reads the head and releases (re-gate), exactly like step 4.
+	if m, ok := cfg.Gh.(prMergeAtRunner); ok {
+		if err := m.PRMergeSquashAt(ctx, pr, gatedSHA); err != nil {
+			if nowSHA, rerr := resolveGatedTip(ctx, cfg.Gh, wt, entry.Branch, pr); rerr == nil && nowSHA != gatedSHA {
+				return discardMovedVerdict(nowSHA, "before the squash could land")
+			}
+			return failMerge(ctx, pool, fan, entry.ID, taskID, fmt.Sprintf("gh pr merge failed: %v", err))
+		}
+	} else if err := cfg.Gh.PRMergeSquash(ctx, pr); err != nil {
 		return failMerge(ctx, pool, fan, entry.ID, taskID, fmt.Sprintf("gh pr merge failed: %v", err))
 	}
 
@@ -970,6 +989,14 @@ func RunMergeOnApprove(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfig,
 // tip, which is the same commit for a same-repo PR.
 type prHeadSHARunner interface {
 	PRHeadSHA(ctx context.Context, pr int) (string, error)
+}
+
+// prMergeAtRunner is the optional GhRunner surface that squash-merges only
+// when the PR head still equals the validated SHA. Production implements it
+// (gh pr merge --match-head-commit); doubles without it keep the plain path
+// after the caller's own pre-merge re-read.
+type prMergeAtRunner interface {
+	PRMergeSquashAt(ctx context.Context, pr int, headSHA string) error
 }
 
 // resolveGatedTip pins the exact commit the merge verdict belongs to

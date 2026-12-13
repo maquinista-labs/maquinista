@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"errors"
 	"regexp"
 	"strings"
 	"testing"
@@ -90,6 +91,10 @@ func TestProcessMergeGH_RecordsGatedSHA(t *testing.T) {
 	}
 	if gh.mergeCalls != 1 {
 		t.Fatalf("gh merge calls = %d, want 1", gh.mergeCalls)
+	}
+	if gh.mergeAtCalls != 1 || gh.mergeHeadSHA != tip {
+		t.Errorf("merge pinned to %q via %d match-head-commit calls, want the gated tip %q once",
+			gh.mergeHeadSHA, gh.mergeAtCalls, tip)
 	}
 
 	var gated string
@@ -226,5 +231,80 @@ func TestResolveGatedTip_PrefersPRHeadSHA(t *testing.T) {
 	}
 	if fallback != prHead {
 		t.Errorf("fallback pinned %q, want origin/%s %q", fallback, branch, prHead)
+	}
+}
+
+// A push in the tiny window between the post-gate re-read and GitHub applying
+// the squash is the last race MAQ-352 must close: the merge is pinned with
+// --match-head-commit, so GitHub refuses that merge. The refusal must release
+// the entry for a fresh gate (not park the task): no commit is merged and the
+// new tip gets its own verdict.
+func TestProcessMergeGH_MatchHeadRejectedMovedTip_Requeues(t *testing.T) {
+	pool := testPool(t)
+	_, worktree := initRemoteTrio(t, "matchmoved")
+	gitCommitFile(t, worktree, "extra.txt", "branch-only\n")
+	branch, pinned := publishBranch(t, worktree)
+
+	origin := gitRun(t, worktree, "remote", "get-url", "origin")
+	mover := t.TempDir()
+	gitRun(t, mover, "clone", "-b", branch, origin, ".")
+	gitRun(t, mover, "config", "user.email", "mover@test.com")
+	gitRun(t, mover, "config", "user.name", "Mover")
+	gitCommitFile(t, mover, "racer.txt", "pushed after the re-read\n")
+
+	var reads int
+	gh := &fakeGh{checks: ChecksGreen}
+	gh.headSHAFn = func() (string, error) {
+		reads++
+		if reads <= 2 {
+			// Pin and post-gate re-read both see the validated tip.
+			return pinned, nil
+		}
+		// The merge was refused because a writer moved the head: the
+		// follow-up re-read must see (and re-gate) the new tip.
+		gitRun(t, mover, "push", "origin", "HEAD:refs/heads/"+branch)
+		return gitRun(t, mover, "rev-parse", "HEAD"), nil
+	}
+	gh.mergeAtFn = func() error { return errors.New("head commit changed") }
+	entry := seedReadyTask(t, pool, worktree)
+	cfg := MergeConfig{Mode: MergeModeGH, AutoMerge: true, Gh: gh}
+
+	if err := ProcessMergeGH(context.Background(), pool, cfg, &fakeProvider{}, "team-1", entry); err != nil {
+		t.Fatal(err)
+	}
+
+	if gh.mergeAtCalls != 1 {
+		t.Errorf("match-head merge calls = %d, want 1", gh.mergeAtCalls)
+	}
+	if gh.mergeHeadSHA != pinned {
+		t.Errorf("merge pinned to %q, want the gated tip %q", gh.mergeHeadSHA, pinned)
+	}
+	if status, _ := taskRow(t, pool, entry.TaskID); status != "ready_to_merge" {
+		t.Errorf("task status = %q, want ready_to_merge (re-queued, not parked)", status)
+	}
+	if got := entryStatus(t, pool, entry.ID); got != "pending" {
+		t.Errorf("entry status = %q, want pending", got)
+	}
+
+	var observations []string
+	rows, err := pool.Query(context.Background(),
+		`SELECT content FROM task_context WHERE task_id = $1 AND agent_id = 'merger'`, entry.TaskID)
+	if err != nil {
+		t.Fatalf("reading observations: %v", err)
+	}
+	defer rows.Close()
+	moved := false
+	for rows.Next() {
+		var body string
+		if err := rows.Scan(&body); err != nil {
+			t.Fatal(err)
+		}
+		observations = append(observations, body)
+		if strings.Contains(body, "before the squash could land") {
+			moved = true
+		}
+	}
+	if !moved {
+		t.Errorf("expected an observation about the post-re-read tip move, got %v", observations)
 	}
 }

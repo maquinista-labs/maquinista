@@ -1055,8 +1055,11 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
   records the pinned SHA. After the gate the head SHA is re-read: if it
   moved, the verdict is discarded, the entry is released back to `pending`,
   and the next pass gates the new tip — a commit no gate saw is never
-  merged (fail-forward, same shape as the CI-pending leg). A runner without
-  the head-SHA surface falls back to resolving `origin/<branch>`.
+  merged (fail-forward, same shape as the CI-pending leg). The squash is
+  also pinned to that SHA (`gh pr merge --match-head-commit`), closing the
+  last read-to-merge window: a push landing there makes GitHub reject the
+  merge instead of landing an ungated tree. A runner without the head-SHA
+  surface falls back to resolving `origin/<branch>`.
 - **Quality gate (MAQ-20 build + MAQ-21 tests, per-repo profile ADR-0016
   R-04)** — between the CI gate and the squash, two legs in order
   (`runMergeGate`): the branch is never merged uncompiled or red. The

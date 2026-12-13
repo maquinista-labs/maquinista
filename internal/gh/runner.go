@@ -156,6 +156,25 @@ func (Runner) PRMergeSquash(ctx context.Context, pr int) error {
 	return nil
 }
 
+// PRMergeSquashAt squash-merges the PR only if its head still equals
+// headSHA. This closes the final race between the merge gate's post-gate
+// re-read and GitHub applying the squash (MAQ-352): a push in that window
+// makes gh reject the merge instead of landing a commit the gate never
+// validated. The merge flow treats a rejected merge like any other merge
+// failure; nothing ungated lands.
+func (Runner) PRMergeSquashAt(ctx context.Context, pr int, headSHA string) error {
+	headSHA = strings.TrimSpace(headSHA)
+	if headSHA == "" {
+		return fmt.Errorf("gh pr merge %d: empty expected head SHA", pr)
+	}
+	cmd := exec.CommandContext(ctx, "gh", "pr", "merge", fmt.Sprint(pr),
+		"--squash", "--match-head-commit", headSHA)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("gh pr merge %d --squash --match-head-commit %s: %s: %w", pr, headSHA, string(out), err)
+	}
+	return nil
+}
+
 // PRComments returns the PR's conversation comments (issue comments)
 // created after since, oldest first. The API's `since` filters on update
 // time (edited old comments resurface), so the result is re-filtered on
