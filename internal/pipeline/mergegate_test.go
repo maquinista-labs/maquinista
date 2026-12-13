@@ -8,9 +8,11 @@ package pipeline
 // in merge_test.go.
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -71,12 +73,22 @@ func assertNoGateLeak(t *testing.T, admin string) {
 	// daemon gate — see gateOwnerMarker), also not a leak. Everything else
 	// under a gate prefix is: a tree abandoned by an earlier failed run is
 	// never an ancestor of the current cwd and never carries a live owner.
-	leaks, skipped := gateLeaks(os.TempDir(), cwdForLeakCheck(t), mergeGateDirPrefix, gateCloneDirPrefix)
-	for _, s := range skipped {
-		t.Logf("gate worktree owned by a live concurrent run, not counted: %s", s)
+	//
+	// Check both the configured workspace root (private per test via
+	// initRemoteTrio) and the legacy shared TempDir so a leak cannot hide
+	// just because the test pinned a private root.
+	roots := []string{workspaceTmpRoot(admin)}
+	if tmp := os.TempDir(); filepath.Clean(tmp) != filepath.Clean(roots[0]) {
+		roots = append(roots, tmp)
 	}
-	if len(leaks) != 0 {
-		t.Errorf("gate worktree(s) leaked under %s: %v", os.TempDir(), leaks)
+	for _, root := range roots {
+		leaks, skipped := gateLeaks(root, cwdForLeakCheck(t), mergeGateDirPrefix, gateCloneDirPrefix)
+		for _, s := range skipped {
+			t.Logf("gate worktree owned by a live concurrent run, not counted: %s", s)
+		}
+		if len(leaks) != 0 {
+			t.Errorf("gate worktree(s) leaked under %s: %v", root, leaks)
+		}
 	}
 	if out := gitRun(t, admin, "worktree", "list", "--porcelain"); strings.Contains(out, mergeGateDirPrefix) || strings.Contains(out, gateCloneDirPrefix) {
 		t.Errorf("gate worktree still registered in the repo:\n%s", out)
@@ -109,8 +121,12 @@ func TestGateLeaksConcurrentOwner(t *testing.T) {
 	root := t.TempDir()
 	cwd := cwdForLeakCheck(t)
 
-	// A live foreign process: a long sleep whose pid we hold.
-	neighbor := exec.Command("sleep", "60")
+	// A live foreign process: a long sleep whose pid we hold. The
+	// duration is generously longer than this test can plausibly take —
+	// a 60s child was observed to exit while a loaded box delayed the
+	// test body, turning the "live neighbor" into a dead-tree leak and
+	// red-ing the suite for reasons unrelated to the branch.
+	neighbor := exec.Command("sleep", "600")
 	if err := neighbor.Start(); err != nil {
 		t.Skipf("no sleep(1) on this box: %v", err)
 	}
@@ -131,13 +147,11 @@ func TestGateLeaksConcurrentOwner(t *testing.T) {
 		return dir
 	}
 
-	// An exited process's pid: start sleep, reap it, reuse the pid.
-	gone := exec.Command("sleep", "0.05")
-	if err := gone.Start(); err != nil {
-		t.Skipf("no sleep(1) on this box: %v", err)
-	}
-	_, _ = gone.Process.Wait()
-	deadPID := strconv.Itoa(gone.Process.Pid)
+	// A pid that cannot name a live process: above Linux's PID_MAX_LIMIT
+	// (1<<22). Using a just-reaped child here is racy under load — the pid
+	// can be reused before gateLeaks checks it, turning a dead owner into a
+	// live one and red-ing the suite for reasons unrelated to the branch.
+	deadPID := strconv.Itoa(1 << 30)
 
 	liveDir := stamp("live", strconv.Itoa(neighbor.Process.Pid))
 	deadDir := stamp("dead", deadPID)
@@ -558,6 +572,147 @@ func TestRunTestGate_PackageSelection(t *testing.T) {
 	})
 }
 
+// ---- per-repo gate profile (ADR-0016 R-04) ----
+
+// captureLog redirects the standard logger for the duration of fn and
+// returns everything written. Tests asserting the loud profiles need the
+// actual log line, not just the pass/fail outcome.
+func captureLog(t *testing.T, fn func()) string {
+	t.Helper()
+	var buf bytes.Buffer
+	oldWriter := log.Writer()
+	oldFlags := log.Flags()
+	log.SetOutput(&buf)
+	log.SetFlags(0)
+	defer func() {
+		log.SetOutput(oldWriter)
+		log.SetFlags(oldFlags)
+	}()
+	fn()
+	return buf.String()
+}
+
+// TestRunMergeGate_GoProfileByteIdentical: an explicit `gate: "go"` registry
+// entry must drive the exact same legs as the default — the broken branch is
+// still rejected by the build leg (AC 1).
+func TestRunMergeGate_GoProfileByteIdentical(t *testing.T) {
+	repo, base := gateRepoAtBase(t,
+		map[string]string{"go.mod": gateGoMod, "main.go": gateMain},
+		map[string]string{"dup.go": gateDup})
+	t.Setenv(ReposEnv, fmt.Sprintf(`{"maquinista":{"path":%q,"gate":"go"}}`, repo))
+
+	passed, step, gateCmd, out, err := runMergeGate(context.Background(), repo, "HEAD", base)
+	if err != nil {
+		t.Fatalf("go profile is an infra error, not a rejection: %v", err)
+	}
+	if passed {
+		t.Fatal("gate: go must reject the duplicate-const branch (same legs as today)")
+	}
+	if step != buildGateStep {
+		t.Errorf("failing step = %q, want %q", step, buildGateStep)
+	}
+	if !strings.HasPrefix(gateCmd, "go build") {
+		t.Errorf("gate cmd = %q, want the stock build command", gateCmd)
+	}
+	if !strings.Contains(out, "GateSym") {
+		t.Errorf("compiler output should name the redeclared symbol, got %q", out)
+	}
+	assertNoGateLeak(t, repo)
+}
+
+// TestRunMergeGate_NoneProfileSkipsLegs: `gate: "none"` is the explicit
+// per-repo opt-out — both legs are skipped (a branch that would fail the Go
+// build passes), and the skip is logged loudly (AC 2).
+func TestRunMergeGate_NoneProfileSkipsLegs(t *testing.T) {
+	repo, base := gateRepoAtBase(t,
+		map[string]string{"go.mod": gateGoMod, "main.go": gateMain},
+		map[string]string{"dup.go": gateDup})
+	t.Setenv(ReposEnv, fmt.Sprintf(`{"arapuka":{"path":%q,"gate":"none"}}`, repo))
+
+	var passed bool
+	var step, gateCmd, out string
+	var err error
+	logs := captureLog(t, func() {
+		passed, step, gateCmd, out, err = runMergeGate(context.Background(), repo, "HEAD", base)
+	})
+	if err != nil {
+		t.Fatalf("none profile must be a skip, not infra: %v", err)
+	}
+	if !passed {
+		t.Fatal("gate: none must skip the legs (vacuous pass)")
+	}
+	if step != "" || gateCmd != "" || out != "" {
+		t.Errorf("skipped gate must report no failing leg, got step=%q cmd=%q out=%q", step, gateCmd, out)
+	}
+	for _, want := range []string{"gate profile none", ReposEnv, "build/test legs skipped"} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("none-profile log %q missing %q", logs, want)
+		}
+	}
+	// The gate must not even materialize a throwaway tree on a skip.
+	assertNoGateLeak(t, repo)
+}
+
+// TestRunMergeGate_NoneProfileSymlinkedRegistryPath: operators routinely
+// spell a registry path through a symlink (a checkout mounted on another
+// volume). The gate must find that entry through the same canonicalization
+// the claim uses; a miss silently runs the go legs for a repo declared
+// `none`, contradicting the claim's skip observation.
+func TestRunMergeGate_NoneProfileSymlinkedRegistryPath(t *testing.T) {
+	repo, base := gateRepoAtBase(t,
+		map[string]string{"go.mod": gateGoMod, "main.go": gateMain},
+		map[string]string{"dup.go": gateDup})
+	link := filepath.Join(t.TempDir(), "arapuka")
+	if err := os.Symlink(repo, link); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+	t.Setenv(ReposEnv, fmt.Sprintf(`{"arapuka":{"path":%q,"gate":"none"}}`, link))
+
+	var passed bool
+	var step, gateCmd, out string
+	var err error
+	logs := captureLog(t, func() {
+		passed, step, gateCmd, out, err = runMergeGate(context.Background(), repo, "HEAD", base)
+	})
+	if err != nil {
+		t.Fatalf("none profile through a symlinked registry path must be a skip, not infra: %v", err)
+	}
+	if !passed {
+		t.Fatal("gate: none through a symlinked registry path must skip the legs (vacuous pass)")
+	}
+	if step != "" || gateCmd != "" || out != "" {
+		t.Errorf("skipped gate must report no failing leg, got step=%q cmd=%q out=%q", step, gateCmd, out)
+	}
+	for _, want := range []string{"gate profile none", ReposEnv, "build/test legs skipped"} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("none-profile log %q missing %q", logs, want)
+		}
+	}
+	assertNoGateLeak(t, repo)
+}
+
+// TestRunMergeGate_UndeclaredNonGoVacuousAndLoud: an undeclared non-Go
+// worktree keeps the interim vacuous pass but now logs it loudly (AC 3).
+func TestRunMergeGate_UndeclaredNonGoVacuousAndLoud(t *testing.T) {
+	repo := initGateRepo(t, map[string]string{"README.md": "# no go here\n"})
+	t.Setenv(ReposEnv, "")
+
+	var passed bool
+	var err error
+	logs := captureLog(t, func() {
+		passed, _, _, _, err = runMergeGate(context.Background(), repo, "HEAD", "HEAD")
+	})
+	if err != nil || !passed {
+		t.Fatalf("undeclared non-Go worktree must pass vacuously: passed=%v err=%v", passed, err)
+	}
+	for _, want := range []string{"no go.mod", "passes vacuously", ReposEnv} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("vacuous-pass log %q missing %q", logs, want)
+		}
+	}
+	assertNoGateLeak(t, repo)
+}
+
 // ---- helpers ----
 
 // initGateRepo builds a minimal single-branch git repo for direct
@@ -823,4 +978,56 @@ func TestGateTree_BuildsTheRemoteTipNotTheLocalBranch(t *testing.T) {
 func mustRemoteURL(t *testing.T, admin string) string {
 	t.Helper()
 	return gitRun(t, admin, "remote", "get-url", "origin")
+}
+
+func TestFailureDigestNamesTheFailingTest(t *testing.T) {
+	out := strings.Join([]string{
+		"2026/12/13 14:13:47 pipeline: dispatch: posted pickup marker on PR #99",
+		"=== RUN   TestProcessMergeGH",
+		"    mergegate_test.go:318: want status ready_to_merge, got pending_approval",
+		"--- FAIL: TestProcessMergeGH (1.20s)",
+		"2026/12/13 14:14:04 pipeline: pr-link uuid-uncertain: linear api error",
+		"2026/12/13 14:14:15 pipeline: dispatch: nudge: fixer fixer-v3 on v3",
+		"FAIL",
+		"FAIL\tgithub.com/maquinista-labs/maquinista/internal/pipeline\t374.798s",
+	}, "\n")
+	got := trimGateFailure(out, 20)
+	if !strings.Contains(got, "--- FAIL: TestProcessMergeGH") {
+		t.Fatalf("digest lost the failing test: %q", got)
+	}
+	if !strings.Contains(got, "mergegate_test.go:318") {
+		// The assertion sits ABOVE the --- FAIL header; the header alone
+		// names the test but not the reason.
+		t.Fatalf("digest lost the assertion above the header: %q", got)
+	}
+	if strings.Contains(got, "fixer-v3") {
+		t.Fatalf("digest kept log noise from tests that ran after the failure: %q", got)
+	}
+}
+
+func TestTrimGateFailureFallsBackToTail(t *testing.T) {
+	out := "compile: cannot use x\nbuild failed\n"
+	if got, want := trimGateFailure(out, 20), "compile: cannot use x\nbuild failed"; got != want {
+		t.Fatalf("trimGateFailure fallback = %q, want %q", got, want)
+	}
+}
+
+func TestSignalKilledErrDistinguishesSignals(t *testing.T) {
+	// A gate subprocess killed by a signal (OOM sweep, SIGKILL) exits
+	// non-zero exactly like a red suite; only the wait status tells them
+	// apart, and the difference decides whether the BRANCH is charged a
+	// gate-fix round or the queue entry just fails as infrastructure.
+	var exitErr *exec.ExitError
+	if err := exec.Command("sh", "-c", "kill -KILL $$").Run(); !errors.As(err, &exitErr) {
+		t.Fatalf("SIGKILL run: want *exec.ExitError, got %v", err)
+	}
+	if !signalKilledErr(exitErr) {
+		t.Fatalf("SIGKILL run not classified as signal-killed")
+	}
+	if err := exec.Command("sh", "-c", "exit 3").Run(); !errors.As(err, &exitErr) {
+		t.Fatalf("exit 3 run: want *exec.ExitError, got %v", err)
+	}
+	if signalKilledErr(exitErr) {
+		t.Fatalf("plain exit 3 classified as signal-killed")
+	}
 }
