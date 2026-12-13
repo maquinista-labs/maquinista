@@ -127,3 +127,82 @@ func TestCloseOrphanedTopics_SparesNotifierAndTaskRoles(t *testing.T) {
 		t.Fatalf("closed topics = %v, want exactly [200]", closedTopics)
 	}
 }
+
+// TestEnsureOperatorQueueTopic covers the ADR-0017 OC-2 provisioning leg:
+// the synthetic operator notifier (migration 057) gets its own "Operator
+// queue" topic and owner binding, and a second pass is a no-op. It must not
+// borrow the pipeline agent — every pipeline note would otherwise mirror
+// into the human-debt ledger.
+func TestEnsureOperatorQueueTopic(t *testing.T) {
+	pool, _ := dbtest.PgContainer(t)
+	if _, err := db.RunMigrations(pool); err != nil {
+		t.Fatalf("migrations: %v", err)
+	}
+	ctx := context.Background()
+
+	var created []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+		var result any = true
+		switch method {
+		case "getMe":
+			result = map[string]any{"id": 42, "is_bot": true, "first_name": "testbot", "username": "testbot"}
+		case "createForumTopic":
+			_ = r.ParseForm()
+			created = append(created, r.FormValue("name"))
+			result = map[string]any{"message_thread_id": 555}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": result})
+	}))
+	defer srv.Close()
+
+	api, err := tgbotapi.NewBotAPIWithClient("test", srv.URL+"/bot%s/%s", srv.Client())
+	if err != nil {
+		t.Fatalf("fake bot api: %v", err)
+	}
+	b := &Bot{
+		config: &config.Config{AllowedUsers: []int64{100}, AllowedGroups: []int64{-100}},
+		state:  state.NewState(),
+		api:    api,
+	}
+
+	if err := b.ensureOperatorQueueTopic(ctx, pool); err != nil {
+		t.Fatalf("ensureOperatorQueueTopic: %v", err)
+	}
+	if len(created) != 1 || created[0] != "Operator queue" {
+		t.Fatalf("created topics = %v, want exactly [Operator queue]", created)
+	}
+
+	var threadID string
+	if err := pool.QueryRow(ctx, `
+		SELECT thread_id FROM topic_agent_bindings
+		WHERE agent_id = 'operator' AND binding_type = 'owner'
+	`).Scan(&threadID); err != nil {
+		t.Fatalf("operator binding: %v", err)
+	}
+	if threadID != "555" {
+		t.Fatalf("operator thread = %q, want 555", threadID)
+	}
+
+	// The pipeline notifier must stay on its own topic.
+	var pipelineBindings int
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*) FROM topic_agent_bindings
+		WHERE agent_id = 'pipeline' AND binding_type = 'owner'
+	`).Scan(&pipelineBindings); err != nil {
+		t.Fatalf("pipeline binding count: %v", err)
+	}
+	if pipelineBindings != 0 {
+		t.Fatalf("pipeline bindings = %d, want 0 (operator topic is not a second pipeline binding)", pipelineBindings)
+	}
+
+	// A bound notifier needs no further topic — the steady-state tick is a
+	// no-op, not a new forum topic every 15 s.
+	if err := b.ensureOperatorQueueTopic(ctx, pool); err != nil {
+		t.Fatalf("second ensureOperatorQueueTopic: %v", err)
+	}
+	if len(created) != 1 {
+		t.Fatalf("created topics after second pass = %v, want still one", created)
+	}
+}
