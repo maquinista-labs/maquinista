@@ -23,12 +23,17 @@ const defaultLinearAPIURL = "https://api.linear.app/graphql"
 // `labels { nodes { name } }` selection (ADR-0016 R-01) — the intake query
 // fetches it on the same shape, filter untouched.
 type linearIssue struct {
-	ID          string `json:"id"`
-	Identifier  string `json:"identifier"`
-	Title       string `json:"title"`
-	Description string `json:"description"`
-	URL         string `json:"url"`
-	Labels      struct {
+	ID          string    `json:"id"`
+	Identifier  string    `json:"identifier"`
+	Title       string    `json:"title"`
+	Description string    `json:"description"`
+	URL         string    `json:"url"`
+	CreatedAt   time.Time `json:"createdAt"`
+	UpdatedAt   time.Time `json:"updatedAt"`
+	State       struct {
+		Name string `json:"name"`
+	} `json:"state"`
+	Labels struct {
 		Nodes []struct {
 			Name string `json:"name"`
 		} `json:"nodes"`
@@ -51,6 +56,15 @@ func (i linearIssue) labelNames() []string {
 
 func (i linearIssue) toIssue() Issue {
 	return Issue{ID: i.ID, Key: i.Identifier, Title: i.Title, Description: i.Description, URL: i.URL, Labels: i.labelNames()}
+}
+
+func (i linearIssue) toOperatorIssue() OperatorIssue {
+	return OperatorIssue{
+		Issue:     i.toIssue(),
+		State:     i.State.Name,
+		CreatedAt: i.CreatedAt,
+		UpdatedAt: i.UpdatedAt,
+	}
 }
 
 // linearColumnNames maps canonical columns to the MAQ board's Linear columns.
@@ -157,6 +171,64 @@ func (c *LinearClient) TodoIssues(ctx context.Context, teamID string) ([]linearI
 		return nil, err
 	}
 	return out.Issues.Nodes, nil
+}
+
+// OperatorQueueIssues returns the operator watcher's snapshot (ADR-0017
+// OC-2): every Todo issue (for the untyped-card anomaly guard) plus every
+// issue carrying the `operator` label in any state (for queue-entry,
+// aging and closure). The two queries are merged by issue id; an operator
+// card in Todo therefore appears once. Both selections share the label
+// shape the intake query already proved live.
+func (c *LinearClient) OperatorQueueIssues(ctx context.Context, teamID string) ([]linearIssue, error) {
+	const fields = `id identifier title description url createdAt updatedAt state { name } labels { nodes { name } }`
+	todoDoc := `query($t: ID!) { issues(
+	  filter: { team: { id: { eq: $t } }, state: { name: { eq: "Todo" } } },
+	  first: 250
+	) { nodes { ` + fields + ` } } }`
+	operatorDoc := `query($t: ID!) { issues(
+	  filter: { team: { id: { eq: $t } }, labels: { some: { name: { eq: "operator" } } } },
+	  first: 250
+	) { nodes { ` + fields + ` } } }`
+
+	fetch := func(doc string) ([]linearIssue, error) {
+		var out struct {
+			Issues struct {
+				Nodes []linearIssue `json:"nodes"`
+			} `json:"issues"`
+		}
+		if err := c.gql(ctx, doc, map[string]any{"t": teamID}, &out); err != nil {
+			return nil, err
+		}
+		return out.Issues.Nodes, nil
+	}
+
+	todo, err := fetch(todoDoc)
+	if err != nil {
+		return nil, err
+	}
+	operators, err := fetch(operatorDoc)
+	if err != nil {
+		return nil, err
+	}
+	byID := make(map[string]linearIssue, len(todo)+len(operators))
+	order := make([]string, 0, len(todo)+len(operators))
+	for _, n := range todo {
+		if _, seen := byID[n.ID]; !seen {
+			order = append(order, n.ID)
+		}
+		byID[n.ID] = n
+	}
+	for _, n := range operators {
+		if _, seen := byID[n.ID]; !seen {
+			order = append(order, n.ID)
+		}
+		byID[n.ID] = n
+	}
+	out := make([]linearIssue, 0, len(order))
+	for _, id := range order {
+		out = append(out, byID[id])
+	}
+	return out, nil
 }
 
 // linearComment mirrors the GraphQL comment shape (MAQ-11). User is a
@@ -332,6 +404,19 @@ func (p *linearProvider) IntakeIssues(ctx context.Context, teamID string) ([]Iss
 	issues := make([]Issue, 0, len(nodes))
 	for _, n := range nodes {
 		issues = append(issues, n.toIssue())
+	}
+	return issues, nil
+}
+
+// OperatorQueueIssues implements OperatorQueueSource (ADR-0017 OC-2).
+func (p *linearProvider) OperatorQueueIssues(ctx context.Context, teamID string) ([]OperatorIssue, error) {
+	nodes, err := p.client.OperatorQueueIssues(ctx, teamID)
+	if err != nil {
+		return nil, err
+	}
+	issues := make([]OperatorIssue, 0, len(nodes))
+	for _, n := range nodes {
+		issues = append(issues, n.toOperatorIssue())
 	}
 	return issues, nil
 }

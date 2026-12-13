@@ -140,6 +140,28 @@ type IssueArchivalProbe interface {
 	IssueArchived(ctx context.Context, issueID string) (bool, error)
 }
 
+// OperatorIssue is one card in the operator-queue watcher's snapshot
+// (ADR-0017 §2/§4, OC-2): the issue slice plus the board state and the
+// timestamps the aging/anomaly grace windows need. It is deliberately
+// provider-neutral: the watcher never talks Linear, it asks the provider for
+// this shape.
+type OperatorIssue struct {
+	Issue
+	State     string
+	CreatedAt time.Time
+	UpdatedAt time.Time
+}
+
+// OperatorQueueSource is the optional TicketProvider extension powering the
+// operator-watcher leg (ADR-0017 OC-2). The snapshot must contain (a) every
+// Todo issue with its labels, so the anomaly guard can see untyped cards,
+// and (b) every operator-labelled issue in any state, so closures reach the
+// ledger. Providers without the capability simply skip the watcher — the
+// bridge intake is unchanged.
+type OperatorQueueSource interface {
+	OperatorQueueIssues(ctx context.Context, teamID string) ([]OperatorIssue, error)
+}
+
 // IssueCommenter is the optional TicketProvider extension powering the park
 // fan-out (MAQ-34): posting a comment onto an issue. Providers that cannot
 // comment simply don't implement it; the fan-out probes for the capability

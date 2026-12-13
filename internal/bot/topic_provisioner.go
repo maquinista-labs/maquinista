@@ -38,6 +38,9 @@ func (b *Bot) RunTopicProvisioner(ctx context.Context, pool *pgxpool.Pool) {
 			if err := b.ensurePipelineTopic(ctx, pool); err != nil {
 				log.Printf("topic provisioner (pipeline): %v", err)
 			}
+			if err := b.ensureOperatorQueueTopic(ctx, pool); err != nil {
+				log.Printf("topic provisioner (operator queue): %v", err)
+			}
 			if err := b.closeOrphanedTopics(ctx, pool); err != nil {
 				log.Printf("topic provisioner (close): %v", err)
 			}
@@ -52,14 +55,31 @@ func (b *Bot) RunTopicProvisioner(ctx context.Context, pool *pgxpool.Pool) {
 // provisionMissingTopics, which selects role='user' and would fight the
 // reconcile/sidecar semantics of that role (EX-06).
 func (b *Bot) ensurePipelineTopic(ctx context.Context, pool *pgxpool.Pool) error {
+	return b.ensureNotifierTopic(ctx, pool, pipeline.NotifyAgentID, "Pipeline", "pipeline")
+}
+
+// ensureOperatorQueueTopic provisions the ADR-0017 §2 Operator queue topic
+// for the synthetic 'operator' notifier (migration 057). It is a separate
+// agent rather than a second binding of the pipeline agent: the relay fans
+// every outbox row to all owner bindings, and mirroring merge/verdict notes
+// into the human-debt ledger would drown it.
+func (b *Bot) ensureOperatorQueueTopic(ctx context.Context, pool *pgxpool.Pool) error {
+	return b.ensureNotifierTopic(ctx, pool, pipeline.OperatorNotifyAgentID, "Operator queue", "operator queue")
+}
+
+// ensureNotifierTopic creates the topic + owner binding for a synthetic
+// notifier agent when the agent exists (its seeding migration ran), is alive,
+// and has no owner binding yet. Backs the Pipeline and Operator queue
+// topics; same EX-06 rationale for staying out of provisionMissingTopics.
+func (b *Bot) ensureNotifierTopic(ctx context.Context, pool *pgxpool.Pool, agentID, topicName, logName string) error {
 	if len(b.config.AllowedGroups) == 0 || len(b.config.AllowedUsers) == 0 {
 		return nil // need a group + an operator user id for the binding
 	}
 	chatID := b.config.AllowedGroups[0]
 	userID := fmt.Sprintf("%d", b.config.AllowedUsers[0])
 
-	// Only when the agent row exists (seeded by migration 036), is alive,
-	// and has no owner binding yet.
+	// Only when the agent row exists (seeded by migration), is alive, and
+	// has no owner binding yet.
 	var exists bool
 	err := pool.QueryRow(ctx, `
 		SELECT EXISTS (
@@ -72,17 +92,17 @@ func (b *Bot) ensurePipelineTopic(ctx context.Context, pool *pgxpool.Pool) error
 			          AND b.binding_type = 'owner'
 			      )
 		)
-	`, pipeline.NotifyAgentID).Scan(&exists)
+	`, agentID).Scan(&exists)
 	if err != nil {
-		return fmt.Errorf("query pipeline agent: %w", err)
+		return fmt.Errorf("query %s agent: %w", logName, err)
 	}
 	if !exists {
 		return nil
 	}
 
-	threadID, err := b.createForumTopic(chatID, "Pipeline")
+	threadID, err := b.createForumTopic(chatID, topicName)
 	if err != nil {
-		return fmt.Errorf("create pipeline topic: %w", err)
+		return fmt.Errorf("create %s topic: %w", logName, err)
 	}
 	threadIDStr := fmt.Sprintf("%d", threadID)
 	if _, err := pool.Exec(ctx, `
@@ -90,11 +110,11 @@ func (b *Bot) ensurePipelineTopic(ctx context.Context, pool *pgxpool.Pool) error
 			(topic_id, agent_id, binding_type, user_id, thread_id, chat_id)
 		VALUES ($1, $2, 'owner', $3, $4, $5)
 		ON CONFLICT DO NOTHING
-	`, threadID, pipeline.NotifyAgentID, userID, threadIDStr, chatID); err != nil {
-		return fmt.Errorf("bind pipeline agent: %w", err)
+	`, threadID, agentID, userID, threadIDStr, chatID); err != nil {
+		return fmt.Errorf("bind %s agent: %w", logName, err)
 	}
 	b.State().SetGroupChatID(userID, threadIDStr, chatID)
-	log.Printf("topic provisioner: created Pipeline topic %d (chat %d) for %s", threadID, chatID, pipeline.NotifyAgentID)
+	log.Printf("topic provisioner: created %s topic %d (chat %d) for %s", topicName, threadID, chatID, agentID)
 	return nil
 }
 

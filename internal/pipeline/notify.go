@@ -24,6 +24,14 @@ import (
 // ensurePipelineTopic binding), which is why it lives here and not in bot.
 const NotifyAgentID = "pipeline"
 
+// OperatorNotifyAgentID is the synthetic notifier for the Operator queue
+// topic (ADR-0017 §2, migration 057). It is deliberately a separate agent,
+// not a second owner binding of NotifyAgentID: the relay fans every outbox
+// row to ALL of an agent's owner bindings, so sharing the pipeline agent
+// would mirror every merge/verdict note into the human-debt ledger. The
+// watcher writes here through the same outbox → relay → dispatcher path.
+const OperatorNotifyAgentID = "operator"
+
 // Notify commits one pipeline notification as an outbox row of the synthetic
 // pipeline agent. The relay fans it out to the agent's owner binding — the
 // Pipeline topic — with the standard dedup/retry machinery; nothing here
@@ -58,6 +66,37 @@ func NotifyTask(ctx context.Context, pool *pgxpool.Pool, taskID, text string) er
 		return fmt.Errorf("pipeline: notify append: %w", err)
 	}
 	return tx.Commit(ctx)
+}
+
+// NotifyOperator commits one Operator-queue notification as an outbox row
+// of the synthetic operator agent. Same stock delivery path as Notify; the
+// bot's topic provisioner owns the "Operator queue" binding.
+func NotifyOperator(ctx context.Context, pool *pgxpool.Pool, text string) error {
+	content, err := json.Marshal(map[string]string{"type": "text", "text": text})
+	if err != nil {
+		return fmt.Errorf("pipeline: operator notify encode: %w", err)
+	}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("pipeline: operator notify begin: %w", err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err := mailbox.AppendOutbox(ctx, tx, mailbox.OutboxMessage{
+		AgentID: OperatorNotifyAgentID,
+		Content: content,
+	}); err != nil {
+		return fmt.Errorf("pipeline: operator notify append: %w", err)
+	}
+	return tx.Commit(ctx)
+}
+
+// notifyOperatorf is the watcher's fire-and-forget form: a failed operator
+// note is logged, never allowed to fail the watcher tick (the state row is
+// the system of record, the note is a courtesy, same contract as notifyf).
+func notifyOperatorf(ctx context.Context, pool *pgxpool.Pool, format string, args ...any) {
+	if err := NotifyOperator(ctx, pool, fmt.Sprintf(format, args...)); err != nil {
+		log.Printf("pipeline: operator notify: %v", err)
+	}
 }
 
 // Notifyf is the fire-and-forget form used inside transition arms: a failed

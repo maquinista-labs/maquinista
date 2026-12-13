@@ -75,5 +75,6 @@ state is Todo AND labels none of (pipeline, heal, operator)
 
 Expected result: **empty**. MAQ-60 was the historical counterexample — it
 was retro-tagged `operator` and is the first live operator card. Re-run the
-audit after filing or migrating cards; OC-2's anomaly guard will make this
-check automatic.
+audit after filing or migrating cards; since OC-2 the anomaly guard makes
+this check automatic — an untyped Todo card past the grace window is posted
+to the Operator queue topic.

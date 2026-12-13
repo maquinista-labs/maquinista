@@ -410,3 +410,39 @@ func TestLinearProvider_RecentComments_EmptyIssues(t *testing.T) {
 		t.Errorf("stub hit %d times — empty candidate list must not query", cap.requested)
 	}
 }
+
+// TestLinearProvider_OperatorQueueSnapshot pins the OC-2 snapshot shape:
+// two queries (all Todo + all operator-labelled), merged by id, with state
+// and timestamps carried for the watcher's aging/anomaly windows.
+func TestLinearProvider_OperatorQueueSnapshot(t *testing.T) {
+	var cap captured
+	resp := `{"data": {"issues": {"nodes": [
+		{"id": "u1", "identifier": "MAQ-60", "title": "Premise gate",
+		 "description": "**Ask:** Walk the gate.", "url": "https://linear.app/brisaai/issue/MAQ-60",
+		 "createdAt": "2026-12-05T10:00:00.000Z", "updatedAt": "2026-12-06T11:30:00.000Z",
+		 "state": {"name": "Todo"},
+		 "labels": {"nodes": [{"name": "operator"}]}}
+	]}}}`
+	c := stubLinear(t, http.StatusOK, resp, &cap)
+	p := &linearProvider{client: c}
+
+	got, err := p.OperatorQueueIssues(context.Background(), "team-maq")
+	if err != nil {
+		t.Fatalf("OperatorQueueIssues: %v", err)
+	}
+	if cap.requested != 2 {
+		t.Errorf("requests = %d, want two snapshot queries (Todo + operator)", cap.requested)
+	}
+	if !strings.Contains(cap.query, "operator") {
+		t.Errorf("query missing operator filter: %s", cap.query)
+	}
+	if len(got) != 1 {
+		t.Fatalf("merged snapshot = %d cards, want 1 (deduped by id)", len(got))
+	}
+	if got[0].State != "Todo" || !got[0].HasLabel(OperatorLabelName) {
+		t.Errorf("card = %+v, want Todo with operator label", got[0])
+	}
+	if got[0].UpdatedAt.IsZero() || got[0].CreatedAt.IsZero() {
+		t.Errorf("timestamps not parsed: %+v", got[0])
+	}
+}
