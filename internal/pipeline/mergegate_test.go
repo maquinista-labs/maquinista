@@ -639,6 +639,44 @@ func TestRunMergeGate_NoneProfileSkipsLegs(t *testing.T) {
 	assertNoGateLeak(t, repo)
 }
 
+// TestRunMergeGate_NoneProfileSymlinkedRegistryPath: operators routinely
+// spell a registry path through a symlink (a checkout mounted on another
+// volume). The gate must find that entry through the same canonicalization
+// the claim uses; a miss silently runs the go legs for a repo declared
+// `none`, contradicting the claim's skip observation.
+func TestRunMergeGate_NoneProfileSymlinkedRegistryPath(t *testing.T) {
+	repo, base := gateRepoAtBase(t,
+		map[string]string{"go.mod": gateGoMod, "main.go": gateMain},
+		map[string]string{"dup.go": gateDup})
+	link := filepath.Join(t.TempDir(), "arapuka")
+	if err := os.Symlink(repo, link); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+	t.Setenv(ReposEnv, fmt.Sprintf(`{"arapuka":{"path":%q,"gate":"none"}}`, link))
+
+	var passed bool
+	var step, gateCmd, out string
+	var err error
+	logs := captureLog(t, func() {
+		passed, step, gateCmd, out, err = runMergeGate(context.Background(), repo, "HEAD", base)
+	})
+	if err != nil {
+		t.Fatalf("none profile through a symlinked registry path must be a skip, not infra: %v", err)
+	}
+	if !passed {
+		t.Fatal("gate: none through a symlinked registry path must skip the legs (vacuous pass)")
+	}
+	if step != "" || gateCmd != "" || out != "" {
+		t.Errorf("skipped gate must report no failing leg, got step=%q cmd=%q out=%q", step, gateCmd, out)
+	}
+	for _, want := range []string{"gate profile none", ReposEnv, "build/test legs skipped"} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("none-profile log %q missing %q", logs, want)
+		}
+	}
+	assertNoGateLeak(t, repo)
+}
+
 // TestRunMergeGate_UndeclaredNonGoVacuousAndLoud: an undeclared non-Go
 // worktree keeps the interim vacuous pass but now logs it loudly (AC 3).
 func TestRunMergeGate_UndeclaredNonGoVacuousAndLoud(t *testing.T) {
