@@ -17,13 +17,15 @@ provider implementation (`linear.go` for Linear).
   **pipeline** label — via `TicketProvider.IntakeIssues` (provider chosen by
   `MAQUINISTA_TICKETS_PROVIDER`, default `linear`); since ADR-0016 R-01 the
   same query also selects `labels { nodes { name } }`, surfaced as
-  `Issue.Labels` (the `repo:<slug>` pointer travels here; claim code is
-  blind to it)
+  `Issue.Labels`; the `repo:<slug>` pointer travels here and drives per-task
+  worktree provisioning (R-03)
 - `ClaimIssue` inserts, in ONE transaction:
   - a `tasks` row — status `ready`, project `MAQUINISTA_TICKETS_PROJECT`
     (fallback `MAQUINISTA_PROJECT`), title `[<Key>] <title>`, metadata
     `ticket_issue_id` + `ticket_url`, and — since MAQ-13 — `worktree_path`
-    pointing at the issue's sibling worktree
+    pointing at the issue's sibling worktree. A refused claim (unknown
+    `repo:<slug>`) inserts status `pending_approval` plus a `task_context`
+    observation naming the slug instead (R-03)
   - a `ticket_issue_map` row — `pending_state` = "In Progress"
 - the map row's primary key is the provider issue ID, so the INSERT **is**
   the claim: `ON CONFLICT DO NOTHING` + rollback makes re-claims no-ops
@@ -36,20 +38,33 @@ provider implementation (`linear.go` for Linear).
   for bad JSON/gate/path; `UnknownRepoError` for a label with no entry) —
   never guessed around. Unset env = zero-config: `ResolveOrDefault("")` → the
   deployment repo (`WorktreeRepo`), identical to pre-ADR behavior.
-- **Sibling worktree provisioning (MAQ-13):** before claiming, the bridge
-  provisions the issue's worktree (`EnsureIssueWorktree`,
-  `internal/pipeline/worktree.go`) — house convention: `<repoBase>.<slug>`
-  sibling of the repo root (e.g. `~/code/maquinista.maq13`), branch `<slug>`
-  (`maq13`), branched from `origin/main` (fallback `origin/HEAD`, `HEAD`);
-  slug = lowercased issue key with non-alphanumerics stripped. Idempotent:
-  existing worktrees are reused, existing branches are attached, non-git
-  directories at the target path are refused. The repo root comes from
-  `MAQUINISTA_TICKETS_REPO`, defaulting to the orchestrator cwd's git root;
-  unresolvable is logged once at startup. Provisioning is best effort: a
-  failure claims the task WITHOUT `worktree_path` and the task scheduler
-  parks it needs-human (below) — the loud path, never a spawn wedge. This
+- **Per-task sibling worktree provisioning (MAQ-13, ADR-0016 R-03):**
+  before claiming, the bridge resolves the ticket's repo and provisions the
+  issue's worktree (`EnsureIssueWorktreeFrom`, `internal/pipeline/worktree.go`)
+  — house convention unchanged, now per repo: `<repoBase>.<slug>` sibling of
+  the task repo root (e.g. `~/code/maquinista.maq13`,
+  `~/code/arapuka.maq62`), branch `<slug>` (`maq13`), branched from the
+  registry entry's `base` (`origin/main` default; fallback `origin/HEAD`,
+  `HEAD` only for the default base). A configured foreign base is
+  authoritative — missing means provisioning fails loudly, never a different
+  branch. Slug = lowercased issue key with non-alphanumerics stripped.
+  Idempotent: existing worktrees are reused, existing branches are attached,
+  non-git directories at the target path are refused. A label-free ticket
+  uses the deployment repo (`MAQUINISTA_TICKETS_REPO`, defaulting to the
+  orchestrator cwd's git root) exactly as before. An unknown `repo:<slug>`
+  (or malformed registry) is **never guessed**: the claim lands
+  `pending_approval` with one precise observation naming the slug, so a human
+  can add the registry entry — and the fixed entry can actually re-enter:
+  `maquinista requeue` re-reads the registry, provisions the worktree and
+  only then flips the task to `ready` (see the requeue verb below). The
+  observation states when the edit lands, because the two registry forms
+  differ: `@file` is re-read per attempt, inline JSON is fixed at process
+  start and needs a daemon restart. Provisioning otherwise remains best effort: a
+  failure (including a configured `base` that does not resolve) claims the
+  task WITHOUT `worktree_path` and the task scheduler parks it needs-human
+  (below) — the loud path, never a spawn wedge. This
   replaces the manual `git worktree add` + SQL fix the MAQ-9..12 incident
-  needed
+  needed and closes the MAQ-62 wrong-repo worktree
 - claimed tasks flow through the task-scheduler → EnsureAgent → agent_inbox
   path (wired in `orchestrator start` since EX-07, see "Task scheduler"
   below); bridge tasks carry no `metadata.role` and claim as default
@@ -918,6 +933,26 @@ semantics) and stamps a task_context observation naming the `--by` actor
 one-liner on the Pipeline topic. A non-`pending_approval` task is a hard
 error — the guarded UPDATE's rowcount is the exactly-once guard.
 
+A task parked by a REFUSED claim is the case that rule alone could not
+release: it has no worktree, so flipping it to `ready` re-entered the claim
+with nothing to spawn and the scheduler parked it again (ready → refused →
+`pending_approval` → ready …), leaving a hand-written UPDATE as the only
+exit. `RequeueParkedClaim` closes it as a transition rather than a
+workaround: from `pending_approval` with a NULL (or empty) `worktree_path`
+it re-reads `MAQUINISTA_REPOS` (fresh, per attempt — a cached copy would
+re-report the failure it was called to fix), resolves the `repo:<slug>` and
+`issue_key` the claim recorded in `metadata` (`issue_key` falls back to the
+`[KEY]` title prefix for rows that predate the field), provisions the
+sibling worktree, and only then flips to `ready` with `worktree_path` set
+**in the same UPDATE** (`db.RequeueTaskProvisioned`, guarded on
+`pending_approval AND (worktree_path IS NULL OR worktree_path = '')`,
+rowcount = exactly once) — so the scheduler can never observe the
+ready-without-worktree state.
+Every failure leaves the task parked and names what is still missing
+(unknown slug, invalid registry, unprovisionable repo); a park with no repo
+evidence is refused rather than guessed into the deployment repo. Tasks that
+already own a worktree take the plain verb, unchanged.
+
 ## Env contract
 
 | Variable | Meaning | Default |
@@ -1052,9 +1087,10 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
      decision C(b): `go build` does not compile `_test.go` files, so a red
      test or a removed test-only dependency slips past the build leg;
      `-p 1` since 2026-12-07/MAQ-277: DB-backed suites spin a disposable
-     Postgres container per test (`dbtest.PgContainer`), and the default
-     multi-package parallel churn on this co-tenanted box has signal-killed
-     the test binary mid-suite — a bare `FAIL` with no `--- FAIL` block on a
+     Postgres container per test process (`dbtest.PgContainer`, fresh
+     database per test), and the default multi-package parallel churn on
+     this co-tenanted box has signal-killed the test binary mid-suite — a
+     bare `FAIL` with no `--- FAIL` block on a
      branch that passes serialized. Serialization keeps the verdict
      identical and the wall time (~7 min for a six-package selection) inside
      `testGateTimeout`).

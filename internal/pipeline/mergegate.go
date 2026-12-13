@@ -98,7 +98,8 @@ const (
 	buildGateTimeout = 10 * time.Minute
 	// testGateTimeout caps the test leg the same way. Typical cost is the
 	// touched packages only (most are seconds); the heaviest package
-	// (internal/pipeline — container per test) needs ~4min warm and
+	// (internal/pipeline — one Postgres container per test process, one
+	// database per test) needs ~4min warm and
 	// longer than go test's stock 10m package alarm whenever the healer
 	// fleet runs on this box (MAQ-275 heal round: the alarm fired mid-test
 	// while the suite was still progressing normally — four consecutive
@@ -134,11 +135,12 @@ const (
 // A var so tests can substitute a stub; production always runs the stock Go
 // toolchain from PATH.
 //
-// `-p 1` serializes package execution: DB-backed suites here spin a disposable
-// Postgres container per test (dbtest.PgContainer), and when several packages
-// churn containers concurrently — the default multi-package `go test` runs
-// them in parallel — peak memory (containers + parallel compiles) on this
-// co-tenanted box has killed the test binary mid-suite: a bare `FAIL` with no
+// `-p 1` serializes package execution: DB-backed suites here each spin a
+// disposable Postgres container per test process (dbtest.PgContainer, with a
+// fresh database per test), and when several packages churn containers
+// concurrently — the default multi-package `go test` runs them in parallel —
+// peak memory (containers + parallel compiles) on this co-tenanted box has
+// killed the test binary mid-suite: a bare `FAIL` with no
 // `--- FAIL` block on a branch whose full suite passes serialized (the
 // 2026-12-07 MAQ-277 gate red: approved twice, green in isolation, dead at
 // end-of-suite). Same tests, same verdicts — scheduling only.
