@@ -123,7 +123,7 @@ func LoadConfig() (*Config, error) {
 		}
 	}
 
-	return cfg
+	return cfg, nil
 }
 
 // parseTrustedProxies accepts a comma-separated list of CIDRs (bare IPs are
