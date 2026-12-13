@@ -203,12 +203,21 @@ func TestGateTree_InvisibleToLeakChecks(t *testing.T) {
 	}
 	defer cleanup()
 
-	// The materialized tree must NOT be a mergegate-prefixed path in
-	// TempDir, and must NOT be registered in the task repo's worktree
-	// registry — both are things the suite asserts on while running inside
-	// the gate.
-	if leftovers, _ := filepath.Glob(filepath.Join(os.TempDir(), mergeGateDirPrefix+"*")); len(leftovers) != 0 {
-		t.Errorf("gate tree visible to the mergegate leak glob: %v", leftovers)
+	// The materialized tree must NOT be a mergegate-prefixed path in the
+	// resolved workspace root (private per test via initRemoteTrio) or the
+	// legacy shared TempDir, and must NOT be registered in the task repo's
+	// worktree registry — both are things the suite asserts on while running
+	// inside the gate. Same roots as assertNoGateLeak, deduped: gateTree now
+	// materializes under workspaceTmpRoot, so globbing only os.TempDir()
+	// would silently stop observing the tree this test guards.
+	roots := []string{workspaceTmpRoot(admin)}
+	if tmp := os.TempDir(); filepath.Clean(tmp) != filepath.Clean(roots[0]) {
+		roots = append(roots, tmp)
+	}
+	for _, root := range roots {
+		if leftovers, _ := filepath.Glob(filepath.Join(root, mergeGateDirPrefix+"*")); len(leftovers) != 0 {
+			t.Errorf("gate tree visible to the mergegate leak glob under %s: %v", root, leftovers)
+		}
 	}
 	if out := gitRun(t, admin, "worktree", "list", "--porcelain"); strings.Contains(out, dir) {
 		t.Errorf("gate tree registered in the task repo's worktree registry:\n%s", out)
