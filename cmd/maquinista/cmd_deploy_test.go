@@ -300,6 +300,7 @@ func TestDeployPlanListsAllSteps(t *testing.T) {
 	for _, want := range []string{
 		"/box/code/maquinista",
 		"git pull --rebase origin main",
+		"make dashboard-check",
 		"SKIP_DASHBOARD=1 make build-go",
 		deployStagingName,
 		"migrate",

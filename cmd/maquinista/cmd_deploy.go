@@ -62,7 +62,8 @@ Preflight (read-only):
   - refuses while task-bound agents are mid-flight without --yes (swaps
     are only safe between rounds)
 
-Sequence: git pull --rebase origin main → SKIP_DASHBOARD=1 make build-go
+Sequence: git pull --rebase origin main → make dashboard-check (refuse
+stale embedded UI) → SKIP_DASHBOARD=1 make build-go
 (staged) → staged binary ` + "`migrate`" + ` → systemctl stop → wait for the
 orchestrator process to exit → cp into place → systemctl start → health
 check (unit active + panic/fatal/ERROR journal scan over the first 30s)
@@ -203,13 +204,14 @@ func (dc *deployCtx) printPlan() {
 	fmt.Printf("    unit:  %s\n", dc.unit)
 	fmt.Printf("    steps:\n")
 	fmt.Printf("      1. git pull --rebase origin main\n")
-	fmt.Printf("      2. SKIP_DASHBOARD=1 make build-go (staged → %s)\n", deployStagingName)
-	fmt.Printf("      3. %s migrate\n", deployStagingName)
-	fmt.Printf("      4. sudo -n systemctl stop %s\n", dc.unit)
-	fmt.Printf("      5. wait for %q processes to exit\n", deployWaitProc)
-	fmt.Printf("      6. cp %s → %s\n", deployStagingName, dc.binaryPath())
-	fmt.Printf("      7. sudo -n systemctl start %s\n", dc.unit)
-	fmt.Printf("      8. health check: unit active + journal scan over first %s (gates exit code)\n", deployHealthWindow)
+	fmt.Printf("      2. make dashboard-check (refuse a stale embedded UI bundle)\n")
+	fmt.Printf("      3. SKIP_DASHBOARD=1 make build-go (staged → %s)\n", deployStagingName)
+	fmt.Printf("      4. %s migrate\n", deployStagingName)
+	fmt.Printf("      5. sudo -n systemctl stop %s\n", dc.unit)
+	fmt.Printf("      6. wait for %q processes to exit\n", deployWaitProc)
+	fmt.Printf("      7. cp %s → %s\n", deployStagingName, dc.binaryPath())
+	fmt.Printf("      8. sudo -n systemctl start %s\n", dc.unit)
+	fmt.Printf("      9. health check: unit active + journal scan over first %s (gates exit code)\n", deployHealthWindow)
 }
 
 // execute runs the plan for real.
@@ -229,7 +231,19 @@ func (dc *deployCtx) execute() error {
 	}
 	fmt.Printf("==> now at %s %s\n", short7(head), strings.TrimSpace(commit))
 
-	// 2. build staged (SKIP_DASHBOARD=1 — dashboard ships as standalone.tgz).
+	// 2. Dashboard bundle freshness — the embedded UI is whatever
+	// standalone.tgz is committed. Never silently ship a bundle built from
+	// different sources; the override is an explicit operator decision.
+	if os.Getenv("MAQ_DEPLOY_ALLOW_STALE_DASHBOARD") == "1" {
+		fmt.Println("==> WARN: MAQ_DEPLOY_ALLOW_STALE_DASHBOARD=1 — skipping dashboard freshness check")
+	} else {
+		fmt.Println("==> checking dashboard bundle freshness")
+		if out, err := runCaptureDir(dc.repoDir, "make", "dashboard-check"); err != nil {
+			return fmt.Errorf("dashboard bundle is stale — refusing to deploy: %w\n%s\nRepack with Node 22 (make dashboard-repack), commit standalone.tgz + maquinista-ui/SOURCE.sha, and deploy that commit. Explicit override: MAQ_DEPLOY_ALLOW_STALE_DASHBOARD=1", err, out)
+		}
+	}
+
+	// 3. build staged (SKIP_DASHBOARD=1 — dashboard ships as standalone.tgz).
 	staging := filepath.Join(dc.repoDir, deployStagingName)
 	_ = os.Remove(staging)
 	fmt.Println("==> building (SKIP_DASHBOARD=1 make build-go)")

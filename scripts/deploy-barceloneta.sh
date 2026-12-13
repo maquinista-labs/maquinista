@@ -10,10 +10,11 @@
 #
 # Local (barceloneta) steps:
 #   1. git pull --rebase origin main      (deploy = fast-forward to what playa pushed)
-#   2. SKIP_DASHBOARD=1 make build-go     (binary only — dashboard ships as standalone.tgz)
-#   3. ./maquinista migrate               (migrations only ever ADD files — idempotent)
-#   4. systemctl restart maquinista
-#   5. health check: unit active + no error/panic/fatal in the first 30s of logs
+#   2. make dashboard-check               (refuse a standalone.tgz built from other sources)
+#   3. SKIP_DASHBOARD=1 make build-go     (binary only — dashboard ships as standalone.tgz)
+#   4. ./maquinista migrate               (migrations only ever ADD files — idempotent)
+#   5. systemctl restart maquinista
+#   6. health check: unit active + no error/panic/fatal in the first 30s of logs
 set -euo pipefail
 
 REPO_DIR="/home/barceloneta/code/maquinista"
@@ -36,6 +37,21 @@ export PATH="/home/barceloneta/.local/bin:/usr/local/go/bin:/usr/local/bin:$PATH
 echo "==> git pull --rebase (was $(git rev-parse --short HEAD))"
 git pull --rebase origin main
 echo "==> now at $(git rev-parse --short HEAD) $(git log -1 --format=%s)"
+
+# The embedded dashboard is whatever standalone.tgz was committed. Refuse
+# to ship a bundle whose SOURCE.sha does not match the UI sources at this
+# commit; the override exists only for an explicit, understood exception.
+if [ "${MAQ_DEPLOY_ALLOW_STALE_DASHBOARD:-0}" = "1" ]; then
+  echo "==> WARN: MAQ_DEPLOY_ALLOW_STALE_DASHBOARD=1 — skipping dashboard freshness check"
+else
+  echo "==> checking dashboard bundle freshness"
+  if ! make dashboard-check; then
+    echo "ERROR: dashboard bundle is stale. Refusing to deploy it." >&2
+    echo "       Repack with Node 22 (make dashboard-repack), commit standalone.tgz + maquinista-ui/SOURCE.sha," >&2
+    echo "       and deploy that commit. To override explicitly: MAQ_DEPLOY_ALLOW_STALE_DASHBOARD=1 $0" >&2
+    exit 1
+  fi
+fi
 
 echo "==> building (SKIP_DASHBOARD=1 make build-go)"
 SKIP_DASHBOARD=1 make build-go

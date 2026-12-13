@@ -38,8 +38,10 @@ maquinista-ui/src  --npm build-->  maquinista-ui/.next/standalone
 
 `internal/dashboard/embed.go` still embeds `standalone.tgz`; `make build`
 builds the UI slice and refreshes that tarball before linking the agent
-binary. `SKIP_DASHBOARD=1 make build` keeps using the committed tarball.
-Binary behavior and the `dashboard start` extraction path are unchanged.
+binary when the tracked source fingerprint differs from the tarball's
+`SOURCE.sha` stamp. `SKIP_DASHBOARD=1 make build` keeps using the committed
+tarball but refuses when it is stale (`make dashboard-check`). Binary
+behavior and the `dashboard start` extraction path are unchanged.
 
 The UI's `src/app/api/*` routes still talk to Postgres directly in this phase
 (accepted transitional state). MAQ-87 moves that data layer behind gateway
@@ -52,6 +54,7 @@ endpoints; MAQ-88 removes the DSN from the UI deployment.
 | Agent (unchanged) | `make test` / `make vet` |
 | UI lint | `make ui-lint` |
 | UI build | `make ui-build` (or `make build` for the packaged artifact) |
+| UI bundle freshness | `make dashboard-check` (content hash vs `SOURCE.sha`) |
 | Router | `make router-test` |
 
 `make ci` runs all three in sequence for a local pre-push check. The pipeline
