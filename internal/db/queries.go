@@ -917,6 +917,20 @@ func FailMerge(pool *pgxpool.Pool, id int64, errMsg string) error {
 // Used when CI is still running or a human approval is required. Guarded on
 // 'merging': an entry that raced to a terminal state in another arm must not
 // be resurrected (EX-06 review follow-up).
+func ReleaseMergeEntry(pool *pgxpool.Pool, id int64) error {
+	_, err := pool.Exec(context.Background(), `
+		UPDATE merge_queue
+		SET    status     = 'pending',
+		       started_at = NULL
+		WHERE  id = $1
+		  AND  status = 'merging'
+	`, id)
+	if err != nil {
+		return fmt.Errorf("releasing merge entry: %w", err)
+	}
+	return nil
+}
+
 // RecordGatedSHA stamps a merge-queue entry with the immutable commit the
 // quality gate is about to validate (MAQ-352). The entry's branch is a moving
 // ref, so commit_sha is the only record of which tree a verdict belongs to:
@@ -935,18 +949,46 @@ func RecordGatedSHA(pool *pgxpool.Pool, id int64, sha string) error {
 	return nil
 }
 
-func ReleaseMergeEntry(pool *pgxpool.Pool, id int64) error {
-	_, err := pool.Exec(context.Background(), `
-		UPDATE merge_queue
-		SET    status     = 'pending',
-		       started_at = NULL
-		WHERE  id = $1
-		  AND  status = 'merging'
-	`, id)
+// CountMergeFailuresForCommit returns how many terminal merge failures still
+// count against one tree (MAQ-353): failures recorded for this task, against
+// this exact commit_sha, completed after the human's last approve.
+//
+// The retry budget belongs to a TREE, not to the task's lifetime. Until
+// MAQ-353 both runaway guards — this one in the enqueue pass and the gate
+// round cap in parkGateFailure — counted every failure the task had ever
+// recorded, so the counters only ever grew: a task parked after three failures
+// across three different commits stayed parked forever, and the documented
+// escape hatch ("fix and re-push, then approve to retry") could not work,
+// because re-approving re-entered the same exhausted counter. Live 12/12: four
+// tasks sat in Needs Human with review rounds and merge failures that no new
+// verdict, push or approve could reset.
+//
+// Two events now start a fresh budget, and both are material changes to what is
+// being judged: a push (a new commit_sha) and a human approve (approved_at).
+// An unchanged tree keeps its spent budget — that is what makes the park mean
+// something: three failures against the same commit is a real break, not a
+// treadmill.
+//
+// sha == "" means the tip could not be resolved (failed fetch, deleted branch):
+// the caller has no tree to judge, so the count falls back to the unscoped
+// failures — the bucket legacy pre-MAQ-352 rows live in, and the only one that
+// can still loop (the cooldown is what throttles it).
+func CountMergeFailuresForCommit(pool *pgxpool.Pool, taskID, sha string) (int, error) {
+	var n int
+	err := pool.QueryRow(context.Background(), `
+		SELECT count(*)::int
+		FROM   merge_queue f
+		JOIN   tasks t ON t.id = f.task_id
+		WHERE  f.task_id = $1
+		  AND  f.status   = 'failed'
+		  AND  f.completed_at > COALESCE(t.approved_at, 'epoch'::timestamptz)
+		  AND  (f.commit_sha = NULLIF($2, '')
+		        OR (NULLIF($2, '') IS NULL AND COALESCE(f.commit_sha, '') = ''))
+	`, taskID, sha).Scan(&n)
 	if err != nil {
-		return fmt.Errorf("releasing merge entry: %w", err)
+		return 0, fmt.Errorf("counting merge failures for commit: %w", err)
 	}
-	return nil
+	return n, nil
 }
 
 // ReleaseStaleMergeEntries returns merge-queue entries stuck in 'merging'
