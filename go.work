@@ -1,0 +1,10 @@
+go 1.25.0
+
+// MAQ-85: the monorepo spans two Go modules. The workspace makes the whole
+// tree addressable from the root (and keeps `go test ./maquinista-router`
+// valid for tooling that predates module-aware gates), while each slice
+// remains independently buildable.
+use (
+	.
+	./maquinista-router
+)

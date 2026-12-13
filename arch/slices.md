@@ -57,3 +57,18 @@ endpoints; MAQ-88 removes the DSN from the UI deployment.
 `make ci` runs all three in sequence for a local pre-push check. The pipeline
 harness runs the same per-slice targets independently; the agent gate remains
 the unchanged `make test` + `make vet`.
+
+## Go workspace
+
+`go.work` joins the two Go modules for root-level tooling, so an explicit
+path into the router slice resolves from the repo root:
+
+```
+go test ./maquinista-router
+```
+
+Each module still owns its own `go.mod` (and stays independently
+buildable/deployable); the workspace only removes the “outside main module”
+edge for commands run from the repo root. The merge gate's module-aware legs
+(`goModuleRoots` / `touchedModules`) do not depend on it — they address each
+module explicitly.

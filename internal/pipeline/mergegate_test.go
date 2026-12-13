@@ -143,13 +143,12 @@ func TestGateLeaksConcurrentOwner(t *testing.T) {
 		return dir
 	}
 
-	// An exited process's pid: start sleep, reap it, reuse the pid.
-	gone := exec.Command("sleep", "0.05")
-	if err := gone.Start(); err != nil {
-		t.Skipf("no sleep(1) on this box: %v", err)
-	}
-	_, _ = gone.Process.Wait()
-	deadPID := strconv.Itoa(gone.Process.Pid)
+	// A dead owner: use a pid above the kernel's pid_max so it cannot be
+	// reused while the test runs. A just-reaped child is not safe here —
+	// under the healer fleet's process churn that pid can be recycled
+	// between Wait and gateLeaks' liveness probe, making the "dead owner"
+	// tree look live and flaking the check.
+	deadPID := "2147483647"
 
 	liveDir := stamp("live", strconv.Itoa(neighbor.Process.Pid))
 	deadDir := stamp("dead", deadPID)
@@ -710,6 +709,20 @@ func TestTouchedModules_SelectsOwningModule(t *testing.T) {
 		want := ".<|>./sub"
 		if got != want {
 			t.Errorf("selection = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("single-character nested module owns its files", func(t *testing.T) {
+		repo, base := gateRepoAtBase(t,
+			map[string]string{"go.mod": gateGoMod, "main.go": gateMain},
+			map[string]string{
+				"a/go.mod": "module maqgate/a\n\ngo 1.21\n",
+				"a/a.go":   "package a\n",
+			})
+		got := mustTouchedModules(t, repo, base)
+		want := "a<|>./..."
+		if got != want {
+			t.Errorf("selection = %q, want %q (raw path-length comparison must not prefer the root sentinel)", got, want)
 		}
 	})
 }

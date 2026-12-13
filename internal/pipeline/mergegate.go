@@ -652,15 +652,16 @@ func touchedModules(dir string, mods []string, baseRef string) ([]gateModule, er
 // "" when the file lives outside every module.
 func ownerModule(mods []string, file string) string {
 	best := ""
+	bestLen := -1
 	for _, mod := range mods {
 		if mod == "." {
 			if best == "" {
-				best = "."
+				best, bestLen = ".", 0
 			}
 			continue
 		}
-		if (file == mod || strings.HasPrefix(file, mod+"/")) && len(mod) > len(best) {
-			best = mod
+		if (file == mod || strings.HasPrefix(file, mod+"/")) && len(mod) > bestLen {
+			best, bestLen = mod, len(mod)
 		}
 	}
 	return best
