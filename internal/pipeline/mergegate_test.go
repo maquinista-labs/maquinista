@@ -90,8 +90,84 @@ func assertNoGateLeak(t *testing.T, admin string) {
 			t.Errorf("gate worktree(s) leaked under %s: %v", root, leaks)
 		}
 	}
-	if out := gitRun(t, admin, "worktree", "list", "--porcelain"); strings.Contains(out, mergeGateDirPrefix) || strings.Contains(out, gateCloneDirPrefix) {
+	if out := gitRun(t, admin, "worktree", "list", "--porcelain"); len(gateRegistryLeaks(out, roots, mergeGateDirPrefix, gateCloneDirPrefix)) != 0 {
 		t.Errorf("gate worktree still registered in the repo:\n%s", out)
+	}
+}
+
+// gateRegistryLeaks returns the worktree paths from a `git worktree list
+// --porcelain` listing that are gate trees under one of roots. It matches
+// the path from the root prefix, never the whole listing: when the suite
+// itself runs INSIDE a gate clone, TMPDIR is that clone root, so every
+// t.TempDir path carries gateCloneDirPrefix in an ANCESTOR component. A
+// substring check over the listing then reads the test's own admin/worktree
+// as a leaked gate tree and reds every gate on a pipeline-touching branch
+// (the MAQ-29/30 false positive, resurfacing after the gate set TMPDIR to
+// its clone). A real leak is either a direct child named <prefix>* (legacy
+// mergegate/merge-up trees) or a worktree under a <prefix>* clone root
+// (gate materializes <clone>/tree) — never merely an ancestor of the test.
+func gateRegistryLeaks(porcelain string, roots []string, prefixes ...string) []string {
+	var leaks []string
+	for _, line := range strings.Split(porcelain, "\n") {
+		path, ok := strings.CutPrefix(line, "worktree ")
+		if !ok || path == "" {
+			continue
+		}
+		path = filepath.Clean(path)
+		underRoot := false
+		for _, root := range roots {
+			if strings.HasPrefix(path, filepath.Clean(root)+string(filepath.Separator)) {
+				underRoot = true
+				break
+			}
+		}
+		if !underRoot {
+			continue
+		}
+		base, parent := filepath.Base(path), filepath.Base(filepath.Dir(path))
+		for _, prefix := range prefixes {
+			if strings.HasPrefix(base, prefix) || strings.HasPrefix(parent, prefix) {
+				leaks = append(leaks, path)
+				break
+			}
+		}
+	}
+	return leaks
+}
+
+// TestGateRegistryLeaks_IgnoresHostCloneAncestor (MAQ-350 regression): the
+// suite runs inside a gate clone, so TMPDIR (and every t.TempDir) sits under
+// a maquinista-gateclone-* directory. The registry listing then contains the
+// test's own admin/worktree paths, whose ancestor carries the prefix — those
+// are the host, not leaks. Only a direct prefix-named child (or a worktree
+// inside one) is a leaked gate tree.
+func TestGateRegistryLeaks_IgnoresHostCloneAncestor(t *testing.T) {
+	root := t.TempDir()
+	hostAdmin := filepath.Join(root, gateCloneDirPrefix+"host", "TestFoo123", "003")
+	leakedTree := filepath.Join(root, gateCloneDirPrefix+"child", "tree")
+	leakedMergeGate := filepath.Join(root, mergeGateDirPrefix+"old")
+	porcelain := strings.Join([]string{
+		"worktree " + hostAdmin,
+		"HEAD abc",
+		"branch refs/heads/main",
+		"",
+		"worktree " + leakedTree,
+		"HEAD def",
+		"detached",
+		"",
+		"worktree " + leakedMergeGate,
+		"HEAD ghi",
+		"detached",
+	}, "\n")
+	got := gateRegistryLeaks(porcelain, []string{root}, mergeGateDirPrefix, gateCloneDirPrefix)
+	want := map[string]bool{leakedTree: true, leakedMergeGate: true}
+	if len(got) != len(want) {
+		t.Fatalf("leaks = %v, want exactly %v", got, want)
+	}
+	for _, p := range got {
+		if !want[p] {
+			t.Errorf("unexpected leak %q (host clone ancestor must not count)", p)
+		}
 	}
 }
 
