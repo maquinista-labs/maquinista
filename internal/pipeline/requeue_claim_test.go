@@ -1,0 +1,240 @@
+package pipeline
+
+// Recovery transitions for a claim refused before any worktree existed
+// (ADR-0016 R-03). The park note promises "fix the registry and requeue";
+// these tests pin that the promise is kept: the requeue re-reads the
+// registry, resolves the ticket's slug, provisions the worktree, and only
+// then flips pending_approval → ready — atomically, so no ready+NUL-worktree
+// state ever exists. Every failure must leave the task parked and name the
+// remaining problem instead of looping.
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// initRequeueRepo builds <tmp>/repo with a main branch and an origin/main
+// ref, so SiblingDir lands inside the test's temp dir and the worktree the
+// requeue provisions is cleaned up with it.
+func initRequeueRepo(t *testing.T) string {
+	t.Helper()
+	repo := filepath.Join(t.TempDir(), "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	run := func(args ...string) string {
+		t.Helper()
+		out, err := exec.Command("git", append([]string{"-C", repo}, args...)...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	run("init", "-b", "main")
+	run("config", "user.email", "test@maquinista")
+	run("config", "user.name", "test")
+	if err := os.WriteFile(filepath.Join(repo, "f.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run("add", ".")
+	run("commit", "-m", "init")
+	sha := run("rev-parse", "HEAD")
+	run("update-ref", "refs/remotes/origin/main", sha)
+	return repo
+}
+
+// seedRefusedClaim parks a task the way a refused claim parks it: no
+// worktree, plus whatever repo evidence the claim recorded.
+func seedRefusedClaim(t *testing.T, pool *pgxpool.Pool, taskID, title string, meta map[string]any) {
+	t.Helper()
+	raw := "{}"
+	if meta != nil {
+		b, err := json.Marshal(meta)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw = string(b)
+	}
+	execOK(t, pool, `
+		INSERT INTO tasks (id, title, status, worktree_path, metadata)
+		VALUES ($1, $2, 'pending_approval', NULL, $3::jsonb)
+	`, taskID, title, raw)
+}
+
+func taskState(t *testing.T, pool *pgxpool.Pool, taskID string) (status string, worktree *string) {
+	t.Helper()
+	if err := pool.QueryRow(context.Background(),
+		`SELECT status, worktree_path FROM tasks WHERE id = $1`, taskID).Scan(&status, &worktree); err != nil {
+		t.Fatalf("read task %s: %v", taskID, err)
+	}
+	return status, worktree
+}
+
+func observations(t *testing.T, pool *pgxpool.Pool, taskID string) string {
+	t.Helper()
+	var joined string
+	if err := pool.QueryRow(context.Background(),
+		`SELECT coalesce(string_agg(content, ' | '), '') FROM task_context WHERE task_id = $1`, taskID).Scan(&joined); err != nil {
+		t.Fatalf("read observations %s: %v", taskID, err)
+	}
+	return joined
+}
+
+func TestIssueKeyFromTaskTitle(t *testing.T) {
+	cases := map[string]string{
+		"[MAQ-66] Per-task worktree provisioning": "MAQ-66",
+		"[BRISA-101] thing":                       "BRISA-101",
+		"no prefix":                               "",
+		"[]":                                      "",
+		"[":                                       "",
+	}
+	for in, want := range cases {
+		if got := IssueKeyFromTaskTitle(in); got != want {
+			t.Errorf("IssueKeyFromTaskTitle(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// The whole point: a refused claim whose registry entry now exists must be
+// able to re-enter — provisioned, ready, with the path recorded in the same
+// transition and the recovery journaled.
+func TestRequeueParkedClaim_ProvisionsWorktree(t *testing.T) {
+	pool := testPool(t)
+	repo := initRequeueRepo(t)
+	t.Setenv(ReposEnv, fmt.Sprintf(`{"fixture":{"path":%q}}`, repo))
+	seedRefusedClaim(t, pool, "rq-prov", "[MAQ-901] thing", map[string]any{
+		"ticket_issue_id": "issue-901", "issue_key": "MAQ-901", "repo_slug": "fixture",
+	})
+
+	out, err := RequeueParkedClaim(context.Background(), pool, "rq-prov", "otavio")
+	if err != nil {
+		t.Fatalf("RequeueParkedClaim: %v", err)
+	}
+	if !out.Provisioned || out.RepoSlug != "fixture" {
+		t.Fatalf("outcome = %+v, want provisioned from fixture", out)
+	}
+	wantDir := SiblingDir(repo, "maq901")
+	if out.WorktreePath != wantDir {
+		t.Errorf("worktree = %q, want %q", out.WorktreePath, wantDir)
+	}
+	if _, err := os.Stat(filepath.Join(wantDir, ".git")); err != nil {
+		t.Errorf("worktree not provisioned on disk: %v", err)
+	}
+	status, worktree := taskState(t, pool, "rq-prov")
+	if status != "ready" {
+		t.Errorf("status = %q, want ready", status)
+	}
+	if worktree == nil || *worktree != wantDir {
+		t.Errorf("stored worktree = %v, want %q", worktree, wantDir)
+	}
+	if note := observations(t, pool, "rq-prov"); !strings.Contains(note, "repo:fixture") ||
+		!strings.Contains(note, "R-03 recovery") {
+		t.Errorf("recovery not journaled: %q", note)
+	}
+}
+
+// A registry that still does not resolve must not move the task: fail loudly,
+// stay parked, and keep the worktree slot empty for the real fix.
+func TestRequeueParkedClaim_UnknownSlugStaysParked(t *testing.T) {
+	pool := testPool(t)
+	repo := initRequeueRepo(t)
+	t.Setenv(ReposEnv, fmt.Sprintf(`{"other":{"path":%q}}`, repo))
+	seedRefusedClaim(t, pool, "rq-unknown", "[MAQ-902] thing", map[string]any{
+		"issue_key": "MAQ-902", "repo_slug": "fixture",
+	})
+
+	_, err := RequeueParkedClaim(context.Background(), pool, "rq-unknown", "otavio")
+	if err == nil {
+		t.Fatal("expected an error for an unresolved slug")
+	}
+	if !strings.Contains(err.Error(), "fixture") {
+		t.Errorf("error must name the slug: %v", err)
+	}
+	status, worktree := taskState(t, pool, "rq-unknown")
+	if status != "pending_approval" || worktree != nil {
+		t.Errorf("task moved on a failed recovery: status=%q worktree=%v", status, worktree)
+	}
+}
+
+// A malformed registry is the other half of the same park; it must fail the
+// same way rather than silently provisioning from the deployment repo.
+func TestRequeueParkedClaim_InvalidRegistryStaysParked(t *testing.T) {
+	pool := testPool(t)
+	t.Setenv(ReposEnv, `{"fixture":{"gate":"none"}}`) // no path
+	seedRefusedClaim(t, pool, "rq-invalid", "[MAQ-903] thing", map[string]any{
+		"issue_key": "MAQ-903", "repo_slug": "fixture",
+	})
+
+	_, err := RequeueParkedClaim(context.Background(), pool, "rq-invalid", "otavio")
+	if err == nil {
+		t.Fatal("expected an error for an invalid registry")
+	}
+	if status, _ := taskState(t, pool, "rq-invalid"); status != "pending_approval" {
+		t.Errorf("status = %q, want it still parked", status)
+	}
+}
+
+// A park with no repo evidence cannot be resolved into a repo: refuse with the
+// remedy instead of guessing the deployment repo.
+func TestRequeueParkedClaim_NoRepoEvidence(t *testing.T) {
+	pool := testPool(t)
+	seedRefusedClaim(t, pool, "rq-bare", "[MAQ-904] thing", map[string]any{"ticket_issue_id": "issue-904"})
+
+	_, err := RequeueParkedClaim(context.Background(), pool, "rq-bare", "otavio")
+	if err == nil {
+		t.Fatal("expected an error for a park without repo:<slug>")
+	}
+	if !strings.Contains(err.Error(), "repo:<slug>") {
+		t.Errorf("error must name the missing label: %v", err)
+	}
+	if status, _ := taskState(t, pool, "rq-bare"); status != "pending_approval" {
+		t.Errorf("status = %q, want it still parked", status)
+	}
+}
+
+// Review/fixer parks already own a worktree: the ordinary escape must stay
+// byte-for-byte (same worktree, no provisioning attempt, no registry read).
+func TestRequeueParkedClaim_KeepsExistingWorktree(t *testing.T) {
+	pool := testPool(t)
+	t.Setenv(ReposEnv, `not-json-at-all`) // must not even be consulted
+	execOK(t, pool, `
+		INSERT INTO tasks (id, title, status, worktree_path)
+		VALUES ('rq-keep', '[MAQ-905] thing', 'pending_approval', '/tmp/wt-keep')
+	`)
+
+	out, err := RequeueParkedClaim(context.Background(), pool, "rq-keep", "otavio")
+	if err != nil {
+		t.Fatalf("RequeueParkedClaim: %v", err)
+	}
+	if out.Provisioned {
+		t.Error("provisioned a task that already had a worktree")
+	}
+	if out.WorktreePath != "/tmp/wt-keep" {
+		t.Errorf("worktree = %q, want the preserved one", out.WorktreePath)
+	}
+	status, worktree := taskState(t, pool, "rq-keep")
+	if status != "ready" || worktree == nil || *worktree != "/tmp/wt-keep" {
+		t.Errorf("status=%q worktree=%v, want ready + /tmp/wt-keep", status, worktree)
+	}
+}
+
+// The transition only undoes the park — approve/reject stay terminal.
+func TestRequeueParkedClaim_RejectsOtherStatuses(t *testing.T) {
+	pool := testPool(t)
+	execOK(t, pool, `INSERT INTO tasks (id, title, status) VALUES ('rq-done', 'done', 'done')`)
+
+	if _, err := RequeueParkedClaim(context.Background(), pool, "rq-done", "otavio"); err == nil {
+		t.Fatal("expected requeue of a done task to fail")
+	}
+	if _, err := RequeueParkedClaim(context.Background(), pool, "rq-missing", "otavio"); err == nil {
+		t.Fatal("expected requeue of an unknown task to fail")
+	}
+}

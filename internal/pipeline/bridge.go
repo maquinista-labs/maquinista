@@ -106,7 +106,10 @@ func ClaimIssue(ctx context.Context, pool *pgxpool.Pool, iss Issue, teamID, proj
 // ClaimIssueParked claims the issue as a pending_approval task and records
 // one task_context observation in the same transaction (ADR-0016 R-03: a
 // refused claim must carry the precise reason — e.g. an unknown
-// `repo:<slug>` — so a human can fix the registry entry and requeue). The
+// `repo:<slug>` — so a human can fix the registry entry and requeue: the
+// requeue path (RequeueParkedClaim) re-reads the registry, provisions the
+// worktree and only then flips the task to ready, so the fixed label can
+// actually re-enter instead of parking again). The
 // map row still makes the INSERT the single-owner claim; re-ticks are no-ops.
 func ClaimIssueParked(ctx context.Context, pool *pgxpool.Pool, iss Issue, teamID, project, observation string) (bool, error) {
 	return claimIssue(ctx, pool, iss, teamID, project, nil, "pending_approval", observation)
@@ -124,7 +127,15 @@ func claimIssue(ctx context.Context, pool *pgxpool.Pool, iss Issue, teamID, proj
 
 	taskID := uuid.NewString()
 	priority := 5
-	meta := map[string]any{"ticket_issue_id": iss.ID, "ticket_url": iss.URL}
+	meta := map[string]any{"ticket_issue_id": iss.ID, "ticket_url": iss.URL, "issue_key": iss.Key}
+	// ADR-0016 R-03 recovery: a claim refused for a registry problem parks
+	// before any worktree exists, so the task row is the only place the
+	// requeue path can learn which repo to provision. Record the label's
+	// slug (never inferred from the path) so the sanctioned escape can
+	// re-resolve it once an operator fixes the registry.
+	if slug, labeled := iss.RepoSlug(); labeled {
+		meta["repo_slug"] = slug
+	}
 	if iss.HasLabel(HealLabelName) {
 		priority = HealTaskPriority
 		meta["role"] = HealerRole
@@ -282,12 +293,12 @@ func planClaimWorktree(cfg TicketsConfig, iss Issue) claimPlan {
 		var err error
 		reg, err = RepoRegistryFromEnv()
 		if err != nil {
-			return claimPlan{parkNote: fmt.Sprintf("repo:%s label present but %s is invalid: %v — add/fix the registry entry, then requeue this task (claim refused, never guessed)", slug, ReposEnv, err)}
+			return claimPlan{parkNote: fmt.Sprintf("repo:%s label present but %s is invalid: %v — fix the registry entry, then requeue this task: the requeue re-reads the registry, provisions the worktree and only then returns the task to ready (%s; claim refused, never guessed)", slug, ReposEnv, err, RegistryReadFreshness())}
 		}
 	}
 	entry, err := reg.Resolve(slug)
 	if err != nil {
-		return claimPlan{parkNote: fmt.Sprintf("repo:%s label names unknown slug %q (no %s entry) — add the registry entry, then requeue this task (claim refused, never guessed): %v", slug, slug, ReposEnv, err)}
+		return claimPlan{parkNote: fmt.Sprintf("repo:%s label names unknown slug %q (no %s entry) — add the registry entry, then requeue this task: the requeue re-reads the registry, provisions the worktree and only then returns the task to ready (%s; claim refused, never guessed): %v", slug, slug, ReposEnv, RegistryReadFreshness(), err)}
 	}
 	dir, err := EnsureIssueWorktreeFrom(entry.Path, entry.Base, iss)
 	if err != nil {

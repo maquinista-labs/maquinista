@@ -116,6 +116,24 @@ func RepoRegistryFromEnv() (*RepoRegistry, error) {
 	return ParseRepoRegistry(os.Getenv(ReposEnv))
 }
 
+// RegistryReadFreshness states when an operator's registry edit becomes
+// visible to a running daemon — the fact a refusal observation has to carry,
+// because "fix the registry and retry" is only true for one of the two forms.
+// The @file form is re-read on every read (an edit lands on the next attempt);
+// inline JSON lives in the process environment, so it only changes on restart.
+// Recovery paths (RequeueParkedClaim) read through RepoRegistryFromEnv per
+// attempt for exactly this reason; they cannot fix an inline value.
+func RegistryReadFreshness() string {
+	switch v := strings.TrimSpace(os.Getenv(ReposEnv)); {
+	case strings.HasPrefix(v, "@"):
+		return "the @file registry is re-read per attempt, so the edit takes effect on the next try"
+	case v == "":
+		return ReposEnv + " is unset in this process — set it and restart the daemon before retrying"
+	default:
+		return "inline " + ReposEnv + " is fixed at process start — edit it and restart the daemon before retrying"
+	}
+}
+
 // ParseRepoRegistry parses raw (inline JSON or @file) into a registry,
 // applying defaults (base origin/main, gate go) and validating every entry
 // eagerly. Unset/blank input → nil registry, nil error.

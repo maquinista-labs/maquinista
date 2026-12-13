@@ -53,7 +53,12 @@ provider implementation (`linear.go` for Linear).
   orchestrator cwd's git root) exactly as before. An unknown `repo:<slug>`
   (or malformed registry) is **never guessed**: the claim lands
   `pending_approval` with one precise observation naming the slug, so a human
-  can add the registry entry. Provisioning otherwise remains best effort: a
+  can add the registry entry — and the fixed entry can actually re-enter:
+  `maquinista requeue` re-reads the registry, provisions the worktree and
+  only then flips the task to `ready` (see the requeue verb below). The
+  observation states when the edit lands, because the two registry forms
+  differ: `@file` is re-read per attempt, inline JSON is fixed at process
+  start and needs a daemon restart. Provisioning otherwise remains best effort: a
   failure (including a configured `base` that does not resolve) claims the
   task WITHOUT `worktree_path` and the task scheduler parks it needs-human
   (below) — the loud path, never a spawn wedge. This
@@ -881,6 +886,24 @@ semantics) and stamps a task_context observation naming the `--by` actor
 (manual-ops traceability; `created_at` carries the when), plus a courtesy
 one-liner on the Pipeline topic. A non-`pending_approval` task is a hard
 error — the guarded UPDATE's rowcount is the exactly-once guard.
+
+A task parked by a REFUSED claim is the case that rule alone could not
+release: it has no worktree, so flipping it to `ready` re-entered the claim
+with nothing to spawn and the scheduler parked it again (ready → refused →
+`pending_approval` → ready …), leaving a hand-written UPDATE as the only
+exit. `RequeueParkedClaim` closes it as a transition rather than a
+workaround: from `pending_approval` with `worktree_path IS NULL` it re-reads
+`MAQUINISTA_REPOS` (fresh, per attempt — a cached copy would re-report the
+failure it was called to fix), resolves the `repo:<slug>` the claim
+recorded in `metadata` (or the `[KEY]` title prefix for rows that predate
+it), provisions the sibling worktree, and only then flips to `ready` with
+`worktree_path` set **in the same UPDATE** (`db.RequeueTaskProvisioned`,
+guarded on `pending_approval AND worktree_path IS NULL`, rowcount = exactly
+once) — so the scheduler can never observe the ready-without-worktree state.
+Every failure leaves the task parked and names what is still missing
+(unknown slug, invalid registry, unprovisionable repo); a park with no repo
+evidence is refused rather than guessed into the deployment repo. Tasks that
+already own a worktree take the plain verb, unchanged.
 
 ## Env contract
 
