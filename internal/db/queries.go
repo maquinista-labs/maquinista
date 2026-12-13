@@ -917,6 +917,24 @@ func FailMerge(pool *pgxpool.Pool, id int64, errMsg string) error {
 // Used when CI is still running or a human approval is required. Guarded on
 // 'merging': an entry that raced to a terminal state in another arm must not
 // be resurrected (EX-06 review follow-up).
+// RecordGatedSHA stamps a merge-queue entry with the immutable commit the
+// quality gate is about to validate (MAQ-352). The entry's branch is a moving
+// ref, so commit_sha is the only record of which tree a verdict belongs to:
+// written the moment the tip is pinned, before the build/test gate runs, so a
+// gate failure or a mid-gate tip move is traceable to an exact SHA instead of
+// to "whatever origin/<branch> meant at some point during those minutes".
+func RecordGatedSHA(pool *pgxpool.Pool, id int64, sha string) error {
+	_, err := pool.Exec(context.Background(), `
+		UPDATE merge_queue
+		SET    commit_sha = $2
+		WHERE  id = $1
+	`, id, sha)
+	if err != nil {
+		return fmt.Errorf("recording gated sha: %w", err)
+	}
+	return nil
+}
+
 func ReleaseMergeEntry(pool *pgxpool.Pool, id int64) error {
 	_, err := pool.Exec(context.Background(), `
 		UPDATE merge_queue
