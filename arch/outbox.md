@@ -68,6 +68,10 @@ fix is layering, not retry:
   `(task_id, kind) WHERE status IN ('pending','running')` makes the
   enqueue idempotent; `applied=false` raced rows never reach it).
 - `RunOutboxDrain` claims and executes: stale-guard → resolve branch →
+  delivery gate (MAQ-350: `CheckDelivery` fetches origin and requires
+  `origin/main..<branch>` plus the three-dot diff to be non-empty; an
+  empty artifact fails the intent BEFORE adopt/create, so the drainer
+  cannot record a URL for work that never left the guest) →
   adopt-first (`gh pr list --head`) → key match (`gh pr list` filtered on
   the bracketed `[MAQ-n]` carrier in title/body, MAQ-318) → else create
   (`gh pr create --head`, title prefixed with `[MAQ-n]` when the task
