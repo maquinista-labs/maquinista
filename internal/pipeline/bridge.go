@@ -41,7 +41,23 @@ type TicketsConfig struct {
 	// case-insensitive) allowed to drive comment verbs (MAQ-11). Empty is
 	// fail-closed: no comment ever approves.
 	Approvers []string
+	// OperatorAging is ADR-0017's aging re-ping window: an active operator
+	// card that has not changed state for this long gets one re-ping on the
+	// Operator queue topic (default 48h, MAQUINISTA_OPERATOR_AGING).
+	OperatorAging time.Duration
+	// OperatorAnomalyGrace is ADR-0017 §4's grace before an untyped Todo card
+	// (neither operator nor a machine queue label) is announced as an
+	// anomaly (default 24h, MAQUINISTA_OPERATOR_ANOMALY_GRACE).
+	OperatorAnomalyGrace time.Duration
 }
+
+const (
+	// DefaultOperatorAging is the ADR-0017 §2 re-ping window (48h).
+	DefaultOperatorAging = 48 * time.Hour
+	// DefaultOperatorAnomalyGrace keeps a freshly filed unlabeled card from
+	// alarming before its author has had a chance to add a queue label.
+	DefaultOperatorAnomalyGrace = 24 * time.Hour
+)
 
 // Enabled reports whether the bridge should run: both the credential and the
 // team are required. Anything else is a logged no-op at startup.
@@ -85,7 +101,25 @@ func FromEnv() TicketsConfig {
 			cfg.Approvers = append(cfg.Approvers, a)
 		}
 	}
+	cfg.OperatorAging = durationEnv("MAQUINISTA_OPERATOR_AGING", DefaultOperatorAging)
+	cfg.OperatorAnomalyGrace = durationEnv("MAQUINISTA_OPERATOR_ANOMALY_GRACE", DefaultOperatorAnomalyGrace)
 	return cfg
+}
+
+// durationEnv reads a positive Go duration from env, falling back to def on
+// unset/invalid input (invalid values are logged so a typo never silently
+// changes a human-facing window).
+func durationEnv(name string, def time.Duration) time.Duration {
+	v := strings.TrimSpace(os.Getenv(name))
+	if v == "" {
+		return def
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d <= 0 {
+		log.Printf("pipeline: invalid %s %q — using %s", name, v, def)
+		return def
+	}
+	return d
 }
 
 // HealTaskPriority is the tasks.priority claimed for heal-labeled intake
@@ -292,6 +326,17 @@ func RunBridge(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider, cfg
 		recordBridgeTick(ctx, pool, cfg.Provider, cfg.Interval, seen, claimed, err)
 		if err != nil {
 			log.Printf("pipeline: claim tick: %v", err)
+		}
+		// ADR-0017 OC-2: the operator-watcher leg rides the same bridge tick.
+		// It is a separate human queue — a watcher failure is logged but does
+		// not mark the intake poll failed (the claim tick already succeeded).
+		if src, ok := prov.(OperatorQueueSource); ok {
+			if _, werr := WatchOperatorQueue(ctx, pool, src, cfg.TeamID, OperatorWatchConfig{
+				Aging:        cfg.OperatorAging,
+				AnomalyGrace: cfg.OperatorAnomalyGrace,
+			}); werr != nil {
+				log.Printf("pipeline: operator watcher tick: %v", werr)
+			}
 		}
 		select {
 		case <-ctx.Done():

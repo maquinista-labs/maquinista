@@ -143,15 +143,57 @@ source for the maquinista-ops ticket-authoring section).
 
 **Anomaly invariant:** an active (`Todo`) card carrying *none* of the
 queue-class labels must not exist. Such a card is untyped — invisible to
-intake by construction and invisible to the human queue too. The OC-2
-watcher turns this into an Operator-topic alarm; until it lands, audit a
-board with the Linear filter `state = Todo AND labels none of (pipeline,
-heal, operator)` — expected empty. MAQ-60 is the named counterexample; it
-now carries `operator` and must stay impossible to reproduce.
+intake by construction and invisible to the human queue too. Since OC-2 the
+watcher enforces this: past the grace window it posts an anomaly line on
+the Operator queue topic, so MAQ-60's silent morning cannot recur. The
+board audit (`state = Todo AND labels none of (pipeline, heal, operator)`)
+remains the manual cross-check; expected empty.
 
 The label is a Linear board marker, not the local `operator_cards` table:
 the latter is the daemon doctor's dedup ledger for cards it files
 (ADR-0018 D5), not a queue classification.
+
+## Operator watcher — the human-debt ledger (ADR-0017 OC-2)
+
+`WatchOperatorQueue` rides the SAME `RunBridge` tick as intake and turns the
+operator queue into a push surface. It reads a provider-neutral snapshot
+(`OperatorQueueSource`, implemented by Linear: all `Todo` issues + every
+`operator`-labelled issue in any state) and posts into the dedicated
+**Operator queue** forum topic through the synthetic `operator` notifier
+agent (migration 057). The watcher never claims or mutates a card; Linear
+remains the source of truth.
+
+- **Events** — exactly-once per episode, driven by the local state row:
+  - **queue-entry** — a card becomes active (or receives `operator` while
+    already active): `[MAQ-n] title`, the one-line ask (first body line,
+    markdown stripped), and the Linear link.
+  - **48 h aging re-ping** — an active operator card with no board-state
+    change for `MAQUINISTA_OPERATOR_AGING` gets one re-ping per window. The
+    entry itself stamps `last_ping_at`, so an already-old card announced for
+    the first time does not immediately re-ping.
+  - **closure** — an active operator card reaching Done/Cancel emits one
+    ledger line. A card already closed before the watcher first saw it is
+    history, not a fresh closure.
+  - **anomaly** — a `Todo` card carrying neither `operator` nor a machine
+    queue label (`pipeline`/`heal`) past `MAQUINISTA_OPERATOR_ANOMALY_GRACE`
+    posts the "unclaimed and untyped" alarm once per episode.
+- **State (migration 057, `operator_queue_state`)** — one row per observed
+  card: board state/labels, active flag, aging and anomaly anchors, and the
+  announcement ledgers (`entry_announced_at`, `last_ping_at`,
+  `anomaly_announced_at`, `closed_at`). This is also the local mirror the
+  OC-3 dashboard Operator view will read; it never calls Linear.
+- **Topic provisioning** — the bot's topic provisioner (`ensureOperatorQueueTopic`,
+  same path as `ensurePipelineTopic`) creates the "Operator queue" topic +
+  owner binding for the synthetic `operator` agent when the seed row exists
+  and is unbound. It is a separate agent from `pipeline` on purpose: the
+  relay fans every outbox row to all owner bindings of an agent, so sharing
+  the pipeline notifier would mirror every merge/verdict note into the
+  human-debt ledger.
+- **Config** — `MAQUINISTA_OPERATOR_AGING` (default `48h`) and
+  `MAQUINISTA_OPERATOR_ANOMALY_GRACE` (default `24h`); invalid values fall
+  back loudly to the defaults. The watcher is enabled whenever the provider
+  supports the snapshot extension (Linear does); a watcher failure is logged
+  but does not mark the intake poll failed.
 
 ## Task scheduler (EX-07)
 
@@ -967,6 +1009,8 @@ already own a worktree take the plain verb, unchanged.
 | `MAQUINISTA_WORKSPACE_TMP_DIR` | root for throwaway pipeline trees (merge-gate clone, merge-up worktree) and the gate's TMPDIR/GOTMPDIR (ADR-0022 L2, MAQ-298); per-repo `workspace_tmp_dir` in `MAQUINISTA_REPOS` wins | `os.TempDir()` |
 | `MAQUINISTA_TICKETS_APPROVERS` | ticket-system identities (email or display name, comma-separated) allowed to drive comment verbs; empty = fail-closed | (nobody) |
 | `MAQUINISTA_TICKETS_POLL` | claim-loop interval; also the heartbeat's stall-bound unit (bound = 3× interval, floor 10m — MAQ-93) | `60s` |
+| `MAQUINISTA_OPERATOR_AGING` | operator-watcher aging re-ping window (ADR-0017 §2, OC-2): an active operator card unchanged for this long gets one re-ping on the Operator queue topic | `48h` |
+| `MAQUINISTA_OPERATOR_ANOMALY_GRACE` | grace before an untyped `Todo` card (neither `operator` nor `pipeline`/`heal`) is announced as an anomaly (ADR-0017 §4) | `24h` |
 | `MAQUINISTA_WATCHDOG_IDLE` | freeze silence bound: a live pipeline agent with no outbox row AND no transcript growth this long (past the spawn grace) is auto-retired and its work re-dispatched (MAQ-31); the effective value is shown on the dashboard health card (MAQ-343) | `30m` |
 | `MAQUINISTA_WATCHDOG_SPAWN` | freeze newborn grace: agents younger than this are never frozen (pi cold boot); also the dispatch-liveness bound (MAQ-54) — a spawn-expecting task with no live agent past this fires its one needs-human note | `10m` |
 | `MAQUINISTA_WATCHDOG_RESPAWN_CAP` | freeze→respawn circuit breaker: after this many `true_freeze` watchdog retires of one episode (task+round for reviewer/fixer, task for implementor) the next freeze parks needs-human instead of re-dispatching; `first_token_stall` (never-streamed) retires do not spend it (MAQ-343) | `3` |
