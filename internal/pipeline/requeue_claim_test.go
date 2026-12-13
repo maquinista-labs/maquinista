@@ -103,179 +103,181 @@ func TestIssueKeyFromTaskTitle(t *testing.T) {
 	}
 }
 
-// The whole point: a refused claim whose registry entry now exists must be
-// able to re-enter — provisioned, ready, with the path recorded in the same
-// transition and the recovery journaled.
-func TestRequeueParkedClaim_ProvisionsWorktree(t *testing.T) {
+// RequeueParkedClaim's recovery paths share ONE Postgres container for the
+// whole group (subtests, not separate top-level tests): the gate runs this
+// package under -p 1 on a co-tenanted box, and a container per scenario
+// churns dockerd/memory for no extra coverage. IDs are distinct per subtest
+// so the shared pool cannot leak state between them.
+func TestRequeueParkedClaim_Recovery(t *testing.T) {
 	pool := testPool(t)
-	repo := initRequeueRepo(t)
-	t.Setenv(ReposEnv, fmt.Sprintf(`{"fixture":{"path":%q}}`, repo))
-	seedRefusedClaim(t, pool, "rq-prov", "[MAQ-901] thing", map[string]any{
-		"ticket_issue_id": "issue-901", "issue_key": "MAQ-901", "repo_slug": "fixture",
+	ctx := context.Background()
+
+	// The whole point: a refused claim whose registry entry now exists must be
+	// able to re-enter — provisioned, ready, with the path recorded in the same
+	// transition and the recovery journaled.
+	t.Run("provisions worktree", func(t *testing.T) {
+		repo := initRequeueRepo(t)
+		t.Setenv(ReposEnv, fmt.Sprintf(`{"fixture":{"path":%q}}`, repo))
+		seedRefusedClaim(t, pool, "rq-prov", "[MAQ-901] thing", map[string]any{
+			"ticket_issue_id": "issue-901", "issue_key": "MAQ-901", "repo_slug": "fixture",
+		})
+
+		out, err := RequeueParkedClaim(ctx, pool, "rq-prov", "otavio")
+		if err != nil {
+			t.Fatalf("RequeueParkedClaim: %v", err)
+		}
+		if !out.Provisioned || out.RepoSlug != "fixture" {
+			t.Fatalf("outcome = %+v, want provisioned from fixture", out)
+		}
+		wantDir := SiblingDir(repo, "maq901")
+		if out.WorktreePath != wantDir {
+			t.Errorf("worktree = %q, want %q", out.WorktreePath, wantDir)
+		}
+		if _, err := os.Stat(filepath.Join(wantDir, ".git")); err != nil {
+			t.Errorf("worktree not provisioned on disk: %v", err)
+		}
+		status, worktree := taskState(t, pool, "rq-prov")
+		if status != "ready" {
+			t.Errorf("status = %q, want ready", status)
+		}
+		if worktree == nil || *worktree != wantDir {
+			t.Errorf("stored worktree = %v, want %q", worktree, wantDir)
+		}
+		if note := observations(t, pool, "rq-prov"); !strings.Contains(note, "repo:fixture") ||
+			!strings.Contains(note, "R-03 recovery") {
+			t.Errorf("recovery not journaled: %q", note)
+		}
 	})
 
-	out, err := RequeueParkedClaim(context.Background(), pool, "rq-prov", "otavio")
-	if err != nil {
-		t.Fatalf("RequeueParkedClaim: %v", err)
-	}
-	if !out.Provisioned || out.RepoSlug != "fixture" {
-		t.Fatalf("outcome = %+v, want provisioned from fixture", out)
-	}
-	wantDir := SiblingDir(repo, "maq901")
-	if out.WorktreePath != wantDir {
-		t.Errorf("worktree = %q, want %q", out.WorktreePath, wantDir)
-	}
-	if _, err := os.Stat(filepath.Join(wantDir, ".git")); err != nil {
-		t.Errorf("worktree not provisioned on disk: %v", err)
-	}
-	status, worktree := taskState(t, pool, "rq-prov")
-	if status != "ready" {
-		t.Errorf("status = %q, want ready", status)
-	}
-	if worktree == nil || *worktree != wantDir {
-		t.Errorf("stored worktree = %v, want %q", worktree, wantDir)
-	}
-	if note := observations(t, pool, "rq-prov"); !strings.Contains(note, "repo:fixture") ||
-		!strings.Contains(note, "R-03 recovery") {
-		t.Errorf("recovery not journaled: %q", note)
-	}
-}
+	// The claim records the issue key it wrote in metadata. That value wins
+	// over the title (the title is display text; metadata is the claim's own
+	// record), so a later title edit cannot provision the wrong branch.
+	t.Run("metadata issue key wins", func(t *testing.T) {
+		repo := initRequeueRepo(t)
+		t.Setenv(ReposEnv, fmt.Sprintf(`{"fixture":{"path":%q}}`, repo))
+		seedRefusedClaim(t, pool, "rq-key", "[MAQ-999] retitled later", map[string]any{
+			"issue_key": "MAQ-910", "repo_slug": "fixture",
+		})
 
-// The claim records the issue key it wrote in metadata. That value wins over
-// the title (the title is display text; metadata is the claim's own record),
-// so a later title edit cannot provision the wrong branch.
-func TestRequeueParkedClaim_MetadataIssueKeyWins(t *testing.T) {
-	pool := testPool(t)
-	repo := initRequeueRepo(t)
-	t.Setenv(ReposEnv, fmt.Sprintf(`{"fixture":{"path":%q}}`, repo))
-	seedRefusedClaim(t, pool, "rq-key", "[MAQ-999] retitled later", map[string]any{
-		"issue_key": "MAQ-910", "repo_slug": "fixture",
+		out, err := RequeueParkedClaim(ctx, pool, "rq-key", "otavio")
+		if err != nil {
+			t.Fatalf("RequeueParkedClaim: %v", err)
+		}
+		wantDir := SiblingDir(repo, "maq910")
+		if out.WorktreePath != wantDir {
+			t.Errorf("worktree = %q, want metadata key's %q", out.WorktreePath, wantDir)
+		}
 	})
 
-	out, err := RequeueParkedClaim(context.Background(), pool, "rq-key", "otavio")
-	if err != nil {
-		t.Fatalf("RequeueParkedClaim: %v", err)
-	}
-	wantDir := SiblingDir(repo, "maq910")
-	if out.WorktreePath != wantDir {
-		t.Errorf("worktree = %q, want metadata key's %q", out.WorktreePath, wantDir)
-	}
-}
+	// Rows predating the metadata field still recover from the [KEY] title
+	// prefix claimIssue wrote at claim time.
+	t.Run("title key fallback", func(t *testing.T) {
+		repo := initRequeueRepo(t)
+		t.Setenv(ReposEnv, fmt.Sprintf(`{"fixture":{"path":%q}}`, repo))
+		seedRefusedClaim(t, pool, "rq-title-key", "[MAQ-911] old row", map[string]any{
+			"repo_slug": "fixture",
+		})
 
-// Rows predating the metadata field still recover from the [KEY] title prefix
-// claimIssue wrote at claim time.
-func TestRequeueParkedClaim_TitleKeyFallback(t *testing.T) {
-	pool := testPool(t)
-	repo := initRequeueRepo(t)
-	t.Setenv(ReposEnv, fmt.Sprintf(`{"fixture":{"path":%q}}`, repo))
-	seedRefusedClaim(t, pool, "rq-title-key", "[MAQ-911] old row", map[string]any{
-		"repo_slug": "fixture",
+		out, err := RequeueParkedClaim(ctx, pool, "rq-title-key", "otavio")
+		if err != nil {
+			t.Fatalf("RequeueParkedClaim: %v", err)
+		}
+		wantDir := SiblingDir(repo, "maq911")
+		if out.WorktreePath != wantDir {
+			t.Errorf("worktree = %q, want title key's %q", out.WorktreePath, wantDir)
+		}
 	})
 
-	out, err := RequeueParkedClaim(context.Background(), pool, "rq-title-key", "otavio")
-	if err != nil {
-		t.Fatalf("RequeueParkedClaim: %v", err)
-	}
-	wantDir := SiblingDir(repo, "maq911")
-	if out.WorktreePath != wantDir {
-		t.Errorf("worktree = %q, want title key's %q", out.WorktreePath, wantDir)
-	}
-}
+	// A registry that still does not resolve must not move the task: fail
+	// loudly, stay parked, and keep the worktree slot empty for the real fix.
+	t.Run("unknown slug stays parked", func(t *testing.T) {
+		repo := initRequeueRepo(t)
+		t.Setenv(ReposEnv, fmt.Sprintf(`{"other":{"path":%q}}`, repo))
+		seedRefusedClaim(t, pool, "rq-unknown", "[MAQ-902] thing", map[string]any{
+			"issue_key": "MAQ-902", "repo_slug": "fixture",
+		})
 
-// A registry that still does not resolve must not move the task: fail loudly,
-// stay parked, and keep the worktree slot empty for the real fix.
-func TestRequeueParkedClaim_UnknownSlugStaysParked(t *testing.T) {
-	pool := testPool(t)
-	repo := initRequeueRepo(t)
-	t.Setenv(ReposEnv, fmt.Sprintf(`{"other":{"path":%q}}`, repo))
-	seedRefusedClaim(t, pool, "rq-unknown", "[MAQ-902] thing", map[string]any{
-		"issue_key": "MAQ-902", "repo_slug": "fixture",
+		_, err := RequeueParkedClaim(ctx, pool, "rq-unknown", "otavio")
+		if err == nil {
+			t.Fatal("expected an error for an unresolved slug")
+		}
+		if !strings.Contains(err.Error(), "fixture") {
+			t.Errorf("error must name the slug: %v", err)
+		}
+		status, worktree := taskState(t, pool, "rq-unknown")
+		if status != "pending_approval" || worktree != nil {
+			t.Errorf("task moved on a failed recovery: status=%q worktree=%v", status, worktree)
+		}
 	})
 
-	_, err := RequeueParkedClaim(context.Background(), pool, "rq-unknown", "otavio")
-	if err == nil {
-		t.Fatal("expected an error for an unresolved slug")
-	}
-	if !strings.Contains(err.Error(), "fixture") {
-		t.Errorf("error must name the slug: %v", err)
-	}
-	status, worktree := taskState(t, pool, "rq-unknown")
-	if status != "pending_approval" || worktree != nil {
-		t.Errorf("task moved on a failed recovery: status=%q worktree=%v", status, worktree)
-	}
-}
+	// A malformed registry is the other half of the same park; it must fail
+	// the same way rather than silently provisioning from the deployment repo.
+	t.Run("invalid registry stays parked", func(t *testing.T) {
+		t.Setenv(ReposEnv, `{"fixture":{"gate":"none"}}`) // no path
+		seedRefusedClaim(t, pool, "rq-invalid", "[MAQ-903] thing", map[string]any{
+			"issue_key": "MAQ-903", "repo_slug": "fixture",
+		})
 
-// A malformed registry is the other half of the same park; it must fail the
-// same way rather than silently provisioning from the deployment repo.
-func TestRequeueParkedClaim_InvalidRegistryStaysParked(t *testing.T) {
-	pool := testPool(t)
-	t.Setenv(ReposEnv, `{"fixture":{"gate":"none"}}`) // no path
-	seedRefusedClaim(t, pool, "rq-invalid", "[MAQ-903] thing", map[string]any{
-		"issue_key": "MAQ-903", "repo_slug": "fixture",
+		_, err := RequeueParkedClaim(ctx, pool, "rq-invalid", "otavio")
+		if err == nil {
+			t.Fatal("expected an error for an invalid registry")
+		}
+		if status, _ := taskState(t, pool, "rq-invalid"); status != "pending_approval" {
+			t.Errorf("status = %q, want it still parked", status)
+		}
 	})
 
-	_, err := RequeueParkedClaim(context.Background(), pool, "rq-invalid", "otavio")
-	if err == nil {
-		t.Fatal("expected an error for an invalid registry")
-	}
-	if status, _ := taskState(t, pool, "rq-invalid"); status != "pending_approval" {
-		t.Errorf("status = %q, want it still parked", status)
-	}
-}
+	// A park with no repo evidence cannot be resolved into a repo: refuse with
+	// the remedy instead of guessing the deployment repo.
+	t.Run("no repo evidence", func(t *testing.T) {
+		seedRefusedClaim(t, pool, "rq-bare", "[MAQ-904] thing", map[string]any{"ticket_issue_id": "issue-904"})
 
-// A park with no repo evidence cannot be resolved into a repo: refuse with the
-// remedy instead of guessing the deployment repo.
-func TestRequeueParkedClaim_NoRepoEvidence(t *testing.T) {
-	pool := testPool(t)
-	seedRefusedClaim(t, pool, "rq-bare", "[MAQ-904] thing", map[string]any{"ticket_issue_id": "issue-904"})
+		_, err := RequeueParkedClaim(ctx, pool, "rq-bare", "otavio")
+		if err == nil {
+			t.Fatal("expected an error for a park without repo:<slug>")
+		}
+		if !strings.Contains(err.Error(), "repo:<slug>") {
+			t.Errorf("error must name the missing label: %v", err)
+		}
+		if status, _ := taskState(t, pool, "rq-bare"); status != "pending_approval" {
+			t.Errorf("status = %q, want it still parked", status)
+		}
+	})
 
-	_, err := RequeueParkedClaim(context.Background(), pool, "rq-bare", "otavio")
-	if err == nil {
-		t.Fatal("expected an error for a park without repo:<slug>")
-	}
-	if !strings.Contains(err.Error(), "repo:<slug>") {
-		t.Errorf("error must name the missing label: %v", err)
-	}
-	if status, _ := taskState(t, pool, "rq-bare"); status != "pending_approval" {
-		t.Errorf("status = %q, want it still parked", status)
-	}
-}
+	// Review/fixer parks already own a worktree: the ordinary escape must stay
+	// byte-for-byte (same worktree, no provisioning attempt, no registry read).
+	t.Run("keeps existing worktree", func(t *testing.T) {
+		t.Setenv(ReposEnv, `not-json-at-all`) // must not even be consulted
+		execOK(t, pool, `
+			INSERT INTO tasks (id, title, status, worktree_path)
+			VALUES ('rq-keep', '[MAQ-905] thing', 'pending_approval', '/tmp/wt-keep')
+		`)
 
-// Review/fixer parks already own a worktree: the ordinary escape must stay
-// byte-for-byte (same worktree, no provisioning attempt, no registry read).
-func TestRequeueParkedClaim_KeepsExistingWorktree(t *testing.T) {
-	pool := testPool(t)
-	t.Setenv(ReposEnv, `not-json-at-all`) // must not even be consulted
-	execOK(t, pool, `
-		INSERT INTO tasks (id, title, status, worktree_path)
-		VALUES ('rq-keep', '[MAQ-905] thing', 'pending_approval', '/tmp/wt-keep')
-	`)
+		out, err := RequeueParkedClaim(ctx, pool, "rq-keep", "otavio")
+		if err != nil {
+			t.Fatalf("RequeueParkedClaim: %v", err)
+		}
+		if out.Provisioned {
+			t.Error("provisioned a task that already had a worktree")
+		}
+		if out.WorktreePath != "/tmp/wt-keep" {
+			t.Errorf("worktree = %q, want the preserved one", out.WorktreePath)
+		}
+		status, worktree := taskState(t, pool, "rq-keep")
+		if status != "ready" || worktree == nil || *worktree != "/tmp/wt-keep" {
+			t.Errorf("status=%q worktree=%v, want ready + /tmp/wt-keep", status, worktree)
+		}
+	})
 
-	out, err := RequeueParkedClaim(context.Background(), pool, "rq-keep", "otavio")
-	if err != nil {
-		t.Fatalf("RequeueParkedClaim: %v", err)
-	}
-	if out.Provisioned {
-		t.Error("provisioned a task that already had a worktree")
-	}
-	if out.WorktreePath != "/tmp/wt-keep" {
-		t.Errorf("worktree = %q, want the preserved one", out.WorktreePath)
-	}
-	status, worktree := taskState(t, pool, "rq-keep")
-	if status != "ready" || worktree == nil || *worktree != "/tmp/wt-keep" {
-		t.Errorf("status=%q worktree=%v, want ready + /tmp/wt-keep", status, worktree)
-	}
-}
+	// The transition only undoes the park — approve/reject stay terminal.
+	t.Run("rejects other statuses", func(t *testing.T) {
+		execOK(t, pool, `INSERT INTO tasks (id, title, status) VALUES ('rq-done', 'done', 'done')`)
 
-// The transition only undoes the park — approve/reject stay terminal.
-func TestRequeueParkedClaim_RejectsOtherStatuses(t *testing.T) {
-	pool := testPool(t)
-	execOK(t, pool, `INSERT INTO tasks (id, title, status) VALUES ('rq-done', 'done', 'done')`)
-
-	if _, err := RequeueParkedClaim(context.Background(), pool, "rq-done", "otavio"); err == nil {
-		t.Fatal("expected requeue of a done task to fail")
-	}
-	if _, err := RequeueParkedClaim(context.Background(), pool, "rq-missing", "otavio"); err == nil {
-		t.Fatal("expected requeue of an unknown task to fail")
-	}
+		if _, err := RequeueParkedClaim(ctx, pool, "rq-done", "otavio"); err == nil {
+			t.Fatal("expected requeue of a done task to fail")
+		}
+		if _, err := RequeueParkedClaim(ctx, pool, "rq-missing", "otavio"); err == nil {
+			t.Fatal("expected requeue of an unknown task to fail")
+		}
+	})
 }
