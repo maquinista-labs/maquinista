@@ -277,11 +277,22 @@ func RunMergeEnqueuePass(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfi
 	if cfg.Mode != MergeModeGH {
 		return 0, nil
 	}
+	// The cooldown reads a failure only while it is newer than the current
+	// arming (t.status_since, maintained by the tasks_status_since trigger).
+	// A failure the task has already recovered from — a push, a fresh verdict,
+	// a human approve or a healed conflict all move the task out of
+	// ready_to_merge and back in — no longer throttles the new tree: live 13/12,
+	// a green #165 (gate re-passed at 20:02) sat armed behind the 19:55 failure's
+	// 30m clock and waited 23 minutes for a merge nothing was going to stop.
+	// Repeated failures with no re-arming keep status_since older than the
+	// failure, so the hot-loop guard is unchanged (and the per-commit budget
+	// still caps the same tree).
 	rows, err := pool.Query(ctx, `
 		SELECT t.id,
 		       COALESCE(t.worktree_path, ''),
 		       COALESCE((SELECT max(f.completed_at) FROM merge_queue f
-		                 WHERE f.task_id = t.id AND f.status = 'failed'),
+		                 WHERE f.task_id = t.id AND f.status = 'failed'
+		                   AND f.completed_at > COALESCE(t.status_since, 'epoch'::timestamptz)),
 		               'epoch'::timestamptz) AS last_fail_at
 		FROM   tasks t
 		WHERE  t.status = 'ready_to_merge'
