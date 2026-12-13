@@ -28,10 +28,15 @@ type TicketsConfig struct {
 	TeamID   string
 	Project  string
 	Interval time.Duration
-	// Repo is the repo root sibling worktrees are provisioned from
-	// (MAQ-13). Empty → RunBridge resolves WorktreeRepo() once at startup;
-	// still empty → claims go out without a worktree and park needs-human.
+	// Repo is the deployment repo root: label-free tickets provision their
+	// sibling worktree from here (MAQ-13). Empty → RunBridge resolves
+	// WorktreeRepo() once at startup; still empty → label-free claims go out
+	// without a worktree and park needs-human.
 	Repo string
+	// Repos is the ADR-0016 repo registry: `repo:<slug>` labels resolve here
+	// to the task's repo path/base. Nil is the zero-config/unset case; a
+	// labeled ticket then has every slug unknown and is refused loudly.
+	Repos *RepoRegistry
 	// Approvers lists the ticket-system identities (email or display name,
 	// case-insensitive) allowed to drive comment verbs (MAQ-11). Empty is
 	// fail-closed: no comment ever approves.
@@ -52,6 +57,14 @@ func FromEnv() TicketsConfig {
 		TeamID:   os.Getenv("MAQUINISTA_TICKETS_TEAM_ID"),
 		Project:  os.Getenv("MAQUINISTA_TICKETS_PROJECT"),
 		Repo:     os.Getenv(WorktreeRepoEnv),
+	}
+	if reg, err := RepoRegistryFromEnv(); err != nil {
+		// Deployment-wide config rot. Keep it loud at startup; a labeled
+		// claim is refused (pending_approval + observation) rather than
+		// guessed around when the registry is re-read per ticket.
+		log.Printf("pipeline: %s: %v — labeled claims will be refused", ReposEnv, err)
+	} else {
+		cfg.Repos = reg
 	}
 	if cfg.Provider == "" {
 		cfg.Provider = "linear"
@@ -89,6 +102,25 @@ const HealTaskPriority = 7
 // issues claim as healer-role tasks at HealTaskPriority; everything else
 // claims as a plain implementor task at the schema default.
 func ClaimIssue(ctx context.Context, pool *pgxpool.Pool, iss Issue, teamID, project string, worktree *string) (bool, error) {
+	return claimIssue(ctx, pool, iss, teamID, project, worktree, "ready", "")
+}
+
+// ClaimIssueParked claims the issue as a pending_approval task and records
+// one task_context observation in the same transaction (ADR-0016 R-03: a
+// refused claim must carry the precise reason — e.g. an unknown
+// `repo:<slug>` — so a human can fix the registry entry and requeue: the
+// requeue path (RequeueParkedClaim) re-reads the registry, provisions the
+// worktree and only then flips the task to ready, so the fixed label can
+// actually re-enter instead of parking again). The
+// map row still makes the INSERT the single-owner claim; re-ticks are no-ops.
+func ClaimIssueParked(ctx context.Context, pool *pgxpool.Pool, iss Issue, teamID, project, observation string) (bool, error) {
+	return claimIssue(ctx, pool, iss, teamID, project, nil, "pending_approval", observation)
+}
+
+// claimIssue is the shared claim transaction. status is "ready" for ordinary
+// claims and "pending_approval" for a refused claim; observation is written
+// to task_context (kind observation) only when non-empty.
+func claimIssue(ctx context.Context, pool *pgxpool.Pool, iss Issue, teamID, project string, worktree *string, status, observation string) (bool, error) {
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		return false, fmt.Errorf("pipeline: begin claim tx: %w", err)
@@ -97,7 +129,15 @@ func ClaimIssue(ctx context.Context, pool *pgxpool.Pool, iss Issue, teamID, proj
 
 	taskID := uuid.NewString()
 	priority := 5
-	meta := map[string]any{"ticket_issue_id": iss.ID, "ticket_url": iss.URL}
+	meta := map[string]any{"ticket_issue_id": iss.ID, "ticket_url": iss.URL, "issue_key": iss.Key}
+	// ADR-0016 R-03 recovery: a claim refused for a registry problem parks
+	// before any worktree exists, so the task row is the only place the
+	// requeue path can learn which repo to provision. Record the label's
+	// slug (never inferred from the path) so the sanctioned escape can
+	// re-resolve it once an operator fixes the registry.
+	if slug, labeled := iss.RepoSlug(); labeled {
+		meta["repo_slug"] = slug
+	}
 	if iss.HasLabel(HealLabelName) {
 		priority = HealTaskPriority
 		meta["role"] = HealerRole
@@ -109,11 +149,19 @@ func ClaimIssue(ctx context.Context, pool *pgxpool.Pool, iss Issue, teamID, proj
 	}
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO tasks (id, title, body, status, project_id, worktree_path, priority, metadata)
-		VALUES ($1, $2, $3, 'ready', $4, $5, $6, $7::jsonb)`,
-		taskID, fmt.Sprintf("[%s] %s", iss.Key, iss.Title), iss.Description, project,
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb)`,
+		taskID, fmt.Sprintf("[%s] %s", iss.Key, iss.Title), iss.Description, status, project,
 		worktree, priority, string(metaJSON),
 	); err != nil {
 		return false, fmt.Errorf("pipeline: insert task: %w", err)
+	}
+	if observation != "" {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO task_context (task_id, agent_id, kind, content)
+			VALUES ($1, 'bridge', 'observation', $2)`, taskID, observation,
+		); err != nil {
+			return false, fmt.Errorf("pipeline: insert claim observation: %w", err)
+		}
 	}
 	tag, err := tx.Exec(ctx, `
 		INSERT INTO ticket_issue_map (issue_id, issue_key, team_id, task_id, pending_state)
@@ -166,7 +214,7 @@ func ClaimIssue(ctx context.Context, pool *pgxpool.Pool, iss Issue, teamID, proj
 // repo; a mismatch is logged loudly and the gate follows the worktree (R-03
 // makes the two agree by construction).
 func claimGateProfile(iss Issue, worktree *string) (slug, profile string) {
-	slug = iss.RepoSlug()
+	slug, _ = iss.RepoSlug()
 	if slug == "" {
 		return "", GateProfileGo
 	}
@@ -219,10 +267,11 @@ func RunBridge(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider, cfg
 		cfg.Interval = 60 * time.Second
 	}
 
-	// MAQ-13: resolve the worktree repo root once. Unresolvable (no
-	// MAQUINISTA_TICKETS_REPO, cwd not a checkout) is logged once here —
-	// claims then go out without a worktree and the task scheduler parks
-	// each one needs-human, so the failure stays loud without looping.
+	// MAQ-13: resolve the deployment worktree repo root once. Unresolvable
+	// (no MAQUINISTA_TICKETS_REPO, cwd not a checkout) is logged once here —
+	// label-free claims then go out without a worktree and the task
+	// scheduler parks each one needs-human, so the failure stays loud
+	// without looping. Labeled tickets resolve their own repo below.
 	if cfg.Repo == "" {
 		if r, err := WorktreeRepo(); err != nil {
 			log.Printf("pipeline: worktree repo root unresolved (%v); claims will park needs-human — set %s", err, WorktreeRepoEnv)
@@ -263,17 +312,26 @@ func claimReady(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider, cf
 	}
 	claimed := 0
 	for _, iss := range issues {
-		wt := ensureClaimWorktree(cfg, iss)
-		created, err := ClaimIssue(ctx, pool, iss, cfg.TeamID, cfg.Project, wt)
+		plan := planClaimWorktree(cfg, iss)
+		var created bool
+		var err error
+		if plan.parkNote != "" {
+			created, err = ClaimIssueParked(ctx, pool, iss, cfg.TeamID, cfg.Project, plan.parkNote)
+		} else {
+			created, err = ClaimIssue(ctx, pool, iss, cfg.TeamID, cfg.Project, plan.worktree)
+		}
 		if err != nil {
 			log.Printf("pipeline: claim %s: %v", iss.Key, err)
 			continue
 		}
 		if created {
 			claimed++
-			if wt != nil {
-				log.Printf("pipeline: claimed %s (%s) with worktree %s (branch %s)", iss.Key, iss.Title, *wt, SlugFromKey(iss.Key))
-			} else {
+			switch {
+			case plan.parkNote != "":
+				log.Printf("pipeline: claimed %s (%s) pending_approval — claim refused: %s", iss.Key, iss.Title, plan.parkNote)
+			case plan.worktree != nil:
+				log.Printf("pipeline: claimed %s (%s) with worktree %s (branch %s)", iss.Key, iss.Title, *plan.worktree, SlugFromKey(iss.Key))
+			default:
 				log.Printf("pipeline: claimed %s (%s) WITHOUT worktree — scheduler will park it needs-human", iss.Key, iss.Title)
 			}
 		}
@@ -281,17 +339,51 @@ func claimReady(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider, cf
 	return len(issues), claimed, nil
 }
 
-// ensureClaimWorktree provisions the sibling worktree for iss (MAQ-13).
-// Best effort: nil on any failure — the task claims without a worktree_path
-// and the task scheduler parks it needs-human exactly once (loud, no loop).
-func ensureClaimWorktree(cfg TicketsConfig, iss Issue) *string {
-	if cfg.Repo == "" {
-		return nil
+// claimPlan is the per-ticket worktree decision: a provisioned worktree, a
+// refusal note (claim as pending_approval), or neither (best-effort failure —
+// the task scheduler parks it needs-human).
+type claimPlan struct {
+	worktree *string
+	parkNote string
+}
+
+// planClaimWorktree resolves and provisions the ticket's worktree (ADR-0016
+// R-03). A `repo:<slug>` label resolves through MAQUINISTA_REPOS; an unknown
+// slug (or malformed registry) is NEVER guessed around — it becomes a
+// pending_approval claim with the precise observation. A configured base that
+// does not resolve is an ordinary provisioning failure (best effort: claim
+// without a worktree, scheduler parks needs-human). Label-free tickets keep
+// the deployment repo + MAQ-13 behavior byte-for-byte.
+func planClaimWorktree(cfg TicketsConfig, iss Issue) claimPlan {
+	slug, labeled := iss.RepoSlug()
+	if !labeled {
+		if cfg.Repo == "" {
+			return claimPlan{}
+		}
+		dir, err := EnsureIssueWorktree(cfg.Repo, iss)
+		if err != nil {
+			log.Printf("pipeline: claim %s: worktree: %v (claiming without — will park needs-human)", iss.Key, err)
+			return claimPlan{}
+		}
+		return claimPlan{worktree: &dir}
 	}
-	dir, err := EnsureIssueWorktree(cfg.Repo, iss)
+
+	reg := cfg.Repos
+	if reg == nil {
+		var err error
+		reg, err = RepoRegistryFromEnv()
+		if err != nil {
+			return claimPlan{parkNote: fmt.Sprintf("repo:%s label present but %s is invalid: %v — fix the registry entry, then requeue this task: the requeue re-reads the registry, provisions the worktree and only then returns the task to ready (%s; claim refused, never guessed)", slug, ReposEnv, err, RegistryReadFreshness())}
+		}
+	}
+	entry, err := reg.Resolve(slug)
 	if err != nil {
-		log.Printf("pipeline: claim %s: worktree: %v (claiming without — will park needs-human)", iss.Key, err)
-		return nil
+		return claimPlan{parkNote: fmt.Sprintf("repo:%s label names unknown slug %q (no %s entry) — add the registry entry, then requeue this task: the requeue re-reads the registry, provisions the worktree and only then returns the task to ready (%s; claim refused, never guessed): %v", slug, slug, ReposEnv, RegistryReadFreshness(), err)}
 	}
-	return &dir
+	dir, err := EnsureIssueWorktreeFrom(entry.Path, entry.Base, iss)
+	if err != nil {
+		log.Printf("pipeline: claim %s: foreign worktree %s (base %s): %v (claiming without — will park needs-human)", iss.Key, entry.Path, entry.Base, err)
+		return claimPlan{}
+	}
+	return claimPlan{worktree: &dir}
 }

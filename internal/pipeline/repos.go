@@ -33,6 +33,26 @@ import (
 // ReposEnv is the env var carrying the registry: inline JSON or @file.
 const ReposEnv = "MAQUINISTA_REPOS"
 
+// RepoLabelPrefix is the intake convention for the target-repo pointer:
+// a ticket label named `repo:<slug>`. A label without the prefix is an
+// ordinary label; no such label means the deployment repo (back-compat).
+const RepoLabelPrefix = "repo:"
+
+// RepoSlugFromLabels returns the slug carried by the first `repo:<slug>`
+// label, and whether such a label was present at all. The bool matters:
+// no label (false) is the deployment-repo default, while an empty or
+// malformed `repo:` label (true with an empty slug) is a bad pointer that
+// must be refused, never treated as label-free.
+func RepoSlugFromLabels(labels []string) (slug string, labeled bool) {
+	for _, label := range labels {
+		label = strings.TrimSpace(label)
+		if strings.HasPrefix(label, RepoLabelPrefix) {
+			return strings.TrimSpace(strings.TrimPrefix(label, RepoLabelPrefix)), true
+		}
+	}
+	return "", false
+}
+
 // RepoBaseDefault is the merge base when an entry (or the deployment
 // default) configures none.
 const RepoBaseDefault = "origin/main"
@@ -44,30 +64,7 @@ const (
 	// 3): legal only when configured, loudly logged downstream — never a
 	// silent default.
 	GateProfileNone = "none"
-
-	// RepoLabelPrefix is the intake label convention (ADR-0016 decision 2):
-	// `repo:<slug>` points a ticket at a registry entry. No label = the
-	// deployment repo (today's zero-config behavior).
-	RepoLabelPrefix = "repo:"
 )
-
-// RepoSlugFromLabels returns the slug from the first `repo:<slug>` label,
-// or "" when none is present. Labels are provider data (ADR-0016 R-01) and
-// travel on Issue.Labels.
-func RepoSlugFromLabels(labels []string) string {
-	for _, l := range labels {
-		if slug, ok := strings.CutPrefix(strings.TrimSpace(l), RepoLabelPrefix); ok {
-			if slug = strings.TrimSpace(slug); slug != "" {
-				return slug
-			}
-		}
-	}
-	return ""
-}
-
-// RepoSlug reports the issue's target repo slug (`repo:<slug>` label), or
-// "" for the deployment repo default.
-func (i Issue) RepoSlug() string { return RepoSlugFromLabels(i.Labels) }
 
 // RepoEntry is one registry row: what a `repo:<slug>` label points at.
 type RepoEntry struct {
@@ -117,6 +114,24 @@ type RepoRegistry struct {
 // (zero-config; callers treat a nil registry as empty).
 func RepoRegistryFromEnv() (*RepoRegistry, error) {
 	return ParseRepoRegistry(os.Getenv(ReposEnv))
+}
+
+// RegistryReadFreshness states when an operator's registry edit becomes
+// visible to a running daemon — the fact a refusal observation has to carry,
+// because "fix the registry and retry" is only true for one of the two forms.
+// The @file form is re-read on every read (an edit lands on the next attempt);
+// inline JSON lives in the process environment, so it only changes on restart.
+// Recovery paths (RequeueParkedClaim) read through RepoRegistryFromEnv per
+// attempt for exactly this reason; they cannot fix an inline value.
+func RegistryReadFreshness() string {
+	switch v := strings.TrimSpace(os.Getenv(ReposEnv)); {
+	case strings.HasPrefix(v, "@"):
+		return "the @file registry is re-read per attempt, so the edit takes effect on the next try"
+	case v == "":
+		return ReposEnv + " is unset in this process — set it and restart the daemon before retrying"
+	default:
+		return "inline " + ReposEnv + " is fixed at process start — edit it and restart the daemon before retrying"
+	}
 }
 
 // ParseRepoRegistry parses raw (inline JSON or @file) into a registry,

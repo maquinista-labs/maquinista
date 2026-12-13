@@ -1277,6 +1277,45 @@ func RequeueTask(pool *pgxpool.Pool, taskID, requeuedBy string) error {
 	return nil
 }
 
+// RequeueTaskProvisioned is RequeueTask for a claim that was refused before
+// any worktree existed (ADR-0016 R-03): it flips pending_approval → ready and
+// records the freshly provisioned worktree in the SAME update, so the
+// scheduler can never observe the ready+NUL-worktree state that made the old
+// "fix the registry and requeue" advice loop (ready → refused claim → park →
+// ready). The guard demands worktree_path be NULL (or empty, which the
+// scheduler also treats as unspawnable), so it can never overwrite a worktree
+// an earlier round produced: a stale or duplicated call affects zero rows and
+// says why instead of flipping. note is journaled as the manual-ops audit
+// trail (same seam as RequeueTask).
+func RequeueTaskProvisioned(pool *pgxpool.Pool, taskID, requeuedBy, worktree, note string) error {
+	if worktree == "" {
+		return fmt.Errorf("requeueing task %q: empty worktree path", taskID)
+	}
+	tag, err := pool.Exec(context.Background(), `
+		UPDATE tasks
+		SET    status     = 'ready',
+		       worktree_path = $2,
+		       claimed_by = NULL,
+		       claimed_at = NULL,
+		       -- MAQ-339: a sanctioned human requeue starts the spawn ladder over.
+		       spawn_failures      = 0,
+		       spawn_backoff_until = NULL
+		WHERE  id     = $1
+		  AND  status = 'pending_approval'
+		  AND  (worktree_path IS NULL OR worktree_path = '')
+	`, taskID, worktree)
+	if err != nil {
+		return fmt.Errorf("requeueing task with worktree: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("task %q did not move: it is either not pending_approval or already has a worktree (plain requeue applies)", taskID)
+	}
+	if err := AddObservation(pool, taskID, requeuedBy, note); err != nil {
+		return fmt.Errorf("journaling requeue: %w", err)
+	}
+	return nil
+}
+
 // UnclaimTask releases a claimed task back to ready.
 func UnclaimTask(pool *pgxpool.Pool, taskID string) error {
 	tag, err := pool.Exec(context.Background(), `
