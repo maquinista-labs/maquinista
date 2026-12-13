@@ -83,12 +83,22 @@ func assertNoGateLeak(t *testing.T, admin string) {
 	// daemon gate — see gateOwnerMarker), also not a leak. Everything else
 	// under a gate prefix is: a tree abandoned by an earlier failed run is
 	// never an ancestor of the current cwd and never carries a live owner.
-	leaks, skipped := gateLeaks(os.TempDir(), cwdForLeakCheck(t), mergeGateDirPrefix, gateCloneDirPrefix)
-	for _, s := range skipped {
-		t.Logf("gate worktree owned by a live concurrent run, not counted: %s", s)
+	//
+	// Check both the configured workspace root (private per test via
+	// initRemoteTrio) and the legacy shared TempDir so a leak cannot hide
+	// just because the test pinned a private root.
+	roots := []string{workspaceTmpRoot(admin)}
+	if tmp := os.TempDir(); filepath.Clean(tmp) != filepath.Clean(roots[0]) {
+		roots = append(roots, tmp)
 	}
-	if len(leaks) != 0 {
-		t.Errorf("gate worktree(s) leaked under %s: %v", os.TempDir(), leaks)
+	for _, root := range roots {
+		leaks, skipped := gateLeaks(root, cwdForLeakCheck(t), mergeGateDirPrefix, gateCloneDirPrefix)
+		for _, s := range skipped {
+			t.Logf("gate worktree owned by a live concurrent run, not counted: %s", s)
+		}
+		if len(leaks) != 0 {
+			t.Errorf("gate worktree(s) leaked under %s: %v", root, leaks)
+		}
 	}
 	if out := gitRun(t, admin, "worktree", "list", "--porcelain"); strings.Contains(out, mergeGateDirPrefix) || strings.Contains(out, gateCloneDirPrefix) {
 		t.Errorf("gate worktree still registered in the repo:\n%s", out)
