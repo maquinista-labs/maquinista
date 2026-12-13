@@ -102,9 +102,45 @@ func assertNoGateLeak(t *testing.T, admin string) {
 			t.Errorf("gate worktree(s) leaked under %s: %v", root, leaks)
 		}
 	}
-	if out := gitRun(t, admin, "worktree", "list", "--porcelain"); strings.Contains(out, mergeGateDirPrefix) || strings.Contains(out, gateCloneDirPrefix) {
+	if out := gitRun(t, admin, "worktree", "list", "--porcelain"); len(gateRegistryLeaks(out, cwdForLeakCheck(t))) != 0 {
 		t.Errorf("gate worktree still registered in the repo:\n%s", out)
 	}
+}
+
+// gateRegistryLeaks reports worktree paths in `git worktree list --porcelain`
+// output that belong to a throwaway gate clone. It cannot be a plain prefix
+// match on the whole output: when the suite itself runs INSIDE a gate (the
+// normal case for a gate on a pipeline-touching branch), every fixture lives
+// under the host gate clone, so admin and task-worktree paths contain
+// gateCloneDirPrefix even though they are legitimate worktrees of the task
+// repo. Only a gate-prefixed path component whose root is NOT the host tree
+// (cwd or its ancestor) is a leak.
+func gateRegistryLeaks(porcelain, cwd string) []string {
+	cwd = filepath.Clean(cwd)
+	var leaks []string
+	for _, line := range strings.Split(porcelain, "\n") {
+		if !strings.HasPrefix(line, "worktree ") {
+			continue
+		}
+		p := strings.TrimSpace(strings.TrimPrefix(line, "worktree "))
+		if unq, err := strconv.Unquote(p); err == nil {
+			p = unq
+		}
+		p = filepath.Clean(p)
+		parts := strings.Split(p, string(filepath.Separator))
+		for i, part := range parts {
+			if !strings.HasPrefix(part, mergeGateDirPrefix) && !strings.HasPrefix(part, gateCloneDirPrefix) {
+				continue
+			}
+			root := strings.Join(parts[:i+1], string(filepath.Separator))
+			if cwd == root || strings.HasPrefix(cwd, root+string(filepath.Separator)) {
+				continue // host gate tree; keep scanning for a nested leaked tree
+			}
+			leaks = append(leaks, p)
+			break
+		}
+	}
+	return leaks
 }
 
 // cwdForLeakCheck returns the test binary's working directory (the host
@@ -119,6 +155,42 @@ func cwdForLeakCheck(t *testing.T) string {
 		t.Fatalf("getwd: %v", err)
 	}
 	return cwd
+}
+
+// TestGateRegistryLeaks_HostCloneIsNotALeak (MAQ-85 round 10): the suite
+// usually runs inside a gate clone, so its own admin/task worktree paths
+// contain gateCloneDirPrefix. Those are legitimate; only a gate-prefixed
+// tree outside the host's ancestry is a registry leak.
+func TestGateRegistryLeaks_HostCloneIsNotALeak(t *testing.T) {
+	host := filepath.Join(string(filepath.Separator), "tmp", gateCloneDirPrefix+"host")
+	cwd := filepath.Join(host, "tree", "internal", "pipeline")
+	admin := filepath.Join(host, "TestGateRegistryLeaks/003")
+	taskWT := filepath.Join(host, "TestGateRegistryLeaks/004")
+	leaked := filepath.Join(host, "TestGateRegistryLeaks/001", gateCloneDirPrefix+"inner", "tree")
+	foreign := filepath.Join(string(filepath.Separator), "tmp", gateCloneDirPrefix+"other", "tree")
+
+	porcelain := strings.Join([]string{
+		"worktree " + admin,
+		"HEAD abc",
+		"branch refs/heads/main",
+		"",
+		"worktree " + taskWT,
+		"HEAD def",
+		"branch refs/heads/t-test/feature",
+		"",
+		"worktree " + leaked,
+		"HEAD 123",
+		"detached",
+		"",
+		"worktree " + foreign,
+		"HEAD 456",
+		"detached",
+	}, "\n")
+
+	leaks := gateRegistryLeaks(porcelain, cwd)
+	if len(leaks) != 2 || leaks[0] != leaked || leaks[1] != foreign {
+		t.Fatalf("registry leaks = %v, want exactly [%s %s] (host fixtures are not leaks)", leaks, leaked, foreign)
+	}
 }
 
 // TestGateLeaksConcurrentOwner (MAQ-275 regression): the leak check globs
