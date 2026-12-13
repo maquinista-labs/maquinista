@@ -988,10 +988,24 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
   already present when the suite binary starts — abandoned by an earlier
   run — still red)
   and run there (`internal/pipeline/mergegate.go`):
-  1. **build** — `go build ./...` (MAQ-20: PR #21 redeclared consts across
-     files and merged green; duplicate consts are invisible in a per-file
-     diff read but loud in compiler output).
-  2. **test** — `go test -p 1` on the packages the branch touches (MAQ-21,
+  1. **build** — `go build ./...`, once per Go module the tree holds: the
+     root module plus every nested one (`goModuleRoots`). The slices of
+     ADR-0019 each carry their own `go.mod`, and the root module's `./...`
+     wildcard never descends into a directory holding one — so a
+     single-invocation gate compiled none of the slice's code and would have
+     merged the branch that introduced it green (MAQ-85 review round 3).
+     Directories Go's wildcard ignores (`vendor`, `testdata`, dot- and
+     underscore-prefixed) are not treated as modules. (MAQ-20: PR #21
+     redeclared consts across files and merged green; duplicate consts are
+     invisible in a per-file diff read but loud in compiler output —
+     `adding a file to a package` is exactly what a nested slice does.)
+  2. **test** — `go test -p 1` on the packages the branch touches, module by
+     module (`touchedModules`): a changed file belongs to the DEEPEST module
+     that contains it, that module's own `go.mod`/`go.sum` change widens only
+     it to `./...` (a nested dependency shift must not drag the root suite
+     along, nor the reverse), and the run happens from the module's root, so
+     a nested failure is named `cd <module> && go test …` in the payload.
+     (MAQ-21,
      decision C(b): `go build` does not compile `_test.go` files, so a red
      test or a removed test-only dependency slips past the build leg;
      `-p 1` since 2026-12-07/MAQ-277: DB-backed suites spin a disposable
@@ -1049,8 +1063,9 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
   and legacy `/tmp`; the doctor files a low-disk operator card when `/tmp`
   free falls below 500 MiB and auto-resolves it on recovery. Infra trouble (toolchain missing, worktree add
   failure, >10 min build or >10 min test run) fails the entry without
-  blaming the branch — re-approve retries. A branch root without `go.mod`
-  passes vacuously (non-Go repos unchanged). The worktree is removed on
+  blaming the branch — re-approve retries. A tree where no module root
+  exists (no `go.mod` at all) passes vacuously (non-Go repos unchanged);
+  each leg's timeout budget covers all modules together, not one apiece. The worktree is removed on
   every outcome; there is deliberately NO config knob — a skippable gate
   would reintroduce the PR-#21 failure. All merge surfaces gate: the
   approve verb (Telegram, ticket comment, CLI), auto-merge, and the drain
@@ -1112,7 +1127,8 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
   dispatch loop's merger pass spawns a fresh `pipeline-merger` agent in the
   task worktree (prompt dedup id `merger:<task>:<entry>:<attempt>`), the
   merger rebases, resolves conflicts PRESERVING both sides' semantics,
-  proves the resolution (`go build ./...` + `go test` on touched packages)
+  proves the resolution (`go build ./...` + `go test` on touched packages,
+  per module — a nested slice is proven from its own root)
   and ends with exactly `VERDICT: merged` or `VERDICT: needs_human`. On
   `merged` the verdict pass consumes the episode and the released entry
   re-runs the normal path unchanged (fetch → rebase → lease push → CI gate

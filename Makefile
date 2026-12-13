@@ -141,10 +141,18 @@ ui-lint: $(DASHBOARD_NODE_MODULES)
 ui-build: $(DASHBOARD_NODE_MODULES)
 	cd $(DASHBOARD_WEB_DIR) && npm run build
 
+# Vitest unit/component suite for the UI slice. Aliased so `ci` aggregates
+# slice gates by slice name while the recipe keeps living on the name the
+# CI workflow calls (dashboard-web-test).
+ui-test: dashboard-web-test
+
 # Aggregate slice gate. The pipeline harness / CI runner invokes the same
 # per-slice targets independently; the agent gate itself stays `make test` +
-# `make vet` and is not weakened by this alias.
-ci: test vet router-test ui-lint ui-build
+# `make vet` and is not weakened by this alias. `ui-test` is in the list on
+# purpose (MAQ-85 review round 3): lint + build prove the UI type-checks and
+# compiles, not that its tests pass — an aggregate gate that skips them is
+# weaker than the slice it claims to cover.
+ci: test vet router-test ui-lint ui-build ui-test
 
 clean:
 	rm -f $(BINARY)
