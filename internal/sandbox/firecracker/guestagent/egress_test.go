@@ -47,7 +47,13 @@ func serveEgressTest(t *testing.T, dial egressDialer, dials chan<- net.Conn) str
 		if err != nil {
 			return nil, err
 		}
-		dials <- host
+		// The channel is diagnostic, never a backpressure point: a retrying
+		// dialer may create more than the buffer holds before the test reads.
+		select {
+		case dials <- host:
+		default:
+			host.Close()
+		}
 		if dial == nil {
 			return up, nil
 		}
@@ -223,6 +229,74 @@ func TestEgressForwarderDialFailureClosesClient(t *testing.T) {
 	client.SetReadDeadline(time.Now().Add(testTimeout))
 	if _, err := client.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
 		t.Fatalf("client read err = %v, want EOF from prompt forwarder close", err)
+	}
+}
+
+// TestEgressForwarderDialRetrySucceeds: the MAQ-357 failure class — the host
+// side of the egress channel resets a dial (listener re-served, transient
+// muxer reset) — must NOT kill the client request. The forwarder retries the
+// host dial with backoff and the request completes on the later attempt.
+func TestEgressForwarderDialRetrySucceeds(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen loopback: %v", err)
+	}
+	defer ln.Close()
+
+	hosts := make(chan net.Conn, 1)
+	attempts := 0
+	go serveEgressForwarder(ln, func(context.Context) (net.Conn, error) {
+		attempts++
+		if attempts < 3 {
+			return nil, errors.New("connection reset by peer")
+		}
+		up, host, err := tcpPair()
+		if err != nil {
+			return nil, err
+		}
+		hosts <- host
+		return up, nil
+	})
+
+	client, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("dial loopback: %v", err)
+	}
+	defer client.Close()
+
+	if _, err := client.Write([]byte("ping")); err != nil {
+		t.Fatalf("client write: %v", err)
+	}
+	var host net.Conn
+	select {
+	case host = <-hosts:
+	case <-time.After(testTimeout):
+		t.Fatalf("forwarder did not recover the host dial after transient failures (attempts=%d)", attempts)
+	}
+	defer host.Close()
+	if attempts != 3 {
+		t.Fatalf("host dial attempts = %d, want 3 (two resets then success)", attempts)
+	}
+
+	buf := make([]byte, 4)
+	host.SetReadDeadline(time.Now().Add(testTimeout))
+	if _, err := io.ReadFull(host, buf); err != nil {
+		t.Fatalf("read ping: %v", err)
+	}
+	if string(buf) != "ping" {
+		t.Fatalf("host read %q, want ping", buf)
+	}
+
+	host.SetWriteDeadline(time.Now().Add(testTimeout))
+	if _, err := host.Write([]byte("pong")); err != nil {
+		t.Fatalf("host write: %v", err)
+	}
+	client.SetReadDeadline(time.Now().Add(testTimeout))
+	if _, err := io.ReadFull(client, buf); err != nil {
+		t.Fatalf("client read after retry: %v", err)
+	}
+	if string(buf) != "pong" {
+		t.Fatalf("client read %q, want pong", buf)
 	}
 }
 
