@@ -1046,15 +1046,20 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
   `MAQUINISTA_MERGE_ATTEMPTS_MAX`) the entry fails, the task parks
   `pending_approval`, and the Pipeline topic gets the question (EX-06).
   No checks configured counts as green.
-- **Verdict pin (MAQ-352)** — before the quality gate the merger resolves
-  `origin/<branch>` once and gates that commit SHA, not the ref: the gate
-  spends minutes building and testing, and any push inside that window (a
-  fixer, the implementor, a human) moves the PR head, so a verdict taken on
-  the ref could green-light a tree that is no longer what the squash takes.
-  `merge_queue.commit_sha` records the pinned SHA. After the gate the tip is
-  re-resolved: if it moved, the verdict is discarded, the entry is released
-  back to `pending`, and the next pass gates the new tip — a commit no gate
-  saw is never merged (fail-forward, same shape as the CI-pending leg).
+- **Verdict pin (MAQ-352)** — before the quality gate the merger pins the
+  PR's immutable head commit (`gh pr view --json headRefOid`), fetches it,
+  and gates that commit SHA, not the ref: the gate spends minutes building
+  and testing, and any push inside that window (a fixer, the implementor, a
+  human) moves the PR head, so a verdict taken on the ref could green-light
+  a tree that is no longer what the squash takes. `merge_queue.commit_sha`
+  records the pinned SHA. After the gate the head SHA is re-read: if it
+  moved, the verdict is discarded, the entry is released back to `pending`,
+  and the next pass gates the new tip — a commit no gate saw is never
+  merged (fail-forward, same shape as the CI-pending leg). The squash is
+  also pinned to that SHA (`gh pr merge --match-head-commit`), closing the
+  last read-to-merge window: a push landing there makes GitHub reject the
+  merge instead of landing an ungated tree. A runner without the head-SHA
+  surface falls back to resolving `origin/<branch>`.
 - **Quality gate (MAQ-20 build + MAQ-21 tests, per-repo profile ADR-0016
   R-04)** — between the CI gate and the squash, two legs in order
   (`runMergeGate`): the branch is never merged uncompiled or red. The
@@ -1277,8 +1282,15 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
   (`tools.SetPRUrl`'s guarded flip; a new URL re-announces, an idempotent
   re-set does not, and a task already in `ready_to_merge` keeps that
   status — the URL stamps in with a "PR linked" note instead of a review
-  downgrade, so the merge enqueue pass picks it up immediately — MAQ-325), gate red (CI below cap), and requeue-after-heal (the
-  stale-claim reaper). Cross-package arms use the exported `Notifyf` /
+  downgrade, so the merge enqueue pass picks it up immediately — MAQ-325).
+  The flip is gated on the artifact (MAQ-350): `SetPRUrl` fetches origin/
+  `<branch>` and requires `origin/main..origin/<branch>` non-empty with a
+  non-empty three-dot diff; otherwise the typed `git.NothingDeliveredError`
+  leaves the task untouched and a ⛔ note names the refusal. The outbox's
+  `openPRForTask` runs the same gate before adopt/create, so neither door
+  can buy a reviewer round on an empty branch. The same journey covers
+  gate red (CI below cap) and requeue-after-heal (the stale-claim reaper).
+  Cross-package arms use the exported `Notifyf` /
   `TaskTitle`; the dead-Telegram contract holds — a failed note is logged
   and never fails the transition it reports.
 - GitHub is behind `pipeline.GhRunner` (interface: `PRChecks`,

@@ -128,12 +128,49 @@ func parseChecks(out []byte) (string, error) {
 	}
 }
 
+// PRHeadSHA returns the PR's current head commit SHA (headRefOid) — the
+// immutable object a squash-merge of this PR lands. The merge gate pins its
+// verdict to this SHA rather than to the moving head branch ref (MAQ-352):
+// origin/<branch> can move between the CI leg and the squash, while the SHA
+// the PR head actually names is what GitHub would merge.
+func (Runner) PRHeadSHA(ctx context.Context, pr int) (string, error) {
+	out, err := exec.CommandContext(ctx, "gh", "pr", "view", fmt.Sprint(pr),
+		"--json", "headRefOid", "--jq", ".headRefOid").Output()
+	if err != nil {
+		return "", fmt.Errorf("gh pr view %d headRefOid: %w", pr, err)
+	}
+	sha := strings.TrimSpace(string(out))
+	if sha == "" {
+		return "", fmt.Errorf("gh pr view %d headRefOid: empty output", pr)
+	}
+	return sha, nil
+}
+
 // PRMergeSquash squash-merges the PR. Branch deletion is handled by the
 // merge flow itself, so it is not requested here.
 func (Runner) PRMergeSquash(ctx context.Context, pr int) error {
 	cmd := exec.CommandContext(ctx, "gh", "pr", "merge", fmt.Sprint(pr), "--squash")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("gh pr merge %d --squash: %s: %w", pr, string(out), err)
+	}
+	return nil
+}
+
+// PRMergeSquashAt squash-merges the PR only if its head still equals
+// headSHA. This closes the final race between the merge gate's post-gate
+// re-read and GitHub applying the squash (MAQ-352): a push in that window
+// makes gh reject the merge instead of landing a commit the gate never
+// validated. The merge flow treats a rejected merge like any other merge
+// failure; nothing ungated lands.
+func (Runner) PRMergeSquashAt(ctx context.Context, pr int, headSHA string) error {
+	headSHA = strings.TrimSpace(headSHA)
+	if headSHA == "" {
+		return fmt.Errorf("gh pr merge %d: empty expected head SHA", pr)
+	}
+	cmd := exec.CommandContext(ctx, "gh", "pr", "merge", fmt.Sprint(pr),
+		"--squash", "--match-head-commit", headSHA)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("gh pr merge %d --squash --match-head-commit %s: %s: %w", pr, headSHA, string(out), err)
 	}
 	return nil
 }

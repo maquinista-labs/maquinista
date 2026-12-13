@@ -102,62 +102,30 @@ func assertNoGateLeak(t *testing.T, admin string) {
 			t.Errorf("gate worktree(s) leaked under %s: %v", root, leaks)
 		}
 	}
-	if out := gitRun(t, admin, "worktree", "list", "--porcelain"); gateWorktreeRegistered(out, cwdForLeakCheck(t), mergeGateDirPrefix, gateCloneDirPrefix) {
-		t.Errorf("gate worktree still registered in the repo:\n%s", out)
-	}
-}
-
-// gateWorktreeRegistered reports whether a `git worktree list --porcelain`
-// output registers a gate tree. Matching the raw output with
-// strings.Contains is wrong whenever the suite itself runs inside a gate
-// clone: gateEnv hands the test binary TMPDIR=<clone root>, so every
-// t.TempDir() — including the task repo itself, whose main worktree is
-// always listed — lives under a maquinista-gateclone-* ancestor and used to
-// read as a leak (138 false reds in one round). Only a path whose nearest
-// prefix-named ancestor is a DIFFERENT gate root is a leak; the host clone
-// root that contains cwd is excluded.
-func gateWorktreeRegistered(porcelain, cwd string, prefixes ...string) bool {
-	host := make(map[string]string, len(prefixes))
-	for _, prefix := range prefixes {
-		host[prefix] = gatePrefixAncestor(cwd, prefix)
-	}
-	for _, line := range strings.Split(porcelain, "\n") {
+	// A registered worktree path may legitimately carry a gate prefix in an
+	// ANCESTOR: when this suite runs inside a gate clone, TMPDIR points at
+	// that clone's root, so every t.TempDir() repo/worktree is under a
+	// gateclone path. Only entries that are themselves gate trees (or that
+	// live under an abandoned clone) are leaks; the helper draws the same
+	// host/live-foreign-owner distinction as gateLeaks (see
+	// gateRegisteredPathIsLeak).
+	cwd := cwdForLeakCheck(t)
+	out := gitRun(t, admin, "worktree", "list", "--porcelain")
+	for _, line := range strings.Split(out, "\n") {
 		path, ok := strings.CutPrefix(line, "worktree ")
 		if !ok {
 			continue
 		}
-		for _, prefix := range prefixes {
-			owner := gatePrefixAncestor(path, prefix)
-			if owner == "" || owner == host[prefix] {
-				continue
-			}
-			return true
+		if gateRegisteredPathIsLeak(path, cwd, mergeGateDirPrefix, gateCloneDirPrefix) {
+			t.Errorf("gate worktree still registered in the repo:\n%s", out)
+			break
 		}
-	}
-	return false
-}
-
-// gatePrefixAncestor returns the nearest ancestor of path (including path
-// itself) whose basename starts with prefix, or "" when none does. Using the
-// nearest ancestor — not any substring match — lets a nested gate clone (a
-// real leak) stay distinguishable from the host clone root the whole suite
-// runs inside.
-func gatePrefixAncestor(path, prefix string) string {
-	path = filepath.Clean(path)
-	for {
-		if strings.HasPrefix(filepath.Base(path), prefix) {
-			return path
-		}
-		parent := filepath.Dir(path)
-		if parent == path {
-			return ""
-		}
-		path = parent
 	}
 }
 
 // cwdForLeakCheck returns the test binary's working directory (the host
 // tree the suite may be running inside). Split out so the hermetic
+
 // TestGateLeaksConcurrentOwner exercises gateLeaks against a private root
 // without touching the shared TempDir other suites on this box are
 // globbing at the same moment.
@@ -168,37 +136,6 @@ func cwdForLeakCheck(t *testing.T) string {
 		t.Fatalf("getwd: %v", err)
 	}
 	return cwd
-}
-
-// TestGateWorktreeRegistered_HostCloneAncestor (2026-12-13 gate red
-// regression): the suite running inside a gate clone has every t.TempDir()
-// under a maquinista-gateclone-* ancestor, including the task repo's own
-// main worktree. That is the host, not a leak — but a gate tree nested under
-// the host (or a legacy mergegate tree anywhere) must still be flagged.
-func TestGateWorktreeRegistered_HostCloneAncestor(t *testing.T) {
-	host := filepath.FromSlash("/box/tmp/maquinista-gateclone-123")
-	cwd := filepath.Join(host, "tree")
-	porcelain := strings.Join([]string{
-		"worktree " + filepath.Join(host, "TestSuite", "003"),
-		"HEAD deadbeef",
-		"branch refs/heads/main",
-		"",
-		"worktree " + cwd,
-		"HEAD deadbeef",
-		"HEAD=detached",
-	}, "\n")
-	if gateWorktreeRegistered(porcelain, cwd, mergeGateDirPrefix, gateCloneDirPrefix) {
-		t.Errorf("host clone resident paths flagged as a gate leak:\n%s", porcelain)
-	}
-
-	nested := "worktree " + filepath.Join(host, "TestSuite", "001", "maquinista-gateclone-456", "tree")
-	if !gateWorktreeRegistered(nested, cwd, mergeGateDirPrefix, gateCloneDirPrefix) {
-		t.Error("a gate clone nested under the host clone must still be a leak")
-	}
-	legacy := "worktree " + filepath.FromSlash("/box/tmp/maquinista-mergegate-789")
-	if !gateWorktreeRegistered(legacy, cwd, mergeGateDirPrefix, gateCloneDirPrefix) {
-		t.Error("a legacy mergegate worktree must still be a leak")
-	}
 }
 
 // TestGateLeaksConcurrentOwner (MAQ-275 regression): the leak check globs
@@ -262,6 +199,65 @@ func TestGateLeaksConcurrentOwner(t *testing.T) {
 	}
 	if len(skipped) != 1 || skipped[0] != liveDir+fmt.Sprintf(" (live owner pid %d)", neighbor.Process.Pid) {
 		t.Errorf("skipped = %v, want only the live neighbor %q", skipped, liveDir)
+	}
+}
+
+// TestGateRegisteredPath_LiveHostCloneNotLeak (gate round 6 regression): the
+// registry half of assertNoGateLeak used to flag any worktree path containing
+// a gate prefix. When the suite runs inside a gate, TMPDIR is the host
+// clone's root, so every t.TempDir() repo (branch refs/heads/main) lives
+// under a gateclone ancestor and read as a leak. Only the gate tree itself
+// (or a tree under an abandoned clone) is a leak; host ancestry and a live
+// foreign clone are not.
+func TestGateRegisteredPath_LiveHostCloneNotLeak(t *testing.T) {
+	root := t.TempDir()
+	cwd := cwdForLeakCheck(t)
+
+	neighbor := exec.Command("sleep", "600")
+	if err := neighbor.Start(); err != nil {
+		t.Skipf("no sleep(1) on this box: %v", err)
+	}
+	defer func() { _ = neighbor.Process.Kill(); _, _ = neighbor.Process.Wait() }()
+
+	mkdir := func(dir, pid string) string {
+		t.Helper()
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if pid != "" {
+			if err := os.WriteFile(filepath.Join(dir, gateOwnerMarker), []byte(pid), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+		return dir
+	}
+
+	liveRoot := mkdir(filepath.Join(root, gateCloneDirPrefix+"live"), strconv.Itoa(neighbor.Process.Pid))
+	deadRoot := mkdir(filepath.Join(root, gateCloneDirPrefix+"dead"), strconv.Itoa(1<<30))
+	hostRoot := mkdir(filepath.Join(root, gateCloneDirPrefix+"host"), strconv.Itoa(os.Getpid()))
+	hostTree := filepath.Join(hostRoot, "tree", "internal", "pipeline")
+	plainRepo := filepath.Join(root, "TestTask", "003")
+
+	cases := []struct {
+		name string
+		path string
+		cwd  string
+		want bool
+	}{
+		{"task repo under a live foreign clone", filepath.Join(liveRoot, "TestTask", "003"), cwd, false},
+		{"gate tree under a live foreign clone", filepath.Join(liveRoot, "tree"), cwd, false},
+		{"registrar under the host clone", filepath.Join(hostRoot, "TestTask", "003"), hostTree, false},
+		{"tree under a dead clone", filepath.Join(deadRoot, "tree"), cwd, true},
+		{"dead clone root itself", deadRoot, cwd, true},
+		{"plain repo outside any gate clone", plainRepo, cwd, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := gateRegisteredPathIsLeak(tc.path, tc.cwd, mergeGateDirPrefix, gateCloneDirPrefix); got != tc.want {
+				t.Errorf("gateRegisteredPathIsLeak(%q) = %v, want %v", tc.path, got, tc.want)
+			}
+		})
 	}
 }
 
