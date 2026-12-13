@@ -88,6 +88,12 @@ func (i Issue) HasLabel(name string) bool {
 	return false
 }
 
+// RepoSlug returns the `repo:<slug>` pointer carried by the issue's labels
+// (ADR-0016). labeled=false means label-free — the deployment repo default.
+func (i Issue) RepoSlug() (slug string, labeled bool) {
+	return RepoSlugFromLabels(i.Labels)
+}
+
 // TicketProvider abstracts the ticket/kanban system (ADR-0006). Adding a new
 // tracker means one implementation of this interface plus one NewProvider
 // case; the core bridge, sync, schema and config never change.

@@ -113,6 +113,7 @@ func assertNoGateLeak(t *testing.T, admin string) {
 
 // cwdForLeakCheck returns the test binary's working directory (the host
 // tree the suite may be running inside). Split out so the hermetic
+
 // TestGateLeaksConcurrentOwner exercises gateLeaks against a private root
 // without touching the shared TempDir other suites on this box are
 // globbing at the same moment.

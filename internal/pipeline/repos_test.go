@@ -159,22 +159,27 @@ func TestParseRepoRegistry_Errors(t *testing.T) {
 
 func TestRepoSlugFromLabels(t *testing.T) {
 	cases := []struct {
-		labels []string
-		want   string
+		name    string
+		labels  []string
+		slug    string
+		labeled bool
 	}{
-		{nil, ""},
-		{[]string{"pipeline"}, ""},
-		{[]string{"pipeline", "repo:arapuka"}, "arapuka"},
-		{[]string{"repo:", "repo:maquinista"}, "maquinista"},
-		{[]string{"repo:a", "repo:b"}, "a"},
+		{"nil (label-free)", nil, "", false},
+		{"ordinary labels only", []string{"pipeline", "heal"}, "", false},
+		{"pointer", []string{"pipeline", "repo:arapuka"}, "arapuka", true},
+		{"spaces trimmed", []string{" repo: arapuka "}, "arapuka", true},
+		{"empty pointer is still labeled", []string{"repo:"}, "", true},
 	}
 	for _, tc := range cases {
-		if got := RepoSlugFromLabels(tc.labels); got != tc.want {
-			t.Errorf("RepoSlugFromLabels(%v) = %q, want %q", tc.labels, got, tc.want)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			slug, labeled := RepoSlugFromLabels(tc.labels)
+			if slug != tc.slug || labeled != tc.labeled {
+				t.Fatalf("RepoSlugFromLabels(%v) = (%q, %v), want (%q, %v)", tc.labels, slug, labeled, tc.slug, tc.labeled)
+			}
+		})
 	}
-	if got := (Issue{Labels: []string{"repo:arapuka"}}).RepoSlug(); got != "arapuka" {
-		t.Errorf("Issue.RepoSlug() = %q, want arapuka", got)
+	if slug, labeled := (Issue{Labels: []string{"repo:arapuka"}}).RepoSlug(); slug != "arapuka" || !labeled {
+		t.Errorf("Issue.RepoSlug() = (%q, %v), want (arapuka, true)", slug, labeled)
 	}
 }
 
