@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/maquinista-labs/maquinista/internal/db"
@@ -806,6 +807,78 @@ func TestParkGateFailure_ReopenSpawnsFixer(t *testing.T) {
 		t.Fatalf("PASS-check: second pass spawned %d extra fixers", len(sp.spawns)-1)
 	}
 	t.Log("PASS TestParkGateFailure_ReopenSpawnsFixer")
+}
+
+// TestParkGateFailure_BudgetIsPerCommit (MAQ-353): the gate round cap is spent
+// against the commit the entry was pinned to, so a fix pushed after a failed
+// gate is judged on its own record. Counting the task's whole history parked
+// branches whose break was already fixed two commits ago, and made re-approving
+// a no-op against an already-spent counter.
+func TestParkGateFailure_BudgetIsPerCommit(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	const taskID = "gfsha1"
+	const oldCommit = "aaaabbbbccccddddeeeeffff0000111122223333"
+	const newCommit = "9999888877776666555544443333222211110000"
+	execOK(t, pool, `
+		INSERT INTO tasks (id, title, status, worktree_path, metadata, review_rounds)
+		VALUES ($1, 'per-commit budget', 'ready_to_merge', '/tmp/wt-gfsha1',
+		        '{"ticket_issue_id":"uuid-gfsha1"}'::jsonb, 2)
+	`, taskID)
+	// Three spent failures against the PREVIOUS commit.
+	for i := 0; i < 3; i++ {
+		insertFailedEntry(t, pool, taskID, "/tmp/wt-gfsha1", oldCommit, time.Hour)
+	}
+	// The entry currently at the gate is pinned to the NEW commit.
+	execOK(t, pool, `
+		INSERT INTO merge_queue (task_id, agent_id, branch, worktree_dir, base_branch, commit_sha)
+		VALUES ($1, 'merger', 'gfsha1-branch', '/tmp/wt-gfsha1', 'main', $2)
+	`, taskID, newCommit)
+	entry, err := db.GetPendingMergeEntryByTask(pool, taskID)
+	if err != nil || entry == nil {
+		t.Fatalf("seeding pending entry: %v (entry %v)", err, entry)
+	}
+
+	if err := parkGateFailure(ctx, pool, parkFanout{}, taskID, entry, testGateStep,
+		"go test ./...", "--- FAIL: TestPerCommitGate\n"); err != nil {
+		t.Fatalf("parkGateFailure: %v", err)
+	}
+	if got := taskCol(t, pool, taskID, "status"); got != "changes_requested" {
+		t.Fatalf("status = %q, want changes_requested: the previous commit's failures must not park the new tree", got)
+	}
+}
+
+// TestParkGateFailure_ParksOnSameCommitHistory (MAQ-353): the runaway guard
+// still bites — three failures against THIS commit park the task.
+func TestParkGateFailure_ParksOnSameCommitHistory(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	const taskID = "gfsha2"
+	const sameCommit = "5555444433332222111100009999888877776666"
+	execOK(t, pool, `
+		INSERT INTO tasks (id, title, status, worktree_path, metadata, review_rounds)
+		VALUES ($1, 'same-commit budget', 'ready_to_merge', '/tmp/wt-gfsha2',
+		        '{"ticket_issue_id":"uuid-gfsha2"}'::jsonb, 2)
+	`, taskID)
+	for i := 0; i < 2; i++ {
+		insertFailedEntry(t, pool, taskID, "/tmp/wt-gfsha2", sameCommit, time.Hour)
+	}
+	execOK(t, pool, `
+		INSERT INTO merge_queue (task_id, agent_id, branch, worktree_dir, base_branch, commit_sha)
+		VALUES ($1, 'merger', 'gfsha2-branch', '/tmp/wt-gfsha2', 'main', $2)
+	`, taskID, sameCommit)
+	entry, err := db.GetPendingMergeEntryByTask(pool, taskID)
+	if err != nil || entry == nil {
+		t.Fatalf("seeding pending entry: %v (entry %v)", err, entry)
+	}
+
+	if err := parkGateFailure(ctx, pool, parkFanout{}, taskID, entry, testGateStep,
+		"go test ./...", "--- FAIL: TestSameCommitGate\n"); err != nil {
+		t.Fatalf("parkGateFailure: %v", err)
+	}
+	if got := taskCol(t, pool, taskID, "status"); got != "pending_approval" {
+		t.Fatalf("status = %q, want pending_approval: three failures on one commit is a real break", got)
+	}
 }
 
 // TestGateTree_BuildsTheRemoteTipNotTheLocalBranch (MAQ-348 regression): a

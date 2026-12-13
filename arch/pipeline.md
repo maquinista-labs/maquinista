@@ -966,6 +966,15 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
   `MAQUINISTA_MERGE_ATTEMPTS_MAX`) the entry fails, the task parks
   `pending_approval`, and the Pipeline topic gets the question (EX-06).
   No checks configured counts as green.
+- **Verdict pin (MAQ-352)** — before the quality gate the merger resolves
+  `origin/<branch>` once and gates that commit SHA, not the ref: the gate
+  spends minutes building and testing, and any push inside that window (a
+  fixer, the implementor, a human) moves the PR head, so a verdict taken on
+  the ref could green-light a tree that is no longer what the squash takes.
+  `merge_queue.commit_sha` records the pinned SHA. After the gate the tip is
+  re-resolved: if it moved, the verdict is discarded, the entry is released
+  back to `pending`, and the next pass gates the new tip — a commit no gate
+  saw is never merged (fail-forward, same shape as the CI-pending leg).
 - **Quality gate (MAQ-20 build + MAQ-21 tests, per-repo profile ADR-0016
   R-04)** — between the CI gate and the squash, two legs in order
   (`runMergeGate`): the branch is never merged uncompiled or red. The
@@ -973,13 +982,14 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
   profile: `go` (default, including zero-config/undeclared repos) runs the
   legs byte-identically; `none` is an explicit operator opt-out that skips
   both legs and logs at claim + merge (the claim also writes a task
-  observation, so the opt-out is a visible per-task fact). Claim-time
-  resolution reads the ticket label while the gate itself is
+  observation, so the opt-out is a visible per-task fact; the verdict pin
+  above still records `commit_sha`, it just has no leg to consume it).
+  Claim-time resolution reads the ticket label while the gate itself is
   worktree-authoritative; until R-03 provisions worktrees from the label's
   registry entry, a label/worktree mismatch is logged and records no skip
   observation (R-03 makes the two agree by construction). An undeclared
   non-Go worktree keeps the interim vacuous pass, now with a loud log.
-  Both legs materialize `origin/<branch>` — the
+  Both legs materialize the pinned SHA (see the verdict pin above) — the
   exact tree a squash-merge takes, rebase included — in a detached
   worktree of a throwaway `--shared` clone under `os.TempDir()`
   (`maquinista-gateclone-*`, own refs and own worktree registry — never a
