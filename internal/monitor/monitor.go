@@ -54,6 +54,12 @@ type Monitor struct {
 	// closing message id; turnEndCount is the boot-cumulative incidence.
 	turnEnds     sync.Map // windowID → last fired closing message id
 	turnEndCount atomic.Uint64
+
+	// MAQ-357 early signal: connErrorRuns marks windows whose current
+	// consecutive LLM-connection-error run already produced a journal row +
+	// Pipeline note. A non-error tail clears it, so a later outage fires
+	// fresh; the agent_outbox/freeze path stays untouched.
+	connErrorRuns sync.Map // windowID → true (run already reported)
 }
 
 // New creates a new Monitor.
@@ -186,6 +192,11 @@ func (m *Monitor) poll() {
 				// tail for a turn close (ADR-0008 F1, shadow: log + count
 				// only). Unchanged tails cannot produce a new closing.
 				m.detectTurnEnd(src, sess)
+				// The LLM-boundary failure class (MAQ-357) is invisible to both
+				// the outbox and the turn-end signal: repeated assistant error
+				// entries, zero tokens. Surface a sustained run before the
+				// freeze bound, without resetting the watchdog's liveness.
+				m.detectConnectionErrors(src, sess)
 			}
 
 			if len(parsed) == 0 {

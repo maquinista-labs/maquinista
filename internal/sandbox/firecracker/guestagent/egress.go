@@ -18,6 +18,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"time"
 
 	"github.com/maquinista-labs/maquinista/internal/sandbox/firecracker/protocol"
 	"golang.org/x/sys/unix"
@@ -29,6 +30,20 @@ import (
 // proxy.
 const egressLoopback = protocol.EgressLoopback
 
+// Egress dial retry policy (MAQ-357). A host-side reset/restart — the
+// egress listener being re-served, a transient vsock muxer reset, or the
+// host under spawn load — used to close the client on the FIRST failed
+// connect. The guest runner then saw a refused proxy, its LLM client
+// reconnected in a tight loop, and the whole leg stayed mute until the
+// 30-minute watchdog. Retry the host dial with bounded exponential backoff
+// instead: a blip is absorbed, and a genuinely dead host still fails
+// loudly (and quickly) after the final attempt.
+const (
+	egressDialAttempts = 5
+	egressDialBackoff  = 100 * time.Millisecond
+	egressDialMaxDelay = 800 * time.Millisecond
+)
+
 // egressDialer dials the host side of the egress channel. Injectable so the
 // forwarder is unit-testable without a VM (net.Pipe fake); the real one is
 // realEgressDial.
@@ -39,9 +54,9 @@ type egressDialer func(ctx context.Context) (net.Conn, error)
 // syscall-level socket + connect, then vsockConnFromFD for the net.Conn
 // wrapper (conn.go explains why net.FileConn cannot be used). CID 2 is the
 // host per the vsock spec — the same address family serve() already binds
-// for the inbound channels. No retry loop: a missing host listener surfaces
-// as ECONNREFUSED immediately (FC connects on demand — probe run-log), and
-// retry policy belongs to the proxied client, not to PID 1.
+// for the inbound channels. Retry/backoff lives in dialEgressWithRetry:
+// one failed connect is the transient class MAQ-357 measured, not a reason
+// to kill the runner's request.
 func realEgressDial(_ context.Context) (net.Conn, error) {
 	fd, err := unix.Socket(unix.AF_VSOCK, unix.SOCK_STREAM, 0)
 	if err != nil {
@@ -89,17 +104,51 @@ func serveEgressForwarder(ln net.Listener, dial egressDialer) {
 	}
 }
 
-// forwardEgressConn serves one client connection: dial the host once, then
-// pipe. Dial failure closes the client promptly so the proxied client (git,
-// curl) sees a refused proxy instead of a hang.
+// forwardEgressConn serves one client connection: dial the host with bounded
+// retries, then pipe. Dial failure after every attempt closes the client so
+// the proxied client sees a refused proxy instead of a hang — but a single
+// transient reset no longer kills the request (MAQ-357).
 func forwardEgressConn(client net.Conn, dial egressDialer) {
-	up, err := dial(context.Background())
+	up, err := dialEgressWithRetry(context.Background(), dial)
 	if err != nil {
-		log.Printf("egress: host dial: %v", err)
+		log.Printf("egress: host dial failed after %d attempts: %v; closing client", egressDialAttempts, err)
 		client.Close()
 		return
 	}
 	pipeEgress(client, up)
+}
+
+// dialEgressWithRetry attempts the host dial up to egressDialAttempts times
+// with exponential backoff (100ms, 200ms, 400ms, 800ms). Failures are logged
+// per attempt so serial.log tells the difference between a blip that healed
+// and a host side that is genuinely down; the latter ends with the loud
+// "failed after N attempts" line in forwardEgressConn. A success after a
+// retry is logged too — recovery is an event worth seeing in a post-mortem.
+func dialEgressWithRetry(ctx context.Context, dial egressDialer) (net.Conn, error) {
+	delay := egressDialBackoff
+	var lastErr error
+	for attempt := 1; attempt <= egressDialAttempts; attempt++ {
+		up, err := dial(ctx)
+		if err == nil {
+			if attempt > 1 {
+				log.Printf("egress: host dial recovered on attempt %d/%d", attempt, egressDialAttempts)
+			}
+			return up, nil
+		}
+		lastErr = err
+		if attempt == egressDialAttempts {
+			break
+		}
+		log.Printf("egress: host dial attempt %d/%d: %v (retrying in %s)", attempt, egressDialAttempts, err, delay)
+		time.Sleep(delay)
+		if delay < egressDialMaxDelay {
+			delay *= 2
+			if delay > egressDialMaxDelay {
+				delay = egressDialMaxDelay
+			}
+		}
+	}
+	return nil, lastErr
 }
 
 // pipeEgress copies client<->up until both directions are done, then closes
