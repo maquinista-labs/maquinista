@@ -36,19 +36,19 @@ func TestDashboardBinary_RealNextServer(t *testing.T) {
 	}
 
 	root := repoRoot()
-	webDir := filepath.Join(root, "internal", "dashboard", "web")
-	standaloneDir := filepath.Join(webDir, ".next", "standalone")
+	uiDir := filepath.Join(root, "maquinista-ui")
+	standaloneDir := filepath.Join(uiDir, ".next", "standalone")
 
 	// Build the bundle if missing (fresh clone) or stale (server.js
 	// older than next.config.ts).
-	if needsBuild(standaloneDir, webDir) {
-		t.Logf("running `npm install` + `npm run build` in %s (may take ~60 s)", webDir)
-		execShell(t, webDir, "npm", "install")
-		execShell(t, webDir, "npm", "run", "build")
+	if needsBuild(standaloneDir, uiDir) {
+		t.Logf("running `npm install` + `npm run build` in %s (may take ~60 s)", uiDir)
+		execShell(t, uiDir, "npm", "install")
+		execShell(t, uiDir, "npm", "run", "build")
 		// Copy public + .next/static into the standalone tree per
 		// Next docs.
-		copyDir(t, filepath.Join(webDir, "public"), filepath.Join(standaloneDir, "public"))
-		copyDir(t, filepath.Join(webDir, ".next", "static"), filepath.Join(standaloneDir, ".next", "static"))
+		copyDir(t, filepath.Join(uiDir, "public"), filepath.Join(standaloneDir, "public"))
+		copyDir(t, filepath.Join(uiDir, ".next", "static"), filepath.Join(standaloneDir, ".next", "static"))
 	}
 
 	bin := buildMaquinistaBinary(t)
@@ -152,14 +152,14 @@ func TestDashboardBinary_RealNextServer(t *testing.T) {
 
 // --- helpers -----------------------------------------------------------------
 
-func needsBuild(standaloneDir, webDir string) bool {
+func needsBuild(standaloneDir, uiDir string) bool {
 	serverJS := filepath.Join(standaloneDir, "server.js")
 	serverStat, err := os.Stat(serverJS)
 	if err != nil {
 		return true
 	}
 	// Trigger a rebuild if next.config.ts is newer than server.js.
-	if cfg, err := os.Stat(filepath.Join(webDir, "next.config.ts")); err == nil {
+	if cfg, err := os.Stat(filepath.Join(uiDir, "next.config.ts")); err == nil {
 		if cfg.ModTime().After(serverStat.ModTime()) {
 			return true
 		}

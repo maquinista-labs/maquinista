@@ -24,6 +24,13 @@ package pipeline
 // (DATABASE_URL, bot tokens, pipeline knobs) must never leak into a test
 // run — a gate that behaves differently from a developer shell or CI gates
 // nothing.
+// Leg 3 (monorepo slices, MAQ-85 review round 3): both legs address EVERY
+// Go module the tree holds, not just the root one. A nested module (ADR-0019:
+// maquinista-router) is invisible to the root module's `./...` wildcard, so a
+// single-invocation gate compiled none of its code and ran none of its tests
+// — the branch introducing the slice would have merged green on code that
+// does not build. goModuleRoots discovers the roots; the test leg selects
+// packages per owning module (touchedModules), the build leg compiles each.
 // Deliberately no GLOBAL config knob: a gate that could be switched off in
 // the default deployment would reintroduce the bug it exists to prevent.
 // ADR-0016 decision 3 (R-04) adds a per-repo registry profile instead:
@@ -36,9 +43,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -403,19 +412,79 @@ func runMergeGate(ctx context.Context, worktreeDir, ref, baseRef string) (passed
 		log.Printf("pipeline: merge gate: repo %s gate profile %s (%s) — build/test legs skipped; review is the gate", repoRoot, GateProfileNone, ReposEnv)
 		return true, "", "", "", nil
 	}
-	ok, out, err := runBuildGate(ctx, worktreeDir, ref)
+	ok, cmd, out, err := runBuildGate(ctx, worktreeDir, ref)
 	if err != nil || !ok {
-		return ok, buildGateStep, strings.Join(buildGateCmd, " "), out, err
+		return ok, buildGateStep, cmd, out, err
 	}
-	ok, cmd, out, err := runTestGate(ctx, worktreeDir, ref, baseRef)
+	ok, cmd, out, err = runTestGate(ctx, worktreeDir, ref, baseRef)
 	return ok, testGateStep, cmd, out, err
 }
 
-// runBuildGate checks out ref (e.g. "origin/t-<id>/feature") in a detached
-// temp worktree of the repo behind worktreeDir and compiles it. Outcomes:
+// goModuleRoots lists the Go module roots the materialized tree holds: "."
+// for the root module when it has a go.mod, plus every nested module as its
+// tree-relative directory ("router", not "./router" — the pattern prefix is
+// added at render time), sorted. Both legs iterate this list.
 //
-//   - passed=true: compiles clean — or the branch root has no go.mod, in
-//     which case the gate is vacuously green (non-Go repos merge as before).
+// `go build ./...` and `go test ./...` from the root NEVER descend into a
+// directory that carries its own go.mod: the monorepo slices (ADR-0019 —
+// maquinista-router is a separate module) are invisible to the root module's
+// wildcard. A single-invocation gate therefore never compiled nor tested the
+// nested slice — the branch that introduced it would have merged green with
+// code that does not even build (MAQ-85 review round 3). The gate addresses
+// each root explicitly instead.
+//
+// Directories the Go wildcard ignores are skipped for the same reason:
+// vendor, testdata, node_modules, and dot/underscore-prefixed directories.
+func goModuleRoots(dir string) ([]string, error) {
+	nested := []string{}
+	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() || p == dir {
+			return nil
+		}
+		switch name := d.Name(); {
+		case name == "vendor", name == "testdata", name == "node_modules",
+			strings.HasPrefix(name, "."), strings.HasPrefix(name, "_"):
+			return fs.SkipDir
+		}
+		if _, statErr := os.Stat(filepath.Join(p, "go.mod")); statErr != nil {
+			if os.IsNotExist(statErr) {
+				return nil
+			}
+			return statErr
+		}
+		rel, relErr := filepath.Rel(dir, p)
+		if relErr != nil {
+			return relErr
+		}
+		nested = append(nested, filepath.ToSlash(rel))
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("scan modules: %w", err)
+	}
+	sort.Strings(nested)
+	if _, statErr := os.Stat(filepath.Join(dir, "go.mod")); statErr == nil {
+		return append([]string{"."}, nested...), nil
+	} else if !os.IsNotExist(statErr) {
+		return nil, fmt.Errorf("stat go.mod: %w", statErr)
+	}
+	return nested, nil
+}
+
+// runBuildGate checks out ref (e.g. "origin/t-<id>/feature") in a detached
+// temp worktree of the repo behind worktreeDir and compiles EVERY module the
+// tree holds (goModuleRoots), not just the root one. gateCmd names the
+// failing invocation — "cd ./maquinista-router && go build ./..." for a
+// nested module — so the needs-human payload points at the tree to fix, and
+// a nested failure's output is prefixed with the module it came from.
+// Outcomes:
+//
+//   - passed=true: every module compiles clean — or the tree has no go.mod at
+//     all, in which case the gate is vacuously green (non-Go repos merge as
+//     before).
 //   - passed=false, output: deterministic compile failure; output is the
 //     compiler's, trimmed to maxBuildErrLines.
 //   - err: infrastructure trouble (worktree materialization failed,
@@ -424,46 +493,42 @@ func runMergeGate(ctx context.Context, worktreeDir, ref, baseRef string) (passed
 //
 // The temp worktree is removed on EVERY path, success and failure alike;
 // a leaked entry would accumulate full checkouts under /tmp.
-func runBuildGate(ctx context.Context, worktreeDir, ref string) (passed bool, output string, err error) {
+func runBuildGate(ctx context.Context, worktreeDir, ref string) (passed bool, gateCmd, output string, err error) {
 	dir, cleanup, err := gateTree(worktreeDir, ref)
 	if err != nil {
-		return false, "", fmt.Errorf("build gate: %w", err)
+		return false, "", "", fmt.Errorf("build gate: %w", err)
 	}
 	defer cleanup()
-	if _, err := os.Stat(filepath.Join(dir, "go.mod")); err != nil {
-		if !os.IsNotExist(err) {
-			return false, "", fmt.Errorf("build gate: stat go.mod: %w", err)
-		}
+	mods, err := goModuleRoots(dir)
+	if err != nil {
+		return false, "", "", fmt.Errorf("build gate: %w", err)
+	}
+	if len(mods) == 0 {
 		// Non-Go branch: nothing to compile — vacuous pass. Loud because a
 		// foreign repo that forgot its registry entry still merges without a
 		// real gate (interim ADR-0016 R-04 behavior); the log names the gap.
 		log.Printf("pipeline: build gate: no go.mod in %s — non-Go worktree passes vacuously; declare an explicit gate profile in %s when a real gate exists (interim behavior)", dir, ReposEnv)
-		return true, "", nil
+		return true, "", "", nil
 	}
 
 	buildCtx, cancel := context.WithTimeout(ctx, buildGateTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(buildCtx, buildGateCmd[0], buildGateCmd[1:]...)
-	cmd.Dir = dir
-	cmd.Env = gateEnv(filepath.Dir(dir))
-	out, err := cmd.CombinedOutput()
-	if err == nil {
-		return true, "", nil
-	}
-	exitErr := (*exec.ExitError)(nil)
-	switch {
-	case errors.Is(err, exec.ErrNotFound):
-		return false, "", fmt.Errorf("build gate: %s not on PATH: %w", buildGateCmd[0], err)
-	case errors.Is(buildCtx.Err(), context.DeadlineExceeded):
-		return false, "", fmt.Errorf("build gate: timed out after %s", buildGateTimeout)
-	case buildCtx.Err() != nil:
-		return false, "", fmt.Errorf("build gate: cancelled: %w", buildCtx.Err())
-	case errors.As(err, &exitErr):
+	for _, mod := range mods {
+		cmdStr := renderModuleCmd(mod, buildGateCmd)
+		ok, out, err := runInModule(buildCtx, dir, mod, buildGateTimeout, buildGateCmd)
+		if err != nil {
+			return false, cmdStr, "", fmt.Errorf("build gate: %w", err)
+		}
+		if ok {
+			continue
+		}
+		if mod != "." {
+			out = "in ./" + mod + ":\n" + out
+		}
 		// Deterministic compile failure — the branch's fault, not infra's.
-		return false, trimLines(string(out), maxBuildErrLines), nil
-	default:
-		return false, "", fmt.Errorf("build gate: run %v: %w: %s", buildGateCmd, err, string(out))
+		return false, cmdStr, trimLines(out, maxBuildErrLines), nil
 	}
+	return true, "", "", nil
 }
 
 // signalKilledErr reports whether a gate subprocess died from a signal
@@ -477,56 +542,89 @@ func signalKilledErr(err *exec.ExitError) bool {
 }
 
 // runTestGate is the test leg (MAQ-21, decision C(b)): `go test` on the Go
-// packages the branch touches (touchedPackages), inside its own materialized
-// tree. Same outcome shapes as runBuildGate; gateCmd is the exact command
-// the payload should name ("go test <pkgs>") — returned even on success so
-// callers can assert package selection, empty on a vacuous pass (no Go code
-// touched, or non-Go branch).
+// packages the branch touches (touchedModules), module by module, inside its
+// own materialized tree — a nested module (ADR-0019 slice) is tested by its
+// own `go test` run, since the root module's wildcard cannot see it. Same
+// outcome shapes as runBuildGate; gateCmd is the exact command the payload
+// should name ("go test <pkgs>", prefixed with `cd <module> && ` when the run
+// lands outside the root module) — returned even on success so callers can
+// assert package selection, empty on a vacuous pass (no Go code touched, or
+// non-Go branch).
 func runTestGate(ctx context.Context, worktreeDir, ref, baseRef string) (passed bool, gateCmd, output string, err error) {
 	dir, cleanup, err := gateTree(worktreeDir, ref)
 	if err != nil {
 		return false, "", "", fmt.Errorf("test gate: %w", err)
 	}
 	defer cleanup()
-	if _, err := os.Stat(filepath.Join(dir, "go.mod")); err != nil {
-		if !os.IsNotExist(err) {
-			return false, "", "", fmt.Errorf("test gate: stat go.mod: %w", err)
-		}
+	mods, err := goModuleRoots(dir)
+	if err != nil {
+		return false, "", "", fmt.Errorf("test gate: %w", err)
+	}
+	if len(mods) == 0 {
 		// Non-Go branch: the build leg already passed vacuously. Log so the
 		// vacuous green is visible per task, not silent (ADR-0016 R-04).
 		log.Printf("pipeline: test gate: no go.mod in %s — non-Go worktree passes vacuously; declare an explicit gate profile in %s when a real gate exists (interim behavior)", dir, ReposEnv)
 		return true, "", "", nil
 	}
-	pkgs, err := touchedPackages(dir, baseRef)
+	sels, err := touchedModules(dir, mods, baseRef)
 	if err != nil {
 		return false, "", "", fmt.Errorf("test gate: diff %s…%s: %w", baseRef, ref, err)
 	}
-	if len(pkgs) == 0 {
+	if len(sels) == 0 {
 		// No Go code touched (docs-only branch): the build leg compiled
 		// everything there is — nothing to test.
 		return true, "", "", nil
 	}
-	gateCmd = renderGateCmd(testGateCmd, pkgs)
 
 	testCtx, cancel := context.WithTimeout(ctx, testGateTimeout)
 	defer cancel()
-	args := append(append([]string{}, testGateCmd[1:]...), pkgs...)
-	cmd := exec.CommandContext(testCtx, testGateCmd[0], args...)
-	cmd.Dir = dir
-	cmd.Env = gateEnv(filepath.Dir(dir))
-	out, err := cmd.CombinedOutput()
-	if err == nil {
-		return true, gateCmd, "", nil
+	for _, sel := range sels {
+		gateCmd = renderGateCmd(testGateCmd, sel.Pkgs)
+		if sel.Mod != "." {
+			gateCmd = "cd ./" + sel.Mod + " && " + gateCmd
+		}
+		ok, out, err := runInModule(testCtx, dir, sel.Mod, testGateTimeout, testGateCmd, sel.Pkgs...)
+		if err != nil {
+			// Infrastructure (toolchain missing, timeout, signal-killed
+			// binary): never charged to the branch as a verdict.
+			return false, gateCmd, out, fmt.Errorf("test gate: %w", err)
+		}
+		if ok {
+			continue
+		}
+		// Deterministic red — the branch's fault, not infra's. runInModule
+		// already cut a failure digest (every --- FAIL block with the
+		// assertion lines above it), so the payload names the failing test
+		// instead of whatever logged last.
+		return false, gateCmd, out, nil
+	}
+	return true, gateCmd, "", nil
+}
+
+// runInModule execs one toolchain invocation inside module mod of the
+// materialized gate tree (cmd.Dir = the module root, so module-relative
+// package patterns resolve there), under the strict gate env. Outcomes:
+// passed=true on exit 0; passed=false with the combined output on a
+// deterministic non-zero exit; err for infrastructure trouble — toolchain
+// missing from PATH, leg timeout, cancellation, or a signal-killed binary.
+func runInModule(ctx context.Context, dir, mod string, timeout time.Duration, cmd []string, extra ...string) (passed bool, output string, err error) {
+	args := append(append([]string{}, cmd[1:]...), extra...)
+	c := exec.CommandContext(ctx, cmd[0], args...)
+	c.Dir = filepath.Join(dir, filepath.FromSlash(mod))
+	c.Env = gateEnv(filepath.Dir(dir))
+	out, runErr := c.CombinedOutput()
+	if runErr == nil {
+		return true, "", nil
 	}
 	exitErr := (*exec.ExitError)(nil)
 	switch {
-	case errors.Is(err, exec.ErrNotFound):
-		return false, gateCmd, "", fmt.Errorf("test gate: %s not on PATH: %w", testGateCmd[0], err)
-	case errors.Is(testCtx.Err(), context.DeadlineExceeded):
-		return false, gateCmd, "", fmt.Errorf("test gate: timed out after %s", testGateTimeout)
-	case testCtx.Err() != nil:
-		return false, gateCmd, "", fmt.Errorf("test gate: cancelled: %w", testCtx.Err())
-	case errors.As(err, &exitErr) && signalKilledErr(exitErr):
+	case errors.Is(runErr, exec.ErrNotFound):
+		return false, "", fmt.Errorf("%s not on PATH: %w", cmd[0], runErr)
+	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+		return false, "", fmt.Errorf("timed out after %s", timeout)
+	case ctx.Err() != nil:
+		return false, "", fmt.Errorf("cancelled: %w", ctx.Err())
+	case errors.As(runErr, &exitErr) && signalKilledErr(exitErr):
 		// Infrastructure, not a verdict: a signal-killed binary exits non-zero
 		// with a bare `FAIL` and no `--- FAIL` block, so by exit code alone it
 		// looks like a red suite and the branch is charged for it (2026-12-13:
@@ -536,32 +634,54 @@ func runTestGate(ctx context.Context, worktreeDir, ref, baseRef string) (passed 
 		// entry and a re-approve retries; the task keeps its gate-fix rounds.
 		ws, _ := exitErr.Sys().(syscall.WaitStatus)
 		digest := trimGateFailure(string(out), maxBuildErrLines)
-		return false, gateCmd, digest, fmt.Errorf("test gate: test binary killed by %s — infrastructure, not a deterministic red: %s", ws.Signal(), digest)
-	case errors.As(err, &exitErr):
+		return false, digest, fmt.Errorf("test binary killed by %s — infrastructure, not a deterministic red: %s", ws.Signal(), digest)
+	case errors.As(runErr, &exitErr):
 		// Deterministic red — the branch's fault, not infra's. The digest names
 		// the failing test (failureDigest): go test interleaves suite log
 		// output with its `--- FAIL` blocks, and a plain tail lands on whatever
 		// tests happened to log last (2026-12-13: 500 log lines after the
 		// failing test left the tail naming nobody).
-		return false, gateCmd, trimGateFailure(string(out), maxBuildErrLines), nil
+		return false, trimGateFailure(string(out), maxBuildErrLines), nil
 	default:
-		return false, gateCmd, "", fmt.Errorf("test gate: run %v: %w: %s", cmd.Args, err, string(out))
+		return false, "", fmt.Errorf("run %v: %w: %s", c.Args, runErr, string(out))
 	}
 }
 
-// touchedPackages maps the branch's changed files onto the Go packages the
-// test leg must run: the directory of every changed .go file whose package
-// still contains Go source in the tree, or the whole module (`./...`) when
-// go.mod/go.sum changed — dependency shifts can break any package's tests
-// while `go build ./...` stays green (test-only deps). Non-Go changes
-// (docs, CI configs) select nothing. A package the branch DELETES drops
-// out — testing a vanished directory would red-flag a legitimate removal —
-// and so does a directory the branch emptied of its last .go file while a
-// non-Go file keeps the directory alive: `go test` there hard-fails with
-// "no Go files", a false deterministic red on a legitimate removal. Pure
-// file mapping; the diff runs against the merge-base with baseRef so only
-// the branch's own commits count, never base drift.
-func touchedPackages(dir, baseRef string) ([]string, error) {
+// renderModuleCmd renders a leg's base invocation for payloads, prefixed with
+// the module directory when the run does not land in the root module (the
+// command is only reproducible from that directory).
+func renderModuleCmd(mod string, cmd []string) string {
+	joined := strings.Join(cmd, " ")
+	if mod == "." {
+		return joined
+	}
+	return "cd ./" + mod + " && " + joined
+}
+
+// gateModule is one module's share of the test leg: Mod is the repo-relative
+// module root ("." for the root module), Pkgs the package patterns to run
+// relative to that root.
+type gateModule struct {
+	Mod  string
+	Pkgs []string
+}
+
+// touchedModules maps the branch's changed files onto the (module, packages)
+// pairs the test leg must run: for every changed file, its OWNING module (the
+// deepest module root containing it — ownerModule) and, for .go files, the
+// directory's package inside that module. A changed go.mod/go.sum widens
+// only ITS module to `./...` — dependency shifts can break any package's
+// tests in that module while `go build ./...` stays green (test-only deps),
+// and a nested module's dependency shift must not drag the root module's
+// suite along. Non-Go changes (docs, CI configs) select nothing. A package
+// the branch DELETES drops out — testing a vanished directory would red-flag
+// a legitimate removal — and so does a directory the branch emptied of its
+// last .go file while a non-Go file keeps the directory alive: `go test`
+// there hard-fails with "no Go files", a false deterministic red on a
+// legitimate removal. Pure file mapping; the diff runs against the
+// merge-base with baseRef so only the branch's own commits count, never base
+// drift. Modules come back in goModuleRoots order (root first).
+func touchedModules(dir string, mods []string, baseRef string) ([]gateModule, error) {
 	mb, err := git.MergeBase(dir, baseRef, "HEAD")
 	if err != nil {
 		return nil, err
@@ -570,42 +690,101 @@ func touchedPackages(dir, baseRef string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	moduleWide := false
-	seen := map[string]bool{}
+	moduleWide := map[string]bool{}
+	seen := map[string]map[string]bool{}
 	for _, f := range files {
+		mod := ownerModule(mods, f)
+		if mod == "" {
+			// File outside every module (repo docs, CI config): no package
+			// to select.
+			continue
+		}
 		switch {
+		case f == moduleFile(mod, "go.mod") || f == moduleFile(mod, "go.sum"):
+			moduleWide[mod] = true
 		case strings.HasSuffix(f, ".go"):
-			pkg := filepath.Dir(f)
-			if pkg != "." {
-				pkg = "./" + filepath.ToSlash(pkg)
-			}
+			pkg := modulePkg(mod, f)
 			// Only packages that still hold Go source (see above: a fully
 			// deleted package drops out, and so does a directory whose last
 			// .go file is gone but that a non-Go file keeps alive — the
 			// directory surviving is NOT enough).
-			if hasGoSource(dir, pkg) {
-				seen[pkg] = true
+			if hasGoSource(dir, mod, pkg) {
+				if seen[mod] == nil {
+					seen[mod] = map[string]bool{}
+				}
+				seen[mod][pkg] = true
 			}
-		case f == "go.mod" || f == "go.sum":
-			moduleWide = true
 		}
 	}
-	if moduleWide {
-		return []string{"./..."}, nil
+	out := make([]gateModule, 0, len(mods))
+	for _, mod := range mods {
+		if moduleWide[mod] {
+			out = append(out, gateModule{Mod: mod, Pkgs: []string{"./..."}})
+			continue
+		}
+		pkgs := make([]string, 0, len(seen[mod]))
+		for p := range seen[mod] {
+			pkgs = append(pkgs, p)
+		}
+		if len(pkgs) == 0 {
+			continue
+		}
+		sort.Strings(pkgs)
+		out = append(out, gateModule{Mod: mod, Pkgs: pkgs})
 	}
-	pkgs := make([]string, 0, len(seen))
-	for p := range seen {
-		pkgs = append(pkgs, p)
-	}
-	sort.Strings(pkgs)
-	return pkgs, nil
+	return out, nil
 }
 
-// hasGoSource reports whether pkg (as selected: "." or "./rel") still
-// contains at least one .go file in the checked-out tree — the survival
-// test for package selection in touchedPackages.
-func hasGoSource(dir, pkg string) bool {
-	pkgDir := filepath.Join(dir, filepath.FromSlash(strings.TrimPrefix(pkg, "./")))
+// ownerModule returns the deepest module root in mods that contains file
+// (slash-separated, relative to the tree root): "." for the root module,
+// "" when the file lives outside every module.
+func ownerModule(mods []string, file string) string {
+	best := ""
+	bestLen := -1
+	for _, mod := range mods {
+		if mod == "." {
+			if best == "" {
+				best, bestLen = ".", 0
+			}
+			continue
+		}
+		if (file == mod || strings.HasPrefix(file, mod+"/")) && len(mod) > bestLen {
+			best, bestLen = mod, len(mod)
+		}
+	}
+	return best
+}
+
+// moduleFile is name's path inside module mod ("go.mod" at the root,
+// "./x/go.mod" for a nested module).
+func moduleFile(mod, name string) string {
+	if mod == "." {
+		return name
+	}
+	return mod + "/" + name
+}
+
+// modulePkg is the package pattern, relative to module mod, that holds file:
+// "./dir" in general, "." for a file at the module root.
+func modulePkg(mod, file string) string {
+	dirOf := path.Dir(file)
+	if mod != "." {
+		dirOf = strings.TrimPrefix(strings.TrimPrefix(dirOf, mod), "/")
+		if dirOf == "" {
+			dirOf = "."
+		}
+	}
+	if dirOf == "." {
+		return "."
+	}
+	return "./" + dirOf
+}
+
+// hasGoSource reports whether pkg (as selected inside module mod: "." or
+// "./rel") still contains at least one .go file in the checked-out tree —
+// the survival test for package selection in touchedModules.
+func hasGoSource(dir, mod, pkg string) bool {
+	pkgDir := filepath.Join(dir, filepath.FromSlash(mod), filepath.FromSlash(strings.TrimPrefix(pkg, "./")))
 	matches, err := filepath.Glob(filepath.Join(pkgDir, "*.go"))
 	return err == nil && len(matches) > 0
 }
@@ -731,13 +910,19 @@ func trimGateFailure(s string, n int) string {
 // ENOSPC. The gate instead receives tmpDir, the configured workspace
 // root's per-gate clone root, so temp lives on the same large partition as
 // the tree and disappears with it. This is config-resolved, not ambient.
+//
+// GOWORK is forced off: the gate addresses each module root explicitly
+// (goModuleRoots), and an ambient workspace from the host (or a test
+// process) must not capture a throwaway fixture repo under /tmp. The
+// branch's own go.work still exists in the materialized tree, but the legs
+// do not depend on it.
 func gateEnv(tmpDir string) []string {
 	keepExact := map[string]bool{
 		"PATH": true, "HOME": true, "USER": true, "SHELL": true,
 		"LOGNAME": true, "LANG": true,
 	}
 	keepPrefix := []string{"GO", "SSH_", "LC_"}
-	forced := map[string]bool{}
+	forced := map[string]bool{"GOWORK": true}
 	if tmpDir != "" {
 		forced["TMPDIR"] = true
 		forced["GOTMPDIR"] = true
@@ -759,6 +944,7 @@ func gateEnv(tmpDir string) []string {
 			}
 		}
 	}
+	env = append(env, "GOWORK=off")
 	if tmpDir != "" {
 		env = append(env, "TMPDIR="+tmpDir, "GOTMPDIR="+tmpDir)
 	}

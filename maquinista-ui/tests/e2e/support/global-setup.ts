@@ -25,8 +25,8 @@ import { randomBytes } from "node:crypto";
 
 const execFileP = promisify(execFile);
 
-const REPO_ROOT = path.resolve(__dirname, "..", "..", "..", "..", "..", "..");
-const WEB_DIR = path.join(REPO_ROOT, "internal", "dashboard", "web");
+const REPO_ROOT = path.resolve(__dirname, "..", "..", "..", "..");
+const WEB_DIR = path.join(REPO_ROOT, "maquinista-ui");
 const STANDALONE = path.join(WEB_DIR, ".next", "standalone");
 const BIN_DIR = path.join(tmpdir(), "maquinista-e2e-bin");
 const BIN = path.join(BIN_DIR, "maquinista");

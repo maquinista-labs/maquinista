@@ -13,7 +13,7 @@ import (
 
 func TestStandalone_BundleIsReal(t *testing.T) {
 	// The committed standalone.tgz should be the real Next.js bundle
-	// (built via `make dashboard-web-package`), not the NOT_BUILT
+	// (built via `make build`), not the NOT_BUILT
 	// placeholder. The placeholder is only valid in a developer clone
 	// before the first build.
 	if StandaloneIsPlaceholder() {

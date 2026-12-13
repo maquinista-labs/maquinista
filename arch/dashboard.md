@@ -9,9 +9,10 @@
 > brisakube), route its data layer through the gateway via the new
 > `maquinista-router` (no more `node-postgres` DSN in the UI tier), and
 > replace the ephemeral quick tunnel with a named cloudflared tunnel + stable
-> hostname (MAQ-84, runbook below). The embedded path below stays live until
-> MAQ-89 decommissions it; from that task on, this file gets rewritten to the
-> target state.
+> hostname (MAQ-84, runbook below). MAQ-85 has already extracted the Next.js
+> app into the `maquinista-ui/` slice; the embedded path below stays live until
+> MAQ-89 decommissions it, and from that task on this file gets rewritten to
+> the target state. See [slices.md](slices.md).
 
 ## Architecture
 
@@ -45,8 +46,11 @@ to the DB itself.
 
 The built Next.js standalone bundle is compressed into
 `internal/dashboard/standalone.tgz` and embedded in the Go binary via
-`go:embed`. On `dashboard start`, it is extracted to a temp directory
-(or operator-specified `--embed-dir`) and served from there.
+`go:embed`. The source of that build is the `maquinista-ui/` slice: root
+`make build` builds `maquinista-ui/.next/standalone`, then packages it into
+the tarball before linking the agent binary. On `dashboard start`, it is
+extracted to a temp directory (or operator-specified `--embed-dir`) and
+served from there.
 
 For development, `--dashboard-no-embed <path>` skips extraction and
 points directly at a pre-built `.next/standalone` directory.
@@ -85,7 +89,7 @@ The dashboard treats VM agents as first-class citizens **read-only**:
   value renders as the tmux backend. List + detail headers carry the
   badge; VM rows add an instance-state chip.
 - **Instance state** is derived from the sandbox store, never guessed
-  (`web/src/lib/sandbox.ts`): `running` = live firecracker process
+  (`maquinista-ui/src/lib/sandbox.ts`): `running` = live firecracker process
   referencing the run dir (`/proc` scan for
   `--config-file <runDir>/<id>/config.json`); `adopted` = VM alive but
   the agents row still parked (`status='stopped'` — the window before

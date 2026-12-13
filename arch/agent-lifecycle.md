@@ -220,7 +220,7 @@ There are three ways an agent comes into existence:
 - Creates soul from default template, seeds memory blocks.
 - Writes `topic_agent_bindings` owner row via routing ladder.
 
-**Dashboard spawn** (`internal/dashboard/web/src/lib/actions.ts:spawnAgentFromDashboard`)
+**Dashboard spawn** (`maquinista-ui/src/lib/actions.ts:spawnAgentFromDashboard`)
 - Operator fills a form in the UI.
 - DB-only: inserts `agents` row with `status='stopped'` and
   `tmux_window=''`, plus an `agent_souls` row cloned from the chosen

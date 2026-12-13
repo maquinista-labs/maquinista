@@ -253,8 +253,7 @@ func parseListen(listen string) (host string, port string) {
 //     `node <cache>/server.js`.
 //  3. Placeholder tarball: fall back to the Phase 0 Node
 //     healthcheck stub. This keeps `maquinista dashboard start`
-//     working on a fresh clone before `make dashboard-web-package`
-//     has run.
+//     working on a fresh clone before `make build` has run.
 func runDashboardStart(parentCtx context.Context) error {
 	// Cheap pre-flight validations run in both paths so bad input
 	// surfaces in the user's terminal rather than in a log file the
@@ -388,7 +387,7 @@ func resolveDashboardChild(nodeBin string) (dashboardChildSource, error) {
 	// Option 3 (checked early): placeholder fallback. Gives the
 	// operator a working healthz on a fresh clone.
 	if dashboard.StandaloneIsPlaceholder() {
-		fmt.Fprintln(os.Stderr, "dashboard: embedded bundle is the NOT_BUILT placeholder; running Phase 0 healthcheck stub (run `make dashboard-web-package` for the real Next server)")
+		fmt.Fprintln(os.Stderr, "dashboard: embedded bundle is the NOT_BUILT placeholder; running Phase 0 healthcheck stub (run `make build` for the real Next server)")
 		return dashboardChildSource{
 			Kind: "stub",
 			Bin:  nodeBin,

@@ -326,7 +326,7 @@ action, and then each task agent's progress — all in one thread.
 
 #### A. Dashboard "New Plan" button
 
-**Files:** `internal/dashboard/web/src/components/dash/spawn-agent.tsx` (extend
+**Files:** `maquinista-ui/src/components/dash/spawn-agent.tsx` (extend
 or add `spawn-plan.tsx`), dashboard API route
 
 Add a "New Plan" button in the dashboard header or Agents tab toolbar. On
@@ -409,7 +409,7 @@ ALTER TABLE scheduled_jobs DROP COLUMN agent_id;
 
 ### P.7 — Dashboard: Agents tab — session kind differentiation
 
-**File:** `internal/dashboard/web/src/components/dash/agents-list-client.tsx`
+**File:** `maquinista-ui/src/components/dash/agents-list-client.tsx`
 and `agent-card.tsx`
 
 The `listAgents` query already returns `role`. Add `session_kind` to the
@@ -458,7 +458,7 @@ LEFT JOIN (
 
 ### P.8 — Dashboard: Jobs tab
 
-**New page:** `internal/dashboard/web/src/app/(dash)/jobs/page.tsx` (already
+**New page:** `maquinista-ui/src/app/(dash)/jobs/page.tsx` (already
 exists as a stub — populate it)
 
 **Two sections:**

@@ -42,6 +42,18 @@ const gateClean = "package main\n\nconst ExtraSym = \"branch-only\"\n\nfunc help
 // fails (deterministic red) and one whose test passes.
 const gateRedTest = "package main\n\nimport \"testing\"\n\nfunc TestGateMustNotPass(t *testing.T) { t.Fatal(\"test gate rejects this branch\") }\n"
 
+// gateNestedGoMod / gateNestedRouter / gateNestedPassingTest: a nested
+// module (the ADR-0019 slice shape) — invisible to the root module's ./...
+// wildcard, so it is the fixture that proves the gate addresses module roots
+// explicitly (MAQ-85 review round 3).
+const gateNestedGoMod = "module maqgate/router\n\ngo 1.21\n"
+
+const gateNestedRouter = "package router\n\nconst Route = \"/\"\n"
+
+const gateNestedRedTest = "package router\n\nimport \"testing\"\n\nfunc TestGateMustNotPass(t *testing.T) { t.Fatal(\"test gate rejects this branch\") }\n"
+
+const gateNestedPassingTest = "package router\n\nimport \"testing\"\n\nfunc TestRoute(t *testing.T) {\n\tif Route != \"/\" {\n\t\tt.Fatal(\"unexpected route\")\n\t}\n}\n"
+
 const gatePassingTest = "package main\n\nimport \"testing\"\n\nfunc TestGatePasses(t *testing.T) {\n\tif GateSym != \"main\" {\n\t\tt.Fatal(\"unexpected symbol\")\n\t}\n}\n"
 
 // gateSub / gateSubTest: a second package used to prove deleted packages
@@ -267,12 +279,21 @@ func TestGateTree_InvisibleToLeakChecks(t *testing.T) {
 	}
 	defer cleanup()
 
-	// The materialized tree must NOT be a mergegate-prefixed path in
-	// TempDir, and must NOT be registered in the task repo's worktree
-	// registry — both are things the suite asserts on while running inside
-	// the gate.
-	if leftovers, _ := filepath.Glob(filepath.Join(os.TempDir(), mergeGateDirPrefix+"*")); len(leftovers) != 0 {
-		t.Errorf("gate tree visible to the mergegate leak glob: %v", leftovers)
+	// The materialized tree must NOT be a mergegate-prefixed path in the
+	// resolved workspace root (private per test via initRemoteTrio) or the
+	// legacy shared TempDir, and must NOT be registered in the task repo's
+	// worktree registry — both are things the suite asserts on while running
+	// inside the gate. Same roots as assertNoGateLeak, deduped: gateTree now
+	// materializes under workspaceTmpRoot, so globbing only os.TempDir()
+	// would silently stop observing the tree this test guards.
+	roots := []string{workspaceTmpRoot(admin)}
+	if tmp := os.TempDir(); filepath.Clean(tmp) != filepath.Clean(roots[0]) {
+		roots = append(roots, tmp)
+	}
+	for _, root := range roots {
+		if leftovers, _ := filepath.Glob(filepath.Join(root, mergeGateDirPrefix+"*")); len(leftovers) != 0 {
+			t.Errorf("gate tree visible to the mergegate leak glob under %s: %v", root, leftovers)
+		}
 	}
 	if out := gitRun(t, admin, "worktree", "list", "--porcelain"); strings.Contains(out, dir) {
 		t.Errorf("gate tree registered in the task repo's worktree registry:\n%s", out)
@@ -399,7 +420,7 @@ func TestProcessMergeGH_BuildGatePassesCleanBranch(t *testing.T) {
 // green through the gate).
 func TestRunBuildGate_VacuousWithoutGoMod(t *testing.T) {
 	repo := initGateRepo(t, map[string]string{"README.md": "# no go here\n"})
-	passed, _, err := runBuildGate(context.Background(), repo, "HEAD")
+	passed, _, _, err := runBuildGate(context.Background(), repo, "HEAD")
 	if err != nil {
 		t.Fatalf("vacuous gate: %v", err)
 	}
@@ -423,7 +444,7 @@ func TestRunBuildGate_InfraTroubleFailsEntry(t *testing.T) {
 	buildGateCmd = []string{"definitely-not-go-anywhere"}
 	defer func() { buildGateCmd = old }()
 
-	_, _, err := runBuildGate(context.Background(), repo, "HEAD")
+	_, _, _, err := runBuildGate(context.Background(), repo, "HEAD")
 	if err == nil {
 		t.Fatal("missing toolchain must be an infra error, not a pass")
 	}
@@ -446,7 +467,7 @@ func TestRunBuildGate_CompilesDetachedHead(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(repo, "broken.go"), []byte(gateDup), 0644); err != nil {
 		t.Fatal(err)
 	}
-	passed, _, err := runBuildGate(context.Background(), repo, "HEAD")
+	passed, _, _, err := runBuildGate(context.Background(), repo, "HEAD")
 	if err != nil || !passed {
 		t.Fatalf("gate built something other than the committed tree: passed=%v err=%v", passed, err)
 	}
@@ -853,6 +874,215 @@ func taskContextTexts(t *testing.T, pool *pgxpool.Pool, taskID, agentID string) 
 // reviewer findings. The runaway budget is unchanged: the guarded UPDATE
 // still counts failed merge_queue entries and parks at maxGateFixRounds
 // (TestRunMergeDrainPass_TestGateLoopsFixerThenParks).
+// TestGoModuleRoots: the gate must see the nested monorepo slices (ADR-0019)
+// as modules of their own — the root module's ./... wildcard cannot.
+// Directories Go's wildcard ignores (vendor, testdata, dot-prefixed) are
+// skipped for the same reason, and deeper nesting is found too.
+func TestGoModuleRoots(t *testing.T) {
+	repo := initGateRepo(t, map[string]string{
+		"go.mod":                  gateGoMod,
+		"main.go":                 gateMain,
+		"router/go.mod":           gateNestedGoMod,
+		"router/router.go":        "package router\n",
+		"router/tools/go.mod":     gateNestedGoMod,
+		"router/tools/tools.go":   "package tools\n",
+		"vendor/example/go.mod":   "module example\n\ngo 1.21\n",
+		"testdata/fixture/go.mod": "module fixture\n\ngo 1.21\n",
+		".scratch/go.mod":         "module scratch\n\ngo 1.21\n",
+	})
+	got, err := goModuleRoots(repo)
+	if err != nil {
+		t.Fatalf("goModuleRoots: %v", err)
+	}
+	want := []string{".", "router", "router/tools"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("goModuleRoots = %v, want %v (vendor/testdata/dot dirs skipped, nesting found)", got, want)
+	}
+}
+
+// TestTouchedModules_SelectsOwningModule: each changed file belongs to the
+// deepest module that contains it, and only a module's own go.mod/go.sum
+// widens that module — a nested module's manifest change must not drag the
+// root module's suite along, and vice versa.
+func TestTouchedModules_SelectsOwningModule(t *testing.T) {
+	t.Run("nested module manifest widens only itself", func(t *testing.T) {
+		repo, base := gateRepoAtBase(t,
+			map[string]string{"go.mod": gateGoMod, "main.go": gateMain},
+			map[string]string{
+				"router/go.mod":    gateNestedGoMod,
+				"router/router.go": gateNestedRouter,
+				"docs/README.md":   "# docs\n",
+			})
+		got := mustTouchedModules(t, repo, base)
+		want := "router<|>./..."
+		if got != want {
+			t.Errorf("selection = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("nested package stays inside its module", func(t *testing.T) {
+		repo, base := gateRepoAtBase(t,
+			map[string]string{
+				"go.mod":           gateGoMod,
+				"main.go":          gateMain,
+				"router/go.mod":    gateNestedGoMod,
+				"router/router.go": gateNestedRouter,
+			},
+			map[string]string{"router/pkg/edge.go": "package pkg\n"})
+		got := mustTouchedModules(t, repo, base)
+		want := "router<|>./pkg"
+		if got != want {
+			t.Errorf("selection = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("root package stays inside the root module", func(t *testing.T) {
+		repo, base := gateRepoAtBase(t,
+			map[string]string{
+				"go.mod":           gateGoMod,
+				"main.go":          gateMain,
+				"router/go.mod":    gateNestedGoMod,
+				"router/router.go": gateNestedRouter,
+				"sub/sub.go":       gateSub,
+			},
+			map[string]string{"sub/sub_test.go": gateSubTest})
+		got := mustTouchedModules(t, repo, base)
+		want := ".<|>./sub"
+		if got != want {
+			t.Errorf("selection = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("single-character nested module owns its files", func(t *testing.T) {
+		repo, base := gateRepoAtBase(t,
+			map[string]string{"go.mod": gateGoMod, "main.go": gateMain},
+			map[string]string{
+				"a/go.mod": "module maqgate/a\n\ngo 1.21\n",
+				"a/a.go":   "package a\n",
+			})
+		got := mustTouchedModules(t, repo, base)
+		want := "a<|>./..."
+		if got != want {
+			t.Errorf("selection = %q, want %q (raw path-length comparison must not prefer the root sentinel)", got, want)
+		}
+	})
+}
+
+// TestRunBuildGate_CompilesNestedModule (MAQ-85 review round 3, the blocking
+// finding): a nested module's code must be COMPILED by the gate. Before the
+// module-aware legs, `go build ./...` from the root skipped ./router
+// entirely, so a branch that introduced a nested slice merged with code that
+// does not build. The failure must name the module — the payload tells the
+// fixer where to look — and a clean nested module must still go green.
+func TestRunBuildGate_CompilesNestedModule(t *testing.T) {
+	t.Run("broken nested module fails the gate", func(t *testing.T) {
+		repo, _ := gateRepoAtBase(t,
+			map[string]string{"go.mod": gateGoMod, "main.go": gateMain},
+			map[string]string{
+				"router/go.mod":    gateNestedGoMod,
+				"router/router.go": "package router\n\nvar Broken = undefinedSymbol\n",
+			})
+		passed, gateCmd, output, err := runBuildGate(context.Background(), repo, "HEAD")
+		if err != nil {
+			t.Fatalf("compile failure must be deterministic, not infra: %v", err)
+		}
+		if passed {
+			t.Fatal("gate passed a nested module that does not compile")
+		}
+		if want := "cd ./router && go build ./..."; gateCmd != want {
+			t.Errorf("gateCmd = %q, want %q", gateCmd, want)
+		}
+		if !strings.Contains(output, "in ./router:") || !strings.Contains(output, "undefinedSymbol") {
+			t.Errorf("output = %q, want the nested module's compiler error", output)
+		}
+		assertNoGateLeak(t, repo)
+	})
+
+	t.Run("clean nested module passes", func(t *testing.T) {
+		repo, _ := gateRepoAtBase(t,
+			map[string]string{"go.mod": gateGoMod, "main.go": gateMain},
+			map[string]string{
+				"router/go.mod":    gateNestedGoMod,
+				"router/router.go": gateNestedRouter,
+			})
+		passed, _, _, err := runBuildGate(context.Background(), repo, "HEAD")
+		if err != nil || !passed {
+			t.Fatalf("clean nested module must pass: passed=%v err=%v", passed, err)
+		}
+		assertNoGateLeak(t, repo)
+	})
+}
+
+// TestRunTestGate_NestedModule (MAQ-85 review round 3): a red test inside a
+// nested module must be caught too — the review asked for end-to-end proof
+// (nested package + fixture), not just the build leg. The gate runs the
+// nested module from its own root, so the payload must name that directory;
+// a green nested suite must stay green.
+func TestRunTestGate_NestedModule(t *testing.T) {
+	t.Run("red test in nested module fails the gate", func(t *testing.T) {
+		repo, base := gateRepoAtBase(t,
+			map[string]string{
+				"go.mod":           gateGoMod,
+				"main.go":          gateMain,
+				"router/go.mod":    gateNestedGoMod,
+				"router/router.go": gateNestedRouter,
+			},
+			map[string]string{"router/router_test.go": gateNestedRedTest})
+		passed, gateCmd, output, err := runTestGate(context.Background(), repo, "HEAD", base)
+		if err != nil {
+			t.Fatalf("red test must be deterministic, not infra: %v", err)
+		}
+		if passed {
+			t.Fatal("gate passed a red test in a nested module")
+		}
+		if want := "cd ./router && go test -p 1 -timeout 25m ."; gateCmd != want {
+			t.Errorf("gateCmd = %q, want %q", gateCmd, want)
+		}
+		if !strings.Contains(output, "test gate rejects this branch") {
+			t.Errorf("output = %q, want the failing test's message", output)
+		}
+		assertNoGateLeak(t, repo)
+	})
+
+	t.Run("green nested suite passes", func(t *testing.T) {
+		repo, base := gateRepoAtBase(t,
+			map[string]string{
+				"go.mod":           gateGoMod,
+				"main.go":          gateMain,
+				"router/go.mod":    gateNestedGoMod,
+				"router/router.go": gateNestedRouter,
+			},
+			map[string]string{"router/router_test.go": gateNestedPassingTest})
+		passed, gateCmd, _, err := runTestGate(context.Background(), repo, "HEAD", base)
+		if err != nil || !passed {
+			t.Fatalf("green nested suite must pass: passed=%v err=%v", passed, err)
+		}
+		if want := "cd ./router && go test -p 1 -timeout 25m ."; gateCmd != want {
+			t.Errorf("gateCmd = %q, want %q", gateCmd, want)
+		}
+		assertNoGateLeak(t, repo)
+	})
+}
+
+// mustTouchedModules renders touchedModules as "<mod><|><pkg,pkg>;..." so a
+// selection is described in one comparable string.
+func mustTouchedModules(t *testing.T, repo, base string) string {
+	t.Helper()
+	mods, err := goModuleRoots(repo)
+	if err != nil {
+		t.Fatalf("goModuleRoots: %v", err)
+	}
+	sels, err := touchedModules(repo, mods, base)
+	if err != nil {
+		t.Fatalf("touchedModules: %v", err)
+	}
+	parts := make([]string, 0, len(sels))
+	for _, sel := range sels {
+		parts = append(parts, sel.Mod+"<|>"+strings.Join(sel.Pkgs, ","))
+	}
+	return strings.Join(parts, ";")
+}
+
 func TestParkGateFailure_ReopenSpawnsFixer(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
