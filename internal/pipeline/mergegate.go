@@ -758,13 +758,19 @@ func trimTailLines(s string, n int) string {
 // ENOSPC. The gate instead receives tmpDir, the configured workspace
 // root's per-gate clone root, so temp lives on the same large partition as
 // the tree and disappears with it. This is config-resolved, not ambient.
+//
+// GOWORK is forced off: the gate addresses each module root explicitly
+// (goModuleRoots), and an ambient workspace from the host (or a test
+// process) must not capture a throwaway fixture repo under /tmp. The
+// branch's own go.work still exists in the materialized tree, but the legs
+// do not depend on it.
 func gateEnv(tmpDir string) []string {
 	keepExact := map[string]bool{
 		"PATH": true, "HOME": true, "USER": true, "SHELL": true,
 		"LOGNAME": true, "LANG": true,
 	}
 	keepPrefix := []string{"GO", "SSH_", "LC_"}
-	forced := map[string]bool{}
+	forced := map[string]bool{"GOWORK": true}
 	if tmpDir != "" {
 		forced["TMPDIR"] = true
 		forced["GOTMPDIR"] = true
@@ -786,6 +792,7 @@ func gateEnv(tmpDir string) []string {
 			}
 		}
 	}
+	env = append(env, "GOWORK=off")
 	if tmpDir != "" {
 		env = append(env, "TMPDIR="+tmpDir, "GOTMPDIR="+tmpDir)
 	}
