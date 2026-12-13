@@ -29,6 +29,20 @@ type fakeGh struct {
 	mergeCalls int
 	mergeErr   error
 
+	// MAQ-352: the SHA the merge was pinned to. The fake implements the
+	// optional PRMergeSquashAt surface so the merge flow takes its
+	// --match-head-commit path.
+	mergeAtCalls int
+	mergeHeadSHA string
+	mergeAtFn    func() error
+
+	// MAQ-352: optional PR head SHA. Empty falls back to resolving the
+	// branch tip, so tests that only exercise the merge flow need no fixture.
+	headSHA      string
+	headSHAErr   error
+	headSHACalls int
+	headSHAFn    func() (string, error)
+
 	updateCalls     int
 	updateErr       error
 	lastExpectedSHA string
@@ -67,6 +81,24 @@ func (f *fakeGh) PRChecks(ctx context.Context, pr int) (string, error) {
 func (f *fakeGh) PRMergeSquash(ctx context.Context, pr int) error {
 	f.mergeCalls++
 	return f.mergeErr
+}
+func (f *fakeGh) PRMergeSquashAt(ctx context.Context, pr int, headSHA string) error {
+	f.mergeAtCalls++
+	f.mergeHeadSHA = headSHA
+	if f.mergeAtFn != nil {
+		return f.mergeAtFn()
+	}
+	return f.PRMergeSquash(ctx, pr)
+}
+func (f *fakeGh) PRHeadSHA(ctx context.Context, pr int) (string, error) {
+	f.headSHACalls++
+	if f.headSHAFn != nil {
+		return f.headSHAFn()
+	}
+	if f.headSHAErr != nil {
+		return "", f.headSHAErr
+	}
+	return f.headSHA, nil
 }
 func (f *fakeGh) PRComments(ctx context.Context, pr int, _ time.Time) ([]PRComment, error) {
 	return f.comments, f.commentsErr
@@ -465,8 +497,17 @@ func assertNoMergeUpLeak(t *testing.T, admin string) {
 	if leftovers, _ := filepath.Glob(filepath.Join(root, mergeUpDirPrefix+"*")); len(leftovers) != 0 {
 		t.Errorf("merge-up worktree(s) leaked under %s: %v", root, leftovers)
 	}
-	if out := gitRun(t, admin, "worktree", "list", "--porcelain"); gateWorktreeRegistered(out, cwdForLeakCheck(t), mergeUpDirPrefix) {
-		t.Errorf("merge-up worktree still registered in the repo:\n%s", out)
+	cwd := cwdForLeakCheck(t)
+	out := gitRun(t, admin, "worktree", "list", "--porcelain")
+	for _, line := range strings.Split(out, "\n") {
+		path, ok := strings.CutPrefix(line, "worktree ")
+		if !ok {
+			continue
+		}
+		if gateRegisteredPathIsLeak(path, cwd, mergeUpDirPrefix) {
+			t.Errorf("merge-up worktree still registered in the repo:\n%s", out)
+			break
+		}
 	}
 }
 

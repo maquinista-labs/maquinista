@@ -315,16 +315,6 @@ func cleanupStaleGoBuildDirs(root string, now time.Time) {
 // the neighbor trees, for log visibility.
 func gateLeaks(root, cwd string, prefixes ...string) (leaks, skipped []string) {
 	isHost := func(p string) bool { return p == cwd || strings.HasPrefix(cwd, p+string(filepath.Separator)) }
-	alive := func(pid int) bool {
-		proc, err := os.FindProcess(pid)
-		if err != nil {
-			return false
-		}
-		if err := proc.Signal(syscall.Signal(0)); err != nil {
-			return errors.Is(err, os.ErrPermission) // EPERM: exists, not ours
-		}
-		return true
-	}
 	for _, prefix := range prefixes {
 		leftovers, _ := filepath.Glob(filepath.Join(root, prefix+"*"))
 		for _, l := range leftovers {
@@ -341,7 +331,7 @@ func gateLeaks(root, cwd string, prefixes ...string) (leaks, skipped []string) {
 				leaks = append(leaks, l)
 				continue
 			}
-			if pid != os.Getpid() && alive(pid) {
+			if pid != os.Getpid() && pidAlive(pid) {
 				skipped = append(skipped, fmt.Sprintf("%s (live owner pid %d)", l, pid))
 				continue
 			}
@@ -349,6 +339,54 @@ func gateLeaks(root, cwd string, prefixes ...string) (leaks, skipped []string) {
 		}
 	}
 	return leaks, skipped
+}
+
+// pidAlive reports whether pid names a process this one may signal. EPERM
+// means the process exists but belongs to another user.
+func pidAlive(pid int) bool {
+	proc, err := os.FindProcess(pid)
+	if err != nil {
+		return false
+	}
+	if err := proc.Signal(syscall.Signal(0)); err != nil {
+		return errors.Is(err, os.ErrPermission) // EPERM: exists, not ours
+	}
+	return true
+}
+
+// gateRegisteredPathIsLeak reports whether a `git worktree list` entry names
+// a gate tree this run leaked. A path merely UNDER a gate clone is not a
+// gate tree: when the pipeline suite itself runs inside a gate, every
+// t.TempDir() (the task repo, its worktree) lives beneath the host gate's
+// clone root. Such an entry belongs to the host tree or to a live foreign
+// clone (the same distinction gateLeaks draws) and is not a leak; an old
+// gate worktree registered directly in the task repo, or one under an
+// abandoned clone, still trips.
+func gateRegisteredPathIsLeak(path, cwd string, prefixes ...string) bool {
+	p := filepath.Clean(path)
+	for {
+		base := filepath.Base(p)
+		for _, prefix := range prefixes {
+			if !strings.HasPrefix(base, prefix) {
+				continue
+			}
+			if p == cwd || strings.HasPrefix(cwd, p+string(filepath.Separator)) {
+				return false // the host tree the suite runs inside
+			}
+			raw, err := os.ReadFile(filepath.Join(p, gateOwnerMarker))
+			if err == nil {
+				if pid, perr := strconv.Atoi(strings.TrimSpace(string(raw))); perr == nil && pid != os.Getpid() && pidAlive(pid) {
+					return false // a concurrent run's live clone
+				}
+			}
+			return true
+		}
+		parent := filepath.Dir(p)
+		if parent == p {
+			return false
+		}
+		p = parent
+	}
 }
 
 // runMergeGate runs both legs in order — compile, then tests on the touched
