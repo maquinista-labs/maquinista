@@ -275,6 +275,14 @@ func openPRForTask(ctx context.Context, g GhRunner, taskID, worktree, title, key
 	if err != nil {
 		return "", fmt.Errorf("resolve branch for task %s: %w", taskID, err)
 	}
+	// MAQ-350: the same delivery gate set-pr applies at its verb boundary.
+	// A PR for an empty/branchless artifact would buy a reviewer round on a
+	// zero diff (or, for the guest kind, complete a task whose work never
+	// left the VM), so the refusal happens BEFORE adopt/create: the intent
+	// fails through the attempts path and the task never advances.
+	if _, derr := git.CheckDelivery(worktree, branch, "origin/main"); derr != nil {
+		return "", fmt.Errorf("delivery check for %s: %w", taskID, derr)
+	}
 	// Adopt-first: a retry must never open a second PR (D1 idempotency —
 	// the branch is the deterministic key, there is no maq/<taskID>
 	// branch convention).
