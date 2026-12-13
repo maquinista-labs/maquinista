@@ -121,8 +121,12 @@ func TestGateLeaksConcurrentOwner(t *testing.T) {
 	root := t.TempDir()
 	cwd := cwdForLeakCheck(t)
 
-	// A live foreign process: a long sleep whose pid we hold.
-	neighbor := exec.Command("sleep", "60")
+	// A live foreign process: a long sleep whose pid we hold. The
+	// duration is generously longer than this test can plausibly take —
+	// a 60s child was observed to exit while a loaded box delayed the
+	// test body, turning the "live neighbor" into a dead-tree leak and
+	// red-ing the suite for reasons unrelated to the branch.
+	neighbor := exec.Command("sleep", "600")
 	if err := neighbor.Start(); err != nil {
 		t.Skipf("no sleep(1) on this box: %v", err)
 	}
