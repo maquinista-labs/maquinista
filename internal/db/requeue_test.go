@@ -89,9 +89,6 @@ func TestRequeueTask_RejectsOtherStatuses(t *testing.T) {
 	}
 }
 
-// TestRequeueTask_ApproveFieldsUntouched: requeue is not an approval — it
-// must not stamp approved_by (that would misreport who the human release
-// authority was; only the approve verb does that).
 // TestRequeueTaskProvisioned: the recovery transition records the worktree in
 // the SAME update that flips the task, so no observer can see ready + a NULL
 // worktree (the state the old "requeue after fixing the registry" advice
@@ -162,6 +159,40 @@ func TestRequeueTaskProvisioned_Guards(t *testing.T) {
 	}
 }
 
+// An empty worktree_path is as unspawnable as NULL (the scheduler checks
+// both), so the recovery transition must accept and repair it too.
+func TestRequeueTaskProvisioned_EmptyWorktreeIsRecoverable(t *testing.T) {
+	pool, _ := dbtest.PgContainer(t)
+	if _, err := RunMigrations(pool); err != nil {
+		t.Fatalf("migrations: %v", err)
+	}
+	if _, err := pool.Exec(context.Background(), `
+		INSERT INTO tasks (id, title, status, worktree_path)
+		VALUES ('rqp3', 'task rqp3', 'pending_approval', '')
+	`); err != nil {
+		t.Fatalf("seed task: %v", err)
+	}
+
+	if err := RequeueTaskProvisioned(pool, "rqp3", "otavio", "/tmp/wt-rqp3", "requeued with worktree"); err != nil {
+		t.Fatalf("RequeueTaskProvisioned: %v", err)
+	}
+	var status, worktree *string
+	if err := pool.QueryRow(context.Background(),
+		`SELECT status, worktree_path FROM tasks WHERE id='rqp3'`,
+	).Scan(&status, &worktree); err != nil {
+		t.Fatal(err)
+	}
+	if status == nil || *status != "ready" {
+		t.Errorf("status = %v, want ready", status)
+	}
+	if worktree == nil || *worktree != "/tmp/wt-rqp3" {
+		t.Errorf("worktree = %v, want /tmp/wt-rqp3", worktree)
+	}
+}
+
+// TestRequeueTask_ApproveFieldsUntouched: requeue is not an approval — it
+// must not stamp approved_by (that would misreport who the human release
+// authority was; only the approve verb does that).
 func TestRequeueTask_ApproveFieldsUntouched(t *testing.T) {
 	pool, _ := dbtest.PgContainer(t)
 	if _, err := RunMigrations(pool); err != nil {

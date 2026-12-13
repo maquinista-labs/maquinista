@@ -88,9 +88,12 @@ func RequeueParkedClaim(ctx context.Context, pool *pgxpool.Pool, taskID, requeue
 			"task %q is parked without a worktree and without a recorded repo:<slug> — nothing to resolve; "+
 				"give the ticket a repo:<slug> label and re-file it, or provision the worktree by hand and requeue", taskID)
 	}
-	key := IssueKeyFromTaskTitle(title)
+	// Prefer the key claimIssue recorded in metadata (the value it actually
+	// wrote); rows predating that field fall back to the "[KEY] Title" prefix
+	// claimIssue itself wrote. Never derive it from anything else.
+	key, _ := meta["issue_key"].(string)
 	if key == "" {
-		key, _ = meta["issue_key"].(string)
+		key = IssueKeyFromTaskTitle(title)
 	}
 	if key == "" {
 		return RequeueOutcome{}, fmt.Errorf(

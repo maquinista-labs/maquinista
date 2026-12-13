@@ -1282,10 +1282,11 @@ func RequeueTask(pool *pgxpool.Pool, taskID, requeuedBy string) error {
 // records the freshly provisioned worktree in the SAME update, so the
 // scheduler can never observe the ready+NUL-worktree state that made the old
 // "fix the registry and requeue" advice loop (ready → refused claim → park →
-// ready). The guard also demands worktree_path IS NULL, so it can never
-// overwrite a worktree an earlier round produced: a stale or duplicated call
-// affects zero rows and says why instead of flipping. note is journaled as
-// the manual-ops audit trail (same seam as RequeueTask).
+// ready). The guard demands worktree_path be NULL (or empty, which the
+// scheduler also treats as unspawnable), so it can never overwrite a worktree
+// an earlier round produced: a stale or duplicated call affects zero rows and
+// says why instead of flipping. note is journaled as the manual-ops audit
+// trail (same seam as RequeueTask).
 func RequeueTaskProvisioned(pool *pgxpool.Pool, taskID, requeuedBy, worktree, note string) error {
 	if worktree == "" {
 		return fmt.Errorf("requeueing task %q: empty worktree path", taskID)
@@ -1301,7 +1302,7 @@ func RequeueTaskProvisioned(pool *pgxpool.Pool, taskID, requeuedBy, worktree, no
 		       spawn_backoff_until = NULL
 		WHERE  id     = $1
 		  AND  status = 'pending_approval'
-		  AND  worktree_path IS NULL
+		  AND  (worktree_path IS NULL OR worktree_path = '')
 	`, taskID, worktree)
 	if err != nil {
 		return fmt.Errorf("requeueing task with worktree: %w", err)

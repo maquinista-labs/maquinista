@@ -141,6 +141,47 @@ func TestRequeueParkedClaim_ProvisionsWorktree(t *testing.T) {
 	}
 }
 
+// The claim records the issue key it wrote in metadata. That value wins over
+// the title (the title is display text; metadata is the claim's own record),
+// so a later title edit cannot provision the wrong branch.
+func TestRequeueParkedClaim_MetadataIssueKeyWins(t *testing.T) {
+	pool := testPool(t)
+	repo := initRequeueRepo(t)
+	t.Setenv(ReposEnv, fmt.Sprintf(`{"fixture":{"path":%q}}`, repo))
+	seedRefusedClaim(t, pool, "rq-key", "[MAQ-999] retitled later", map[string]any{
+		"issue_key": "MAQ-910", "repo_slug": "fixture",
+	})
+
+	out, err := RequeueParkedClaim(context.Background(), pool, "rq-key", "otavio")
+	if err != nil {
+		t.Fatalf("RequeueParkedClaim: %v", err)
+	}
+	wantDir := SiblingDir(repo, "maq910")
+	if out.WorktreePath != wantDir {
+		t.Errorf("worktree = %q, want metadata key's %q", out.WorktreePath, wantDir)
+	}
+}
+
+// Rows predating the metadata field still recover from the [KEY] title prefix
+// claimIssue wrote at claim time.
+func TestRequeueParkedClaim_TitleKeyFallback(t *testing.T) {
+	pool := testPool(t)
+	repo := initRequeueRepo(t)
+	t.Setenv(ReposEnv, fmt.Sprintf(`{"fixture":{"path":%q}}`, repo))
+	seedRefusedClaim(t, pool, "rq-title-key", "[MAQ-911] old row", map[string]any{
+		"repo_slug": "fixture",
+	})
+
+	out, err := RequeueParkedClaim(context.Background(), pool, "rq-title-key", "otavio")
+	if err != nil {
+		t.Fatalf("RequeueParkedClaim: %v", err)
+	}
+	wantDir := SiblingDir(repo, "maq911")
+	if out.WorktreePath != wantDir {
+		t.Errorf("worktree = %q, want title key's %q", out.WorktreePath, wantDir)
+	}
+}
+
 // A registry that still does not resolve must not move the task: fail loudly,
 // stay parked, and keep the worktree slot empty for the real fix.
 func TestRequeueParkedClaim_UnknownSlugStaysParked(t *testing.T) {

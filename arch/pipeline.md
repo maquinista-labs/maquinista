@@ -892,14 +892,16 @@ release: it has no worktree, so flipping it to `ready` re-entered the claim
 with nothing to spawn and the scheduler parked it again (ready → refused →
 `pending_approval` → ready …), leaving a hand-written UPDATE as the only
 exit. `RequeueParkedClaim` closes it as a transition rather than a
-workaround: from `pending_approval` with `worktree_path IS NULL` it re-reads
-`MAQUINISTA_REPOS` (fresh, per attempt — a cached copy would re-report the
-failure it was called to fix), resolves the `repo:<slug>` the claim
-recorded in `metadata` (or the `[KEY]` title prefix for rows that predate
-it), provisions the sibling worktree, and only then flips to `ready` with
-`worktree_path` set **in the same UPDATE** (`db.RequeueTaskProvisioned`,
-guarded on `pending_approval AND worktree_path IS NULL`, rowcount = exactly
-once) — so the scheduler can never observe the ready-without-worktree state.
+workaround: from `pending_approval` with a NULL (or empty) `worktree_path`
+it re-reads `MAQUINISTA_REPOS` (fresh, per attempt — a cached copy would
+re-report the failure it was called to fix), resolves the `repo:<slug>` and
+`issue_key` the claim recorded in `metadata` (`issue_key` falls back to the
+`[KEY]` title prefix for rows that predate the field), provisions the
+sibling worktree, and only then flips to `ready` with `worktree_path` set
+**in the same UPDATE** (`db.RequeueTaskProvisioned`, guarded on
+`pending_approval AND (worktree_path IS NULL OR worktree_path = '')`,
+rowcount = exactly once) — so the scheduler can never observe the
+ready-without-worktree state.
 Every failure leaves the task parked and names what is still missing
 (unknown slug, invalid registry, unprovisionable repo); a park with no repo
 evidence is refused rather than guessed into the deployment repo. Tasks that
