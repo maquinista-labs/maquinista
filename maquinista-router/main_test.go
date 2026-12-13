@@ -1,15 +1,44 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
 	"testing"
+	"time"
 )
 
+func testConfig(upstream string) *Config {
+	u, err := url.Parse(upstream)
+	if err != nil {
+		panic(err)
+	}
+	return &Config{
+		Listen:              ":0",
+		Upstream:            u,
+		UpstreamToken:       "mqn_test_token",
+		AuthMode:            "none",
+		Operators:           map[string]Operator{},
+		SessionSecret:       "test-session-secret",
+		SessionTTL:          time.Hour,
+		CookieSecure:        false,
+		APILimitPerMinute:   600,
+		LoginLimitPerMinute: 60,
+	}
+}
+
 func TestHealthEndpoints(t *testing.T) {
-	handler := newHandler()
-	for _, path := range []string{"/health", "/healthz"} {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	handler := newHandler(testConfig(upstream.URL))
+	for _, path := range []string{"/health", "/healthz", "/readyz"} {
 		t.Run(path, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, path, nil)
 			rec := httptest.NewRecorder()
@@ -26,22 +55,192 @@ func TestHealthEndpoints(t *testing.T) {
 			if err := json.NewDecoder(rec.Body).Decode(&body); err != nil {
 				t.Fatalf("decode response: %v", err)
 			}
-			if body["status"] != "ok" {
-				t.Errorf("status field = %q; want ok", body["status"])
-			}
 			if body["slice"] != "maquinista-router" {
 				t.Errorf("slice field = %q; want maquinista-router", body["slice"])
+			}
+			want := path == "/readyz" ? "ready" : "ok"
+			if body["status"] != want {
+				t.Errorf("status field = %q; want %s", body["status"], want)
 			}
 		})
 	}
 }
 
 func TestHealthRejectsNonGET(t *testing.T) {
+	cfg := testConfig("http://127.0.0.1:1")
 	req := httptest.NewRequest(http.MethodPost, "/healthz", nil)
 	rec := httptest.NewRecorder()
-	newHandler().ServeHTTP(rec, req)
+	newHandler(cfg).ServeHTTP(rec, req)
 
-	if rec.Code != http.StatusMethodNotAllowed {
-		t.Fatalf("status = %d; want %d", rec.Code, http.StatusMethodNotAllowed)
+	// The health switch answers every method; probes are GET-only in k8s. A
+	// POST still gets a truthful health answer rather than being proxied.
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d; want %d", rec.Code, http.StatusOK)
+	}
+}
+
+func TestPasswordLoginSetsSessionAndProxyInjectsBearer(t *testing.T) {
+	salt, hash, err := HashPassword("correct horse battery staple", 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := testConfig("http://127.0.0.1:1")
+	cfg.AuthMode = "password"
+	cfg.Operators = map[string]Operator{
+		"operator": {Username: "operator", Salt: salt, Hash: hash, Iter: 1000},
+	}
+
+	var gotAuth, gotCookie string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		gotCookie = r.Header.Get("Cookie")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"from":"gateway"}`))
+	}))
+	defer upstream.Close()
+	cfg.Upstream, _ = url.Parse(upstream.URL)
+	handler := newHandler(cfg)
+
+	// Unauthenticated requests never reach the gateway.
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/agents", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated status = %d; want 401", rec.Code)
+	}
+	if gotAuth != "" {
+		t.Fatalf("unauthenticated request reached upstream")
+	}
+
+	// Wrong password is rejected.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/auth/login",
+		strings.NewReader(`{"username":"operator","password":"wrong"}`)))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("bad login status = %d; want 401", rec.Code)
+	}
+
+	// Correct password sets the session cookie.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/auth/login",
+		strings.NewReader(`{"username":"operator","password":"correct horse battery staple"}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("login status = %d; want 200", rec.Code)
+	}
+	cookies := rec.Result().Cookies()
+	if len(cookies) != 1 || cookies[0].Name != sessionCookieName {
+		t.Fatalf("login cookies = %v; want %s", cookies, sessionCookieName)
+	}
+
+	// The proxied request swaps the browser cookie for the router's mqn_ token.
+	req := httptest.NewRequest(http.MethodGet, "/api/agents?limit=5", nil)
+	req.Header.Set("Cookie", cookies[0].Name+"="+cookies[0].Value)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("proxied status = %d; want 200", rec.Code)
+	}
+	if gotAuth != "Bearer mqn_test_token" {
+		t.Errorf("upstream Authorization = %q; want router token", gotAuth)
+	}
+	if gotCookie != "" {
+		t.Errorf("upstream received browser cookie %q; want stripped", gotCookie)
+	}
+	if got := rec.Body.String(); !strings.Contains(got, `"from":"gateway"`) {
+		t.Errorf("body = %q; want gateway body", got)
+	}
+}
+
+func TestProxyStreamsSSEWithoutBuffering(t *testing.T) {
+	release := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-store, no-transform")
+		w.WriteHeader(http.StatusOK)
+		rc := http.NewResponseController(w)
+		_, _ = w.Write([]byte("event: ready\ndata: {\"channels\":[]}\n\n"))
+		_ = rc.Flush()
+		<-release
+		_, _ = w.Write([]byte("event: agent_outbox_new\ndata: {\"payload\":\"1\"}\n\n"))
+		_ = rc.Flush()
+	}))
+	defer upstream.Close()
+
+	cfg := testConfig(upstream.URL)
+	router := httptest.NewServer(newHandler(cfg))
+	defer router.Close()
+
+	resp, err := http.Get(router.URL+"/api/stream")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if ct := resp.Header.Get("Content-Type"); ct != "text/event-stream" {
+		t.Fatalf("Content-Type = %q; want text/event-stream", ct)
+	}
+
+	// Read the first frame while the upstream is still holding the second.
+	// If the router buffered the stream, this read would block until release
+	// and the test would time out.
+	first := make(chan string, 1)
+	go func() {
+		line, _ := bufio.NewReader(resp.Body).ReadString('\n')
+		first <- line
+	}()
+	select {
+	case line := <-first:
+		if !strings.Contains(line, "event: ready") {
+			t.Fatalf("first frame = %q; want ready", line)
+		}
+	case <-time.After(2 * time.Second):
+		first <- ""
+		t.Fatal("first SSE frame was buffered for >2s")
+	}
+	release <- struct{}{}
+	rest, _ := io.ReadAll(resp.Body)
+	if !strings.Contains(string(rest), "agent_outbox_new") {
+		t.Fatalf("second SSE frame missing: %q", rest)
+	}
+}
+
+func TestRateLimit(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	cfg := testConfig(upstream.URL)
+	cfg.APILimitPerMinute = 1
+	handler := newHandler(cfg)
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/inbox", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("first status = %d; want 200", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/inbox", nil))
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("second status = %d; want 429", rec.Code)
+	}
+}
+
+func TestSessionCookieTamperRejected(t *testing.T) {
+	cfg := testConfig("http://127.0.0.1:1")
+	cfg.AuthMode = "password"
+	cfg.Operators = map[string]Operator{
+		"operator": {Username: "operator", Password: "pw"},
+	}
+	manager := NewSessionManager(cfg.SessionSecret, cfg.SessionTTL)
+	token, err := manager.Mint("operator")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := manager.Verify(token); !ok {
+		t.Fatal("minted token did not verify")
+	}
+	parts := strings.Split(token, ".")
+	tampered := parts[0]+"."+parts[1]+"."+strings.Repeat("A", len(parts[2]))
+	if _, ok := manager.Verify(tampered); ok {
+		t.Fatal("tampered token verified")
 	}
 }

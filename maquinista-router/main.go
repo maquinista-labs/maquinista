@@ -1,15 +1,13 @@
-// Command maquinista-router is the UI slice's thin edge (ADR-0019).
+// Command maquinista-router is the UI slice's thin edge (ADR-0019/ADR-0020).
 //
-// v0 is intentionally empty except for health checks. It owns no database
-// credentials and no business logic; MAQ-86 adds operator-session auth,
-// rate limiting, and the REST/SSE reverse proxy to the gateway. Keeping the
-// process bootable now gives the CI gate and the k8s Service a real artifact
-// to build, deploy, and probe before the proxy lands.
+// It owns operator-session auth and rate limiting, then proxies REST and SSE
+// to the gateway (ROUTER_UPSTREAM_URL). It holds zero DB credentials and no
+// business logic: moving the engine or the gateway's public hostname does not
+// touch this process, and this process does not touch Postgres.
 package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"log"
 	"net/http"
@@ -19,18 +17,17 @@ import (
 	"time"
 )
 
-const defaultAddr = ":8080"
-
 func main() {
-	addr := os.Getenv("MAQUINISTA_ROUTER_ADDR")
-	if addr == "" {
-		addr = defaultAddr
+	cfg, err := LoadConfig()
+	if err != nil {
+		log.Fatalf("maquinista-router: config: %v", err)
 	}
 
 	srv := &http.Server{
-		Addr:              addr,
-		Handler:           newHandler(),
+		Addr:              cfg.Listen,
+		Handler:           newHandler(cfg),
 		ReadHeaderTimeout: 5 * time.Second,
+		// No WriteTimeout: an SSE response lives as long as the browser tab.
 	}
 
 	shutdownDone := make(chan struct{})
@@ -47,25 +44,9 @@ func main() {
 		}
 	}()
 
-	log.Printf("maquinista-router: listening on %s", addr)
+	log.Printf("maquinista-router: listening on %s (auth=%s upstream=%s)", cfg.Listen, cfg.AuthMode, cfg.Upstream.Redacted())
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("maquinista-router: listen: %v", err)
 	}
 	<-shutdownDone
-}
-
-func newHandler() http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /health", writeHealth)
-	mux.HandleFunc("GET /healthz", writeHealth)
-	return mux
-}
-
-func writeHealth(w http.ResponseWriter, _ *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(map[string]string{
-		"status": "ok",
-		"slice":  "maquinista-router",
-	})
 }

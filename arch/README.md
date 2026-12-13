@@ -11,6 +11,7 @@ sections are stubs waiting to be filled in once the plan lands.
 | File | What it covers |
 |------|----------------|
 | [slices.md](slices.md) | Monorepo vertical slices: `maquinista-ui` / `maquinista-router` / `maquinista-agent` mapping and gates |
+| [router.md](router.md) | UI-tier edge on brisakube: operator session, rate limit, gateway REST/SSE proxy (ADR-0020) |
 | [messaging.md](messaging.md) | Shared inbox/outbox model, relay fanout, Telegram vs dashboard delivery |
 | [routing.md](routing.md) | Four-tier message routing ladder, topic bindings, A2A routing |
 | [agent-lifecycle.md](agent-lifecycle.md) | Status model, spawn paths, reconcile loop, session resume |
@@ -34,7 +35,7 @@ gateway + Postgres, movable tier) — behind a public cloudflared named
 tunnel. Decisions: [ADR-0019](../ADRs/0019-monorepo-vertical-slices.md),
 [ADR-0020](../ADRs/0020-edge-delivery-topology.md). M0 scaffolding
 (MAQ-85) is landed: the slice directories exist and
-[slices.md](slices.md) records the mapping. Files above keep describing
-the current runtime state until each later slice task (MAQ-86–91) lands,
-at which point the covering file is rewritten (the named-tunnel half of
-MAQ-84 is already documented in [dashboard.md](dashboard.md)).
+[slices.md](slices.md) records the mapping. The router edge (MAQ-86) is
+now documented in [router.md](router.md); [dashboard.md](dashboard.md)
+still describes the embedded runtime until MAQ-89, and its tunnel section
+records the MAQ-84 named tunnel.

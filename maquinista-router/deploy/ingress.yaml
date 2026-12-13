@@ -1,0 +1,52 @@
+# Public HTTPS edge on brisakube (ADR-0020 Fase 1).
+#
+# The hostname is the interim sslip.io name and doubles as a TLS SAN. Replace
+# the IP with brisakube's public IPv4; MAQ-91 flips only the hostname to
+# maquinista.brisadigital.com. The router owns /api + probes so MAQ-88's UI
+# ingress can own "/" on the same host.
+#
+# TLS: the annotation assumes cert-manager's letsencrypt-prod ClusterIssuer is
+# installed on brisakube (the brisar pattern). If the cluster issues the
+# sslip.io cert another way, keep the tls block and supply the secret.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: maquinista-router
+  labels:
+    app.kubernetes.io/name: maquinista-router
+    app.kubernetes.io/part-of: maquinista
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    traefik.ingress.kubernetes.io/router.entrypoints: websecure
+    traefik.ingress.kubernetes.io/router.tls: "true"
+spec:
+  ingressClassName: traefik
+  tls:
+    - hosts:
+        - maquinista.46-225-43-58.sslip.io
+      secretName: maquinista-edge-tls
+  rules:
+    - host: maquinista.46-225-43-58.sslip.io
+      http:
+        paths:
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: maquinista-router
+                port:
+                  name: http
+          - path: /healthz
+            pathType: Exact
+            backend:
+              service:
+                name: maquinista-router
+                port:
+                  name: http
+          - path: /readyz
+            pathType: Exact
+            backend:
+              service:
+                name: maquinista-router
+                port:
+                  name: http

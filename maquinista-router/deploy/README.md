@@ -1,0 +1,109 @@
+# Deploy maquinista-router on brisakube
+
+Implements ADR-0020 Fase 1 / ADR-0019 M1. The router is a stateless
+Deployment (2 replicas), a ClusterIP Service, and a traefik Ingress on the
+interim sslip.io hostname. It reaches the engine-side gateway through the
+Cloudflare tunnel; only the gateway touches Postgres.
+
+## 0. Engine-side tunnel
+
+The named tunnel from MAQ-84 stays on the engine host. Add a second published
+hostname on that tunnel for the gateway, with service
+`http://127.0.0.1:8901` (the gateway's listen address):
+
+```
+gateway.<engine-public-ip-with-dashes>.sslip.io  ->  http://127.0.0.1:8901
+```
+
+No inbound firewall rule is opened. The router's upstream is this public
+hostname, never an engine LAN address, so moving the engine (MAQ-90) means
+re-pointing the tunnel only.
+
+## 1. Router secret
+
+The router holds no DB credential. It receives the gateway token and the
+operator credentials that the dashboard's password flow already uses.
+
+Generate the operator JSON from the live `operator_credentials` table (run on
+the engine host, where the DB lives):
+
+```sh
+psql "$DATABASE_URL" -Atc \
+  "select json_agg(json_build_object('username',username,'salt',salt,'hash',pbkdf2_hash,'iter',iter))
+     from operator_credentials"
+```
+
+Mint the router's own gateway token from the engine host:
+
+```sh
+./maquinista gateway token add router --all
+# prints mqn_<48 hex> once; store it only in the k8s Secret
+# (MAQ-87 adds dashboard:read/dashboard:act; until then --all is the
+# available successor to the router's future scoped token)
+```
+
+Create the Secret (replace every value; never commit it):
+
+```sh
+export ROUTER_UPSTREAM_URL='https://gateway.46-225-43-58.sslip.io'
+export ROUTER_UPSTREAM_TOKEN='mqn_...'
+export ROUTER_SESSION_SECRET="$(openssl rand -hex 32)"
+export ROUTER_OPERATORS='[{"username":"...","salt":"...","hash":"...","iter":600000}]'
+
+kubectl create secret generic maquinista-router \
+  --from-literal=ROUTER_UPSTREAM_URL="$ROUTER_UPSTREAM_URL" \
+  --from-literal=ROUTER_UPSTREAM_TOKEN="$ROUTER_UPSTREAM_TOKEN" \
+  --from-literal=ROUTER_SESSION_SECRET="$ROUTER_SESSION_SECRET" \
+  --from-literal=ROUTER_OPERATORS="$ROUTER_OPERATORS"
+```
+
+`ROUTER_OPERATORS` may instead be mounted as a file and referenced with
+`ROUTER_OPERATORS_FILE`. The JSON objects are compatible with the existing
+PBKDF2 hash/salt (salt is the hex text, used as UTF-8 bytes).
+
+## 2. Image + manifests
+
+```sh
+# build/publish the slice image (CI publishes the same tag)
+docker build -t ghcr.io/maquinista-labs/maquinista-router:latest maquinista-router
+docker push ghcr.io/maquinista-labs/maquinista-router:latest
+
+# edit the host IP in deploy/ingress.yaml first
+kubectl apply -k maquinista-router/deploy
+kubectl -n default rollout status deployment/maquinista-router
+```
+
+The manifests assume cert-manager's `letsencrypt-prod` ClusterIssuer (the
+brisar pattern) and `ingressClassName: traefik`. If brisakube issues the
+sslip.io cert manually, keep the ingress `tls` block and pre-create
+`maquinista-edge-tls`. MAQ-91 changes only the ingress host to
+`maquinista.brisadigital.com`.
+
+## 3. Gate (public HTTPS -> router -> tunnel -> gateway)
+
+```sh
+export ROUTER_URL='https://maquinista.46-225-43-58.sslip.io'
+export ROUTER_USERNAME='...'
+export ROUTER_PASSWORD='...'
+maquinista-router/deploy/gate.sh
+```
+
+The script checks both probes, rejects an unauthenticated API call, logs in
+through the router, proxies a real authenticated REST request, and holds an
+SSE connection long enough to receive a frame/keepalive. Run it from outside
+the tailnet (or via the public URL) so the tunnel leg is real.
+
+## Local smoke test
+
+```sh
+cd maquinista-router
+go test ./...
+ROUTER_UPSTREAM_URL=http://127.0.0.1:8901 \
+ROUTER_AUTH_MODE=none \
+go run .
+curl -sS http://127.0.0.1:8080/readyz
+```
+
+`ROUTER_AUTH_MODE=password` requires `ROUTER_OPERATORS` (or the single
+`ROUTER_OPERATOR_USERNAME` + `ROUTER_OPERATOR_PASSWORD_HASH` + salt set), and
+`ROUTER_SESSION_SECRET` for a stable multi-replica session key.

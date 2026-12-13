@@ -1,15 +1,64 @@
 # maquinista-router
 
-The UI slice's only backend and thin edge (ADR-0019 / ADR-0020).
+The UI tier's only backend and thin edge (ADR-0019 / ADR-0020).
 
-v0 (MAQ-85) is deliberately empty: this module boots a Go HTTP server with
-`GET /health` and `GET /healthz` so the slice is independently buildable and
-deployable. MAQ-86 adds operator-session auth, rate limiting, and the REST +
-SSE reverse proxy to the agent gateway.
+```text
+browser --HTTPS--> k8s ingress (traefik)
+                       │ /api/*, /healthz, /readyz
+                       ▼
+              maquinista-router (this slice)
+                 operator cookie session
+                 rate limit + access log
+                       │ HTTPS through the Cloudflare named tunnel
+                       ▼
+              gateway (engine host, mqn_ token)
+                       │
+                       ▼
+                    Postgres
+```
 
-The router holds **zero database credentials** and **zero business logic**.
-Its upstream credential is its own `mqn_` token with `dashboard:read` /
-`dashboard:act` scopes (minted in MAQ-87).
+It holds **zero database credentials** and **zero business logic**. Operator
+credentials arrive as a mounted secret (same PBKDF2 salt/hash/iter as
+`operator_credentials`); the router's upstream credential is its own `mqn_`
+token with `dashboard:read` / `dashboard:act` scopes (minted in MAQ-87).
+
+## Surface
+
+| Endpoint | Auth | Behaviour |
+|---|---|---|
+| `GET /healthz`, `/health` | none | liveness probe |
+| `GET /readyz` | none | readiness probe |
+| `POST /api/auth/login` | none (rate-limited) | verify operator password, set stateless signed cookie |
+| `POST /api/auth/logout` | none | clear cookie |
+| `GET /api/auth/session` | cookie | `{username}` or 401 |
+| everything else | operator cookie | reverse proxy to `ROUTER_UPSTREAM_URL`, `Authorization: Bearer <router mqn_>` |
+
+The proxy strips incoming `Cookie` / `Authorization` before forwarding.
+`FlushInterval=-1` gives SSE immediate passthrough; there is no separate SSE
+endpoint and no WriteTimeout on the HTTP server.
+
+## Configuration
+
+| Env | Default | Meaning |
+|---|---|---|
+| `ROUTER_LISTEN` (or `MAQUINISTA_ROUTER_ADDR`) | `:8080` | listen address |
+| `ROUTER_UPSTREAM_URL` | required | gateway public origin (tunnel hostname) |
+| `ROUTER_UPSTREAM_TOKEN` | — | router's `mqn_` token, sent as Bearer |
+| `ROUTER_AUTH_MODE` | `password` | `password` or `none` |
+| `ROUTER_OPERATORS` / `ROUTER_OPERATORS_FILE` | — | JSON array (or one object) of `{username,salt,hash,iter}` |
+| `ROUTER_OPERATOR_USERNAME`, `_SALT`, `_PASSWORD_HASH`, `_ITER`, `_PASSWORD` | — | single-operator fallback |
+| `ROUTER_SESSION_SECRET` | random per process | HMAC key for session cookies; set for replicas |
+| `ROUTER_COOKIE_SECURE` | `true` | Secure cookie flag |
+| `ROUTER_RATE_LIMIT_PER_MIN` | `600` | general requests per IP |
+| `ROUTER_LOGIN_RATE_LIMIT_PER_MIN` | `60` | login attempts per IP |
+
+Generate `ROUTER_OPERATORS` from the existing table:
+
+```sh
+psql "$DATABASE_URL" -Atc \
+  "select json_agg(json_build_object('username',username,'salt',salt,'hash',pbkdf2_hash,'iter',iter))
+     from operator_credentials"
+```
 
 ## Build / test
 
@@ -20,4 +69,5 @@ go run .
 # GET http://127.0.0.1:8080/healthz
 ```
 
-`MAQUINISTA_ROUTER_ADDR` overrides the listen address (default `:8080`).
+Deployment: [`deploy/`](deploy/) — Deployment + Service + traefik Ingress for
+brisakube, plus the public auth/proxy/SSE gate script.
