@@ -36,7 +36,7 @@ GO_SRC := $(shell find . -type f -name '*.go' \
 #   make build SKIP_DASHBOARD=1
 SKIP_DASHBOARD ?=
 
-.PHONY: build build-go test vet ci router-test ui-lint ui-build clean up down \
+.PHONY: build build-go test vet ci router-test ui-lint ui-build ui-test clean up down \
         dashboard-test dashboard-web-dev dashboard-web-test \
         dashboard-e2e dashboard-e2e-install mcp-maquinista brisar-bridge \
         guest-binaries
