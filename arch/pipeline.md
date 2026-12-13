@@ -67,10 +67,11 @@ provider implementation (`linear.go` for Linear).
 - **Intake heartbeat + stall alarm (MAQ-93):** the bridge used to leave no
   queryable trace — health had to be inferred from board lateness, and a
   ticket sitting in Todo without a task read as a "bridge stall". MAQ-60
-  (an ADR-0017 operator card, deliberately `pipeline`-label-free, invisible
-  to intake by construction) sat in Todo for a morning and got reported as
-  an outage; it was the designed resting state. The heartbeat makes bridge
-  health a fact: migration `047` adds the singleton `bridge_heartbeat` row
+  (an ADR-0017 operator card — carries `operator`, deliberately
+  `pipeline`-label-free, invisible to intake by construction) sat in Todo
+  for a morning and got reported as an outage; it was the designed resting
+  state. The heartbeat makes bridge health a fact: migration `047` adds the
+  singleton `bridge_heartbeat` row
   (provider, poll interval, `last_poll_at` = tick attempted, `born_at` = the
   row's birth — stamped once, never refreshed, `last_ok_at` =
   last clean intake fetch, `issues_seen`, cumulative `claims_total`, the
@@ -91,6 +92,50 @@ provider implementation (`linear.go` for Linear).
   heartbeat row) is a no-op. Notify-only — restarting the orchestrator is
   operator work; the belt exists so a dead bridge is loud instead of a
   Todo column that "looks stalled"
+
+## Queue-class labels: `pipeline`, `heal`, `operator` (ADR-0017)
+
+Every active card on team MAQ carries exactly one **queue-class** label.
+The label — not the column, not the issue type — decides who acts on it:
+
+| Label | Queue class | Who acts | Bridge-claimable? |
+|-------|-------------|----------|-------------------|
+| `pipeline` | machine | implementor / reviewer / fixer / merger | yes |
+| `heal` | machine | healer role at priority 7 (MAQ-221) | yes |
+| `operator` | human | operator: walk a gate, decide, approve | **never** |
+
+The machine classes (`pipeline`, `heal`) and the human class (`operator`)
+are **mutually exclusive**: a card is either machine work or human action,
+never both. Labels such as `profile:*`, `plan-gate`, and `repo:<slug>` are
+orthogonal metadata and do not change the queue class.
+
+**Intake semantics are untouched.** `IntakeIssues` still selects
+`state = Todo` with `labels some { name in ["pipeline", "heal"] }`
+(`internal/pipeline/linear.go`). `operator` is absent from that filter by
+design, so labelling a card `operator` can never make it claimable — and a
+card that accidentally carries both `operator` and `pipeline`/`heal` WILL
+be claimed as machine work. That is a filing bug: remove the machine
+label rather than relying on one label "winning".
+
+**Gate/operator cards MUST carry `operator`.** The old pencil convention
+(unlabeled card plus "OPERATOR CARD, bridge must NOT claim this" in the
+body) is retired: silence was the failure mode (MAQ-60 sat invisible in
+Todo for a morning, ADR-0017 §Context). Existing operator cards get the
+label retroactively; MAQ-60 was the first live card. Filing instructions
+live in [docs/operator-cards.md](../docs/operator-cards.md) (the in-repo
+source for the maquinista-ops ticket-authoring section).
+
+**Anomaly invariant:** an active (`Todo`) card carrying *none* of the
+queue-class labels must not exist. Such a card is untyped — invisible to
+intake by construction and invisible to the human queue too. The OC-2
+watcher turns this into an Operator-topic alarm; until it lands, audit a
+board with the Linear filter `state = Todo AND labels none of (pipeline,
+heal, operator)` — expected empty. MAQ-60 is the named counterexample; it
+now carries `operator` and must stay impossible to reproduce.
+
+The label is a Linear board marker, not the local `operator_cards` table:
+the latter is the daemon doctor's dedup ledger for cards it files
+(ADR-0018 D5), not a queue classification.
 
 ## Task scheduler (EX-07)
 
