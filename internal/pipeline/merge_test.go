@@ -1058,20 +1058,40 @@ func seedQueuedTask(t *testing.T, pool *pgxpool.Pool, worktree, prURL string) st
 	return taskID
 }
 
-// insertFailedEntry records a terminal merge failure completed age ago.
-func insertFailedEntry(t *testing.T, pool *pgxpool.Pool, taskID, worktree string, age time.Duration) int64 {
+// insertFailedEntry records a terminal merge failure completed age ago against
+// the given commit (MAQ-353: the retry budget is spent per commit, so a failure
+// only counts against the tree it was recorded on; "" is the unscoped bucket
+// legacy pre-MAQ-352 rows live in).
+func insertFailedEntry(t *testing.T, pool *pgxpool.Pool, taskID, worktree, sha string, age time.Duration) int64 {
 	t.Helper()
 	var id int64
 	if err := pool.QueryRow(context.Background(), `
 		INSERT INTO merge_queue (task_id, agent_id, branch, worktree_dir, base_branch, status,
-		                         error_msg, enqueued_at, started_at, completed_at)
+		                         error_msg, enqueued_at, started_at, completed_at, commit_sha)
 		VALUES ($1, 'merger', 'b', $2, 'main', 'failed', 'boom',
-		        NOW() - $3::bigint * interval '1 second', NOW(), NOW())
+		        NOW() - $3::bigint * interval '1 second', NOW() - $3::bigint * interval '1 second',
+		        NOW() - $3::bigint * interval '1 second', NULLIF($4, ''))
 		RETURNING id
-	`, taskID, worktree, int64(age/time.Second)).Scan(&id); err != nil {
+	`, taskID, worktree, int64(age/time.Second), sha).Scan(&id); err != nil {
 		t.Fatalf("inserting failed entry: %v", err)
 	}
 	return id
+}
+
+// branchTip resolves the commit the enqueue pass will judge — the same two calls
+// the pass makes (current branch, then its remote tip), so tests and production
+// agree on which tree a budget belongs to.
+func branchTip(t *testing.T, worktree string) string {
+	t.Helper()
+	branch, err := git.CurrentBranch(worktree)
+	if err != nil {
+		t.Fatalf("current branch of %s: %v", worktree, err)
+	}
+	sha, err := resolveRemoteTip(worktree, branch)
+	if err != nil {
+		t.Fatalf("resolving tip of %s: %v", branch, err)
+	}
+	return sha
 }
 
 // insertMergingEntry records a live entry so failMerge has one to terminate.
@@ -1094,7 +1114,7 @@ func TestMergeEnqueuePass_HoldsRetryInsideCooldown(t *testing.T) {
 	pool := testPool(t)
 	_, worktree := initRemoteTrio(t, "hold1")
 	taskID := seedQueuedTask(t, pool, worktree, "https://github.com/maquinista-labs/maquinista/pull/97")
-	insertFailedEntry(t, pool, taskID, worktree, 20*time.Second)
+	insertFailedEntry(t, pool, taskID, worktree, branchTip(t, worktree), 20*time.Second)
 
 	n, err := RunMergeEnqueuePass(context.Background(), pool, MergeConfig{Mode: MergeModeGH})
 	if err != nil {
@@ -1125,8 +1145,9 @@ func TestMergeEnqueuePass_ParksAtFailureCap(t *testing.T) {
 	pool := testPool(t)
 	_, worktree := initRemoteTrio(t, "cap1")
 	taskID := seedQueuedTask(t, pool, worktree, "https://github.com/maquinista-labs/maquinista/pull/96")
+	tip := branchTip(t, worktree)
 	for i := 0; i < 3; i++ {
-		insertFailedEntry(t, pool, taskID, worktree, 3*time.Hour)
+		insertFailedEntry(t, pool, taskID, worktree, tip, 3*time.Hour)
 	}
 	card := &fakeCard{}
 
@@ -1151,6 +1172,95 @@ func TestMergeEnqueuePass_ParksAtFailureCap(t *testing.T) {
 	}
 	if n != 0 || len(card.calls) != 1 {
 		t.Fatalf("second tick: enqueued %d and %d cards, want 0 and 1", n, len(card.calls))
+	}
+}
+
+// TestMergeEnqueuePass_BudgetIsPerCommit (MAQ-353): the merge retry cap is
+// spent against a TREE, so failures recorded against an older commit cannot
+// park a branch that has moved on. Live 12/12: four tasks sat in Needs Human
+// with three failures each against commits their branches had long left behind.
+func TestMergeEnqueuePass_BudgetIsPerCommit(t *testing.T) {
+	t.Setenv("MAQUINISTA_MERGE_RETRY_COOLDOWN", "")
+	t.Setenv("MAQUINISTA_MERGE_FAILS_MAX", "")
+	pool := testPool(t)
+	_, worktree := initRemoteTrio(t, "persha1")
+	taskID := seedQueuedTask(t, pool, worktree, "https://github.com/maquinista-labs/maquinista/pull/94")
+	const olderCommit = "0123456789abcdef0123456789abcdef01234567"
+	for i := 0; i < 3; i++ {
+		insertFailedEntry(t, pool, taskID, worktree, olderCommit, 3*time.Hour)
+	}
+
+	n, err := RunMergeEnqueuePass(context.Background(), pool, MergeConfig{Mode: MergeModeGH, Card: &fakeCard{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("enqueued %d entries, want 1: three failures against an older commit must not spend this commit's budget", n)
+	}
+	if status, _ := taskRow(t, pool, taskID); status != "ready_to_merge" {
+		t.Fatalf("task status = %q, want ready_to_merge (not parked on another commit's failures)", status)
+	}
+}
+
+// TestMergeEnqueuePass_LegacyUnscopedFailuresDoNotPark (MAQ-353): rows recorded
+// before commit_sha existed carry no tree, so they cannot be charged to the tip.
+// This is the exact shape of the four parked tasks — their entries all predate
+// MAQ-352 and kept choking a cap that had nothing to do with their branches.
+func TestMergeEnqueuePass_LegacyUnscopedFailuresDoNotPark(t *testing.T) {
+	t.Setenv("MAQUINISTA_MERGE_RETRY_COOLDOWN", "")
+	t.Setenv("MAQUINISTA_MERGE_FAILS_MAX", "")
+	pool := testPool(t)
+	_, worktree := initRemoteTrio(t, "persha2")
+	taskID := seedQueuedTask(t, pool, worktree, "https://github.com/maquinista-labs/maquinista/pull/93")
+	for i := 0; i < 3; i++ {
+		insertFailedEntry(t, pool, taskID, worktree, "", 3*time.Hour)
+	}
+
+	n, err := RunMergeEnqueuePass(context.Background(), pool, MergeConfig{Mode: MergeModeGH, Card: &fakeCard{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("enqueued %d entries, want 1 past three unscoped (pre-MAQ-352) failures", n)
+	}
+}
+
+// TestMergeEnqueuePass_ApproveStartsFreshBudget (MAQ-353): a human approve is
+// the manual retry — it must hand back a full budget on the same tree, or the
+// documented escape hatch does nothing. Failures before approved_at are spent.
+func TestMergeEnqueuePass_ApproveStartsFreshBudget(t *testing.T) {
+	t.Setenv("MAQUINISTA_MERGE_RETRY_COOLDOWN", "")
+	t.Setenv("MAQUINISTA_MERGE_FAILS_MAX", "")
+	pool := testPool(t)
+	_, worktree := initRemoteTrio(t, "persha3")
+	taskID := seedQueuedTask(t, pool, worktree, "https://github.com/maquinista-labs/maquinista/pull/92")
+	tip := branchTip(t, worktree)
+	for i := 0; i < 3; i++ {
+		insertFailedEntry(t, pool, taskID, worktree, tip, 3*time.Hour)
+	}
+
+	n, err := RunMergeEnqueuePass(context.Background(), pool, MergeConfig{Mode: MergeModeGH, Card: &fakeCard{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("enqueued %d entries, want 0: three failures against the current tip must park", n)
+	}
+	if status, _ := taskRow(t, pool, taskID); status != "pending_approval" {
+		t.Fatalf("task status = %q, want pending_approval", status)
+	}
+
+	// The human approves: same tree, fresh budget.
+	execOK(t, pool, `
+		UPDATE tasks SET status = 'ready_to_merge', approved_at = NOW() + interval '1 second'
+		WHERE id = $1
+	`, taskID)
+	n, err = RunMergeEnqueuePass(context.Background(), pool, MergeConfig{Mode: MergeModeGH, Card: &fakeCard{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("enqueued %d entries after the approve, want 1 (approve must start a fresh budget)", n)
 	}
 }
 
