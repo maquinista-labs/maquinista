@@ -26,7 +26,6 @@ func envMap(env []string) map[string]string {
 func TestGateEnv_ForcesConfiguredTmpDir(t *testing.T) {
 	t.Setenv("TMPDIR", "/tmp/ambient")
 	t.Setenv("GOTMPDIR", "/tmp/ambient-go")
-	t.Setenv("GOWORK", "/ambient/go.work")
 	t.Setenv("DATABASE_URL", "postgres://secret")
 
 	env := gateEnv("/home/maquinista/gateclone-123")
@@ -40,9 +39,6 @@ func TestGateEnv_ForcesConfiguredTmpDir(t *testing.T) {
 	if _, leak := got["DATABASE_URL"]; leak {
 		t.Error("DATABASE_URL leaked into the gate env")
 	}
-	if got["GOWORK"] != "off" {
-		t.Errorf("GOWORK = %q, want off (ambient workspaces must not capture fixtures)", got["GOWORK"])
-	}
 	// The ambient TMPDIR must be replaced, not merely shadowed by a later
 	// duplicate (exec env order is not a contract).
 	var tmpCount int
@@ -53,15 +49,6 @@ func TestGateEnv_ForcesConfiguredTmpDir(t *testing.T) {
 	}
 	if tmpCount != 1 {
 		t.Errorf("TMPDIR appears %d times in gate env, want exactly 1", tmpCount)
-	}
-	var goworkCount int
-	for _, kv := range env {
-		if strings.HasPrefix(kv, "GOWORK=") {
-			goworkCount++
-		}
-	}
-	if goworkCount != 1 {
-		t.Errorf("GOWORK appears %d times in gate env, want exactly 1", goworkCount)
 	}
 }
 

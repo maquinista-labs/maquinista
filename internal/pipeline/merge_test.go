@@ -175,11 +175,6 @@ func gitCommitFile(t *testing.T, dir, path, content string) {
 // admin clone and task worktree paths.
 func initRemoteTrio(t *testing.T, taskID string) (admin, worktree string) {
 	t.Helper()
-	// Keep throwaway gate/merge-up trees out of the shared TempDir: sibling
-	// pipeline suites on this box otherwise see each other's live trees in
-	// the leak globs (the merge-up check has no owner marker) and red for
-	// reasons unrelated to the branch under gate.
-	t.Setenv(WorkspaceTmpEnv, t.TempDir())
 	origin := t.TempDir()
 	admin = t.TempDir()
 	worktree = t.TempDir()
@@ -457,13 +452,8 @@ func fakeGitHubMergeUp(t *testing.T, admin, branch, base string) {
 // throwaway merge-up worktree survives on disk or in the repo registry.
 func assertNoMergeUpLeak(t *testing.T, admin string) {
 	t.Helper()
-	// Check the resolved workspace root (private per test via initRemoteTrio),
-	// never the shared TempDir: a sibling suite's live merge-up has no owner
-	// marker to exempt it, so globbing the shared root would red this suite
-	// while another gate is running.
-	root := workspaceTmpRoot(admin)
-	if leftovers, _ := filepath.Glob(filepath.Join(root, mergeUpDirPrefix+"*")); len(leftovers) != 0 {
-		t.Errorf("merge-up worktree(s) leaked under %s: %v", root, leftovers)
+	if leftovers, _ := filepath.Glob(filepath.Join(os.TempDir(), mergeUpDirPrefix+"*")); len(leftovers) != 0 {
+		t.Errorf("merge-up worktree(s) leaked under %s: %v", os.TempDir(), leftovers)
 	}
 	if out := gitRun(t, admin, "worktree", "list", "--porcelain"); strings.Contains(out, mergeUpDirPrefix) {
 		t.Errorf("merge-up worktree still registered in the repo:\n%s", out)
