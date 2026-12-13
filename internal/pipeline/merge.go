@@ -738,16 +738,16 @@ func finishMergeGH(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfig, fan
 		// green / none — proceed.
 	}
 
-	// 3.4 Pin the immutable tip (MAQ-352). origin/<branch> is a MOVING ref:
-	// the gate resolves it once and then spends minutes building and
+	// 3.4 Pin the immutable PR head (MAQ-352). origin/<branch> is a MOVING
+	// ref: the gate resolves it once and then spends minutes building and
 	// testing, and anything that pushes inside that window — a fixer, the
 	// implementor, a human — moves the PR head. Merging after the gate would
 	// then land a tree no gate ever saw, so the verdict is bound to one SHA:
-	// resolve the tip here, gate that SHA, and re-resolve before the squash
-	// (step 4). commit_sha records the SHA the verdict belongs to.
-	gatedSHA, err := resolveRemoteTip(wt, entry.Branch)
+	// resolve the PR head here, gate that SHA, and re-read it before the
+	// squash (step 4). commit_sha records the SHA the verdict belongs to.
+	gatedSHA, err := resolveGatedTip(ctx, cfg.Gh, wt, entry.Branch, pr)
 	if err != nil {
-		return failMerge(ctx, pool, fan, entry.ID, taskID, fmt.Sprintf("pinning branch tip: %v", err))
+		return failMerge(ctx, pool, fan, entry.ID, taskID, fmt.Sprintf("pinning PR head: %v", err))
 	}
 	if err := db.RecordGatedSHA(pool, entry.ID, gatedSHA); err != nil {
 		return fmt.Errorf("pipeline: recording gated sha for %d: %w", entry.ID, err)
@@ -770,13 +770,13 @@ func finishMergeGH(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfig, fan
 		return parkGateFailure(ctx, pool, fan, taskID, entry, gateStep, gateCmd, gateOut)
 	}
 
-	// 4. The verdict covers gatedSHA and nothing else. If the tip moved while
-	// the gate ran, this pass validated a tree that is no longer the PR head:
-	// discard the verdict and release the entry so the next pass gates the
-	// new tip (fail-forward, the same shape as the CI-pending leg). Never
+	// 4. The verdict covers gatedSHA and nothing else. If the PR head moved
+	// while the gate ran, this pass validated a tree that is no longer the PR
+	// head: discard the verdict and release the entry so the next pass gates
+	// the new tip (fail-forward, the same shape as the CI-pending leg). Never
 	// merge a commit no gate saw — that is the hole MAQ-352 closes.
-	if nowSHA, err := resolveRemoteTip(wt, entry.Branch); err != nil {
-		return failMerge(ctx, pool, fan, entry.ID, taskID, fmt.Sprintf("re-resolving branch tip: %v", err))
+	if nowSHA, err := resolveGatedTip(ctx, cfg.Gh, wt, entry.Branch, pr); err != nil {
+		return failMerge(ctx, pool, fan, entry.ID, taskID, fmt.Sprintf("re-resolving PR head: %v", err))
 	} else if nowSHA != gatedSHA {
 		db.AddObservation(pool, taskID, "merger",
 			fmt.Sprintf("Branch %s moved during the gate (%s → %s) — verdict discarded; re-gating the new tip.",
@@ -962,6 +962,43 @@ func RunMergeOnApprove(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfig,
 		return fmt.Errorf("merge: entry for %s is being processed elsewhere", taskID)
 	}
 	return ProcessMergeGH(ctx, pool, approvedCfg, prov, teamID, claimed)
+}
+
+// prHeadSHARunner is the optional GhRunner surface that reports the PR's
+// immutable head commit. Production implements it (gh pr view --json
+// headRefOid); test doubles that predate the surface fall back to the branch
+// tip, which is the same commit for a same-repo PR.
+type prHeadSHARunner interface {
+	PRHeadSHA(ctx context.Context, pr int) (string, error)
+}
+
+// resolveGatedTip pins the exact commit the merge verdict belongs to
+// (MAQ-352). The PR head SHA is the source of truth: the PR is what gets
+// squash-merged, and its headRefOid is immutable even while the branch moves.
+// The object is fetched into the task repo before it is returned, so
+// gateTree can materialize the pinned SHA. A runner without the head-SHA
+// surface falls back to resolving origin/<branch>.
+func resolveGatedTip(ctx context.Context, gh GhRunner, wt, branch string, pr int) (string, error) {
+	if h, ok := gh.(prHeadSHARunner); ok {
+		sha, err := h.PRHeadSHA(ctx, pr)
+		if err != nil {
+			return "", fmt.Errorf("PR head sha: %w", err)
+		}
+		if sha = strings.TrimSpace(sha); sha != "" {
+			if err := git.Fetch(wt, "origin"); err != nil {
+				return "", fmt.Errorf("fetch origin for PR head %s: %w", shortSHA(sha), err)
+			}
+			exists, err := git.RefExists(wt, sha+"^{commit}")
+			if err != nil {
+				return "", fmt.Errorf("verify PR head %s: %w", shortSHA(sha), err)
+			}
+			if !exists {
+				return "", fmt.Errorf("PR head %s is not present after fetching origin", shortSHA(sha))
+			}
+			return sha, nil
+		}
+	}
+	return resolveRemoteTip(wt, branch)
 }
 
 // resolveRemoteTip fetches origin and returns the immutable commit SHA that

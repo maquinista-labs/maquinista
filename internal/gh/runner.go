@@ -128,6 +128,24 @@ func parseChecks(out []byte) (string, error) {
 	}
 }
 
+// PRHeadSHA returns the PR's current head commit SHA (headRefOid) — the
+// immutable object a squash-merge of this PR lands. The merge gate pins its
+// verdict to this SHA rather than to the moving head branch ref (MAQ-352):
+// origin/<branch> can move between the CI leg and the squash, while the SHA
+// the PR head actually names is what GitHub would merge.
+func (Runner) PRHeadSHA(ctx context.Context, pr int) (string, error) {
+	out, err := exec.CommandContext(ctx, "gh", "pr", "view", fmt.Sprint(pr),
+		"--json", "headRefOid", "--jq", ".headRefOid").Output()
+	if err != nil {
+		return "", fmt.Errorf("gh pr view %d headRefOid: %w", pr, err)
+	}
+	sha := strings.TrimSpace(string(out))
+	if sha == "" {
+		return "", fmt.Errorf("gh pr view %d headRefOid: empty output", pr)
+	}
+	return sha, nil
+}
+
 // PRMergeSquash squash-merges the PR. Branch deletion is handled by the
 // merge flow itself, so it is not requested here.
 func (Runner) PRMergeSquash(ctx context.Context, pr int) error {

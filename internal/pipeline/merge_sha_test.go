@@ -163,3 +163,52 @@ func TestProcessMergeGH_TipMovedDuringGate_DiscardsVerdict(t *testing.T) {
 		t.Errorf("expected an observation about the mid-gate tip move, got %v", observations)
 	}
 }
+
+// The production runner pins the PR's headRefOid, not merely origin/<branch>:
+// the two name the same commit for a same-repo PR, but only the SHA is
+// immutable while the squash is pending. An optional head-SHA method on the
+// runner must be preferred over the ref fallback, and its value must be both
+// recorded and re-read before the merge.
+func TestProcessMergeGH_PinsPRHeadSHA(t *testing.T) {
+	pool := testPool(t)
+	admin, worktree := initRemoteTrio(t, "headsha")
+	pushGoBase(t, admin)
+	gitRun(t, worktree, "fetch", "origin")
+	gitRun(t, worktree, "rebase", "origin/main")
+	gitCommitFile(t, worktree, "extra.go", gateClean)
+
+	entry := seedReadyTask(t, pool, worktree)
+	pinned := ""
+	gh := &fakeGh{checks: ChecksGreen}
+	gh.headSHAFn = func() (string, error) {
+		if pinned == "" {
+			sha, err := resolveRemoteTip(worktree, entry.Branch)
+			if err != nil {
+				return "", err
+			}
+			pinned = sha
+		}
+		return pinned, nil
+	}
+	cfg := MergeConfig{Mode: MergeModeGH, AutoMerge: true, Gh: gh}
+
+	if err := ProcessMergeGH(context.Background(), pool, cfg, &fakeProvider{}, "team-1", entry); err != nil {
+		t.Fatal(err)
+	}
+	if gh.headSHACalls != 2 {
+		t.Fatalf("head-SHA reads = %d, want 2 (pin + pre-squash re-read)", gh.headSHACalls)
+	}
+	if gh.mergeCalls != 1 {
+		t.Fatalf("gh merge calls = %d, want 1", gh.mergeCalls)
+	}
+	var gated string
+	if err := pool.QueryRow(context.Background(),
+		`SELECT coalesce(commit_sha, '') FROM merge_queue WHERE id = $1`,
+		entry.ID,
+	).Scan(&gated); err != nil {
+		t.Fatalf("reading queue entry: %v", err)
+	}
+	if gated != pinned {
+		t.Errorf("commit_sha = %q, want the PR head %q", gated, pinned)
+	}
+}

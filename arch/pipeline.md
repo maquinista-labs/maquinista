@@ -965,15 +965,17 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
   `MAQUINISTA_MERGE_ATTEMPTS_MAX`) the entry fails, the task parks
   `pending_approval`, and the Pipeline topic gets the question (EX-06).
   No checks configured counts as green.
-- **Verdict pin (MAQ-352)** — before the quality gate the merger resolves
-  `origin/<branch>` once and gates that commit SHA, not the ref: the gate
-  spends minutes building and testing, and any push inside that window (a
-  fixer, the implementor, a human) moves the PR head, so a verdict taken on
-  the ref could green-light a tree that is no longer what the squash takes.
-  `merge_queue.commit_sha` records the pinned SHA. After the gate the tip is
-  re-resolved: if it moved, the verdict is discarded, the entry is released
-  back to `pending`, and the next pass gates the new tip — a commit no gate
-  saw is never merged (fail-forward, same shape as the CI-pending leg).
+- **Verdict pin (MAQ-352)** — before the quality gate the merger pins the
+  PR's immutable head commit (`gh pr view --json headRefOid`), fetches it,
+  and gates that commit SHA, not the ref: the gate spends minutes building
+  and testing, and any push inside that window (a fixer, the implementor, a
+  human) moves the PR head, so a verdict taken on the ref could green-light
+  a tree that is no longer what the squash takes. `merge_queue.commit_sha`
+  records the pinned SHA. After the gate the head SHA is re-read: if it
+  moved, the verdict is discarded, the entry is released back to `pending`,
+  and the next pass gates the new tip — a commit no gate saw is never
+  merged (fail-forward, same shape as the CI-pending leg). A runner without
+  the head-SHA surface falls back to resolving `origin/<branch>`.
 - **Quality gate (MAQ-20 build + MAQ-21 tests)** — between the CI gate and
   the squash, two legs in order (`runMergeGate`): the branch is never
   merged uncompiled or red. Both legs materialize the pinned SHA (see the

@@ -29,6 +29,13 @@ type fakeGh struct {
 	mergeCalls int
 	mergeErr   error
 
+	// MAQ-352: optional PR head SHA. Empty falls back to resolving the
+	// branch tip, so tests that only exercise the merge flow need no fixture.
+	headSHA      string
+	headSHAErr   error
+	headSHACalls int
+	headSHAFn    func() (string, error)
+
 	updateCalls     int
 	updateErr       error
 	lastExpectedSHA string
@@ -67,6 +74,16 @@ func (f *fakeGh) PRChecks(ctx context.Context, pr int) (string, error) {
 func (f *fakeGh) PRMergeSquash(ctx context.Context, pr int) error {
 	f.mergeCalls++
 	return f.mergeErr
+}
+func (f *fakeGh) PRHeadSHA(ctx context.Context, pr int) (string, error) {
+	f.headSHACalls++
+	if f.headSHAFn != nil {
+		return f.headSHAFn()
+	}
+	if f.headSHAErr != nil {
+		return "", f.headSHAErr
+	}
+	return f.headSHA, nil
 }
 func (f *fakeGh) PRComments(ctx context.Context, pr int, _ time.Time) ([]PRComment, error) {
 	return f.comments, f.commentsErr
