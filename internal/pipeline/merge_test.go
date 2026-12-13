@@ -465,7 +465,7 @@ func assertNoMergeUpLeak(t *testing.T, admin string) {
 	if leftovers, _ := filepath.Glob(filepath.Join(root, mergeUpDirPrefix+"*")); len(leftovers) != 0 {
 		t.Errorf("merge-up worktree(s) leaked under %s: %v", root, leftovers)
 	}
-	if out := gitRun(t, admin, "worktree", "list", "--porcelain"); strings.Contains(out, mergeUpDirPrefix) {
+	if out := gitRun(t, admin, "worktree", "list", "--porcelain"); gateWorktreeRegistered(out, cwdForLeakCheck(t), mergeUpDirPrefix) {
 		t.Errorf("merge-up worktree still registered in the repo:\n%s", out)
 	}
 }

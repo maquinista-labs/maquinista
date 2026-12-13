@@ -2,12 +2,17 @@ package tasks
 
 import (
 	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/maquinista-labs/maquinista/internal/db"
 	"github.com/maquinista-labs/maquinista/internal/dbtest"
+	gitrepo "github.com/maquinista-labs/maquinista/internal/git"
 )
 
 func setup(t *testing.T) *pgxpool.Pool {
@@ -17,6 +22,51 @@ func setup(t *testing.T) *pgxpool.Pool {
 		t.Fatalf("migrations: %v", err)
 	}
 	return pool
+}
+
+// seedDeliveryWorktree gives a task a real host worktree with an origin
+// remote: main is pushed, then the task branch is pushed either with one
+// commit past main (delivered=true) or at main (delivered=false) for the
+// MAQ-350 refusal path. SetPRUrl fetches origin, so the remote must exist.
+func seedDeliveryWorktree(t *testing.T, ctx context.Context, pool *pgxpool.Pool, taskID string, delivered bool) string {
+	t.Helper()
+	root := t.TempDir()
+	origin := filepath.Join(root, "origin.git")
+	work := filepath.Join(root, "work")
+	runGit := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v in %s: %v: %s", args, dir, err, out)
+		}
+	}
+	runGit(root, "init", "--bare", "-b", "main", origin)
+	runGit(root, "init", "-b", "main", work)
+	runGit(work, "config", "user.email", "test@maquinista")
+	runGit(work, "config", "user.name", "test")
+	if err := os.WriteFile(filepath.Join(work, "README.md"), []byte("base\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(work, "add", ".")
+	runGit(work, "commit", "-m", "base")
+	runGit(work, "remote", "add", "origin", origin)
+	runGit(work, "push", "-u", "origin", "main")
+
+	branch := "task/" + taskID
+	runGit(work, "checkout", "-b", branch)
+	if delivered {
+		if err := os.WriteFile(filepath.Join(work, taskID+".txt"), []byte("delivered\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGit(work, "add", ".")
+		runGit(work, "commit", "-m", "deliver "+taskID)
+	}
+	runGit(work, "push", "-u", "origin", branch)
+
+	if _, err := pool.Exec(ctx, `UPDATE tasks SET worktree_path = $2 WHERE id = $1`, taskID, work); err != nil {
+		t.Fatal(err)
+	}
+	return work
 }
 
 func TestCreateTask_RequiresTitleAndID(t *testing.T) {
@@ -91,6 +141,7 @@ func TestMarkMerged_UnblocksDependents(t *testing.T) {
 	if err := AddDep(ctx, pool, "B", "A"); err != nil {
 		t.Fatal(err)
 	}
+	seedDeliveryWorktree(t, ctx, pool, "A", true)
 
 	// B starts 'pending' (blocked on A). Merge A.
 	if err := SetPRUrl(ctx, pool, "A", "https://x/1"); err != nil {
@@ -121,6 +172,7 @@ func TestSetPRUrl_NotifyOncePerTransition(t *testing.T) {
 	if err := CreateTask(ctx, pool, Task{ID: "PR1", Title: "pr opener"}); err != nil {
 		t.Fatal(err)
 	}
+	seedDeliveryWorktree(t, ctx, pool, "PR1", true)
 	notifyTexts := func() []string {
 		t.Helper()
 		rows, err := pool.Query(ctx, `
@@ -183,6 +235,50 @@ func TestSetPRUrl_NotifyOncePerTransition(t *testing.T) {
 	}
 }
 
+// TestSetPRUrl_RefusesNothingDelivered (MAQ-350): a PR URL is not proof of
+// delivery. A branch still at origin/main must keep the task out of review,
+// record no PR state, and name the refusal on the task surface.
+func TestSetPRUrl_RefusesNothingDelivered(t *testing.T) {
+	pool := setup(t)
+	ctx := context.Background()
+	if err := CreateTask(ctx, pool, Task{ID: "EMPTY", Title: "empty delivery"}); err != nil {
+		t.Fatal(err)
+	}
+	seedDeliveryWorktree(t, ctx, pool, "EMPTY", false)
+
+	err := SetPRUrl(ctx, pool, "EMPTY", "https://x/pull/empty")
+	if !errors.Is(err, gitrepo.ErrNothingDelivered) {
+		t.Fatalf("SetPRUrl err = %v, want git.ErrNothingDelivered", err)
+	}
+	if !strings.Contains(err.Error(), "nothing delivered — 0 commits ahead of origin/main") {
+		t.Errorf("refusal %q does not name the delivery fact verbatim", err)
+	}
+
+	var status, prURL, prState string
+	if qerr := pool.QueryRow(ctx, `
+		SELECT status, COALESCE(pr_url, ''), COALESCE(pr_state, '')
+		FROM tasks WHERE id = 'EMPTY'`).Scan(&status, &prURL, &prState); qerr != nil {
+		t.Fatal(qerr)
+	}
+	if status != "pending" || prURL != "" || prState != "" {
+		t.Fatalf("refused task state = status %q pr_url %q pr_state %q, want untouched pending/NULL/NULL",
+			status, prURL, prState)
+	}
+
+	var note string
+	if qerr := pool.QueryRow(ctx, `
+		SELECT content->>'text' FROM agent_outbox
+		WHERE agent_id = 'pipeline' AND content->>'task_id' = 'EMPTY'
+		ORDER BY id DESC LIMIT 1`).Scan(&note); qerr != nil {
+		t.Fatalf("refusal note: %v", qerr)
+	}
+	for _, want := range []string{"set-pr refused", "nothing delivered", "0 commits ahead of origin/main"} {
+		if !strings.Contains(note, want) {
+			t.Errorf("refusal note %q missing %q", note, want)
+		}
+	}
+}
+
 // TestSetPRUrl_ReadyToMergeStaysPut (MAQ-325): set-pr on a task already in
 // ready_to_merge must NOT downgrade it back to review (that cost a full
 // reviewer round re-deriving an approval the task already had — G-5, PR
@@ -194,6 +290,7 @@ func TestSetPRUrl_ReadyToMergeStaysPut(t *testing.T) {
 	if err := CreateTask(ctx, pool, Task{ID: "RM", Title: "rm task"}); err != nil {
 		t.Fatal(err)
 	}
+	seedDeliveryWorktree(t, ctx, pool, "RM", true)
 	notifyTexts := func() []string {
 		t.Helper()
 		rows, err := pool.Query(ctx, `
@@ -280,6 +377,7 @@ func TestSetPRUrl_ReadyToMergeStaysPut(t *testing.T) {
 	if err := CreateTask(ctx, pool, Task{ID: "RM2", Title: "approved, pr later"}); err != nil {
 		t.Fatal(err)
 	}
+	seedDeliveryWorktree(t, ctx, pool, "RM2", true)
 	if _, err := pool.Exec(ctx, `UPDATE tasks SET status='ready_to_merge' WHERE id='RM2'`); err != nil {
 		t.Fatal(err)
 	}
@@ -305,6 +403,7 @@ func TestTaskByPR_LookupAndMiss(t *testing.T) {
 	if err := CreateTask(ctx, pool, Task{ID: "A", Title: "A"}); err != nil {
 		t.Fatal(err)
 	}
+	seedDeliveryWorktree(t, ctx, pool, "A", true)
 	if err := SetPRUrl(ctx, pool, "A", "https://github.com/x/y/pull/42"); err != nil {
 		t.Fatal(err)
 	}
@@ -323,6 +422,7 @@ func TestMarkClosed_FailsTask(t *testing.T) {
 	if err := CreateTask(ctx, pool, Task{ID: "A", Title: "A"}); err != nil {
 		t.Fatal(err)
 	}
+	seedDeliveryWorktree(t, ctx, pool, "A", true)
 	if err := SetPRUrl(ctx, pool, "A", "https://x/1"); err != nil {
 		t.Fatal(err)
 	}
