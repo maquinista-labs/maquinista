@@ -2,7 +2,6 @@ package pipeline
 
 import (
 	"context"
-	"os"
 	"regexp"
 	"strings"
 	"testing"
@@ -43,20 +42,31 @@ func TestResolveRemoteTip_ReturnsRemoteTipNotStaleLocalRef(t *testing.T) {
 	}
 }
 
+// publishBranch makes the fixture's tip a fixed fact of the remote before the
+// merge pass runs. The pass then takes its up-to-date fast path, so the SHA it
+// pins is the one the test predicted — not a commit the pass itself creates.
+func publishBranch(t *testing.T, worktree string) (branch, tip string) {
+	t.Helper()
+	branch = gitRun(t, worktree, "rev-parse", "--abbrev-ref", "HEAD")
+	gitRun(t, worktree, "push", "origin", branch)
+	return branch, gitRun(t, worktree, "rev-parse", "HEAD")
+}
+
 // The happy path must record the SHA the gate validated on the queue entry —
 // not the branch tip at enqueue time, not the post-squash merge SHA.
+//
+// The fixture deliberately carries no go.mod: the gate machinery still
+// materializes the pinned SHA and runs both legs (vacuously green), but the
+// test's subject is the PIN, not the Go toolchain. A nested real build/test
+// here only adds toolchain and container pressure to the outer gate run; the
+// gate itself is covered by mergegate_test.go.
 func TestProcessMergeGH_RecordsGatedSHA(t *testing.T) {
 	pool := testPool(t)
-	admin, worktree := initRemoteTrio(t, "gatedsha")
-	// Branch already contains main, so the flow's rebase is a no-op and the
-	// tip the gate pins is the tip the test can predict.
-	pushGoBase(t, admin)
-	gitRun(t, worktree, "fetch", "origin")
-	gitRun(t, worktree, "rebase", "origin/main")
-	gitCommitFile(t, worktree, "extra.go", gateClean)
+	_, worktree := initRemoteTrio(t, "gatedsha")
+	gitCommitFile(t, worktree, "extra.txt", "branch-only\n")
+	_, tip := publishBranch(t, worktree)
 
 	entry := seedReadyTask(t, pool, worktree)
-	tip := gitRun(t, worktree, "rev-parse", "HEAD")
 
 	gh := &fakeGh{checks: ChecksGreen}
 	cfg := MergeConfig{Mode: MergeModeGH, AutoMerge: true, Gh: gh}
@@ -86,51 +96,45 @@ func TestProcessMergeGH_RecordsGatedSHA(t *testing.T) {
 // A push that lands while the gate is running makes the verdict stale: the
 // merge must NOT happen. The entry is released so the next pass gates the new
 // tip — the fail-forward shape, never a merge of an ungated commit.
+//
+// The tip moves between the gate's two head-SHA reads, exactly the production
+// race (the first read is before the gate, the second after it). The fixture
+// is non-Go for the same reason as RecordsGatedSHA: the verdict pin is the
+// subject, so the gate itself is a cheap vacuous pass.
 func TestProcessMergeGH_TipMovedDuringGate_DiscardsVerdict(t *testing.T) {
 	pool := testPool(t)
-	admin, worktree := initRemoteTrio(t, "moved")
-	pushGoBase(t, admin)
-	gitRun(t, worktree, "fetch", "origin")
-	gitRun(t, worktree, "rebase", "origin/main")
-	gitCommitFile(t, worktree, "extra.go", gateClean)
+	_, worktree := initRemoteTrio(t, "moved")
+	gitCommitFile(t, worktree, "extra.txt", "branch-only\n")
+	branch, pinned := publishBranch(t, worktree)
 
-	entry := seedReadyTask(t, pool, worktree)
-	branch := entry.Branch
 	origin := gitRun(t, worktree, "remote", "get-url", "origin")
-
-	// A second writer moves the tip from inside the build gate, i.e. after
-	// the verdict was pinned to the old SHA — the exact race MAQ-352 closes.
 	mover := t.TempDir()
-	gitRun(t, mover, "clone", origin, ".")
+	gitRun(t, mover, "clone", "-b", branch, origin, ".")
 	gitRun(t, mover, "config", "user.email", "mover@test.com")
 	gitRun(t, mover, "config", "user.name", "Mover")
-	gitRun(t, mover, "checkout", branch)
-	gitCommitFile(t, mover, "racer.go", "package main\n\nvar Racer = true\n")
+	gitCommitFile(t, mover, "racer.txt", "pushed mid-gate\n")
 
-	prevBuild := buildGateCmd
-	// Rebase onto whatever the merge flow pushed, then land a new commit and
-	// push it: the tip the gate is pinned to is now one commit behind.
-	pushLog := mover + "/push.log"
-	script := "git -C " + mover + " fetch origin && " +
-		"git -C " + mover + " rebase origin/" + branch + " && " +
-		"git -C " + mover + " commit --allow-empty -m 'mid-gate push' && " +
-		"git -C " + mover + " push origin HEAD:refs/heads/" + branch
-	buildGateCmd = []string{"sh", "-c", script + " >" + pushLog + " 2>&1"}
-	defer func() { buildGateCmd = prevBuild }()
-
+	var reads int
 	gh := &fakeGh{checks: ChecksGreen}
+	gh.headSHAFn = func() (string, error) {
+		reads++
+		if reads == 1 {
+			// Before the gate: the pin the merge pass is about to validate.
+			return pinned, nil
+		}
+		// After the gate: a writer lands another commit on the branch.
+		gitRun(t, mover, "push", "origin", "HEAD:refs/heads/"+branch)
+		return gitRun(t, mover, "rev-parse", "HEAD"), nil
+	}
 	cfg := MergeConfig{Mode: MergeModeGH, AutoMerge: true, Gh: gh}
 
 	if err := ProcessMergeGH(context.Background(), pool, cfg, &fakeProvider{}, "team-1", entry); err != nil {
 		t.Fatal(err)
 	}
 
-	if out, err := os.ReadFile(pushLog); err == nil {
-		t.Logf("mover push said: %s", out)
-	} else {
-		t.Logf("mover push log missing: %v", err)
+	if reads != 2 || gh.headSHACalls != 2 {
+		t.Errorf("head-SHA reads = %d (callbacks %d), want 2 (pin + pre-squash re-read)", gh.headSHACalls, reads)
 	}
-
 	if gh.mergeCalls != 0 {
 		t.Errorf("gh merge calls = %d, want 0 — a stale verdict must not merge", gh.mergeCalls)
 	}
