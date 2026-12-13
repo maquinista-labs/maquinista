@@ -59,7 +59,10 @@ func TestHealthEndpoints(t *testing.T) {
 			if body["slice"] != "maquinista-router" {
 				t.Errorf("slice field = %q; want maquinista-router", body["slice"])
 			}
-			want := path == "/readyz" ? "ready" : "ok"
+			want := "ok"
+			if path == "/readyz" {
+				want = "ready"
+			}
 			if body["status"] != want {
 				t.Errorf("status field = %q; want %s", body["status"], want)
 			}
