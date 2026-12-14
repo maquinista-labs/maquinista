@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"math"
 	"net/http"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/maquinista-labs/maquinista/internal/tmux"
 )
 
 // ── shared query helpers ─────────────────────────────────────────────
@@ -567,8 +569,31 @@ func (s *Server) handleDashAgentArchive(w http.ResponseWriter, r *http.Request, 
 }
 
 func (s *Server) handleDashAgentDelete(w http.ResponseWriter, r *http.Request, _ *Client, id string) error {
-	var got string
+	// Kill the tmux pane before dropping the row: reconcile only sees rows, so
+	// a deleted agent would otherwise leave its runner alive as an orphan.
+	// This mirrors the former Next.js handler (and the UI's "Kill" contract:
+	// terminate the pane, then remove the agent permanently).
+	var session, window string
 	err := s.pool.QueryRow(r.Context(), `
+		SELECT tmux_session, COALESCE(tmux_window, '')
+		FROM agents WHERE id = $1 AND role = 'user' AND task_id IS NULL`, id).
+		Scan(&session, &window)
+	if err == pgx.ErrNoRows {
+		writeError(w, http.StatusNotFound, "agent not found or not a persistent user agent")
+		return nil
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return err
+	}
+	if session != "" && window != "" {
+		if err := tmux.KillWindow(session, window); err != nil {
+			log.Printf("gateway: delete agent %s: kill tmux %s:%s: %v", id, session, window, err)
+		}
+	}
+
+	var got string
+	err = s.pool.QueryRow(r.Context(), `
 		DELETE FROM agents WHERE id = $1 AND role = 'user' AND task_id IS NULL
 		RETURNING id`, id).Scan(&got)
 	if err == pgx.ErrNoRows {

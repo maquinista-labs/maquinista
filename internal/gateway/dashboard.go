@@ -287,16 +287,22 @@ type dashWatchdogBounds struct {
 func (s *Server) handleDashHealth(w http.ResponseWriter, r *http.Request, _ *Client) error {
 	st := s.pool.Stat()
 	writeJSON(w, map[string]any{
-		"pg": map[string]int64{
-			"total":   int64(st.TotalConns()),
-			"idle":    int64(st.IdleConns()),
-			"waiting": st.EmptyAcquireCount(),
+		"pg": map[string]any{
+			"total": int64(st.TotalConns()),
+			"idle":  int64(st.IdleConns()),
+			// pgxpool exposes no instantaneous waiter count (it only tracks
+			// how many acquisitions ever had to wait, cumulatively). Report
+			// zero for the node-postgres-compatible `waiting` field and carry
+			// the cumulative value alongside under an honest name.
+			"waiting":             int64(0),
+			"empty_acquire_count": st.EmptyAcquireCount(),
 		},
-		"uptime_ms":    time.Since(dashStartedAt).Milliseconds(),
-		"watchdog":     dashWatchdogFromEnv(),
-		"pid":          os.Getpid(),
-		"node_version": runtime.Version(),
-		"platform":     runtime.GOOS + "/" + runtime.GOARCH,
+		"uptime_ms":       time.Since(dashStartedAt).Milliseconds(),
+		"watchdog":        dashWatchdogFromEnv(),
+		"pid":             os.Getpid(),
+		"runtime_version": runtime.Version(),
+		"node_version":    runtime.Version(), // legacy field name kept for the UI contract
+		"platform":        runtime.GOOS + "/" + runtime.GOARCH,
 	})
 	return nil
 }

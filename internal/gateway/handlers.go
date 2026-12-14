@@ -425,7 +425,11 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request, client *Cl
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	notifications := make(chan *pgx.Notification, 64)
-	if conn, err := s.pool.Acquire(ctx); err == nil {
+	// Open a dedicated raw connection instead of checking one out of the
+	// pool. An SSE client lives for minutes or hours; holding a pooled member
+	// that long would starve every other gateway query once a handful of
+	// dashboard tabs are open.
+	if conn, err := pgx.ConnectConfig(ctx, s.pool.Config().ConnConfig); err == nil {
 		allListening := true
 		for _, ch := range channels {
 			if _, err := conn.Exec(ctx, "LISTEN "+ch); err != nil {
@@ -439,7 +443,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request, client *Cl
 			go func() {
 				defer close(listenerDone)
 				for {
-					n, err := conn.Conn().WaitForNotification(ctx)
+					n, err := conn.WaitForNotification(ctx)
 					if err != nil {
 						return
 					}
@@ -461,7 +465,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request, client *Cl
 			for _, ch := range channels {
 				_, _ = conn.Exec(uctx, "UNLISTEN "+ch)
 			}
-			conn.Release()
+			_ = conn.Close(uctx)
 		}()
 	}
 
