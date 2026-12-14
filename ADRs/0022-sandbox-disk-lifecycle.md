@@ -1,10 +1,10 @@
 # ADR-0022: Bounded sandbox VM lifetime, client-configurable gate workspace root, and the per-round disk diet
 
-- **Status:** Accepted (2026-12-10)
+- **Status:** Accepted (2026-12-10; amended 2026-12-14 by MAQ-295)
 - **Date:** 2026-12-10
 - **Deciders:** repo owner
 - **Scope:** sandbox VM lifecycle (spawn → verdict → stop), firecracker ownerless-VM reaping, gate/merge-up workspace temp-root resolution (`mergegate.go`, `mergeup.go`, `config.go`, `cmd_start.go`), rootfs size and per-VM disk cost. NOT in scope: MAQ-290 suspend/hibernate design (vmstate disk cost noted as a revisit trigger), pipeline role substrate decisions (ADR-0021), `/tmp` partition resizing, the doctor D5 session sweep (disabled by design, MAQ-284).
-- **Depends on:** ADR-0010 (sandbox.Provider seam), ADR-0014 (microVM sandbox; egress proxy + no-credentials-in-guests), ADR-0021 (pipeline roles host-bound through P7; reviewer/merger are the VM legs), MAQ-293 (orphan sweep), MAQ-295 (rootfs diet), MAQ-304 (P5 cutover; the churn that surfaced this leak)
+- **Depends on:** ADR-0010 (sandbox.Provider seam), ADR-0014 (microVM sandbox; egress proxy + no-credentials-in-guests), ADR-0021 (pipeline roles host-bound through P7; reviewer/merger are the VM legs), MAQ-293 (orphan sweep), MAQ-295 (rootfs size policy; supersedes the diet), MAQ-304 (P5 cutover; the churn that surfaced this leak)
 - **Executes:** in-session implementation — no Linear cards minted for this ADR; the checklist below is executed directly.
 
 ## Context
@@ -42,7 +42,7 @@ The measured sandbox lifecycle on barceloneta (2026-12-10, receipts at `origin/m
 | Option | Verdict | Effort |
 |---|---|---|
 | **A. Tolerate ~455M materialized disk per round** | Rejected: under the P5 cutover (MAQ-304) every pipeline leg is a VM leg — rounds × legs multiply the leak. | — |
-| **B. Rootfs diet to ≤512M baked (MAQ-295)** | **Chosen.** | S |
+| **B. Rootfs diet to ≤512M baked (MAQ-295)** | **Rejected — 512M ENOSPCs at stage-in (see amendment).** | S |
 | **C. Overlay COW scratch (read-only base + small per-VM scratch)** | Chosen as follow-up ticket. | M |
 | **D. Per-role sizing + serial.log cap (MAQ-292/294)** | Chosen; rides along. | S |
 
@@ -61,7 +61,18 @@ Resolution order: `.maquinista/config` of the served repo (the ADR-0016 registry
 
 ### Layer 3 — Per-round cost diet
 
-MAQ-295: rootfs 1.5G → ≤512M baked (apk/npm cache pruning, `--omit=dev`, ext4 no-journal). Follow-up ticket: overlay COW scratch — read-only base rootfs plus a small (64–128M) per-VM scratch via overlayfs in-guest, dropping the per-round materialized disk from ~455M to MBs; the prerequisite mindset for the P5 cutover. MAQ-292 per-role sizing and MAQ-294 serial.log cap ride along.
+MAQ-295 evaluated the rootfs diet and **rejected a ≤512M baked base**; the pipeline-capable floor is **≥1536M** (see the amendment below). Follow-up ticket: overlay COW scratch — read-only base rootfs plus a small (64–128M) per-VM scratch via overlayfs in-guest, dropping the per-round materialized disk from ~455M to MBs; the prerequisite mindset for the P5 cutover. MAQ-292 per-role sizing and MAQ-294 serial.log cap ride along.
+
+### Amendment (2026-12-14): rootfs size policy (MAQ-295)
+
+Layer 3 option B is **superseded**: a 512M pipeline image was tried on the P5
+cutover and hit ENOSPC during pre-boot stage-in. The baked base content is
+already ~398.7 MiB, leaving no room for the RO stage (`worktree.tar` +
+`task.bundle`) or the RW stage (`task.pack` + `task.meta`). Keep pipeline-capable
+images at **≥1536M** and do not bake a ≤512M pipeline image. The disk-cost lever
+is content pruning / overlay COW, not the sparse image's apparent `SIZE`
+(shrinking `SIZE` leaves the ~415 MiB of allocated content blocks unchanged).
+Receipt: `docs/run-logs/2026-12-14-maq295-rootfs-policy.md`.
 
 ## Task checklist (SD- prefix; in-session, no cards minted)
 
@@ -71,7 +82,7 @@ MAQ-295: rootfs 1.5G → ≤512M baked (apk/npm cache pruning, `--omit=dev`, ext
 - [ ] SD-4: vigia thresholds — sandbox-run (4G/6G), FC proc count (>5/>10), swap (>12G).
 - [ ] SD-5: workspace temp-root resolution in `config.go` + `mergegate.go`/`mergeup.go` switch + leak-check tests re-pointed; unit tests for the three-step resolution.
 - [ ] SD-6: our instance → `/home/barceloneta/maquinista/tmp/` (env in `.env`, dir creation, arch note).
-- [ ] SD-7: rootfs diet rebuild + bake + fleet restart (MAQ-295 overlap).
+- [x] SD-7: rootfs diet rebuild + bake + fleet restart — closed as superseded by MAQ-295 (512M rejected; keep the ≥1536M image, no diet bake).
 - [ ] SD-8: mint the overlay COW follow-up ticket (structural; not in-session).
 
 ## Effort estimate

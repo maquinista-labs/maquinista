@@ -4,7 +4,14 @@
 # Inputs (paths, all required):
 #   $1 = assets dir  : alpine.tar.gz (Alpine minirootfs), guestagent (agent binary)
 #   $2 = output img  : rootfs.img path
-#   $3 = size        : e.g. 512M
+#   $3 = size        : pipeline-capable images require >=1536M (e.g. 1536M)
+#
+# Size note (MAQ-295, docs/run-logs/2026-12-14-maq295-rootfs-policy.md):
+# 512M was evaluated and rejected. The baked content is ~399 MiB and pre-boot
+# /stage does not fit in 512M — RO injects worktree.tar + task.bundle, RW
+# injects task.pack + task.meta. The P5 cutover hit ENOSPC live. Since
+# mke2fs -d writes a sparse image, shrinking SIZE alone also saves no
+# allocated content blocks for cp --sparse=always.
 #
 # Runs UNPRIVILEGED (mke2fs -d populates the image from a staging dir; no
 # root mount needed). The guest boots busybox init with a minimal inittab
@@ -15,6 +22,28 @@ set -euo pipefail
 ASSETS=$(realpath "${1:?usage: mkrootfs.sh <assets-dir> <out-img> <size>}")
 OUT=$(realpath -m "${2:?}")
 SIZE="${3:?}"
+
+# Pipeline-capable floor from MAQ-295 / P5 cutover: the base content (~399 MiB)
+# plus pre-boot stage-in exceeds 512M. Keep the warning non-fatal so the script
+# stays usable for minimal probes, but a sub-1536M build will fail stage-in at
+# spawn time on a task worktree. Compare the numeric size (not a fixed list of
+# spellings) so 768M/1200M/1500M cannot silently bypass the floor.
+SIZE_MIB=$(printf '%s\n' "$SIZE" | awk '
+  {
+    s = toupper($0)
+    if (s !~ /^[0-9]+([.][0-9]+)?[KMGTP]?$/) exit 1
+    unit = "M"
+    if (s ~ /[KMGTP]$/) {
+      unit = substr(s, length(s), 1)
+      s = substr(s, 1, length(s) - 1)
+    }
+    factor = (unit == "K") ? 1/1024 : (unit == "M") ? 1 : (unit == "G") ? 1024 : (unit == "T") ? 1048576 : (unit == "P") ? 1073741824 : 0
+    printf "%.0f\n", s * factor
+  }') || SIZE_MIB=
+if [ -n "$SIZE_MIB" ] && [ "$SIZE_MIB" -lt 1536 ]; then
+  echo "mkrootfs: WARNING: SIZE=$SIZE is below the 1536M pipeline-capable floor (MAQ-295): pre-boot /stage will ENOSPC on real task worktrees" >&2
+fi
+
 STAGE=$(mktemp -d /tmp/mkrootfs.XXXXXX)
 trap 'rm -rf "$STAGE"' EXIT
 
