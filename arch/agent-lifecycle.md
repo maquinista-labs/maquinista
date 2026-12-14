@@ -203,9 +203,12 @@ migration 051 — agent columns stay empty), announce on the Pipeline
 topic, file via the same Filer, and auto-resolve when the premise heals
 (`pr_url` lands, the task leaves the state, a live agent picks it up) or
 the task row is deleted (`doctor:healed` / `doctor:task-gone`). Card and
-notify ONLY — no tier-1 seam: a deterministic in-place fix for a missing
-artifact does not exist (the doctor cannot invent a PR URL); the fix leg
-is the merger-phase ticket (P-01).
+notify ONLY — no tier-1 seam: the doctor cannot invent a PR URL. The
+machine-side fix lives one layer earlier: since MAQ-361 the outbox
+drainer refuses an `open_pr` whose branch carries no delivered artifact
+and re-dispatches the task to `ready` (`redispatchUndelivered`), so a
+NOPR stint heals through the normal scheduler/review path; the doctor
+card remains the loud fallback and auto-resolves on the status move.
 
 ## Spawn paths
 
