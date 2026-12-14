@@ -598,11 +598,15 @@ func (s *Server) readBody(w http.ResponseWriter, r *http.Request) ([]byte, bool)
 	if err != nil {
 		var mbe *http.MaxBytesError
 		if errors.As(err, &mbe) {
-			s.audit(r, nil, r.Method+" "+r.URL.Path, "body_too_large", http.StatusRequestEntityTooLarge, nil)
+			if !dashHandlerAudits(r) {
+				s.audit(r, nil, r.Method+" "+r.URL.Path, "body_too_large", http.StatusRequestEntityTooLarge, nil)
+			}
 			writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
 			return nil, false
 		}
-		s.audit(r, nil, r.Method+" "+r.URL.Path, "body_read", http.StatusBadRequest, nil)
+		if !dashHandlerAudits(r) {
+			s.audit(r, nil, r.Method+" "+r.URL.Path, "body_read", http.StatusBadRequest, nil)
+		}
 		writeError(w, http.StatusBadRequest, "could not read request body")
 		return nil, false
 	}

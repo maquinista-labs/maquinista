@@ -195,7 +195,11 @@ func (s *Server) handleDashJobPatch(w http.ResponseWriter, r *http.Request, _ *C
 			return nil
 		}
 		values = append(values, val)
-		updates = append(updates, fmt.Sprintf("%s = $%d", col, len(values)))
+		expr := fmt.Sprintf("%s = $%d", col, len(values))
+		if col == "prompt" {
+			expr += "::jsonb"
+		}
+		updates = append(updates, expr)
 	}
 	if len(updates) == 0 {
 		writeError(w, http.StatusBadRequest, "no fields to update")

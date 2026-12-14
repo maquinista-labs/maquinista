@@ -55,10 +55,26 @@ func dashExcerpt(content []byte, max int) any {
 		b, _ := json.Marshal(v)
 		out = string(b)
 	}
-	if max > 0 && len(out) > max {
-		out = out[:max]
+	if max > 0 {
+		out = dashTruncate(out, max)
 	}
 	return out
+}
+
+// dashTruncate matches the former dashboard's excerptFromContent: keep at
+// most max display units and end in an ellipsis when shortened.
+func dashTruncate(s string, max int) string {
+	if max <= 0 {
+		return s
+	}
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	if max == 1 {
+		return "…"
+	}
+	return string(r[:max-1]) + "…"
 }
 
 type dashAgent struct {
@@ -813,7 +829,7 @@ func (s *Server) handleDashKPIs(w http.ResponseWriter, r *http.Request, _ *Clien
 	}
 	now := time.Now()
 	start := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
-	daysElapsed := int(now.Sub(start).Hours()/24) + 1
+	daysElapsed := int(math.Ceil(now.Sub(start).Hours() / 24))
 	if daysElapsed < 1 {
 		daysElapsed = 1
 	}

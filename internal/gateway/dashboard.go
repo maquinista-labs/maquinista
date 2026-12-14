@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"context"
 	"log"
 	"net/http"
 	"os"
@@ -238,6 +239,20 @@ func (w *statusWriter) Write(b []byte) (int, error) {
 	return w.ResponseWriter.Write(b)
 }
 
+// dashAuditContextKey marks a request whose handler is already wrapped by
+// requireDashboard. readBody consults it so a body-read failure produces one
+// audit row, not two (the wrapper always writes the authoritative row).
+type dashAuditContextKey struct{}
+
+func dashMarkHandlerAudited(r *http.Request) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), dashAuditContextKey{}, true))
+}
+
+func dashHandlerAudits(r *http.Request) bool {
+	v, _ := r.Context().Value(dashAuditContextKey{}).(bool)
+	return v
+}
+
 // requireDashboard enforces one dashboard scope, executes the handler and
 // records exactly one audit row per request (success or failure). Handlers
 // must not write their own audit row.
@@ -248,7 +263,7 @@ func (s *Server) requireDashboard(w http.ResponseWriter, r *http.Request, client
 		return
 	}
 	sw := &statusWriter{ResponseWriter: w}
-	err := h(sw, r, client)
+	err := h(sw, dashMarkHandlerAudited(r), client)
 	status := sw.status
 	if status == 0 {
 		status = http.StatusOK
