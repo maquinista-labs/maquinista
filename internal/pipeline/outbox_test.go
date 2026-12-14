@@ -267,6 +267,122 @@ func TestOutbox_FailThenCap(t *testing.T) {
 	}
 }
 
+
+// seedOutboxEmptyWorktree is seedOutboxWorktree with the task branch parked
+// exactly on origin/main: zero commits/files delivered. The MAQ-350 gate
+// refuses it, which is the MAQ-367 no-artifact shape.
+func seedOutboxEmptyWorktree(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	origin := filepath.Join(root, "origin.git")
+	dir := filepath.Join(root, "work")
+	runIn := func(in string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", in}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v in %s: %v: %s", args, in, err, out)
+		}
+	}
+	runIn(root, "init", "--bare", "-b", "main", origin)
+	runIn(root, "init", "-b", "main", dir)
+	runIn(dir, "config", "user.email", "test@maquinista")
+	runIn(dir, "config", "user.name", "test")
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("outbox\n"), 0o644); err != nil {
+		t.Fatalf("write readme: %v", err)
+	}
+	runIn(dir, "add", ".")
+	runIn(dir, "commit", "-m", "init")
+	runIn(dir, "remote", "add", "origin", origin)
+	runIn(dir, "push", "-u", "origin", "main")
+	// The task branch exists but carries no work past origin/main.
+	runIn(dir, "checkout", "-b", "feat/outbox-task")
+	return dir
+}
+
+// TestOutbox_NothingDelivered_Redispatches pins the MAQ-367 class fix: an
+// approved task whose open_pr intent cannot pass the delivery gate is not a
+// verdict on a mergeable round — it goes back to 'ready' for a fresh
+// implementor (re-dispatch), instead of retrying gh and parking needs-human.
+// It supersedes the pre-change MAQ-350 refusal assertion that expected the
+// task to stay ready_to_merge and the intent to stay pending: the same empty
+// branch now re-dispatches and completes the intent.
+func TestOutbox_NothingDelivered_Redispatches(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	worktree := seedOutboxEmptyWorktree(t)
+	execOK(t, pool, `INSERT INTO tasks (id, title, status, worktree_path, metadata)
+		VALUES ('ob-nodeliver', '[MAQ-367] no artifact', 'ready_to_merge', $1,
+		        '{"ticket_issue_id":"uuid-367"}'::jsonb)`, worktree)
+	execOK(t, pool, `INSERT INTO task_outbox (task_id, kind) VALUES ('ob-nodeliver', 'open_pr')`)
+
+	gh := &fakeGh{prCreateURL: "https://github.com/o/r/pull/361"}
+	it := claimOne(t, pool, "ob-nodeliver")
+	if err := runIntent(ctx, pool, gh, DefaultOutboxConfig(), it); err != nil {
+		t.Fatalf("runIntent: %v", err)
+	}
+	if gh.prCreateCalls != 0 {
+		t.Fatalf("PRCreate called %d times on an empty branch, want 0", gh.prCreateCalls)
+	}
+
+	var status, prURL, claimed string
+	if err := pool.QueryRow(ctx, `
+		SELECT status, COALESCE(pr_url, ''), COALESCE(claimed_by, '')
+		FROM tasks WHERE id='ob-nodeliver'`).Scan(&status, &prURL, &claimed); err != nil {
+		t.Fatalf("task: %v", err)
+	}
+	if status != "ready" || prURL != "" || claimed != "" {
+		t.Fatalf("task after re-dispatch = (status %q, pr %q, claimed %q), want (ready, '', '')", status, prURL, claimed)
+	}
+	if s := intentStatus(t, pool, it.ID); s != "done" {
+		t.Fatalf("intent status = %s, want done", s)
+	}
+	if n := count(t, pool, `SELECT count(*) FROM task_context
+		WHERE task_id='ob-nodeliver' AND kind='observation'
+		  AND content LIKE 'pipeline: no delivered artifact%'`); n != 1 {
+		t.Fatalf("re-dispatch observations = %d, want 1", n)
+	}
+	var note string
+	if err := pool.QueryRow(ctx, `
+		SELECT content->>'text' FROM agent_outbox
+		WHERE agent_id = $1 AND content->>'task_id' = 'ob-nodeliver'`, NotifyAgentID).Scan(&note); err != nil {
+		t.Fatalf("notify: %v", err)
+	}
+	if !strings.Contains(note, "no delivered artifact") || !strings.Contains(note, "fresh attempt") {
+		t.Fatalf("notify = %q, want the re-dispatch wording", note)
+	}
+}
+
+// TestOutbox_NothingDelivered_RepeatedParks: after the re-dispatch budget
+// is spent, another empty approval parks needs-human instead of looping.
+func TestOutbox_NothingDelivered_RepeatedParks(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	worktree := seedOutboxEmptyWorktree(t)
+	execOK(t, pool, `INSERT INTO tasks (id, title, status, worktree_path)
+		VALUES ('ob-nodeliver-cap', 'repeat empty', 'ready_to_merge', $1)`, worktree)
+	for i := 0; i < noArtifactRedispatchCap; i++ {
+		execOK(t, pool, `INSERT INTO task_context (task_id, kind, content)
+			VALUES ('ob-nodeliver-cap', 'observation', 'pipeline: no delivered artifact: prior')`)
+	}
+	execOK(t, pool, `INSERT INTO task_outbox (task_id, kind) VALUES ('ob-nodeliver-cap', 'open_pr')`)
+
+	it := claimOne(t, pool, "ob-nodeliver-cap")
+	if err := runIntent(ctx, pool, &fakeGh{}, DefaultOutboxConfig(), it); err != nil {
+		t.Fatalf("runIntent: %v", err)
+	}
+	if got := taskCol(t, pool, "ob-nodeliver-cap", "status"); got != "pending_approval" {
+		t.Fatalf("status = %q, want pending_approval after the re-dispatch cap", got)
+	}
+	if n := count(t, pool, `SELECT count(*) FROM task_context
+		WHERE task_id='ob-nodeliver-cap' AND kind='verdict'
+		  AND content LIKE 'VERDICT: request_changes%'`); n != 1 {
+		t.Fatalf("cap verdict rows = %d, want 1", n)
+	}
+	if s := intentStatus(t, pool, it.ID); s != "done" {
+		t.Fatalf("intent status = %s, want done", s)
+	}
+}
+
 // seedGuestTask seeds a task still CLAIMED by its VM implementor — the
 // guest_open_pr stale-guard contract's precondition (any status, PR empty).
 func seedGuestTask(t *testing.T, pool *pgxpool.Pool, taskID, status string) {
@@ -309,52 +425,6 @@ func TestOutbox_GuestOpenPR_CreatesWithoutStatusFlip(t *testing.T) {
 	}
 	if gh.prCreateCalls != 1 || len(gh.createdPRs) != 1 || gh.createdPRs[0] != "feat/outbox-task" {
 		t.Fatalf("gh calls = %d %v, want one create on the worktree's branch", gh.prCreateCalls, gh.createdPRs)
-	}
-}
-
-// TestOutbox_OpenPR_RefusesNothingDelivered (MAQ-350): the outbox is the
-// other door that opens a PR. A branch with no commits past origin/main
-// must fail BEFORE gh create/adopt, leaving the task's state untouched.
-func TestOutbox_OpenPR_RefusesNothingDelivered(t *testing.T) {
-	pool := testPool(t)
-	ctx := context.Background()
-	worktree := seedOutboxWorktree(t)
-	// Publish a second branch rooted exactly at origin/main: zero delivered
-	// commits, the exact MAQ-350 shape. A fresh branch avoids the
-	// reset+force-push dance (and its stale remote-tracking-ref edge): the
-	// empty tip exists on the remote the moment it is pushed.
-	for _, args := range [][]string{
-		{"checkout", "-b", "empty/outbox-task", "origin/main"},
-		{"push", "-u", "origin", "empty/outbox-task"},
-	} {
-		cmd := exec.Command("git", append([]string{"-C", worktree}, args...)...)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %v: %s", args, err, out)
-		}
-	}
-	execOK(t, pool, `INSERT INTO tasks (id, title, status, worktree_path)
-		VALUES ('ob-empty', 'empty delivery', 'ready_to_merge', $1)`, worktree)
-	execOK(t, pool, `INSERT INTO task_outbox (task_id, kind) VALUES ('ob-empty', 'open_pr')`)
-
-	gh := &fakeGh{prCreateURL: "https://github.com/o/r/pull/404"}
-	it := claimOne(t, pool, "ob-empty")
-	if err := runIntent(ctx, pool, gh, DefaultOutboxConfig(), it); err != nil {
-		t.Fatalf("runIntent: %v", err)
-	}
-	if gh.prCreateCalls != 0 {
-		t.Fatalf("PRCreate called %d times on an empty branch, want 0", gh.prCreateCalls)
-	}
-	var status, prURL string
-	if err := pool.QueryRow(ctx,
-		`SELECT status, COALESCE(pr_url, '') FROM tasks WHERE id='ob-empty'`).
-		Scan(&status, &prURL); err != nil {
-		t.Fatal(err)
-	}
-	if status != "ready_to_merge" || prURL != "" {
-		t.Fatalf("task after refusal: status=%q pr_url=%q, want ready_to_merge/NULL", status, prURL)
-	}
-	if s := intentStatus(t, pool, it.ID); s != "pending" {
-		t.Fatalf("intent status = %s, want pending (retryable, not completed)", s)
 	}
 }
 

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -150,11 +151,20 @@ func ClaimOutboxIntents(ctx context.Context, pool *pgxpool.Pool, limit int) ([]O
 	return out, nil
 }
 
+// OutboxExecer is the Exec surface shared by *pgxpool.Pool and pgx.Tx. The
+// completion must be able to ride the caller's transaction (e.g. the
+// re-dispatch task flip) so the task write and the intent terminalisation
+// commit atomically.
+type OutboxExecer interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+}
+
 // CompleteOutboxIntent marks a claimed intent done (terminal). Guarded on
 // the claim (id + task_id + status='running') so a raced re-claim writes
-// nothing.
-func CompleteOutboxIntent(ctx context.Context, pool *pgxpool.Pool, id int64, taskID string) error {
-	_, err := pool.Exec(ctx, `
+// nothing. Pass a *pgxpool.Pool for the standalone completion, or the open
+// pgx.Tx when the completion belongs to the caller's transaction.
+func CompleteOutboxIntent(ctx context.Context, exec OutboxExecer, id int64, taskID string) error {
+	_, err := exec.Exec(ctx, `
 		UPDATE task_outbox
 		SET status = 'done', done_at = now()
 		WHERE id = $1 AND task_id = $2 AND status = 'running'`, id, taskID)

@@ -28,11 +28,13 @@
 // the task row is deleted. Resolve stamps: doctor:healed (premise moved)
 // and doctor:task-gone (row deleted).
 //
-// Deliberately card/notify ONLY: the spec's out-of-scope line makes
-// auto-healing these states the merger-phase ticket's job (P-01). No
-// tier-1 registry seam here — a deterministic in-place fix for a missing
-// artifact does not exist (the doctor cannot invent a PR URL), so there
-// is nothing for the registry to route.
+// Deliberately card/notify ONLY: the doctor cannot invent a PR URL. The
+// machine-side repair lives in the outbox drainer — since MAQ-367 an
+// `open_pr` whose branch fails the delivery gate re-dispatches the task
+// `ready_to_merge → ready` (pipeline.redispatchUndelivered), and the
+// backfill mints the intent for pre-MAQ-320 ghosts. This sweep stays the
+// loud fallback for states no drainer leg can reach, and auto-resolves
+// when that repair moves the task.
 //
 // Backend-independent: tasks and their PR artifacts are host-side state
 // (set-pr, the merge enqueue pass and the review dispatch all run on the
@@ -578,7 +580,7 @@ func taskCardBody(t StalledTask) string {
 
 **Action (human):** %s
 
-**Doctor must NOT auto-repair this** — the fix leg is the merger-phase state transition (P-01); this card's whole job is to make the silent skip loud.`,
+**Doctor must NOT auto-repair this** — the outbox drainer re-dispatches it when the branch carries no artifact (MAQ-367); this card's whole job is to make the silent skip loud.`,
 		diagnosis, t.Title, t.ID, t.Status,
 		t.StatusSince.Format(time.RFC3339), sincePhrase(t.StatusSince),
 		worktree, stallLine, action)
