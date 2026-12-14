@@ -351,29 +351,27 @@ const StallCardKind = "first_token_stall"
 
 // ParkVerdictDiagnosis answers the parked-card diagnosis contract (MAQ-361):
 // which VERDICT line parked this task, or an explicit statement that no
-// VERDICT ever landed. It scans the task's newest verdict-kind rows for a
-// line carrying the contract VERDICT marker; a park's own ledger note does
-// not carry one, so a watchdog/infra park reads as no verdict.
+// VERDICT ever landed. It inspects the task's NEWEST verdict-kind row only:
+// park/infra/stop notes live on the same ledger kind without a VERDICT
+// marker, and scanning past one would resurrect an older verdict from a
+// previous episode as the cause of this park.
 func ParkVerdictDiagnosis(ctx context.Context, pool *pgxpool.Pool, taskID string) string {
-	rows, err := pool.Query(ctx, `
+	var content string
+	err := pool.QueryRow(ctx, `
 		SELECT content FROM task_context
 		WHERE task_id = $1 AND kind = 'verdict'
-		ORDER BY created_at DESC, id DESC LIMIT 20
-	`, taskID)
+		ORDER BY created_at DESC, id DESC LIMIT 1
+	`, taskID).Scan(&content)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "no VERDICT landed (the park was not caused by a reviewer verdict)"
+	}
 	if err != nil {
 		return "no VERDICT landed (verdict ledger unreadable)"
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var content string
-		if err := rows.Scan(&content); err != nil {
-			continue
-		}
-		for _, line := range strings.Split(content, "\n") {
-			line = strings.TrimSpace(line)
-			if strings.HasPrefix(line, "VERDICT:") {
-				return line
-			}
+	for _, line := range strings.Split(content, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "VERDICT:") {
+			return line
 		}
 	}
 	return "no VERDICT landed (the park was not caused by a reviewer verdict)"

@@ -922,8 +922,9 @@ func reviewerStallReuseRound(ctx context.Context, pool *pgxpool.Pool, taskID str
 		SELECT tc.cause, tc.created_at
 		FROM task_context tc
 		WHERE tc.task_id = $1 AND tc.kind = 'observation'
-		  AND tc.content LIKE 'watchdog: reviewer frozen%'
-		ORDER BY tc.created_at DESC
+		  AND (tc.content LIKE 'watchdog: reviewer frozen%'
+		       OR tc.content LIKE 'watchdog: reviewer turn-ended%')
+		ORDER BY tc.created_at DESC, tc.id DESC
 		LIMIT 1
 	`, taskID).Scan(&cause, &retiredAt)
 	if errors.Is(err, pgx.ErrNoRows) {

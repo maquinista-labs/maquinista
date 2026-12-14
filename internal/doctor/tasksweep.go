@@ -183,13 +183,14 @@ const (
 		WHERE tc.task_id = t.id AND tc.kind = 'observation' AND tc.cause IS NOT NULL
 		ORDER BY tc.created_at DESC LIMIT 1), '')`
 
-	// latestVerdictSQL is the newest reviewer verdict line on the task, ''
-	// when none ever landed. Park notes in the same table do not start with
-	// VERDICT:, so they cannot masquerade as a verdict.
+	// latestVerdictSQL is the newest verdict-kind row on the task, returned
+	// only when it actually carries a VERDICT line. Park/infra/stop notes use
+	// the same kind without the marker; looking past one would resurrect an
+	// older episode's verdict as the cause of this park.
 	latestVerdictSQL = `COALESCE((
-		SELECT tc.content FROM task_context tc
+		SELECT CASE WHEN tc.content LIKE 'VERDICT:%' THEN tc.content ELSE '' END
+		FROM task_context tc
 		WHERE tc.task_id = t.id AND tc.kind = 'verdict'
-		  AND tc.content LIKE 'VERDICT:%'
 		ORDER BY tc.created_at DESC, tc.id DESC LIMIT 1), '')`
 
 	detectNoPRSQL = `

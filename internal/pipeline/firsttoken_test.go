@@ -356,3 +356,50 @@ func TestWatchdog_VerdictAfterStallRestoresBump(t *testing.T) {
 		t.Fatalf("review_rounds after verdict cycle = %q, want 2 (genuine dispatch)", got)
 	}
 }
+
+// TestReviewerStallReuseRound_SilentSuccessClearsStall: a turn-ended (silent
+// success) reviewer after a stall is a completed reviewer leg, not another
+// infra retry — the next spawn starts a genuine new round.
+func TestReviewerStallReuseRound_SilentSuccessAfterStall(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	seedReviewTask(t, pool, "rs", "uuid-rs", "/tmp/wt")
+	execOK(t, pool, `UPDATE tasks SET review_rounds = 1 WHERE id = 'rs'`)
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, agent_id, kind, content, cause)
+		VALUES ('rs', 'reviewer-rs-r1', 'observation', 'watchdog: reviewer frozen (round 1) — x', 'first_token_stall')
+	`)
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, agent_id, kind, content, cause)
+		VALUES ('rs', 'reviewer-rs-r2', 'observation', 'watchdog: reviewer turn-ended without a verdict (round 1) — x', 'silent_success')
+	`)
+	if _, reuse, err := reviewerStallReuseRound(ctx, pool, "rs"); err != nil || reuse {
+		t.Fatalf("stall then silent success: reuse = %v (err %v), want false", reuse, err)
+	}
+}
+
+// TestParkVerdictDiagnosis_NewestParkNoteWins: an old VERDICT from a prior
+// episode cannot explain a later no-verdict park/stop note.
+func TestParkVerdictDiagnosis_NewestParkNoteWins(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	seedReviewTask(t, pool, "pv", "uuid-pv", "/tmp/wt")
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, agent_id, kind, content)
+		VALUES ('pv', 'reviewer-pv-r1', 'verdict', 'VERDICT: request_changes')
+	`)
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, kind, content)
+		VALUES ('pv', 'verdict', 'watchdog: reviewer frozen (round 2) — infrastructure stop — no VERDICT landed')
+	`)
+	if got := ParkVerdictDiagnosis(ctx, pool, "pv"); !strings.Contains(got, "no VERDICT") {
+		t.Fatalf("diagnosis = %q, want no VERDICT (newer park note)", got)
+	}
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, agent_id, kind, content)
+		VALUES ('pv', 'reviewer-pv-r3', 'verdict', 'VERDICT: approve')
+	`)
+	if got := ParkVerdictDiagnosis(ctx, pool, "pv"); got != "VERDICT: approve" {
+		t.Fatalf("diagnosis = %q, want VERDICT: approve", got)
+	}
+}
