@@ -69,7 +69,7 @@ Preflight (read-only):
     the merge queue to drain, then re-checks immediately before the swap
 
 --check-freshness compares the binary's embedded vcs.revision (the same
-value `go version -m` prints) with origin/main after a fetch, alarms on
+value 'go version -m' prints) with origin/main after a fetch, alarms on
 divergence, and exits non-zero. That is the hourly guard; it never
 deploys by itself.
 
