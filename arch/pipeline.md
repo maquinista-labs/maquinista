@@ -1056,7 +1056,14 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
 
 - **Enqueue pass** — each dispatch tick, tasks landing in `ready_to_merge`
   with a PR URL and a worktree get an entry (branch derived from the
-  worktree's HEAD, base from `origin/HEAD`). A `ready_to_merge` task
+  worktree's HEAD, base from `origin/HEAD`). Before any entry is created,
+  the ADR-0016 R-05 merge-leg guard compares the worktree's `origin`
+  owner/repo with the repo named by `pr_url`; a mismatch parks the task
+  `pending_approval` with one observation naming BOTH URLs (and no queue
+  entry) — never a guess or an automatic re-parent. The approve verb's
+  on-demand enqueue applies the same guard, and a claimed entry is
+  re-checked before the rebase/push/squash legs (old rows cannot sneak a
+  mismatched merge through). A `ready_to_merge` task
   WITHOUT a PR URL is passed over silently — it can never be enqueued —
   and is the doctor's mirrored alarm instead: the state-vs-artifact sweep
   (`internal/doctor`, MAQ-321) files a NOPR operator card past its grace;
