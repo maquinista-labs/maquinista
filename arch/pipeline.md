@@ -1744,12 +1744,12 @@ in lockstep again).
 rebase/conflict legs, and the merge-mode gate are unchanged. Full pattern
 + extension rules: [outbox.md](outbox.md).
 
-### No-artifact re-dispatch (MAQ-361)
+### No-artifact re-dispatch (MAQ-367)
 
 An `open_pr` intent whose branch fails the MAQ-350 delivery gate (empty
 branch, lost guest tree, a leg that never pushed) can never create a PR,
 so retrying it only burns attempts until `failIntent` parks the task.
-Since MAQ-361 that refusal is a state transition instead: the drainer
+Since MAQ-367 that refusal is a state transition instead: the drainer
 flips `ready_to_merge → ready` (`redispatchUndelivered` in
 `outbox.go`), records the delivery fact in `task_context`, clears the
 claim/done/PR-state, completes the intent, and lets the task scheduler

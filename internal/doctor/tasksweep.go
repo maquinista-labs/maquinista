@@ -29,7 +29,7 @@
 // and doctor:task-gone (row deleted).
 //
 // Deliberately card/notify ONLY: the doctor cannot invent a PR URL. The
-// machine-side repair lives in the outbox drainer — since MAQ-361 an
+// machine-side repair lives in the outbox drainer — since MAQ-367 an
 // `open_pr` whose branch fails the delivery gate re-dispatches the task
 // `ready_to_merge → ready` (pipeline.redispatchUndelivered), and the
 // backfill mints the intent for pre-MAQ-320 ghosts. This sweep stays the
@@ -580,7 +580,7 @@ func taskCardBody(t StalledTask) string {
 
 **Action (human):** %s
 
-**Doctor must NOT auto-repair this** — the outbox drainer re-dispatches it when the branch carries no artifact (MAQ-361); this card's whole job is to make the silent skip loud.`,
+**Doctor must NOT auto-repair this** — the outbox drainer re-dispatches it when the branch carries no artifact (MAQ-367); this card's whole job is to make the silent skip loud.`,
 		diagnosis, t.Title, t.ID, t.Status,
 		t.StatusSince.Format(time.RFC3339), sincePhrase(t.StatusSince),
 		worktree, stallLine, action)

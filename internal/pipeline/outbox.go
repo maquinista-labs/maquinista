@@ -246,7 +246,7 @@ func runOpenPRIntent(ctx context.Context, pool *pgxpool.Pool, g GhRunner, cfg Ou
 	key := taskIssueKey(ctx, pool, intent.TaskID)
 	prURL, err = openPRForTask(ctx, g, intent.TaskID, worktree, title, key, "")
 	if err != nil {
-		// MAQ-361: an approved task whose branch carries NO delivered
+		// MAQ-367: an approved task whose branch carries NO delivered
 		// artifact is not a mergeable round — the approval was a verdict on
 		// work that never left the agent's tree (a first-token stall or a
 		// lost guest filesystem is not a verdict). Retrying `gh pr create`
@@ -339,7 +339,7 @@ func openPRForTask(ctx context.Context, g GhRunner, taskID, worktree, title, key
 // merge enqueue pass picks the task up as soon as the URL stamps in, no
 // reviewer round re-derives it), and the notify wording follows SetPRUrl's.
 //
-// The `status = 'ready_to_merge'` guard is load-bearing for the MAQ-361
+// The `status = 'ready_to_merge'` guard is load-bearing for the MAQ-367
 // re-dispatch: runIntent's stale-guard normally proves the status before
 // calling this, but a drainer that claimed the intent just before
 // redispatchUndelivered flipped the task to 'ready' must not resurrect it
@@ -436,7 +436,7 @@ const noArtifactRedispatchCap = 3
 // the task scheduler already understands — so a fresh implementor redoes
 // the work and the normal review/verdict path re-derives the round.
 //
-// This is the MAQ-361 class fix ("a first-token stall is not a verdict:
+// This is the MAQ-367 class fix ("a first-token stall is not a verdict:
 // re-dispatch"). Three identical re-dispatches on one task mean the
 // empty-artifact condition is not transient; the task then parks
 // pending_approval with the delivery fact in its ledger.
@@ -447,19 +447,34 @@ func redispatchUndelivered(ctx context.Context, pool *pgxpool.Pool, intent db.Ou
 	}
 	defer tx.Rollback(ctx)
 
+	// completeNoOwed terminalises the intent inside the same transaction that
+	// holds the task lock, then commits. The early-return branches change no
+	// task state, but completing through the pool while this tx is open would
+	// leave the transaction boundary ambiguous (and the FOR UPDATE lock held
+	// while a second connection writes the intent).
+	completeNoOwed := func() error {
+		if err := db.CompleteOutboxIntent(ctx, tx, intent.ID, intent.TaskID); err != nil {
+			return fmt.Errorf("redispatch undelivered: complete intent: %w", err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return fmt.Errorf("redispatch undelivered: commit completion: %w", err)
+		}
+		return nil
+	}
+
 	var status, prURL string
 	if err := tx.QueryRow(ctx, `
 		SELECT status, COALESCE(pr_url, '') FROM tasks WHERE id = $1 FOR UPDATE
 	`, intent.TaskID).Scan(&status, &prURL); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return db.CompleteOutboxIntent(ctx, pool, intent.ID, intent.TaskID)
+			return completeNoOwed()
 		}
 		return fmt.Errorf("redispatch undelivered: load task: %w", err)
 	}
 	if status != "ready_to_merge" || prURL != "" {
 		// Raced out of the stint (a human moved it, or another leg recorded
 		// the PR) — nothing owed by this intent.
-		return db.CompleteOutboxIntent(ctx, pool, intent.ID, intent.TaskID)
+		return completeNoOwed()
 	}
 
 	var prior int
@@ -483,7 +498,7 @@ func redispatchUndelivered(ctx context.Context, pool *pgxpool.Pool, intent db.Ou
 			return fmt.Errorf("redispatch undelivered: park: %w", err)
 		}
 		if tag.RowsAffected() == 0 {
-			return db.CompleteOutboxIntent(ctx, pool, intent.ID, intent.TaskID)
+			return completeNoOwed()
 		}
 		why = fmt.Sprintf("VERDICT: request_changes — %s; %d re-dispatches already spent, parking needs-human", noArtifactLedgerPrefix, prior)
 	} else {
@@ -497,7 +512,7 @@ func redispatchUndelivered(ctx context.Context, pool *pgxpool.Pool, intent db.Ou
 			return fmt.Errorf("redispatch undelivered: requeue: %w", err)
 		}
 		if tag.RowsAffected() == 0 {
-			return db.CompleteOutboxIntent(ctx, pool, intent.ID, intent.TaskID)
+			return completeNoOwed()
 		}
 	}
 	if _, err := tx.Exec(ctx, `
@@ -506,8 +521,8 @@ func redispatchUndelivered(ctx context.Context, pool *pgxpool.Pool, intent db.Ou
 	`, intent.TaskID, ledgerKind, why); err != nil {
 		return fmt.Errorf("redispatch undelivered: ledger: %w", err)
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("redispatch undelivered: commit: %w", err)
+	if err := completeNoOwed(); err != nil {
+		return err
 	}
 
 	if landed == "ready" {
@@ -519,7 +534,7 @@ func redispatchUndelivered(ctx context.Context, pool *pgxpool.Pool, intent db.Ou
 			"🆘 %s: approved work repeatedly carried no delivered artifact (%v) — the machine gave up and is waiting for you.",
 			TaskTitle(ctx, pool, intent.TaskID), cause)
 	}
-	return db.CompleteOutboxIntent(ctx, pool, intent.ID, intent.TaskID)
+	return nil
 }
 
 // failIntent is the failure leg: re-park the intent with attempts+1, and

@@ -72,7 +72,7 @@ fix is layering, not retry:
   `origin/main..<branch>` plus the three-dot diff to be non-empty; an
   empty artifact fails the intent BEFORE adopt/create, so the drainer
   cannot record a URL for work that never left the guest) — since
-  MAQ-361 an empty artifact is a **re-dispatch**, not a retry: the
+  MAQ-367 an empty artifact is a **re-dispatch**, not a retry: the
   approval was a verdict on a tree that does not exist, so the drainer
   flips `ready_to_merge → ready` (clearing the claim/PR state) and
   completes the intent, letting the task scheduler mint a fresh
@@ -119,7 +119,7 @@ fix is layering, not retry:
 - A pre-existing NOPR stint — approved, no PR, no delivered branch —
   heals through the same path: backfill (when needed) mints the intent,
   the drainer's delivery gate refuses it, and `redispatchUndelivered`
-  returns the task to `ready`. That is the MAQ-361 self-heal: a
+  returns the task to `ready`. That is the MAQ-367 self-heal: a
   first-token stall / lost guest tree is infrastructure, not a merge
   verdict.
 

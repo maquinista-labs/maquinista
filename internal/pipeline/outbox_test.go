@@ -270,7 +270,7 @@ func TestOutbox_FailThenCap(t *testing.T) {
 
 // seedOutboxEmptyWorktree is seedOutboxWorktree with the task branch parked
 // exactly on origin/main: zero commits/files delivered. The MAQ-350 gate
-// refuses it, which is the MAQ-361 no-artifact shape.
+// refuses it, which is the MAQ-367 no-artifact shape.
 func seedOutboxEmptyWorktree(t *testing.T) string {
 	t.Helper()
 	root := t.TempDir()
@@ -299,17 +299,20 @@ func seedOutboxEmptyWorktree(t *testing.T) string {
 	return dir
 }
 
-// TestOutbox_NothingDelivered_Redispatches pins the MAQ-361 class fix: an
+// TestOutbox_NothingDelivered_Redispatches pins the MAQ-367 class fix: an
 // approved task whose open_pr intent cannot pass the delivery gate is not a
 // verdict on a mergeable round — it goes back to 'ready' for a fresh
 // implementor (re-dispatch), instead of retrying gh and parking needs-human.
+// It supersedes the pre-change MAQ-350 refusal assertion that expected the
+// task to stay ready_to_merge and the intent to stay pending: the same empty
+// branch now re-dispatches and completes the intent.
 func TestOutbox_NothingDelivered_Redispatches(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
 	worktree := seedOutboxEmptyWorktree(t)
 	execOK(t, pool, `INSERT INTO tasks (id, title, status, worktree_path, metadata)
-		VALUES ('ob-nodeliver', '[MAQ-361] no artifact', 'ready_to_merge', $1,
-		        '{"ticket_issue_id":"uuid-361"}'::jsonb)`, worktree)
+		VALUES ('ob-nodeliver', '[MAQ-367] no artifact', 'ready_to_merge', $1,
+		        '{"ticket_issue_id":"uuid-367"}'::jsonb)`, worktree)
 	execOK(t, pool, `INSERT INTO task_outbox (task_id, kind) VALUES ('ob-nodeliver', 'open_pr')`)
 
 	gh := &fakeGh{prCreateURL: "https://github.com/o/r/pull/361"}
@@ -422,52 +425,6 @@ func TestOutbox_GuestOpenPR_CreatesWithoutStatusFlip(t *testing.T) {
 	}
 	if gh.prCreateCalls != 1 || len(gh.createdPRs) != 1 || gh.createdPRs[0] != "feat/outbox-task" {
 		t.Fatalf("gh calls = %d %v, want one create on the worktree's branch", gh.prCreateCalls, gh.createdPRs)
-	}
-}
-
-// TestOutbox_OpenPR_RefusesNothingDelivered (MAQ-350): the outbox is the
-// other door that opens a PR. A branch with no commits past origin/main
-// must fail BEFORE gh create/adopt, leaving the task's state untouched.
-func TestOutbox_OpenPR_RefusesNothingDelivered(t *testing.T) {
-	pool := testPool(t)
-	ctx := context.Background()
-	worktree := seedOutboxWorktree(t)
-	// Publish a second branch rooted exactly at origin/main: zero delivered
-	// commits, the exact MAQ-350 shape. A fresh branch avoids the
-	// reset+force-push dance (and its stale remote-tracking-ref edge): the
-	// empty tip exists on the remote the moment it is pushed.
-	for _, args := range [][]string{
-		{"checkout", "-b", "empty/outbox-task", "origin/main"},
-		{"push", "-u", "origin", "empty/outbox-task"},
-	} {
-		cmd := exec.Command("git", append([]string{"-C", worktree}, args...)...)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %v: %s", args, err, out)
-		}
-	}
-	execOK(t, pool, `INSERT INTO tasks (id, title, status, worktree_path)
-		VALUES ('ob-empty', 'empty delivery', 'ready_to_merge', $1)`, worktree)
-	execOK(t, pool, `INSERT INTO task_outbox (task_id, kind) VALUES ('ob-empty', 'open_pr')`)
-
-	gh := &fakeGh{prCreateURL: "https://github.com/o/r/pull/404"}
-	it := claimOne(t, pool, "ob-empty")
-	if err := runIntent(ctx, pool, gh, DefaultOutboxConfig(), it); err != nil {
-		t.Fatalf("runIntent: %v", err)
-	}
-	if gh.prCreateCalls != 0 {
-		t.Fatalf("PRCreate called %d times on an empty branch, want 0", gh.prCreateCalls)
-	}
-	var status, prURL string
-	if err := pool.QueryRow(ctx,
-		`SELECT status, COALESCE(pr_url, '') FROM tasks WHERE id='ob-empty'`).
-		Scan(&status, &prURL); err != nil {
-		t.Fatal(err)
-	}
-	if status != "ready_to_merge" || prURL != "" {
-		t.Fatalf("task after refusal: status=%q pr_url=%q, want ready_to_merge/NULL", status, prURL)
-	}
-	if s := intentStatus(t, pool, it.ID); s != "pending" {
-		t.Fatalf("intent status = %s, want pending (retryable, not completed)", s)
 	}
 }
 
