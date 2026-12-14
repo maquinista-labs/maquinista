@@ -290,6 +290,7 @@ func RunMergeEnqueuePass(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfi
 	rows, err := pool.Query(ctx, `
 		SELECT t.id,
 		       COALESCE(t.worktree_path, ''),
+		       COALESCE(t.pr_url, ''),
 		       COALESCE((SELECT max(f.completed_at) FROM merge_queue f
 		                 WHERE f.task_id = t.id AND f.status = 'failed'
 		                   AND f.completed_at > COALESCE(t.status_since, 'epoch'::timestamptz)),
@@ -309,13 +310,13 @@ func RunMergeEnqueuePass(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfi
 	defer rows.Close()
 
 	type candidate struct {
-		id, worktree string
-		lastFail     time.Time
+		id, worktree, prURL string
+		lastFail            time.Time
 	}
 	var candidates []candidate
 	for rows.Next() {
 		var c candidate
-		if err := rows.Scan(&c.id, &c.worktree, &c.lastFail); err != nil {
+		if err := rows.Scan(&c.id, &c.worktree, &c.prURL, &c.lastFail); err != nil {
 			return 0, fmt.Errorf("pipeline: merge enqueue scan: %w", err)
 		}
 		candidates = append(candidates, c)
@@ -327,6 +328,17 @@ func RunMergeEnqueuePass(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfi
 	enqueued := 0
 	cooldown, maxFails := mergeRetryCooldown(), mergeFailsMax()
 	for _, c := range candidates {
+		// ADR-0016 decision 5 / R-05: never enqueue a merge whose worktree
+		// belongs to a different repo than the PR it would drive. The branch
+		// and base are derived from the worktree, so a mislabeled ticket used
+		// to push the wrong tree at the PR (the MAQ-62 pending_approval
+		// failure). Park needs-human and name BOTH URLs; never guess/re-parent.
+		if originURL, originRepo, prRepo, mismatch := mergeRepoMismatch(c.worktree, c.prURL); mismatch {
+			if _, err := parkMergeRepoMismatch(ctx, pool, parkFanout{card: cfg.Card}, c.id, c.worktree, c.prURL, originURL, originRepo, prRepo); err != nil {
+				return enqueued, err
+			}
+			continue
+		}
 		// Two state-based guards keep a failing merge from being re-enqueued on
 		// every drain tick (both survive restarts: the queue rows are the state).
 		//   1. maxFails terminal failures against the SAME tree park the task for
@@ -390,6 +402,69 @@ func RunMergeEnqueuePass(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfi
 // defaultBranch resolves the remote default branch (origin/HEAD).
 func defaultBranch(worktree string) (string, error) {
 	return git.SymbolicRefRemoteHead(worktree, "origin")
+}
+
+// repoIdentityFromPRURL extracts the owner/repo a GitHub pull URL targets.
+// The PR suffix is dropped before reusing the same normalization as git
+// remotes, so https://github.com/o/r/pull/7 and git@github.com:o/r.git
+// compare equal.
+func repoIdentityFromPRURL(prURL string) string {
+	u := strings.TrimSpace(prURL)
+	if i := strings.LastIndex(u, "/pull/"); i >= 0 {
+		u = u[:i]
+	}
+	return repoSlugFromRemote(u)
+}
+
+// mergeRepoMismatch compares the task worktree's origin remote with the repo
+// the task's PR targets (ADR-0016 decision 5 / R-05). originURL and the two
+// resolved identities are returned for the observation.
+//
+// The comparison is deliberately one-sided: only two readable identities can
+// prove a mismatch. An unreadable remote or a local-path origin (the test/CI
+// fixtures, and deployments whose origin is itself a local mirror) yields no
+// evidence and keeps the normal path unchanged, rather than parking on a
+// guess. That matches the ADR's "cheap insurance", not a new gate.
+func mergeRepoMismatch(worktree, prURL string) (originURL, originRepo, prRepo string, mismatch bool) {
+	originURL, err := git.RemoteURL(worktree, "origin")
+	if err != nil {
+		log.Printf("pipeline: merge repo guard: worktree %s origin unreadable: %v — comparison skipped", worktree, err)
+		return "", "", "", false
+	}
+	originRepo = repoSlugFromRemote(originURL)
+	prRepo = repoIdentityFromPRURL(prURL)
+	if originRepo == "" || prRepo == "" {
+		log.Printf("pipeline: merge repo guard: cannot compare origin %q (repo %q) with PR %q (repo %q) — comparison skipped",
+			originURL, originRepo, prURL, prRepo)
+		return originURL, originRepo, prRepo, false
+	}
+	return originURL, originRepo, prRepo, !strings.EqualFold(originRepo, prRepo)
+}
+
+// parkMergeRepoMismatch refuses the merge (either enqueue door, or a claimed
+// entry from before the guard): the task flips to pending_approval behind the
+// usual guarded single-winner UPDATE and records ONE observation naming both
+// the worktree origin and the PR URL/repo. It never re-parents the PR or
+// rewrites the worktree — a human decides which side is wrong.
+func parkMergeRepoMismatch(ctx context.Context, pool *pgxpool.Pool, fan parkFanout, taskID, worktree, prURL, originURL, originRepo, prRepo string) (bool, error) {
+	tag, err := pool.Exec(ctx, `
+		UPDATE tasks
+		SET    status = 'pending_approval'
+		WHERE  id = $1 AND status = 'ready_to_merge'
+	`, taskID)
+	if err != nil {
+		return false, fmt.Errorf("pipeline: parking repo-mismatched merge %s: %w", taskID, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return false, nil
+	}
+	summary := fmt.Sprintf("Merge refused: the task worktree's origin is %s (%s), but PR %s targets %s — they are different repos, so the queue would derive the branch/base from the wrong tree. Nothing was merged or re-parented. Fix the ticket's repo label or the worktree, then requeue/re-approve. (worktree: %s)",
+		originURL, originRepo, prURL, prRepo, worktree)
+	db.AddObservation(pool, taskID, "merger", summary)
+	notifyTaskf(ctx, pool, taskID, "🆘 %s: %s", taskTitle(ctx, pool, taskID), summary)
+	fan.notify(ctx, pool, taskID, summary)
+	log.Printf("pipeline: merge %s refused — worktree origin %s (%s) != PR repo %s (%s)", taskID, originURL, originRepo, prURL, prRepo)
+	return true, nil
 }
 
 // mergeEnqueuePass is the dispatch-loop arm of the gh merge flow: enqueue
@@ -571,6 +646,20 @@ func ProcessMergeGH(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfig, pr
 		return failMerge(ctx, pool, fan, entry.ID, taskID, "task has no worktree to merge from")
 	}
 	wt := info.WorktreePath
+	// Defense in depth for entries created before the enqueue guard (or by a
+	// manual approve over an old pending row): a claimed mismatch must never
+	// reach the rebase/push/squash legs. Fail the entry, park the task, and
+	// fan out the same observation the enqueue door writes.
+	if originURL, originRepo, prRepo, mismatch := mergeRepoMismatch(wt, info.PRURL); mismatch {
+		reason := fmt.Sprintf("repo mismatch: worktree origin %s (%s) != PR %s (%s)", originURL, originRepo, info.PRURL, prRepo)
+		if err := db.FailMerge(pool, entry.ID, reason); err != nil {
+			return fmt.Errorf("pipeline: failing repo-mismatched merge %d: %w", entry.ID, err)
+		}
+		if _, err := parkMergeRepoMismatch(ctx, pool, fan, taskID, wt, info.PRURL, originURL, originRepo, prRepo); err != nil {
+			return err
+		}
+		return nil
+	}
 
 	// MAQ-25: the merge leg's pickup marker on the PR — the gate is about
 	// to run for real (human gate, status guard and merger-episode guard
@@ -961,6 +1050,14 @@ func RunMergeOnApprove(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfig,
 		}
 		if info.WorktreePath == "" {
 			return fmt.Errorf("merge: task %s has no worktree", taskID)
+		}
+		// The approve verb is the other enqueue door (ADR-0016 R-05): the
+		// on-demand entry must obey the same repo guard as the periodic pass.
+		if originURL, originRepo, prRepo, mismatch := mergeRepoMismatch(info.WorktreePath, info.PRURL); mismatch {
+			if _, err := parkMergeRepoMismatch(ctx, pool, parkFanout{card: cfg.Card}, taskID, info.WorktreePath, info.PRURL, originURL, originRepo, prRepo); err != nil {
+				return err
+			}
+			return nil
 		}
 		branch, err := git.CurrentBranch(info.WorktreePath)
 		if err != nil {
