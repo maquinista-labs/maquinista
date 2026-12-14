@@ -4,7 +4,13 @@
 # Inputs (paths, all required):
 #   $1 = assets dir  : alpine.tar.gz (Alpine minirootfs), guestagent (agent binary)
 #   $2 = output img  : rootfs.img path
-#   $3 = size        : e.g. 512M
+#   $3 = size        : pipeline-capable images require >=1536M (e.g. 1536M)
+#
+# Size note (MAQ-295, docs/run-logs/2026-12-14-maq295-rootfs-policy.md):
+# 512M was evaluated and rejected. The baked content is ~399 MiB and pre-boot
+# /stage (worktree.tar + task.bundle/pack) does not fit in 512M — the P5
+# cutover hit ENOSPC live. Since mke2fs -d writes a sparse image, shrinking
+# SIZE alone also saves no allocated content blocks for cp --sparse=always.
 #
 # Runs UNPRIVILEGED (mke2fs -d populates the image from a staging dir; no
 # root mount needed). The guest boots busybox init with a minimal inittab
@@ -333,6 +339,15 @@ EOF
 chmod 755 "$STAGE/usr/bin/pi"
 
 echo "== build image ($SIZE) via mke2fs -d"
+# Pipeline-capable floor from MAQ-295 / P5 cutover: the base content (~399 MiB)
+# plus pre-boot stage-in exceeds 512M. Keep the warning non-fatal so the script
+# stays usable for minimal probes, but a sub-1536M build will fail stage-in at
+# spawn time on a task worktree.
+case "$SIZE" in
+  512M|512m|1G|1g|1024M|1024m)
+    echo "mkrootfs: WARNING: SIZE=$SIZE is below the 1536M pipeline-capable floor (MAQ-295): pre-boot /stage will ENOSPC on real task worktrees" >&2
+    ;;
+esac
 rm -f "$OUT"
 MKE2FS=$(command -v mke2fs || echo /sbin/mke2fs)  # ssh non-login shells often miss /sbin in PATH
 FINAL_STAGE_BYTES=$(du -sb "$STAGE" | cut -f1)

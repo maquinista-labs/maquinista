@@ -92,6 +92,43 @@ Wiring (P1, behaviour-identical):
   log, never hard failure; error *classification* (`isTmuxWindowMissing`)
   stays a sidecar helper, not a port method.
 
+## Amendment (2026-12-14): shared-ext4 incident, per-VM disk, rootfs size (MAQ-95 / MAQ-295 / MAQ-300)
+
+**Incident.** Before PRs #87/#88, every Firecracker VM booted the one
+`~/sandbox-assets/rootfs.img` **read-write**. Two concurrent boots therefore
+mounted and journal-replayed the same ext4 filesystem: the second mount saw
+mid-replay metadata, `/bin/sh` (and other symlinks) resolved to garbage, and
+guest exec died with `ENOENT` / `can't run '/bin/sh': No such file or
+directory`. This was a shared-mutable-disk bug, not an image-content or
+capacity bug — sequential boots hid it because there was no concurrent
+journal replay.
+
+**Decision (per-VM disk).** `firecrackerLauncher.materializeDisk` gives every
+boot its own writable sparse copy at `<runDir>/disk.img` (remove any stale
+copy, then `cp --sparse=always <base> <disk>`). The shared base rootfs is
+never opened read-write; `Stop()` removes the per-VM copy so teardown leaves
+no disk orphan. Correctness never depends on reflinks/overlayfs (available
+later as a COW optimisation). Pinned by the E2 gate (MAQ-300): two concurrent
+cold boots read back distinct `path_on_host` values from each live
+`config.json`, neither disk equals the base, neither serial carries
+`Device or resource busy` / ext4 errors, both exec channels answer while the
+pair is up, and teardown is orphan-clean. Receipt:
+`docs/run-logs/2026-12-07-maq300-e2-concurrent-boot-gate.md`.
+
+**Rootfs size policy (MAQ-295).** A 512 MiB base was evaluated and rejected
+for pipeline-capable images: the baked base content is ~398.7 MiB (MAQ-351),
+and pre-boot stage-in needs `worktree.tar` (~46 MiB) plus `task.bundle` /
+`task.pack` (~36 MiB) under `/stage` while extracting `/work` and `.git`, so a
+512 MiB disk hits ENOSPC (live-found on the P5 cutover, 10/12; the deployed
+image was rebuilt at 1536 MiB). The floor is **≥1536 MiB** for
+pipeline-capable rootfs images. Also, `mke2fs -d` produces a sparse image:
+the apparent `SIZE` shrinking 1G→512M does not shrink the ~415 MiB of
+allocated content blocks that `cp --sparse=always` copies, so it does not by
+itself make per-VM materialize faster or smaller in real bytes; real savings
+need content pruning (apk/npm caches, dev deps) or overlay COW. Receipt and
+measurement details:
+`docs/run-logs/2026-12-14-maq295-rootfs-policy.md`.
+
 ## References
 
 - `plans/draft/sandbox-deployment.md` rev 2 — phase gates, P3 acceptance
@@ -100,3 +137,5 @@ Wiring (P1, behaviour-identical):
 - ADR-0004 — barceloneta as execution box (P3 substrate)
 - Anton's Nau Firecracker agent sandbox (capture 2026-11-30) — 150 ms forks,
   pause/hibernate economics, vsock proxy — input to P3/P4 design
+- `docs/run-logs/2026-12-07-maq300-e2-concurrent-boot-gate.md` — concurrent-boot proof of per-VM `disk.img`
+- `docs/run-logs/2026-12-14-maq295-rootfs-policy.md` — 512M evaluation and rootfs size decision
