@@ -36,10 +36,11 @@ psql "$DATABASE_URL" -Atc \
 Mint the router's own gateway token from the engine host:
 
 ```sh
-./maquinista gateway token add router --all
-# prints mqn_<48 hex> once; store it only in the k8s Secret
-# (MAQ-87 adds dashboard:read/dashboard:act; until then --all is the
-# available successor to the router's future scoped token)
+./maquinista gateway token add router --scopes dashboard:read,dashboard:act
+# prints mqn_<48 hex> once; store it only in the k8s Secret.
+# /stream accepts dashboard:read, so these two scopes are sufficient for
+# the UI's REST + SSE surface (add inbox:write etc. only if the router is
+# also used as an external-client edge).
 ```
 
 Create the Secret (replace every value; never commit it):

@@ -43,9 +43,11 @@ binary when the tracked source fingerprint differs from the tarball's
 tarball but refuses when it is stale (`make dashboard-check`). Binary
 behavior and the `dashboard start` extraction path are unchanged.
 
-The UI's `src/app/api/*` routes still talk to Postgres directly in this phase
-(accepted transitional state). MAQ-87 moves that data layer behind gateway
-endpoints; MAQ-88 removes the DSN from the UI deployment.
+The UI's embedded `src/app/api/*` routes still talk to Postgres directly for
+the legacy embedded path. MAQ-87 has landed the complete gateway dashboard
+surface (every route mirrored; `dashboard:read` / `dashboard:act`), so the
+router + k8s UI path no longer needs a DSN. MAQ-88 removes the DSN from the
+UI deployment; MAQ-89 decommissions the embedded route handlers.
 
 ## Gates
 

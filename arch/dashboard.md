@@ -57,6 +57,13 @@ points directly at a pre-built `.next/standalone` directory.
 
 ## Key API routes
 
+> **Target data path (MAQ-87):** every route below is mirrored by a gateway
+> endpoint (`dashboard:read` / `dashboard:act`) — see
+> [gateway.md](gateway.md#dashboard-surface-maq-87). The router strips `/api`,
+> so `/api/agents` → gateway `GET /agents`. The embedded Next.js handlers
+> remain live for the legacy in-binary path until MAQ-89; the k8s UI never
+> carries a DSN.
+
 | Method | Route | What it does |
 |--------|-------|--------------|
 | GET | `/api/health` | Process + pg pool health, plus the freeze-watchdog bounds in force (`idle_ms` / `spawn_ms` / `respawn_cap`) shown on the agents page (MAQ-343) |

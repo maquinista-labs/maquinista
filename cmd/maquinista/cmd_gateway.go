@@ -77,7 +77,8 @@ var gatewayTokenAddCmd = &cobra.Command{
 			for _, s := range splitComma(gatewayTokenScopes) {
 				switch s {
 				case gateway.ScopeInboxWrite, gateway.ScopeEventsRead,
-					gateway.ScopeAskRun, gateway.ScopeWebhooksManage:
+					gateway.ScopeAskRun, gateway.ScopeWebhooksManage,
+					gateway.ScopeDashboardRead, gateway.ScopeDashboardAct:
 					scopes = append(scopes, s)
 				default:
 					return fmt.Errorf("unknown scope %q (valid: %s, or --all)",
@@ -184,6 +185,6 @@ func init() {
 	gatewayServeCmd.Flags().StringVar(&gatewayServeAddr, "addr", ":8901", "listen address")
 	gatewayTokenAddCmd.Flags().StringVar(&gatewayTokenScopes, "scopes",
 		"inbox:write,events:read,ask:run", "comma-separated scopes")
-	gatewayTokenAddCmd.Flags().BoolVar(&gatewayTokenAll, "all", false, "grant all scopes (incl. webhooks:manage)")
+	gatewayTokenAddCmd.Flags().BoolVar(&gatewayTokenAll, "all", false, "grant all scopes (incl. webhooks:manage and dashboard:read/act)")
 	rootCmd.AddCommand(gatewayCmd)
 }
