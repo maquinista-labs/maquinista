@@ -117,8 +117,9 @@ pair is up, and teardown is orphan-clean. Receipt:
 
 **Rootfs size policy (MAQ-295).** A 512 MiB base was evaluated and rejected
 for pipeline-capable images: the baked base content is ~398.7 MiB (MAQ-351),
-and pre-boot stage-in needs `worktree.tar` (~46 MiB) plus `task.bundle` /
-`task.pack` (~36 MiB) under `/stage` while extracting `/work` and `.git`, so a
+and pre-boot stage-in needs either the RO artifacts (`worktree.tar` ~46 MiB +
+`task.bundle` ~36 MiB) or the RW artifacts (`task.pack` ~36 MiB + `task.meta`,
+no tar) under `/stage` while extracting `/work` and `.git`, so a
 512 MiB disk hits ENOSPC (live-found on the P5 cutover, 10/12; the deployed
 image was rebuilt at 1536 MiB). The floor is **≥1536 MiB** for
 pipeline-capable rootfs images. Also, `mke2fs -d` produces a sparse image:

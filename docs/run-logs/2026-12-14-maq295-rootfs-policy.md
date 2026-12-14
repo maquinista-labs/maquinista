@@ -8,7 +8,8 @@
 - **Ticket:** Linear MAQ-295 — "Rootfs policy: document shared-ext4 fix in
   ADR-0010 and evaluate a 512M base."
 - **Related:** ADR-0010 (amended with the shared-ext4 incident + per-VM disk
-  decision + size policy), ADR-0022 (SD-7 rootfs diet), MAQ-95 (shared-ext4
+  decision + size policy), ADR-0022 (Layer 3 option B / SD-7 amended to reject
+  the diet), MAQ-95 (shared-ext4
   corruption), MAQ-300 (E2 concurrent-boot gate), MAQ-351 (guest tooling
   measurement), MAQ-304 / P5 cutover (512M ENOSPC found live).
 
@@ -19,9 +20,11 @@ failure is fixed by per-VM `disk.img` materialization and is now documented
 in ADR-0010. A 512M base is not a viable diet for pipeline images: after the
 current bake (node + npm + pi + git + curl + iproute2 + jq + ripgrep ≈399 MiB
 of content) there is only ~113 MiB free in a 512M filesystem, while pre-boot
-stage-in writes `worktree.tar` (~46 MiB) plus `task.bundle` / `task.pack`
-(~36 MiB) into `/stage` and extracts `/work` + `.git` before `/stage` is
-removed. The P5 cutover already hit this ENOSPC live on 10/12.
+stage-in must fit its role's artifacts under `/stage` before extracting `/work`
+and `.git` and removing `/stage`: the RO/reviewer family injects `worktree.tar`
+(~46 MiB) + `task.bundle` (~36 MiB); the RW/write-back family injects
+`task.pack` (~36 MiB) + `task.meta` with no tar (the pack is the content).
+Both exceed the 512M headroom, and the P5 cutover hit this ENOSPC live on 10/12.
 
 Shrinking the `SIZE` argument also does not deliver the hoped-for smaller
 `disk.img`: `mkrootfs.sh` uses `mke2fs -d`, producing a sparse ext4 image.
@@ -37,7 +40,7 @@ ADR-0022).
 |---|---|---:|---:|---|
 | 01/12 P3 (`docs/run-logs/2026-12-01-sandbox-p3.md`) | minimal Alpine + guest-agent, `SIZE=512M` | 512M | ~28M real | cold boot → agent-ready 743–747 ms; exec roundtrip ok — but **before** node/npm/pi/git/jq/rg were baked |
 | 07/12 E2 (`docs/run-logs/2026-12-07-maq300-e2-concurrent-boot-gate.md`) | pipeline image, 1.0G | 1,073,741,824 B | base ~415M real; each per-VM `disk.img` fresh sparse copy, same apparent size | two concurrent cold boots 910/953 ms wall (stale-dir case 874 ms); both exec channels 1–3 ms; no ext4/busy errors; orphan-clean |
-| 10/12 P5 cutover (`docs/run-logs/2026-12-p5-cutover.md`) | 512M pipeline image (`rootfs.img.bak-512M-maq304`) | 512M | base ~394M | **agent stage-in failed: ENOSPC** — base content + worktree + `.git` did not fit. Rebuilt deployed image at 1536M; pipeline-capable floor recorded as ≥1536M |
+| 10/12 P5 cutover (`docs/run-logs/2026-12-p5-cutover.md`) | 512M pipeline image (`rootfs.img.bak-512M-maq304`) | 512M | base ~394M | **agent stage-in failed: ENOSPC** — base content + stage artifacts + `.git` did not fit (RW pack-only after the tar was dropped; RO still carries tar + bundle). Rebuilt deployed image at 1536M; pipeline-capable floor recorded as ≥1536M |
 | 12/12 MAQ-351 (`docs/run-logs/2026-12-12-maq351-guest-tooling.md`) | deployed 1536M image | 1,610,612,736 B (1536 MiB) | base content excluding `/work`: 413,752,751 B (394.6 MiB) + 4,320,496 B (4.1 MiB) jq/rg ≈ 398.7 MiB | image built/used in production; the 1536M rebuild is the deployed baseline |
 
 ### Before / after startup summary
@@ -87,17 +90,23 @@ MAQUINISTA_E2_GATE=1 go test -run TestE2ConcurrentBoot -v ./internal/sandbox/fir
 
 `mkrootfs.sh` now prints the final stage content bytes and the resulting
 image's apparent + allocated bytes, so the next rebuild records exact
-numbers. `scripts/mkrootfs.sh` also emits a non-fatal warning for sizes below
-the 1536M pipeline floor.
+numbers. `scripts/mkrootfs.sh` also emits a non-fatal warning for any numeric
+size below the 1536M pipeline floor (`512M`, `768M`, `1200M`, `1500M`, `1G`, …
+all warn; `1536M` / `1.5G` stay clean).
 
 ## Changes in this commit
 
 - `ADRs/0010-sandbox-provider-seam.md` — added the shared-ext4 incident
   (MAQ-95: one rw `rootfs.img`, concurrent journal replay, `/bin/sh` ENOENT),
-  the per-VM `materializeDisk` decision (PRs #87/#88, E2/MAQ-300 proof), and
-  the rootfs size policy (512M rejected, ≥1536M pipeline floor, sparse-copy
-  cost rationale).
+  the per-VM `materializeDisk` decision (PRs #87/#88, E2/MAQ-300 proof), the
+  rootfs size policy (512M rejected, ≥1536M pipeline floor, sparse-copy cost
+  rationale), and the RO-vs-RW stage-artifact distinction.
+- `ADRs/0022-sandbox-disk-lifecycle.md` — amendment supersedes Layer 3
+  option B (≤512M diet); SD-7 is closed as superseded, keeping the ≥1536M
+  pipeline image.
 - `arch/sandbox.md` — decision 8 records the ≥1536M pipeline floor and why
-  apparent `SIZE` is not the disk-cost lever.
-- `scripts/mkrootfs.sh` — usage note + sub-1536M warning; existing before/after
-  stage/image measurement kept as the evaluation instrumentation.
+  apparent `SIZE` is not the disk-cost lever; the RW stage-in note now matches
+  the pack-only family (no `worktree.tar`).
+- `scripts/mkrootfs.sh` — usage note + numeric sub-1536M warning (every size,
+  not a fixed spelling list); existing before/after stage/image measurement
+  kept as the evaluation instrumentation.
