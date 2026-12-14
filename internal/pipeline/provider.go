@@ -68,6 +68,11 @@ type Issue struct {
 	Title       string
 	Description string
 	URL         string
+	// UpdatedAt is the provider's last-update stamp for the card. Intake
+	// uses it to distinguish a deliberate board move back to Todo (stamped
+	// after the mapped task parked) from a card that merely has not been
+	// mirrored yet. Zero when a provider does not surface timestamps.
+	UpdatedAt time.Time
 	// Labels carries the issue's label names when the provider surfaces them
 	// on intake (ADR-0016 R-01: Linear rides `labels { nodes { name } }` on
 	// the existing query; the `repo:<slug>` pointer travels here). Nil for

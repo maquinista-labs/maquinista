@@ -153,16 +153,40 @@ func ClaimIssueParked(ctx context.Context, pool *pgxpool.Pool, iss Issue, teamID
 	return claimIssue(ctx, pool, iss, teamID, project, nil, "pending_approval", observation, false)
 }
 
+// taskStatusOwnsPipeline reports whether a mapped task is still an active
+// owner of its ticket. These are the statuses that will themselves move the
+// task forward; a card for one of them appearing in Todo is sync lag, not a
+// board-driven re-entry. Everything else (done, failed, pending_approval,
+// and any future terminal/parked status) no longer owns the card, so Todo
+// means the card has been handed back to intake.
+func taskStatusOwnsPipeline(status string) bool {
+	switch status {
+	case "ready", "claimed", "review", "changes_requested", "ready_to_merge":
+		return true
+	default:
+		return false
+	}
+}
+
+// reclaimStale is the intake pass's board-driven re-entry: when a card is
+// in Todo but its mapped task no longer owns the pipeline, a human moving the
+// card back to intake means "run this again". The map row is updated to a
+// fresh task in the same transaction (the old task stays in the record); a
+// mapping to a live task keeps the single-owner claim semantics unchanged.
+//
+// "No longer owns the pipeline" covers every non-live status — done, failed,
+// and the pending_approval park included. The original implementation only
+// reclaimed done mappings, so a card promoted back to Todo while its old task
+// sat failed/pending_approval blocked on the map row forever: intake saw the
+// Todo card each tick but the single-owner INSERT did nothing, and the board
+// sync had already recorded the old derived column so it never re-pushed.
+// That is the MAQ-358 class (Todo + pipeline label, no live pipeline task)
+// the ops validator keeps flagging.
+//
 // claimIssue is the shared claim transaction. status is "ready" for ordinary
 // claims and "pending_approval" for a refused claim; observation is written
 // to task_context (kind observation) only when non-empty.
-//
-// reclaimCompleted is the intake pass's board-driven re-entry: when the issue
-// is already mapped to a task that reached Done, a human moving the card back
-// to Todo means "run this again". The map row is updated to a fresh task in
-// the same transaction (the completed task stays in the record); a mapping to
-// any non-terminal task keeps the single-owner claim semantics unchanged.
-func claimIssue(ctx context.Context, pool *pgxpool.Pool, iss Issue, teamID, project string, worktree *string, status, observation string, reclaimCompleted bool) (bool, error) {
+func claimIssue(ctx context.Context, pool *pgxpool.Pool, iss Issue, teamID, project string, worktree *string, status, observation string, reclaimStale bool) (bool, error) {
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		return false, fmt.Errorf("pipeline: begin claim tx: %w", err)
@@ -171,20 +195,41 @@ func claimIssue(ctx context.Context, pool *pgxpool.Pool, iss Issue, teamID, proj
 
 	reclaiming := false
 	oldTaskID := ""
-	if reclaimCompleted {
+	oldTaskStatus := ""
+	if reclaimStale {
 		var mappedStatus string
+		var mappedSince time.Time
 		err := tx.QueryRow(ctx, `
-			SELECT m.task_id, t.status
+			SELECT m.task_id, t.status, t.status_since
 			FROM   ticket_issue_map m
 			JOIN   tasks t ON t.id = m.task_id
 			WHERE  m.issue_id = $1
-			FOR UPDATE OF m`, iss.ID).Scan(&oldTaskID, &mappedStatus)
+			FOR UPDATE OF m`, iss.ID).Scan(&oldTaskID, &mappedStatus, &mappedSince)
 		switch {
 		case err == nil:
+			if taskStatusOwnsPipeline(mappedStatus) {
+				return false, nil // still owned by a live task
+			}
+			// Done mappings always re-enter (the original contract). For
+			// every other stale status, require evidence that the card was
+			// deliberately moved after the task parked: otherwise a card
+			// still catching up with the sync loop (the task just parked,
+			// the card not yet mirrored) would be claimed as a duplicate.
+			// A failed mapping without a provider timestamp keeps the
+			// Todo-is-intake rule; a pending_approval mapping does not — it
+			// is a bridge-authored refusal waiting for a human, and
+			// re-claiming it on every tick would clone the parked task.
 			if mappedStatus != "done" {
-				return false, nil // still owned by a live/terminal-needs-human task
+				if iss.UpdatedAt.IsZero() {
+					if mappedStatus == "pending_approval" {
+						return false, nil
+					}
+				} else if !iss.UpdatedAt.After(mappedSince) {
+					return false, nil
+				}
 			}
 			reclaiming = true
+			oldTaskStatus = mappedStatus
 		case errors.Is(err, pgx.ErrNoRows):
 			// No mapping: the ordinary first-claim path below.
 		default:
@@ -244,7 +289,7 @@ func claimIssue(ctx context.Context, pool *pgxpool.Pool, iss Issue, teamID, proj
 		if tag.RowsAffected() == 0 {
 			return false, nil // raced; the other writer owns the claim
 		}
-		note := fmt.Sprintf("re-entered the pipeline: the card moved back to Todo after its mapped task %s completed — claimed as a fresh task (the completed task remains in the record)", oldTaskID)
+		note := fmt.Sprintf("re-entered the pipeline: the card is in Todo while its mapped task %s is %q (not a live pipeline status) — claimed as a fresh task (the previous task remains in the record)", oldTaskID, oldTaskStatus)
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO task_context (task_id, agent_id, kind, content)
 			VALUES ($1, 'bridge', 'observation', $2)`, taskID, note,
@@ -416,10 +461,11 @@ func claimReady(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider, cf
 		plan := planClaimWorktree(cfg, iss)
 		var created bool
 		var err error
-		// Reclaim a completed mapping: a card moved back to Todo is intake
-		// again. This is the board-side re-entry transition — without it the
-		// map row (the single-owner claim) silently blocks the issue forever,
-		// exactly the MAQ-86 shape (Todo + pipeline label, no active task).
+		// Reclaim any mapping whose task no longer owns the pipeline (done,
+		// failed, pending_approval, …): a card in Todo is intake again. This
+		// is the board-side re-entry transition — without it the map row
+		// (the single-owner claim) silently blocks the issue forever, exactly
+		// the MAQ-86/MAQ-358 shape (Todo + pipeline label, no live task).
 		status, note := "ready", ""
 		if plan.parkNote != "" {
 			status, note = "pending_approval", plan.parkNote
