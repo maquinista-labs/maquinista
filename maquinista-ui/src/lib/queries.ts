@@ -12,6 +12,8 @@ import type {
   InboxRow,
   JobsList,
   KPIs,
+  OperatorCard,
+  OperatorEventKind,
   OutboxRow,
 } from "@/lib/types";
 
@@ -46,6 +48,12 @@ export function excerptFromContent(
 function truncate(s: string, max: number): string {
   if (s.length <= max) return s;
   return s.slice(0, max - 1) + "…";
+}
+
+function isoOrEmpty(value: unknown): string {
+  if (!value) return "";
+  if (value instanceof Date) return value.toISOString();
+  return String(value);
 }
 
 // listAgents returns one row per agent with the latest outbox
@@ -433,6 +441,58 @@ export async function computeKPIs(pool: Pool): Promise<KPIs> {
         }))
       : [],
   };
+}
+
+// listOperatorCards returns the active human-action queue from the local
+// mirror populated by the OC-2 watcher. Never calls Linear. Sorted by age
+// (oldest debt first) so the longest-waiting card is on top.
+export async function listOperatorCards(
+  pool: Pool,
+): Promise<OperatorCard[]> {
+  const { rows } = await pool.query(`
+    SELECT issue_id, issue_key, title, url, board_state,
+           operator_label, pipeline_label,
+           COALESCE(queued_at, entry_announced_at, last_seen_at) AS queued_at,
+           GREATEST(
+             COALESCE(queued_at, entry_announced_at, last_seen_at),
+             COALESCE(entry_announced_at, queued_at, last_seen_at),
+             COALESCE(last_ping_at, queued_at, entry_announced_at, last_seen_at)
+           ) AS last_event_at,
+           CASE
+             WHEN last_ping_at IS NOT NULL
+              AND last_ping_at >= COALESCE(
+                    GREATEST(queued_at, entry_announced_at),
+                    last_ping_at
+                  )
+             THEN 'aging re-ping'
+             WHEN entry_announced_at IS NOT NULL
+              AND (queued_at IS NULL OR entry_announced_at >= queued_at)
+             THEN 'queue-entry'
+             WHEN queued_at IS NOT NULL
+             THEN 'queue-entry'
+             ELSE 'observed'
+           END AS last_event
+    FROM operator_queue_state
+    WHERE operator_label = TRUE
+      AND active = TRUE
+      AND closed_at IS NULL
+    ORDER BY COALESCE(queued_at, entry_announced_at, last_seen_at) ASC,
+             issue_key ASC
+  `);
+  return rows.map((r) => ({
+    issue_id: String(r.issue_id),
+    issue_key: String(r.issue_key ?? ""),
+    title: String(r.title ?? ""),
+    url: String(r.url ?? ""),
+    board_state: String(r.board_state ?? ""),
+    labels: [
+      "operator",
+      ...(r.pipeline_label ? ["pipeline/heal"] : []),
+    ],
+    queued_at: isoOrEmpty(r.queued_at),
+    last_event_at: isoOrEmpty(r.last_event_at),
+    last_event: String(r.last_event ?? "observed") as OperatorEventKind,
+  }));
 }
 
 export async function listJobs(pool: Pool): Promise<JobsList> {

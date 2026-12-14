@@ -6,6 +6,7 @@ import {
   listConversations,
   listGlobalInbox,
   listInbox,
+  listOperatorCards,
   listOutbox,
 } from "./queries";
 
@@ -279,5 +280,78 @@ describe("listOutbox", () => {
     const sql = String(args[0]);
     expect(sql).toContain("created_at < $2");
     expect(sql).toContain("ORDER BY created_at DESC");
+  });
+});
+
+describe("listOperatorCards", () => {
+  it("reads only active operator-labelled mirror rows, oldest first", async () => {
+    const pool = mockPool([[]]);
+    await listOperatorCards(pool);
+    const sql = String(
+      (pool.query as unknown as { mock: { calls: unknown[][] } }).mock
+        .calls[0][0],
+    );
+    expect(sql).toContain("FROM operator_queue_state");
+    expect(sql).toContain("operator_label = TRUE");
+    expect(sql).toContain("active = TRUE");
+    expect(sql).toContain("closed_at IS NULL");
+    expect(sql).toContain("ORDER BY COALESCE(queued_at");
+    // The view must never call Linear; the mirror is the only source.
+    expect(sql.toLowerCase()).not.toContain("linear");
+  });
+
+  it("maps mirror timestamps + last-event ledger to the wire shape", async () => {
+    const queued = new Date("2026-12-10T09:00:00Z");
+    const pinged = new Date("2026-12-12T09:00:00Z");
+    const pool = mockPool([
+      [
+        {
+          issue_id: "op-1",
+          issue_key: "MAQ-60",
+          title: "Walk the P0 premise gate",
+          url: "https://linear.app/brisaai/issue/MAQ-60",
+          board_state: "Todo",
+          operator_label: true,
+          pipeline_label: false,
+          queued_at: queued,
+          last_event_at: pinged,
+          last_event: "aging re-ping",
+        },
+      ],
+    ]);
+    const cards = await listOperatorCards(pool);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]).toMatchObject({
+      issue_id: "op-1",
+      issue_key: "MAQ-60",
+      title: "Walk the P0 premise gate",
+      url: "https://linear.app/brisaai/issue/MAQ-60",
+      board_state: "Todo",
+      labels: ["operator"],
+      last_event: "aging re-ping",
+    });
+    expect(cards[0].queued_at).toBe(queued.toISOString());
+    expect(cards[0].last_event_at).toBe(pinged.toISOString());
+  });
+
+  it("surfaces a machine label when a card was mis-filed", async () => {
+    const pool = mockPool([
+      [
+        {
+          issue_id: "op-2",
+          issue_key: "MAQ-61",
+          title: "Mixed queue-class card",
+          url: "https://linear.app/brisaai/issue/MAQ-61",
+          board_state: "Todo",
+          operator_label: true,
+          pipeline_label: true,
+          queued_at: new Date("2026-12-10T09:00:00Z"),
+          last_event_at: new Date("2026-12-10T09:00:00Z"),
+          last_event: "queue-entry",
+        },
+      ],
+    ]);
+    const [card] = await listOperatorCards(pool);
+    expect(card.labels).toEqual(["operator", "pipeline/heal"]);
   });
 });
