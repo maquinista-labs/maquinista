@@ -112,7 +112,8 @@ func ReconcileOnce(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider,
 	rows, err := pool.Query(ctx, `
 		SELECT m.issue_id, COALESCE(m.pending_state, ''), COALESCE(m.last_synced_state, ''),
 		       m.attempts, m.next_attempt_at, t.status,
-		       COALESCE(t.pr_url, '') <> ''
+		       COALESCE(t.pr_url, '') <> '',
+		       COALESCE(t.metadata->>'stop_reason', '')
 		FROM   ticket_issue_map m
 		JOIN   tasks t ON t.id = m.task_id`)
 	if err != nil {
@@ -131,13 +132,18 @@ func ReconcileOnce(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider,
 	)
 	for rows.Next() {
 		var (
-			issueID, pend, last, status string
-			attempts                    int
-			nextAttempt                 time.Time
-			hasPR                       bool
+			issueID, pend, last, status, stopReason string
+			attempts                                int
+			nextAttempt                             time.Time
+			hasPR                                   bool
 		)
-		if err := rows.Scan(&issueID, &pend, &last, &attempts, &nextAttempt, &status, &hasPR); err != nil {
+		if err := rows.Scan(&issueID, &pend, &last, &attempts, &nextAttempt, &status, &hasPR, &stopReason); err != nil {
 			return 0, fmt.Errorf("pipeline: sync scan: %w", err)
+		}
+		// MAQ-361: an infrastructure stop is terminal and distinct from
+		// Needs Human — never mirror it into the human gate column.
+		if status == "failed" && stopReason == "infra" {
+			continue
 		}
 		var wantCol Column
 		if pend == "" || pend == last {

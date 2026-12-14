@@ -264,6 +264,7 @@ func parkFanoutBody(ctx context.Context, pool *pgxpool.Pool, taskID, summary str
 		b.WriteString(strings.TrimSpace(summary))
 		b.WriteString("\n\n")
 	}
+	fmt.Fprintf(&b, "Parking verdict: %s\n\n", ParkVerdictDiagnosis(ctx, pool, taskID))
 	b.WriteString(parkCardNeedle + ". Ways to approve:\n")
 	fmt.Fprintf(&b, "- comment `approve` on the PR, or\n")
 	fmt.Fprintf(&b, "- `./maquinista approve %s --by %s` (repo checkout, `.env` sourced), or\n",

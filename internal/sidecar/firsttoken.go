@@ -354,7 +354,7 @@ func (s *SidecarRunner) recordStall(ctx context.Context, li legInfo, attempt int
 func (s *SidecarRunner) fileStallCard(ctx context.Context, li legInfo, attempt int, timeout time.Duration, bound string) {
 	detail := fmt.Sprintf("first-token stall (MAQ-324): %s drove a prompt, the model never emitted a first token "+
 		"(no transcript growth within %s); %d drive attempt(s), in-place retries spent. "+
-		"The freeze watchdog respawns never-streamed legs WITHOUT burning a review round. "+
+		"The freeze watchdog respawns never-streamed legs WITHOUT burning a review round (bounded per round: exhaustion stops the task as an explicit infrastructure failure, not Needs Human). "+
 		"Recurring cards across -rN respawns on one task = systemic model-endpoint outage for this runner/model.",
 		s.cfg.AgentID, bound, attempt)
 	meta := fmt.Sprintf(`{"task_id":%q,"runner":%q,"attempts":%d,"timeout_secs":%d}`,
