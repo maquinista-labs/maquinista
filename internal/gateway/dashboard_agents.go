@@ -1058,6 +1058,11 @@ func (s *Server) handleDashSoulTemplateCreate(w http.ResponseWriter, r *http.Req
 	if b.MaxIter == 0 {
 		b.MaxIter = 25
 	}
+	// The former Next.js handler stored an empty tagline as NULL
+	// (`tagline || null`). Preserve that contract instead of writing ''.
+	if b.Tagline != nil && *b.Tagline == "" {
+		b.Tagline = nil
+	}
 	_, err = s.pool.Exec(r.Context(), `
 		INSERT INTO soul_templates
 			(id, name, tagline, role, goal, core_truths, boundaries,

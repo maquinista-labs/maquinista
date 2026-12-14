@@ -47,6 +47,9 @@ func (s *Server) routeDashboard(w http.ResponseWriter, r *http.Request, client *
 	case method == http.MethodGet && path == "/kpis":
 		read(s.handleDashKPIs)
 		return true
+	case method == http.MethodGet && path == "/operator":
+		read(s.handleDashOperator)
+		return true
 	case method == http.MethodGet && path == "/inbox":
 		read(s.handleDashGlobalInbox)
 		return true

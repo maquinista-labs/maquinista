@@ -93,6 +93,7 @@ All routes are thin SELECT/UPDATE wrappers; `dashboard:read` for GETs and
 | GET | `/inbox`, `/inbox/count` | global inbox feed / badge |
 | GET | `/conversations/{id}` | conversation items (also returns the events envelope) |
 | GET | `/kpis` | fleet KPI strip |
+| GET | `/operator` | operator queue mirror (ADR-0017 OC-3) |
 | GET/POST | `/jobs` | list / create scheduled job |
 | PATCH/DELETE | `/jobs/{id}` | update / delete |
 | PATCH | `/jobs/{id}/toggle`, `GET /jobs/{id}/executions` | job controls / history |

@@ -10,6 +10,38 @@ import (
 // edge: the dashboard routes exist (both /api aliases and canonical paths),
 // reads require dashboard:read, mutations require dashboard:act, and every
 // call lands exactly one gateway_audit row.
+func TestDashboardOperatorQueue(t *testing.T) {
+	pool := setup(t)
+	defer pool.Close()
+
+	mustExec(t, pool, `
+		INSERT INTO operator_queue_state
+			(issue_id, issue_key, title, url, board_state,
+			 operator_label, pipeline_label, active, queued_at, last_seen_at)
+		VALUES
+			('id-1', 'MAQ-1', 'Review this', 'https://example.test/MAQ-1', 'In Review',
+			 TRUE, TRUE, TRUE, NOW() - INTERVAL '2 hours', NOW())
+	`)
+
+	token, _, srv := harness(t, pool, []string{ScopeDashboardRead})
+	resp, body := doJSON(t, http.MethodGet, srv.URL+"/api/operator", token, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/operator = %d (%v); want 200", resp.StatusCode, body)
+	}
+	cards, ok := body["cards"].([]any)
+	if !ok || len(cards) != 1 {
+		t.Fatalf("cards = %v; want one operator card", body["cards"])
+	}
+	card, _ := cards[0].(map[string]any)
+	if card["issue_key"] != "MAQ-1" || card["last_event"] != "queue-entry" {
+		t.Fatalf("card = %v; want MAQ-1/queue-entry", card)
+	}
+	labels, _ := card["labels"].([]any)
+	if len(labels) != 2 || labels[0] != "operator" || labels[1] != "pipeline/heal" {
+		t.Fatalf("labels = %v; want operator + pipeline/heal", card["labels"])
+	}
+}
+
 func TestDashboardRoutes_ReadActAndAudit(t *testing.T) {
 	pool := setup(t)
 	defer pool.Close()
