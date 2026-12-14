@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/maquinista-labs/maquinista/internal/sandbox/disk"
 )
 
@@ -270,9 +271,13 @@ func (s *Server) handleDashAgentSandbox(w http.ResponseWriter, r *http.Request, 
 	err := s.pool.QueryRow(r.Context(), `
 		SELECT runner_type, status, COALESCE(tmux_window,'') FROM agents WHERE id = $1`, id).
 		Scan(&runnerType, &status, &tmuxWindow)
-	if err != nil {
+	if err == pgx.ErrNoRows {
 		writeNoStore(w, http.StatusNotFound, map[string]any{"error": "not_found", "id": id})
 		return nil
+	}
+	if err != nil {
+		writeNoStore(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return err
 	}
 	if runnerType != "vm" {
 		writeNoStore(w, http.StatusOK, map[string]any{"backend": "tmux", "vm": nil, "egress": nil})

@@ -121,7 +121,9 @@ func (s *Server) handleDashWorkspaceCreate(w http.ResponseWriter, r *http.Reques
 	if err != nil {
 		msg := err.Error()
 		if strings.Contains(msg, "duplicate key") || strings.Contains(msg, "unique constraint") {
-			writeError(w, http.StatusConflict, "label_taken")
+			writeJSONStatus(w, http.StatusConflict, map[string]any{
+				"error": "label_taken", "workspace_id": wsID,
+			})
 			return nil
 		}
 		if strings.Contains(msg, "agent_workspaces_worktree_scope_chk") {

@@ -447,7 +447,10 @@ func (s *Server) handleDashAgentInboxPost(w http.ResponseWriter, r *http.Request
 func (s *Server) handleDashAgentInterrupt(w http.ResponseWriter, r *http.Request, _ *Client, id string) error {
 	var operator *string
 	if strings.Contains(r.Header.Get("Content-Type"), "application/json") {
-		body, _ := s.readBody(w, r)
+		body, ok := s.readBody(w, r)
+		if !ok {
+			return nil
+		}
 		var req struct {
 			Operator *string `json:"operator"`
 		}
@@ -475,7 +478,7 @@ func (s *Server) handleDashAgentKill(w http.ResponseWriter, r *http.Request, _ *
 		return err
 	}
 	if tag.RowsAffected() == 0 {
-		writeError(w, http.StatusNotFound, "agent not found")
+		writeJSONStatus(w, http.StatusNotFound, map[string]any{"error": "agent not found", "id": id})
 		return nil
 	}
 	writeJSON(w, map[string]any{"ok": true})
@@ -496,7 +499,7 @@ func (s *Server) handleDashAgentRespawn(w http.ResponseWriter, r *http.Request, 
 		return err
 	}
 	if !ok {
-		writeError(w, http.StatusNotFound, "agent not found")
+		writeJSONStatus(w, http.StatusNotFound, map[string]any{"error": "agent not found", "id": id})
 		return nil
 	}
 	writeJSON(w, map[string]any{"ok": true})
@@ -526,7 +529,9 @@ func (s *Server) handleDashAgentRename(w http.ResponseWriter, r *http.Request, _
 		trimmed := strings.TrimSpace(*req.Handle)
 		if trimmed != "" {
 			if !dashValidHandle(trimmed) {
-				writeError(w, http.StatusBadRequest, "invalid_handle")
+				writeJSONStatus(w, http.StatusBadRequest, map[string]any{
+					"error": "invalid_handle", "handle": trimmed,
+				})
 				return nil
 			}
 			handle = &trimmed
@@ -536,14 +541,16 @@ func (s *Server) handleDashAgentRename(w http.ResponseWriter, r *http.Request, _
 	if err != nil {
 		// Postgres unique violation.
 		if strings.Contains(err.Error(), "23505") || strings.Contains(err.Error(), "duplicate key") {
-			writeError(w, http.StatusConflict, "handle_taken")
+			writeJSONStatus(w, http.StatusConflict, map[string]any{
+				"error": "handle_taken", "handle": handle,
+			})
 			return nil
 		}
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return err
 	}
 	if tag.RowsAffected() == 0 {
-		writeError(w, http.StatusNotFound, "not_found")
+		writeJSONStatus(w, http.StatusNotFound, map[string]any{"error": "not_found", "id": id})
 		return nil
 	}
 	writeJSON(w, map[string]any{"id": id, "handle": handle})
@@ -557,7 +564,9 @@ func (s *Server) handleDashAgentArchive(w http.ResponseWriter, r *http.Request, 
 		WHERE id = $1 AND role = 'user' AND task_id IS NULL
 		RETURNING id`, id).Scan(&got)
 	if err == pgx.ErrNoRows {
-		writeError(w, http.StatusNotFound, "agent not found or not a persistent user agent")
+		writeJSONStatus(w, http.StatusNotFound, map[string]any{
+			"error": "agent not found or not a persistent user agent", "id": id,
+		})
 		return nil
 	}
 	if err != nil {
@@ -579,7 +588,9 @@ func (s *Server) handleDashAgentDelete(w http.ResponseWriter, r *http.Request, _
 		FROM agents WHERE id = $1 AND role = 'user' AND task_id IS NULL`, id).
 		Scan(&session, &window)
 	if err == pgx.ErrNoRows {
-		writeError(w, http.StatusNotFound, "agent not found or not a persistent user agent")
+		writeJSONStatus(w, http.StatusNotFound, map[string]any{
+			"error": "agent not found or not a persistent user agent", "id": id,
+		})
 		return nil
 	}
 	if err != nil {
@@ -597,7 +608,9 @@ func (s *Server) handleDashAgentDelete(w http.ResponseWriter, r *http.Request, _
 		DELETE FROM agents WHERE id = $1 AND role = 'user' AND task_id IS NULL
 		RETURNING id`, id).Scan(&got)
 	if err == pgx.ErrNoRows {
-		writeError(w, http.StatusNotFound, "agent not found or not a persistent user agent")
+		writeJSONStatus(w, http.StatusNotFound, map[string]any{
+			"error": "agent not found or not a persistent user agent", "id": id,
+		})
 		return nil
 	}
 	if err != nil {
@@ -729,17 +742,23 @@ func (s *Server) handleDashAgentSpawn(w http.ResponseWriter, r *http.Request, _ 
 		return nil
 	}
 	if !dashValidHandle(req.Handle) {
-		writeError(w, http.StatusBadRequest, "invalid_handle")
+		writeJSONStatus(w, http.StatusBadRequest, map[string]any{
+			"error": "invalid_handle", "handle": req.Handle,
+		})
 		return nil
 	}
 	if !dashKnownRunner(req.Runner) {
-		writeError(w, http.StatusBadRequest, "invalid_runner")
+		writeJSONStatus(w, http.StatusBadRequest, map[string]any{
+			"error": "invalid_runner", "runner": req.Runner,
+		})
 		return nil
 	}
 	model := req.Model
 	if model != nil && *model != "" {
 		if !dashKnownModel(req.Runner, *model) {
-			writeError(w, http.StatusBadRequest, "invalid_model")
+			writeJSONStatus(w, http.StatusBadRequest, map[string]any{
+				"error": "invalid_model", "model": *model,
+			})
 			return nil
 		}
 	} else {
@@ -750,7 +769,9 @@ func (s *Server) handleDashAgentSpawn(w http.ResponseWriter, r *http.Request, _ 
 	var soulExists int
 	err := s.pool.QueryRow(ctx, `SELECT 1 FROM soul_templates WHERE id = $1 LIMIT 1`, req.SoulTemplate).Scan(&soulExists)
 	if err == pgx.ErrNoRows {
-		writeError(w, http.StatusBadRequest, "invalid_soul_template")
+		writeJSONStatus(w, http.StatusBadRequest, map[string]any{
+			"error": "invalid_soul_template", "soul_template": req.SoulTemplate,
+		})
 		return nil
 	}
 	if err != nil {
@@ -769,7 +790,9 @@ func (s *Server) handleDashAgentSpawn(w http.ResponseWriter, r *http.Request, _ 
 	var taken int
 	err = tx.QueryRow(ctx, `SELECT 1 FROM agents WHERE lower(handle) = lower($1) LIMIT 1`, req.Handle).Scan(&taken)
 	if err == nil {
-		writeError(w, http.StatusConflict, "handle_taken")
+		writeJSONStatus(w, http.StatusConflict, map[string]any{
+			"error": "handle_taken", "handle": req.Handle,
+		})
 		return nil
 	}
 	if err != pgx.ErrNoRows {
@@ -787,7 +810,9 @@ func (s *Server) handleDashAgentSpawn(w http.ResponseWriter, r *http.Request, _ 
 		req.Handle, req.Runner, model, cwd)
 	if err != nil {
 		if strings.Contains(err.Error(), "23505") || strings.Contains(err.Error(), "duplicate key") {
-			writeError(w, http.StatusConflict, "handle_taken")
+			writeJSONStatus(w, http.StatusConflict, map[string]any{
+				"error": "handle_taken", "handle": req.Handle,
+			})
 			return nil
 		}
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -884,13 +909,20 @@ func (s *Server) handleDashGlobalInbox(w http.ResponseWriter, r *http.Request, _
 	limit := parseLimit(r.URL.Query().Get("limit"), 100, 200)
 	valid := map[string]bool{"pending": true, "processing": true, "processed": true, "failed": true, "dead": true}
 	statuses := []string{}
-	for _, p := range strings.Split(r.URL.Query().Get("status"), ",") {
-		p = strings.TrimSpace(p)
-		if valid[p] {
-			statuses = append(statuses, p)
+	if rawStatus, ok := r.URL.Query()["status"]; ok {
+		for _, p := range strings.Split(rawStatus[0], ",") {
+			p = strings.TrimSpace(p)
+			if valid[p] {
+				statuses = append(statuses, p)
+			}
 		}
-	}
-	if len(statuses) == 0 {
+		// The former handler filtered an unrecognised status list to
+		// empty, then listGlobalInbox fell back to its own default (which
+		// excludes the historical 'processed' rows). Keep that behaviour.
+		if len(statuses) == 0 {
+			statuses = []string{"pending", "processing", "failed", "dead"}
+		}
+	} else {
 		statuses = []string{"pending", "processing", "processed", "failed", "dead"}
 	}
 	rows, err := s.pool.Query(r.Context(), `
@@ -991,15 +1023,33 @@ func (s *Server) handleDashSoulTemplateCreate(w http.ResponseWriter, r *http.Req
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return nil
 	}
-	if b.ID == "" || b.Name == "" || b.Role == "" || b.Goal == "" {
-		writeError(w, http.StatusBadRequest, "missing required fields")
+	if b.ID == "" {
+		writeError(w, http.StatusBadRequest, "missing_or_invalid_id")
+		return nil
+	}
+	if b.Name == "" {
+		writeError(w, http.StatusBadRequest, "missing_or_invalid_name")
+		return nil
+	}
+	if b.Role == "" {
+		writeError(w, http.StatusBadRequest, "missing_or_invalid_role")
+		return nil
+	}
+	if b.Goal == "" {
+		writeError(w, http.StatusBadRequest, "missing_or_invalid_goal")
 		return nil
 	}
 	var exists int
 	err := s.pool.QueryRow(r.Context(), `SELECT 1 FROM soul_templates WHERE id = $1`, b.ID).Scan(&exists)
 	if err == nil {
-		writeError(w, http.StatusConflict, "template_already_exists")
+		writeJSONStatus(w, http.StatusConflict, map[string]any{
+			"error": "template_already_exists", "existing_id": b.ID,
+		})
 		return nil
+	}
+	if err != pgx.ErrNoRows {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return err
 	}
 	envelope := b.A2AEnvelope
 	if strings.TrimSpace(envelope) == "" {
