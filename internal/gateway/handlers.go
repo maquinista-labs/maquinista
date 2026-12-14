@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/maquinista-labs/maquinista/internal/a2a"
 	"github.com/maquinista-labs/maquinista/internal/mailbox"
@@ -424,7 +425,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request, client *Cl
 	}
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	notifications := make(chan *pgx.Notification, 64)
+	notifications := make(chan *pgconn.Notification, 64)
 	// Open a dedicated raw connection instead of checking one out of the
 	// pool. An SSE client lives for minutes or hours; holding a pooled member
 	// that long would starve every other gateway query once a handful of
