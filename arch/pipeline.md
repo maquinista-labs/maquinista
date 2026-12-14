@@ -850,19 +850,24 @@ false needs-human park):
   the third arm: it transitions straight to review and never re-arms the
   same findings (MAQ-92). Mergers are out of scope: the money path
   keeps its needs-human park (unclassified cause).
-- **First-token stall class (MAQ-324).** Within the true freezes there is
-  a finer split, decided at the retire site by `AgentProducedOutput` (≥1
-  outbox row ever, or transcript growth during the row's life): a leg
-  that NEVER streamed hung before the model's first token — the
-  LLM-boundary class the sidecar's first-token watch already retried in
-  place (see arch/sidecar.md). Its retire carries cause
-  `first_token_stall`, and the two budget/round semantics follow the
-  "is there lost work?" question:
-  - **Budget:** stall rows do NOT count (`CountFreezeRetires` excludes
-    the cause, MAQ-343): a leg that never streamed did no work, so
-    infrastructure retries requeue rather than parking a task
-    needs-human with zero work. `true_freeze` (streamed, then hung)
-    remains the only budget-burning class.
+- **First-token stall class (MAQ-324/MAQ-343/MAQ-361).** Within the true
+  freezes there is a finer split, decided at the retire site by
+  `AgentStalledBeforeFirstToken`: it trusts the sidecar's explicit
+  `first_token_stall` observation (no outbox row, no transcript advance
+  after that observation) so pre-drive transcript noise (boot banner,
+  prompt echo) cannot misclassify a never-started leg as `true_freeze`;
+  with no sidecar observation it falls back to `AgentProducedOutput` (≥1
+  outbox row ever, or transcript growth during the row's life). Its retire
+  carries cause `first_token_stall`, and the stall policy is:
+  - **Budget & infra stop (MAQ-361):** stall rows do NOT count against
+    `CountFreezeRetires` (`true_freeze` remains the only budget-burning
+    class), but they have their own per-round infrastructure retry cap
+    (`CountStallRetries` + `MAQUINISTA_WATCHDOG_RESPAWN_CAP`). Below the
+    cap the task requeues / re-issues its round for a fresh leg; at the cap
+    it stops with status `failed` + metadata `stop_reason=infra` and an
+    explicit infra verdict note — never `pending_approval` / Needs Human,
+    and the board mirror skips that infra stop instead of putting it in
+    the human gate.
   - **Review rounds:** a reviewer respawn whose predecessor was a stall
     RE-ISSUES the same round (`dispatchReviewerRound` →
     `reviewerStallReuseRound`: newest reviewer-freeze observation is a
@@ -875,11 +880,13 @@ false needs-human park):
     (`true_freeze`) still means a genuine new round: there was review
     work to lose. The reuse un-pins once a verdict lands after the stall
     (the round completed; the next review entry is real).
-  - **Observability:** the sidecar's give-up path files the stall events
-    (task_context observations, one Pipeline note, one deduped
-    `first_token_stall` operator card); every guarded retire resolves
-    the retired leg's open card (a dead leg cannot produce its first
-    token), and the watch itself resolves on recovery.
+  - **Observability & parked diagnosis (MAQ-361):** the sidecar's give-up
+    path files the stall events (task_context observations, one Pipeline
+    note, one deduped `first_token_stall` operator card); every guarded
+    retire resolves the retired leg's open card (a dead leg cannot produce
+    its first token), and the watch itself resolves on recovery. Every
+    parked-card diagnosis (doctor task card + park fan-out) names the
+    VERDICT that parked the task or explicitly says no VERDICT landed.
   - **Drive-time sibling (MAQ-342):** a prompt that never leaves the input
     box is not a model stall — the sidecar files cause `prompt_parked` as
     soon as the clean Enter retries are exhausted, so the inbox row owns
@@ -944,8 +951,10 @@ respawn budget: `MAQUINISTA_WATCHDOG_RESPAWN_CAP` (default 3)
 for the implementor arm — plus, since MAQ-92, a fixer's commit-less
 `silent_success_no_work` retires — the `watchdog:` observation rows each
 guarded retire writes are the ledger. `first_token_stall` retires never
-spend it (MAQ-343): three infrastructure retries must requeue, not park.
-Once the budget is spent, the next freeze parks the task needs-human in
+spend this true-freeze budget (MAQ-343), but they are bounded separately
+per round (MAQ-361): past the cap the task stops as an explicit infra
+failure (`failed` + `stop_reason=infra`, never Needs Human).
+Once the true-freeze budget is spent, the next freeze parks the task needs-human in
 the same retire tx (guarded `pending_approval` transition + verdict row,
 exactly once with the 🆘; the fixer's episode is released too, so a human
 flip back re-arms clean). At the default bounds that spans ~2h — the old

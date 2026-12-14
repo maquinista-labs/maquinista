@@ -361,6 +361,37 @@ func TestTaskSweep_StalledCardNamesFreezeClass(t *testing.T) {
 			t.Errorf("rendered card text does not name first_token_stall: %q", rendered)
 		}
 	}
+	if !strings.Contains(taskCardBody(task), "no VERDICT") {
+		t.Errorf("parked card without verdict must say no VERDICT: %q", taskCardBody(task))
+	}
+}
+
+// MAQ-361: the parked card diagnosis names the VERDICT that parked it, or
+// explicitly states no verdict landed.
+func TestTaskSweep_ParkedCardDiagnosisNamesVerdict(t *testing.T) {
+	p := testPool(t)
+	ctx := context.Background()
+	old := time.Now().Add(-45 * time.Minute)
+	const id = "36136136-1361-4361-8361-361361361361"
+	seedTask(t, p, id, "[MAQ-361] verdict park", "pending_approval", nil, pipelineMD(), old)
+	if _, err := p.Exec(ctx, `
+		INSERT INTO task_context (task_id, agent_id, kind, content)
+		VALUES ($1, 'reviewer-361', 'verdict', 'VERDICT: request_changes (round cap 3 reached — needs human)')
+	`, id); err != nil {
+		t.Fatalf("seed verdict: %v", err)
+	}
+	if _, err := SweepOnce(ctx, p, Config{Grace: DefaultGrace}); err != nil {
+		t.Fatalf("SweepOnce: %v", err)
+	}
+	var detail string
+	if err := p.QueryRow(ctx, `
+		SELECT detail FROM operator_cards WHERE kind = $1 AND dedup_key = $2 AND status = 'open'
+	`, KindStalledNoArtifact, id).Scan(&detail); err != nil {
+		t.Fatalf("read card: %v", err)
+	}
+	if !strings.Contains(detail, "VERDICT: request_changes") {
+		t.Errorf("card detail does not name the parking verdict: %q", detail)
+	}
 }
 
 // Stalled heal arms: pr_url lands, the state moves, OR a live agent picks

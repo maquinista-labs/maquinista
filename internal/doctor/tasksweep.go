@@ -116,6 +116,10 @@ type StalledTask struct {
 	// what makes the card name the stall class (MAQ-343): first_token_stall
 	// means the leg never started, true_freeze means it streamed then hung.
 	Cause string
+	// Verdict is the newest real VERDICT line for this task (MAQ-361), or ''
+	// when no VERDICT ever landed — the parked card diagnosis must state
+	// which verdict parked it, or that there was no verdict.
+	Verdict string
 }
 
 // taskCardClass is what the sweep concluded the state-vs-artifact mismatch
@@ -179,9 +183,18 @@ const (
 		WHERE tc.task_id = t.id AND tc.kind = 'observation' AND tc.cause IS NOT NULL
 		ORDER BY tc.created_at DESC LIMIT 1), '')`
 
+	// latestVerdictSQL is the newest reviewer verdict line on the task, ''
+	// when none ever landed. Park notes in the same table do not start with
+	// VERDICT:, so they cannot masquerade as a verdict.
+	latestVerdictSQL = `COALESCE((
+		SELECT tc.content FROM task_context tc
+		WHERE tc.task_id = t.id AND tc.kind = 'verdict'
+		  AND tc.content LIKE 'VERDICT:%'
+		ORDER BY tc.created_at DESC, tc.id DESC LIMIT 1), '')`
+
 	detectNoPRSQL = `
 SELECT t.id, t.title, t.status, t.status_since, COALESCE(t.worktree_path, ''),
-       ` + latestFreezeCauseSQL + `
+       ` + latestFreezeCauseSQL + `, ` + latestVerdictSQL + `
 FROM tasks t
 WHERE t.status = 'ready_to_merge'
   AND t.pr_url IS NULL
@@ -190,7 +203,7 @@ ORDER BY t.status_since ASC`
 
 	detectStalledSQL = `
 SELECT t.id, t.title, t.status, t.status_since, COALESCE(t.worktree_path, ''),
-       ` + latestFreezeCauseSQL + `
+       ` + latestFreezeCauseSQL + `, ` + latestVerdictSQL + `
 FROM tasks t
 WHERE t.status IN ('review','pending_approval')
   AND t.pr_url IS NULL
@@ -287,7 +300,7 @@ func detectStalledTasks(ctx context.Context, pool *pgxpool.Pool, cfg Config) ([]
 		}
 		for rows.Next() {
 			var t StalledTask
-			if err := rows.Scan(&t.ID, &t.Title, &t.Status, &t.StatusSince, &t.Worktree, &t.Cause); err != nil {
+			if err := rows.Scan(&t.ID, &t.Title, &t.Status, &t.StatusSince, &t.Worktree, &t.Cause, &t.Verdict); err != nil {
 				rows.Close()
 				return nil, fmt.Errorf("doctor: task scan: %w", err)
 			}
@@ -383,9 +396,9 @@ func filePendingTaskCards(ctx context.Context, pool *pgxpool.Pool, filer Filer, 
 		var cur StalledTask
 		err := pool.QueryRow(ctx, `
 			SELECT id, title, status, status_since, COALESCE(worktree_path, ''),
-			       `+latestFreezeCauseSQL+`
+			       `+latestFreezeCauseSQL+`, `+latestVerdictSQL+`
 			FROM tasks t WHERE id = $1`, c.taskID).
-			Scan(&cur.ID, &cur.Title, &cur.Status, &cur.StatusSince, &cur.Worktree, &cur.Cause)
+			Scan(&cur.ID, &cur.Title, &cur.Status, &cur.StatusSince, &cur.Worktree, &cur.Cause, &cur.Verdict)
 		if err != nil {
 			log.Printf("doctor: file task card %q: task row unreadable (%v) — leaving the filing to a later sweep", c.taskID, err)
 			continue
@@ -567,7 +580,11 @@ func taskCardBody(t StalledTask) string {
 
 	stallLine := ""
 	if taskClass(t) == classStalled {
-		stallLine = fmt.Sprintf("\n- **last freeze class**: %s", stallClassLabel(t.Cause))
+		verdictLabel := t.Verdict
+		if verdictLabel == "" {
+			verdictLabel = "no VERDICT landed (the park was not caused by a reviewer verdict)"
+		}
+		stallLine = fmt.Sprintf("\n- **last freeze class**: %s\n- **parking verdict**: %s", stallClassLabel(t.Cause), verdictLabel)
 	}
 
 	return fmt.Sprintf(`**ADR-0017 operator card — filed automatically by the daemon doctor (state-vs-artifact check, MAQ-321).**

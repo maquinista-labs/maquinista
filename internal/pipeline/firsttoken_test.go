@@ -81,6 +81,43 @@ func TestAgentProducedOutput(t *testing.T) {
 	}
 }
 
+// TestAgentStalledBeforeFirstToken_TrustsSidecarObservation (MAQ-361): a
+// pre-drive transcript touch (boot banner/prompt echo) makes the lifetime
+// output classifier say "produced output", but the sidecar's explicit
+// first_token_stall observation with no later growth is authoritative — the
+// leg never reached a first token and must not be misclassified as a true
+// freeze that parks Needs Human.
+func TestAgentStalledBeforeFirstToken_TrustsSidecarObservation(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	seedReviewTask(t, pool, "fo", "uuid-fo", "/tmp/wt-fo")
+	seedReviewer(t, pool, "reviewer-fo", "fo")
+	execOK(t, pool, `UPDATE agents SET started_at = NOW() - interval '35 minutes',
+	                                  last_transcript_at = NOW() - interval '32 minutes'
+	                WHERE id = 'reviewer-fo'`)
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, agent_id, kind, content, cause)
+		VALUES ('fo', 'reviewer-fo', 'observation', 'first-token stall: driver cannot interrupt', 'first_token_stall')
+	`)
+	stalled, err := AgentStalledBeforeFirstToken(ctx, pool, "reviewer-fo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !stalled {
+		t.Fatal("pre-drive transcript growth + explicit stall observation must classify as first_token_stall")
+	}
+	// A transcript advance AFTER the stall observation means the token
+	// finally landed: no longer a pre-first-token stall.
+	execOK(t, pool, `UPDATE agents SET last_transcript_at = NOW() WHERE id = 'reviewer-fo'`)
+	stalled, err = AgentStalledBeforeFirstToken(ctx, pool, "reviewer-fo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stalled {
+		t.Fatal("post-stall transcript growth must clear the stall classification")
+	}
+}
+
 // TestCountFreezeRetires_OnlyTrueFreezeBurnsBudget: only true_freeze rows
 // spend the respawn budget. first_token_stall (infrastructure retry),
 // silent_success and NULL stay free, so three never-streamed retries cannot
@@ -153,11 +190,13 @@ func TestReviewerStallReuseRound(t *testing.T) {
 	}
 }
 
-// TestWatchdog_StallClassifiedAndReissued is the AC 1 + AC 2 core: a frozen
-// never-streamed reviewer retires with cause=first_token_stall, the respawn
-// re-issues the SAME round (review_rounds untouched, prompt re-enqueued on
-// the same dedup key), and repeated stalls never spend the respawn budget —
-// they keep re-issuing rather than parking needs-human (MAQ-343).
+// TestWatchdog_StallClassifiedAndReissued is the MAQ-361 core: a frozen
+// never-streamed reviewer retires with cause=first_token_stall and the
+// respawn re-issues the SAME round (review_rounds untouched, prompt
+// re-enqueued on the same dedup key). Infrastructure retries are bounded per
+// round: after respawnCap first_token_stall retries the task stops as an
+// explicit infra failure (status failed, NOT pending_approval / Needs Human)
+// and the ledger says no VERDICT landed.
 func TestWatchdog_StallClassifiedAndReissued(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
@@ -201,9 +240,8 @@ func TestWatchdog_StallClassifiedAndReissued(t *testing.T) {
 		t.Fatalf("re-dispatch notes = %d, want 1", n)
 	}
 
-	// More stalls keep re-issuing the same round. Infrastructure retries do
-	// not spend the budget, so the cap cannot park a task that never started.
-	for i := 2; i <= 5; i++ {
+	// Below the infra cap more stalls keep re-issuing the same round.
+	for i := 2; i <= 3; i++ {
 		// The respawned reviewer freezes the same way (never streamed).
 		execOK(t, pool, `UPDATE agents SET started_at = NOW() - interval '31 minutes' WHERE id = $1`, "reviewer-sr-r"+strconv.Itoa(i))
 		if err := watchdogPass(ctx, pool, 30*time.Minute, 10*time.Minute, 3, "sess", nil, parkFanout{}); err != nil {
@@ -219,7 +257,28 @@ func TestWatchdog_StallClassifiedAndReissued(t *testing.T) {
 			t.Fatalf("status after respawn %d = %q, want review (never parked)", i, got)
 		}
 	}
-	// All stalls sit on the round-1 prefix but none spend the budget.
+	// The next stall exhausts the per-round infra retry budget: the task
+	// stops explicitly as infrastructure failure, never as Needs Human.
+	execOK(t, pool, `UPDATE agents SET started_at = NOW() - interval '31 minutes' WHERE id = 'reviewer-sr-r4'`)
+	if err := watchdogPass(ctx, pool, 30*time.Minute, 10*time.Minute, 3, "sess", nil, parkFanout{}); err != nil {
+		t.Fatalf("watchdogPass cap: %v", err)
+	}
+	if got := taskCol(t, pool, "sr", "status"); got != "failed" {
+		t.Fatalf("status after infra cap = %q, want failed (distinct from Needs Human)", got)
+	}
+	if got := taskCol(t, pool, "sr", "review_rounds"); got != "1" {
+		t.Fatalf("review_rounds after repeated stalls = %q, want 1 (rounds were never infra currency)", got)
+	}
+	var stopNote string
+	if err := pool.QueryRow(ctx, `
+		SELECT content FROM task_context WHERE task_id='sr' AND kind='verdict' ORDER BY id DESC LIMIT 1
+	`).Scan(&stopNote); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stopNote, "infrastructure") || !strings.Contains(stopNote, "no VERDICT") {
+		t.Fatalf("infra stop note = %q, want explicit infra reason + no VERDICT", stopNote)
+	}
+	// All stalls sit on the round-1 prefix but none spend the true-freeze budget.
 	n, err := CountFreezeRetires(ctx, pool, "sr", "watchdog: reviewer frozen (round 1)")
 	if err != nil {
 		t.Fatal(err)
@@ -227,11 +286,11 @@ func TestWatchdog_StallClassifiedAndReissued(t *testing.T) {
 	if n != 0 {
 		t.Fatalf("round-1 budget = %d, want 0 (first_token_stall never spends it)", n)
 	}
-	if got := taskCol(t, pool, "sr", "status"); got != "review" {
-		t.Fatalf("status after repeated stalls = %q, want review", got)
+	if err := dispatchPass(ctx, pool, nil, sp, 10*time.Minute); err != nil {
+		t.Fatalf("dispatchPass after infra stop: %v", err)
 	}
-	if got := taskCol(t, pool, "sr", "review_rounds"); got != "1" {
-		t.Fatalf("review_rounds after repeated stalls = %q, want 1 (rounds were never infra currency)", got)
+	if got := taskCol(t, pool, "sr", "status"); got != "failed" {
+		t.Fatalf("status after post-stop dispatch = %q, want failed (no respawn)", got)
 	}
 }
 

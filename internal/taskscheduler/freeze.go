@@ -133,15 +133,41 @@ func RetireFrozenClaims(ctx context.Context, pool *pgxpool.Pool, idle, spawn tim
 		// and does NOT consume the respawn budget: CountFreezeRetires counts
 		// only true_freeze rows, so three infrastructure retries requeue
 		// instead of parking needs-human with zero work.
-		output, oerr := pipeline.AgentProducedOutput(ctx, pool, f.agentID)
-		stalled := oerr == nil && !output
+		stalled, oerr := pipeline.AgentStalledBeforeFirstToken(ctx, pool, f.agentID)
+		if oerr != nil {
+			log.Printf("taskscheduler: freeze: stall classify %s: %v", f.agentID, oerr)
+			stalled = false
+		}
 		stallNote := ""
 		cause := pipeline.CauseTrueFreeze
 		if stalled {
 			stallNote = pipeline.NeverStreamedSuffix
 			cause = pipeline.CauseFirstTokenStall
 		}
-		spent, err := pipeline.CountFreezeRetires(ctx, pool, f.taskID, "watchdog: implementor")
+		prefix := "watchdog: implementor"
+		if stalled {
+			stalls, err := pipeline.CountStallRetries(ctx, pool, f.taskID, prefix)
+			if err != nil {
+				return retired, err
+			}
+			if stalls >= respawnCap {
+				note := fmt.Sprintf("watchdog: implementor %s frozen — no outbox activity for %s past the %s spawn grace%s; tmux pane for this id: %s; %d first_token_stall retries already spent (cap %d), stopping as infrastructure failure — no VERDICT landed", f.agentID, idle, spawn, stallNote, pane, stalls, respawnCap)
+				human := fmt.Sprintf("the implementor never received a first token after %d infrastructure retries — stopped the task for an infrastructure failure (not a needs-human verdict). No VERDICT was delivered.", stalls)
+				applied, err := pipeline.RetireFrozenAgentCause(ctx, pool, f.agentID, f.taskID, note, human, cause, func(tx pgx.Tx) error {
+					return pipeline.StopInfraTx(ctx, tx, f.taskID, "claimed", note)
+				})
+				if err != nil {
+					return retired, err
+				}
+				if applied {
+					retired++
+					log.Printf("taskscheduler: watchdog retired frozen %s on %s — first_token_stall retry cap (%d) exhausted, stopped as infra failure", f.agentID, f.taskID, respawnCap)
+					killFrozenPane(sessionName, f.session, f.window, killWindow)
+				}
+				continue
+			}
+		}
+		spent, err := pipeline.CountFreezeRetires(ctx, pool, f.taskID, prefix)
 		if err != nil {
 			return retired, err
 		}
@@ -159,8 +185,8 @@ func RetireFrozenClaims(ctx context.Context, pool *pgxpool.Pool, idle, spawn tim
 			// Respawn budget spent — a fresh implementor would freeze the
 			// same way. Park needs-human atomically with the retire (the
 			// guarded retire is still the exactly-once dedup).
-			note = fmt.Sprintf("watchdog: implementor %s frozen — no outbox activity for %s past the %s spawn grace%s; tmux pane for this id: %s; %d respawns already spent, parking needs-human", f.agentID, idle, spawn, stallNote, pane, spent)
-			human = fmt.Sprintf("the implementor hung %d times (each ~%s with no activity) — the machine gave up and is waiting for you.", spent, pipeline.DurHuman(idle))
+			note = fmt.Sprintf("watchdog: implementor %s frozen — no outbox activity for %s past the %s spawn grace%s; tmux pane for this id: %s; %d respawns already spent, parking needs-human (no VERDICT landed)", f.agentID, idle, spawn, stallNote, pane, spent)
+			human = fmt.Sprintf("the implementor hung %d times (each ~%s with no activity) — the machine gave up and is waiting for you. No VERDICT was delivered.", spent, pipeline.DurHuman(idle))
 			cleanup = func(tx pgx.Tx) error {
 				return pipeline.ParkEpisodeTx(ctx, tx, f.taskID, "claimed", note)
 			}
