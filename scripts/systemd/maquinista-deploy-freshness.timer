@@ -1,0 +1,12 @@
+[Unit]
+Description=Hourly check that the running maquinista binary matches origin/main
+Documentation=file:///home/barceloneta/code/maquinista/arch/deploy.md
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+RandomizedDelaySec=5min
+Unit=maquinista-deploy-freshness.service
+
+[Install]
+WantedBy=timers.target

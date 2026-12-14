@@ -4,14 +4,15 @@ package main
 // first-class verb (MAQ-23). Runs ON the runtime box: pull what playa
 // pushed, build staged, migrate, swap the binary in runbook §9 order
 // (stop → wait pgrep clear → cp → start), then a 30s health check that
-// gates the exit code. Otavio's auto-deploy-on-new-master-commit wiring
-// can later invoke exactly this verb.
+// gates the exit code. The post-merge systemd path unit invokes it with
+// --wait-idle (ADR-0024); --check-freshness is the hourly alarm.
 
 import (
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,7 +22,9 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/joho/godotenv"
+	"github.com/maquinista-labs/maquinista/internal/deploy"
 	"github.com/maquinista-labs/maquinista/internal/git"
+	"github.com/maquinista-labs/maquinista/internal/pipeline"
 	"github.com/spf13/cobra"
 )
 
@@ -43,8 +46,10 @@ const (
 )
 
 var (
-	deployDryRun bool
-	deployYes    bool
+	deployDryRun         bool
+	deployYes            bool
+	deployCheckFreshness bool
+	deployWaitIdle       bool
 )
 
 var deployCmd = &cobra.Command{
@@ -60,7 +65,13 @@ Preflight (read-only):
   - refuses from inside a box tmux pane without --yes (the restart kills
     panes — the r1-suicide class)
   - refuses while task-bound agents are mid-flight without --yes (swaps
-    are only safe between rounds)
+    are only safe between rounds); --wait-idle waits for live agents AND
+    the merge queue to drain, then re-checks immediately before the swap
+
+--check-freshness compares the binary's embedded vcs.revision (the same
+value `go version -m` prints) with origin/main after a fetch, alarms on
+divergence, and exits non-zero. That is the hourly guard; it never
+deploys by itself.
 
 Sequence: git pull --rebase origin main → make dashboard-check (refuse
 stale embedded UI) → SKIP_DASHBOARD=1 make build-go
@@ -74,15 +85,18 @@ that gates the exit code.`,
 func init() {
 	deployCmd.Flags().BoolVar(&deployDryRun, "dry-run", false, "print the plan and preflight result without touching the box")
 	deployCmd.Flags().BoolVar(&deployYes, "yes", false, "override the self-deploy and workers-mid-flight guards")
+	deployCmd.Flags().BoolVar(&deployCheckFreshness, "check-freshness", false, "compare the runtime binary's embedded VCS revision with origin/main; alarm + non-zero exit on divergence")
+	deployCmd.Flags().BoolVar(&deployWaitIdle, "wait-idle", false, "wait for live task-bound agents and pending/merging queue entries to drain before deploying")
 	rootCmd.AddCommand(deployCmd)
 }
 
 // deployCtx carries everything the plan/execute phases need.
 type deployCtx struct {
-	repoDir string
-	unit    string
-	branch  string
-	head    string
+	repoDir  string
+	unit     string
+	branch   string
+	head     string
+	waitIdle bool
 }
 
 func runDeploy(cmd *cobra.Command, args []string) error {
@@ -100,7 +114,14 @@ func runDeploy(cmd *cobra.Command, args []string) error {
 		unit = "maquinista"
 	}
 
-	dc := &deployCtx{repoDir: repoDir, unit: unit}
+	dc := &deployCtx{repoDir: repoDir, unit: unit, waitIdle: deployWaitIdle}
+
+	// Freshness mode is read-only apart from a fetch: it never pulls, builds,
+	// or restarts. It runs before branch/worker preflight so an hourly timer
+	// works even if the checkout is on another branch (the alarm is the point).
+	if deployCheckFreshness {
+		return checkDeployFreshness(cmd.Context(), dc.repoDir)
+	}
 
 	// ---- preflight ---------------------------------------------------------
 
@@ -116,8 +137,19 @@ func runDeploy(cmd *cobra.Command, args []string) error {
 	}
 
 	// Guard 3: workers mid-flight. Restart kills every tmux pane,
-	// decapitating task-bound agents mid-task.
-	if err := connectDB(); err != nil {
+	// decapitating task-bound agents mid-task. --wait-idle turns the refusal
+	// into a drain wait (the post-merge service uses this mode); --yes keeps
+	// its explicit override meaning.
+	if deployWaitIdle {
+		if err := connectDB(); err != nil {
+			if !deployYes {
+				return fmt.Errorf("refusing: cannot wait for an idle pipeline (db: %v); fix DATABASE_URL or pass --yes", err)
+			}
+			fmt.Printf("WARN: db unreachable (%v) — cannot wait for idle, skipping the drain check (--yes)\n", err)
+		} else if err := waitForDeployIdle(cmd.Context(), pool, deployIdleTimeout()); err != nil {
+			return err
+		}
+	} else if err := connectDB(); err != nil {
 		if !deployYes {
 			return fmt.Errorf("refusing: cannot check workers mid-flight (db: %v); fix DATABASE_URL or pass --yes", err)
 		}
@@ -202,6 +234,9 @@ func (dc *deployCtx) printPlan() {
 	fmt.Println("==> deploy plan")
 	fmt.Printf("    repo:  %s (branch %s @ %s)\n", dc.repoDir, dc.branch, short7(dc.head))
 	fmt.Printf("    unit:  %s\n", dc.unit)
+	if dc.waitIdle {
+		fmt.Printf("    idle:  wait for live task-bound agents + pending/merging queue entries to drain (re-checked before the swap)\n")
+	}
 	fmt.Printf("    steps:\n")
 	fmt.Printf("      1. git pull --rebase origin main\n")
 	fmt.Printf("      2. make dashboard-check (refuse a stale embedded UI bundle)\n")
@@ -258,7 +293,18 @@ func (dc *deployCtx) execute() error {
 		return fmt.Errorf("migrate: %w\n%s", err, out)
 	}
 
-	// 5–8. binary swap, runbook §9 order.
+	// 5–8. binary swap, runbook §9 order. The drain check ran before the
+	// build, but a merge/task can start during a multi-minute build or gate:
+	// re-check immediately before stopping the unit, the destructive step.
+	if dc.waitIdle && pool != nil {
+		workers, merges, err := deployIdleState(context.Background(), pool)
+		if err != nil {
+			return fmt.Errorf("re-checking idle before the swap: %w", err)
+		}
+		if len(workers) > 0 || merges > 0 {
+			return fmt.Errorf("aborting swap — pipeline became busy during the build (%d live worker(s), %d merge(s) active); the deploy request is kept and will retry", len(workers), merges)
+		}
+	}
 	fmt.Printf("==> swapping binary (stop → wait → cp → start)\n")
 	startAt := time.Now()
 	if out, err := runCapture("sudo", "-n", "systemctl", "stop", dc.unit); err != nil {
@@ -358,41 +404,16 @@ func (dc *deployCtx) binaryPath() string {
 
 // ---- preflight helpers -----------------------------------------------------
 
-// deployRepoDir resolves the runtime checkout this verb deploys.
-// Precedence: MAQUINISTA_DEPLOY_DIR > dir of the running binary (on the
-// box the verb runs from $REPO/maquinista per systemd ExecStart) >
-// ~/code/maquinista > cwd.
+// deployRepoDir resolves the runtime checkout this verb deploys. The
+// resolution lives in internal/deploy so the pipeline's post-merge request
+// and the verb agree on what "the runtime checkout" means.
 func deployRepoDir() (string, error) {
-	var candidates []string
-	if d := os.Getenv("MAQUINISTA_DEPLOY_DIR"); d != "" {
-		candidates = append(candidates, d)
-	}
-	if exe, err := os.Executable(); err == nil {
-		candidates = append(candidates, filepath.Dir(exe))
-	}
-	if home, err := os.UserHomeDir(); err == nil {
-		candidates = append(candidates, filepath.Join(home, "code", "maquinista"))
-	}
-	if cwd, err := os.Getwd(); err == nil {
-		candidates = append(candidates, cwd)
-	}
-	for _, c := range candidates {
-		if isRuntimeRepo(c) {
-			return c, nil
-		}
-	}
-	return "", fmt.Errorf("no runtime checkout found (tried %s); set MAQUINISTA_DEPLOY_DIR", strings.Join(candidates, ", "))
+	return deploy.ResolveRepoDir()
 }
 
-// isRuntimeRepo reports whether dir looks like the maquinista checkout
-// (Makefile + cmd/maquinista + internal/db/migrations).
+// isRuntimeRepo reports whether dir looks like the maquinista checkout.
 func isRuntimeRepo(dir string) bool {
-	for _, p := range []string{"Makefile", filepath.Join("cmd", "maquinista"), filepath.Join("internal", "db", "migrations")} {
-		if _, err := os.Stat(filepath.Join(dir, p)); err != nil {
-			return false
-		}
-	}
-	return true
+	return deploy.IsRuntimeRepo(dir)
 }
 
 // isBoxPane reports whether this process runs inside a tmux pane of the
@@ -442,6 +463,129 @@ func liveWorkerAgents(ctx context.Context, p *pgxpool.Pool) ([]string, error) {
 		ids = append(ids, id)
 	}
 	return ids, rows.Err()
+}
+
+// ---- post-merge drain + freshness -----------------------------------------
+
+const (
+	// deployIdlePoll is how often --wait-idle re-reads the pipeline state.
+	deployIdlePoll = 10 * time.Second
+	// defaultDeployIdleTimeout bounds the drain wait. A request that cannot
+	// find an idle window fails (and the systemd service retries with backoff)
+	// rather than restarting under a live task.
+	defaultDeployIdleTimeout = 6 * time.Hour
+)
+
+// deployIdleTimeout is MAQUINISTA_DEPLOY_WAIT_TIMEOUT, default 6h.
+func deployIdleTimeout() time.Duration {
+	v := strings.TrimSpace(os.Getenv("MAQUINISTA_DEPLOY_WAIT_TIMEOUT"))
+	if v == "" {
+		return defaultDeployIdleTimeout
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d <= 0 {
+		log.Printf("deploy: invalid MAQUINISTA_DEPLOY_WAIT_TIMEOUT %q — using %s", v, defaultDeployIdleTimeout)
+		return defaultDeployIdleTimeout
+	}
+	return d
+}
+
+// deployIdleState returns the two facts that make a restart unsafe: live
+// task-bound workers and merge_queue entries the executor still owns. The
+// pending/merging states are exactly the queue's "in flight" set.
+func deployIdleState(ctx context.Context, p *pgxpool.Pool) (workers []string, merges int, err error) {
+	workers, err = liveWorkerAgents(ctx, p)
+	if err != nil {
+		return nil, 0, fmt.Errorf("workers check: %w", err)
+	}
+	if err := p.QueryRow(ctx, `SELECT count(*) FROM merge_queue WHERE status IN ('pending','merging')`).Scan(&merges); err != nil {
+		return nil, 0, fmt.Errorf("merge queue check: %w", err)
+	}
+	return workers, merges, nil
+}
+
+// waitForDeployIdle blocks until no task-bound worker is live and no merge
+// entry is pending/merging, or until timeout. It is the post-merge service's
+// "wait for the queue to empty" arm: the request stays on disk during the
+// wait, so a failed deploy is retried instead of silently lost.
+func waitForDeployIdle(ctx context.Context, p *pgxpool.Pool, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	lastLog := time.Time{}
+	for {
+		workers, merges, err := deployIdleState(ctx, p)
+		if err != nil {
+			return fmt.Errorf("refusing: cannot verify pipeline idle: %w", err)
+		}
+		if len(workers) == 0 && merges == 0 {
+			if !lastLog.IsZero() {
+				fmt.Println("==> pipeline idle — proceeding with deploy")
+			}
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("refusing: pipeline did not go idle within %s (%d live worker(s), %d active merge(s)) — keeping the deploy request for a later retry",
+				timeout, len(workers), merges)
+		}
+		if lastLog.IsZero() || time.Since(lastLog) >= 30*time.Second {
+			fmt.Printf("==> waiting for pipeline idle: %d live worker(s), %d active merge(s)\n", len(workers), merges)
+			lastLog = time.Now()
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(deployIdlePoll):
+		}
+	}
+}
+
+// checkDeployFreshness is the hourly guard: after a fetch, the binary's
+// embedded VCS revision must equal origin/main. Divergence is an ALARM (the
+// Pipeline topic + journal + non-zero exit), never a silent log line. The
+// revision comes from the same build info `go version -m` prints.
+func checkDeployFreshness(ctx context.Context, repoDir string) error {
+	want, err := fetchAndResolveOriginMain(repoDir)
+	if err != nil {
+		msg := fmt.Sprintf("deploy freshness: cannot resolve origin/main in %s: %v", repoDir, err)
+		alertDeployFreshness(ctx, msg)
+		return fmt.Errorf("%s", msg)
+	}
+	binary := filepath.Join(repoDir, "maquinista")
+	got, err := deploy.BinaryRevision(binary)
+	if err != nil {
+		msg := fmt.Sprintf("deploy freshness: cannot read the runtime binary's revision (%s): %v", binary, err)
+		alertDeployFreshness(ctx, msg)
+		return fmt.Errorf("%s", msg)
+	}
+	if got == want {
+		fmt.Printf("==> deploy freshness OK: binary %s == origin/main\n", short7(got))
+		return nil
+	}
+	msg := fmt.Sprintf("deploy freshness: runtime binary is %s but origin/main is %s — the post-merge deploy did not land. Inspect maquinista-deploy.service / .deploy-requests.", short7(got), short7(want))
+	alertDeployFreshness(ctx, msg)
+	return fmt.Errorf("%s", msg)
+}
+
+func fetchAndResolveOriginMain(repoDir string) (string, error) {
+	if out, err := runCaptureDir(repoDir, "git", "fetch", "origin", "main"); err != nil {
+		return "", fmt.Errorf("fetch: %w (%s)", err, strings.TrimSpace(out))
+	}
+	return git.RevParse(repoDir, "origin/main")
+}
+
+// alertDeployFreshness makes the divergence visible on both surfaces the
+// operator watches: the Pipeline topic (via the stock notifier path) and the
+// systemd journal. A DB failure must not turn the alarm into silence — the
+// journal line is always written first.
+func alertDeployFreshness(ctx context.Context, msg string) {
+	log.Printf("deploy: FRESHNESS ALERT: %s", msg)
+	if err := connectDB(); err != nil {
+		log.Printf("deploy: freshness alarm could not reach the DB (Pipeline topic): %v", err)
+		return
+	}
+	if pool == nil {
+		return
+	}
+	pipeline.Notifyf(ctx, pool, "🚨 %s", msg)
 }
 
 // ---- swap helpers ----------------------------------------------------------

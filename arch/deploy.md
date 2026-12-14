@@ -1,9 +1,10 @@
 # Deploy — `maquinista deploy`
 
 How already-merged main changes reach the barceloneta runtime. The verb
-internalizes `scripts/deploy-barceloneta.sh` (MAQ-23); Otavio's
-auto-deploy-on-new-master-commit wiring (out of scope there) invokes this
-same verb later.
+internalizes `scripts/deploy-barceloneta.sh` (MAQ-23). Since MAQ-360 the
+pipeline itself requests the deploy after every merge via a systemd path
+unit; the verb waits for the pipeline to go idle, then pulls/builds/migrates/
+swaps. See [ADR-0024](../ADRs/0024-post-merge-deploy.md).
 
 > **Target state (2026-12-06):** per
 > [ADR-0020](../ADRs/0020-edge-delivery-topology.md) the engine tier
@@ -26,7 +27,7 @@ same verb later.
 ## The verb
 
 ```
-maquinista deploy [--dry-run] [--yes]
+maquinista deploy [--dry-run] [--yes] [--wait-idle] [--check-freshness]
 ```
 
 Runs **on the box**. Repo resolution: `MAQUINISTA_DEPLOY_DIR` > dir of
@@ -48,7 +49,16 @@ Preflight — all refusals are hard except where `--yes` is noted:
    status != 'dead'` (the `uq_agents_task_live` predicate): a restart
    kills every tmux pane, decapitating task-bound workers. Refused
    unless `--yes`; swaps are only safe between rounds. DB unreachable ⇒
-   refuse without `--yes` (can't verify safety).
+   refuse without `--yes` (can't verify safety). With `--wait-idle` this
+   refusal becomes a drain wait instead: poll until no live task-bound
+   agent **and** no `merge_queue` row in `pending`/`merging`, bounded by
+   `MAQUINISTA_DEPLOY_WAIT_TIMEOUT` (default `6h`). The check runs once
+   before the build and again immediately before `systemctl stop`, so a
+   task starting during a multi-minute build aborts the swap.
+
+`--check-freshness` is the hourly guard (systemd timer): fetch
+`origin/main`, read the binary's embedded `vcs.revision` (the value
+`go version -m` prints), and alarm on divergence. It never deploys.
 
 `--dry-run` prints the plan after running the read-only preflight and
 exits 0 — nothing is pulled, built, or restarted.
@@ -82,6 +92,61 @@ Execution order:
    reconciled from the DB on start (`reconcile_agents.go`), so no pane
    restoration is needed beyond the daemon restart.
 
+## Post-merge trigger (MAQ-360 / ADR-0024)
+
+The merge executor writes a durable request after a successful squash,
+before the task worktree is removed:
+
+- `finishMergeGH` → `internal/deploy.RequestDeploy` drops
+  `<runtime>/.deploy-requests/<sha>-<unixnano>.request`;
+- a merge in a **foreign repo** is a quiet no-op (the request path only
+  exists when the merged repo root equals the runtime checkout, the same
+  resolution the verb uses);
+- `maquinista-deploy.path` watches `.deploy-requests/*.request` and starts
+  `maquinista-deploy.service`;
+- `scripts/deploy-on-merge.sh` drains the requests through
+  `maquinista deploy --wait-idle`, removes only the request files present
+  before the deploy (a merge during the build loops), and keeps them on
+  failure so systemd's `Restart=on-failure` retries;
+- the service is independent of `maquinista.service` — it must survive the
+  stop/start the deploy performs.
+
+The pipeline never invokes the restart in-process: the orchestrator's
+control group would be stopped with it. The old external
+`maq_deploy_sync.sh` cron is retired at cutover; two deploy triggers are
+not allowed.
+
+## Freshness alarm
+
+`maquinista-deploy-freshness.timer` runs hourly (persistent, 5 min
+jitter):
+
+```
+maquinista deploy --check-freshness
+```
+
+It fetches `origin/main`, reads the runtime binary's build info via
+`debug/buildinfo` (same `vcs.revision` as `go version -m`), and on any
+divergence — stale, unreadable build info, fetch failure — writes a
+`FRESHNESS ALERT` journal line, sends a Pipeline-topic note through the
+stock notifier, and exits non-zero. It does not repair; the post-merge
+path is the repair.
+
+### Installing the units (cutover, once per box)
+
+```bash
+sudo cp scripts/systemd/maquinista-deploy.{path,service} /etc/systemd/system/
+sudo cp scripts/systemd/maquinista-deploy-freshness.{service,timer} /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now maquinista-deploy.path maquinista-deploy-freshness.timer
+```
+
+Then delete the Hermes cron entry whose command is `maq_deploy_sync.sh`
+(and the script itself). It was never part of this repository; removing
+the external job is the operator cutover step. Rollback is disabling the
+path unit + timer — the manual verb and playa trampoline still work.
+
+
 ## Invariants
 
 - Deploy is **pull-based and push-gated**: the box never ships code that
@@ -89,9 +154,12 @@ Execution order:
 - The orchestrator's own binary is only replaced while the unit is
   stopped — no half-old process, no ETXTBSY.
 - Restarts are destructive to tmux panes by design; the mid-flight check
-  + `--yes` is the only sanctioned override, and reconciliation (not
-  pane preservation) is the recovery story.
+  + `--yes` is the only sanctioned manual override, and reconciliation
+  (not pane preservation) is the recovery story. The automated path uses
+  `--wait-idle`, never `--yes`.
+- The path unit, request files and freshness timer are the post-merge
+  contract. Do not add a second automated deploy trigger (cron, watcher,
+  webhook) beside them without removing the old one.
 - The script keeps working as the playa trampoline until the deployed
-  binary itself carries the verb (one script deploy after this lands);
-  after that, `ssh barceloneta 'code/maquinista/maquinista deploy'` or
-  the future master-commit hook replaces it.
+  binary itself carries the verb; after that, `ssh barceloneta
+  'code/maquinista/maquinista deploy'` remains the manual escape hatch.
