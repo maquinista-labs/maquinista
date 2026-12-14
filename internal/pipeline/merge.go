@@ -21,6 +21,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/maquinista-labs/maquinista/internal/db"
+	"github.com/maquinista-labs/maquinista/internal/deploy"
 	"github.com/maquinista-labs/maquinista/internal/git"
 )
 
@@ -937,6 +938,12 @@ func finishMergeGH(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfig, fan
 	notifyTaskf(ctx, pool, taskID, "✅ %s merged — PR #%d squash-merged into %s.%s",
 		taskTitle(ctx, pool, taskID), pr, base, commitLinkSuffix(prURLof(ctx, pool, taskID), mergeSHA))
 
+	// Post-merge deploy trigger (ADR-0024). The worktree still exists here;
+	// CommonDir resolves the runtime checkout, and a foreign-repo merge is a
+	// quiet no-op. The request file is consumed by the systemd deploy service,
+	// never by this process — the orchestrator cannot restart itself.
+	requestDeployAfterMerge(wt, mergeSHA)
+
 	// 7. Board sync (best-effort — the sync loop self-heals on next tick).
 	if prov != nil && info.IssueID != "" {
 		if cols, err := prov.Columns(ctx, teamID); err == nil {
@@ -968,6 +975,26 @@ func finishMergeGH(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfig, fan
 
 	log.Printf("pipeline: merge %s merged PR #%d (%s)", taskID, pr, mergeSHA)
 	return nil
+}
+
+// requestDeployAfterMerge drops a systemd path-unit trigger when the merge
+// landed in the runtime checkout. Same-repo worktrees resolve to the main
+// checkout via --git-common-dir; a task targeting a foreign repository is
+// skipped by internal/deploy (repo mismatch), so it can never redeploy us.
+func requestDeployAfterMerge(wt, mergeSHA string) {
+	root, err := git.CommonDir(wt)
+	if err != nil {
+		log.Printf("pipeline: post-merge deploy request skipped (repo root unreadable): %v", err)
+		return
+	}
+	path, requested, err := deploy.RequestDeploy(root, mergeSHA)
+	if err != nil {
+		log.Printf("pipeline: post-merge deploy request failed: %v", err)
+		return
+	}
+	if requested {
+		log.Printf("pipeline: post-merge deploy requested for %s (%s)", shortSHA(mergeSHA), path)
+	}
 }
 
 // parkMergeConflict records a rebase conflict: queue entry → conflict, task

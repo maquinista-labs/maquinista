@@ -1,0 +1,13 @@
+[Unit]
+Description=Trigger maquinista deploy when the pipeline drops a merge request
+Documentation=file:///home/barceloneta/code/maquinista/arch/deploy.md
+
+[Path]
+# One unique .request file per merge (ADR-0024). The deploy service drains all
+# of them; using a glob means a new merge cannot be lost behind another merge's
+# request filename.
+PathExistsGlob=/home/barceloneta/code/maquinista/.deploy-requests/*.request
+Unit=maquinista-deploy.service
+
+[Install]
+WantedBy=paths.target

@@ -34,3 +34,6 @@ docker/pgdata/
 
 # MCP shim binary (root-anchored like /maquinista)
 /mcp-maquinista
+
+# Post-merge deploy requests (ADR-0024)
+/.deploy-requests/

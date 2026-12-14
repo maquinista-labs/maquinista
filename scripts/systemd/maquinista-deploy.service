@@ -1,0 +1,28 @@
+[Unit]
+Description=Deploy maquinista after a pipeline merge request (waits for idle)
+Documentation=file:///home/barceloneta/code/maquinista/arch/deploy.md
+Wants=network-online.target
+After=network-online.target
+# Deliberately NOT BoundTo/PartOf maquinista.service: this unit must survive
+# the stop/start the deploy performs on the orchestrator.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=barceloneta
+Group=barceloneta
+WorkingDirectory=/home/barceloneta/code/maquinista
+Environment=MAQUINISTA_DEPLOY_DIR=/home/barceloneta/code/maquinista
+Environment=MAQUINISTA_DEPLOY_REQUEST_DIR=/home/barceloneta/code/maquinista/.deploy-requests
+Environment=PATH=/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/home/barceloneta/code/maquinista/scripts/deploy-on-merge.sh
+# A failed deploy keeps its request file; retry rather than lose the merge.
+# Deterministic failures (stale dashboard bundle) stay visible in the journal
+# and in the hourly freshness alarm until an operator fixes the bundle.
+Restart=on-failure
+RestartSec=2min
+TimeoutStopSec=30s
+
+# No NoNewPrivileges here: the deploy invokes `sudo -n systemctl stop/start`.
+PrivateTmp=yes
+ProtectSystem=full

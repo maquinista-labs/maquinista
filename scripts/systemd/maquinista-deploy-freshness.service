@@ -1,0 +1,16 @@
+[Unit]
+Description=Hourly maquinista deploy freshness check (binary revision vs origin/main)
+Documentation=file:///home/barceloneta/code/maquinista/arch/deploy.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=barceloneta
+Group=barceloneta
+WorkingDirectory=/home/barceloneta/code/maquinista
+Environment=MAQUINISTA_DEPLOY_DIR=/home/barceloneta/code/maquinista
+Environment=PATH=/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/home/barceloneta/code/maquinista/maquinista deploy --check-freshness
+# Exit 1 on divergence is the alarm; the journal line + Pipeline-topic note
+# are emitted by the verb before returning.
