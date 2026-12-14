@@ -33,6 +33,12 @@ and `operator` is mutually exclusive with the machine-claimable labels.
    change as the closure event; an operator card left in `Todo` reads as an
    unpaid human debt.
 
+**Where to look:** the dashboard **Operator** page (`/operator`) lists the
+active operator cards oldest first — ID, title, Linear link, age, and the
+last watcher event — from the local mirror. Its empty state, **"no human
+action pending"**, means the machine is waiting on nobody. It is a read-only
+view; close cards on the board.
+
 ## Template
 
 ```markdown

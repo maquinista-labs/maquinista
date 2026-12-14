@@ -201,7 +201,14 @@ remains the source of truth.
   card: board state/labels, active flag, aging and anomaly anchors, and the
   announcement ledgers (`entry_announced_at`, `last_ping_at`,
   `anomaly_announced_at`, `closed_at`). This is also the local mirror the
-  OC-3 dashboard Operator view will read; it never calls Linear.
+  dashboard Operator view reads; the view never calls Linear.
+- **Dashboard view (OC-3)** — `/operator` in `maquinista-ui` answers "what do
+  I owe the machine": active `operator` rows from `operator_queue_state`,
+  sorted oldest first, with ID, title, Linear link, age, and last watcher
+  event. Empty state is the explicit **"no human action pending"**. The
+  page's `GET /api/operator` is a direct local-mirror read in this phase;
+  MAQ-87/88 move it behind the gateway `dashboard:read` surface without
+  changing the semantics.
 - **Topic provisioning** — the bot's topic provisioner (`ensureOperatorQueueTopic`,
   same path as `ensurePipelineTopic`) creates the "Operator queue" topic +
   owner binding for the synthetic `operator` agent when the seed row exists

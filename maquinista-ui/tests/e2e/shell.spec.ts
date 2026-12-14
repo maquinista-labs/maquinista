@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 
 /**
- * Shell smoke tests: header, bottom nav (3 tabs), routing, theme toggle.
+ * Shell smoke tests: header, bottom nav (4 tabs), routing, theme toggle.
  */
 
 test.describe("dashboard shell", () => {
@@ -17,7 +17,7 @@ test.describe("dashboard shell", () => {
     await expect(header).toContainText("maquinista");
   });
 
-  test("bottom nav has three tabs and active state", async ({ page }) => {
+  test("bottom nav has four tabs and active state", async ({ page }) => {
     await page.goto("/agents");
     const nav = page.getByTestId("bottom-nav");
     await expect(nav).toBeVisible();
@@ -25,6 +25,7 @@ test.describe("dashboard shell", () => {
     await expect(page.getByTestId("nav-agents")).toBeVisible();
     await expect(page.getByTestId("nav-inbox")).toBeVisible();
     await expect(page.getByTestId("nav-jobs")).toBeVisible();
+    await expect(page.getByTestId("nav-operator")).toBeVisible();
 
     // The agents tab is marked current.
     await expect(page.getByTestId("nav-agents")).toHaveAttribute(
@@ -54,6 +55,7 @@ test.describe("dashboard shell", () => {
       ["/agents", "Agents"],
       ["/inbox", "Inbox"],
       ["/jobs", "Jobs"],
+      ["/operator", "Operator"],
     ] as const) {
       await page.goto(href);
       await expect(

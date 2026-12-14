@@ -61,6 +61,7 @@ export async function cleanTables(): Promise<void> {
     await c.query("TRUNCATE TABLE agent_inbox CASCADE");
     await c.query("TRUNCATE TABLE scheduled_jobs CASCADE");
     await c.query("TRUNCATE TABLE webhook_handlers CASCADE");
+    await c.query("TRUNCATE TABLE operator_queue_state");
     await c.query("TRUNCATE TABLE agent_settings CASCADE");
     await c.query("TRUNCATE TABLE agents CASCADE");
     // sandbox_egress_audit has NO FK on agents (migration 043 — the
@@ -204,6 +205,62 @@ export async function insertTurnCost(args: {
     id = r.rows[0].id;
   });
   return id;
+}
+
+/** insertOperatorCard writes one operator_queue_state mirror row — the
+ * local table the OC-2 watcher maintains and the /operator view reads. */
+export async function insertOperatorCard(args: {
+  issueId: string;
+  issueKey: string;
+  title: string;
+  url?: string;
+  boardState?: string;
+  queuedAt?: Date;
+  entryAnnouncedAt?: Date | null;
+  lastPingAt?: Date | null;
+  operatorLabel?: boolean;
+  active?: boolean;
+}): Promise<void> {
+  const {
+    issueId,
+    issueKey,
+    title,
+    url = `https://linear.app/brisaai/issue/${issueKey}`,
+    boardState = "Todo",
+    queuedAt = new Date(Date.now() - 3 * 86_400_000),
+    entryAnnouncedAt = queuedAt,
+    lastPingAt = queuedAt,
+    operatorLabel = true,
+    active = true,
+  } = args;
+  await withDb(async (c) => {
+    await c.query(
+      `INSERT INTO operator_queue_state
+         (issue_id, issue_key, title, url, board_state,
+          operator_label, active, queued_at, entry_announced_at,
+          last_ping_at, last_seen_at, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NOW(),NOW())
+       ON CONFLICT (issue_id) DO UPDATE SET
+         issue_key=EXCLUDED.issue_key, title=EXCLUDED.title,
+         url=EXCLUDED.url, board_state=EXCLUDED.board_state,
+         operator_label=EXCLUDED.operator_label,
+         active=EXCLUDED.active, queued_at=EXCLUDED.queued_at,
+         entry_announced_at=EXCLUDED.entry_announced_at,
+         last_ping_at=EXCLUDED.last_ping_at, updated_at=NOW()`,
+      [
+        issueId,
+        issueKey,
+        title,
+        url,
+        boardState,
+        operatorLabel,
+        active,
+        queuedAt,
+        entryAnnouncedAt,
+        lastPingAt,
+      ],
+    );
+  });
 }
 
 /** insertScheduledJob writes one scheduled_jobs row. */
