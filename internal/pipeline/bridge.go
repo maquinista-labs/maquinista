@@ -153,10 +153,6 @@ func ClaimIssueParked(ctx context.Context, pool *pgxpool.Pool, iss Issue, teamID
 	return claimIssue(ctx, pool, iss, teamID, project, nil, "pending_approval", observation, false)
 }
 
-// claimIssue is the shared claim transaction. status is "ready" for ordinary
-// claims and "pending_approval" for a refused claim; observation is written
-// to task_context (kind observation) only when non-empty.
-//
 // taskStatusOwnsPipeline reports whether a mapped task is still an active
 // owner of its ticket. These are the statuses that will themselves move the
 // task forward; a card for one of them appearing in Todo is sync lag, not a
@@ -186,6 +182,10 @@ func taskStatusOwnsPipeline(status string) bool {
 // sync had already recorded the old derived column so it never re-pushed.
 // That is the MAQ-358 class (Todo + pipeline label, no live pipeline task)
 // the ops validator keeps flagging.
+//
+// claimIssue is the shared claim transaction. status is "ready" for ordinary
+// claims and "pending_approval" for a refused claim; observation is written
+// to task_context (kind observation) only when non-empty.
 func claimIssue(ctx context.Context, pool *pgxpool.Pool, iss Issue, teamID, project string, worktree *string, status, observation string, reclaimStale bool) (bool, error) {
 	tx, err := pool.Begin(ctx)
 	if err != nil {
@@ -215,9 +215,18 @@ func claimIssue(ctx context.Context, pool *pgxpool.Pool, iss Issue, teamID, proj
 			// deliberately moved after the task parked: otherwise a card
 			// still catching up with the sync loop (the task just parked,
 			// the card not yet mirrored) would be claimed as a duplicate.
-			// Providers without timestamps keep the Todo-is-intake rule.
-			if mappedStatus != "done" && !iss.UpdatedAt.IsZero() && !iss.UpdatedAt.After(mappedSince) {
-				return false, nil
+			// A failed mapping without a provider timestamp keeps the
+			// Todo-is-intake rule; a pending_approval mapping does not — it
+			// is a bridge-authored refusal waiting for a human, and
+			// re-claiming it on every tick would clone the parked task.
+			if mappedStatus != "done" {
+				if iss.UpdatedAt.IsZero() {
+					if mappedStatus == "pending_approval" {
+						return false, nil
+					}
+				} else if !iss.UpdatedAt.After(mappedSince) {
+					return false, nil
+				}
 			}
 			reclaiming = true
 			oldTaskStatus = mappedStatus

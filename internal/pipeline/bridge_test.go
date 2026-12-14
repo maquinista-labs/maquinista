@@ -686,7 +686,10 @@ func TestClaimReady_ReclaimsNonLiveMappings(t *testing.T) {
 			SET pending_state = 'Needs Human', last_synced_state = 'Needs Human'
 			WHERE issue_id = $1`, iss.ID)
 
-		seen, claimed, err = claimReady(ctx, pool, prov, cfg)
+		// The human moved the card back to Todo after the task parked: the
+		// provider's updatedAt is the board-move evidence the guard reads.
+		iss.UpdatedAt = time.Now().Add(time.Minute)
+		seen, claimed, err = claimReady(ctx, pool, &fakeTickets{todo: []Issue{iss}}, cfg)
 		if err != nil || seen != 1 || claimed != 1 {
 			t.Fatalf("%s: reclaim: seen=%d claimed=%d err=%v, want 1/1", stale, seen, claimed, err)
 		}
@@ -717,6 +720,43 @@ func TestClaimReady_ReclaimsNonLiveMappings(t *testing.T) {
 		}
 	}
 
+	// A timestamp-less pending_approval park is not Todo-is-intake: without
+	// board-move evidence, reclaiming it on every tick would clone the
+	// parked task (the refused-claim shape). It stays a single-owner no-op.
+	parked := seedIssue(62)
+	parkedProv := &fakeTickets{todo: []Issue{parked}}
+	if _, claimed, err := claimReady(ctx, pool, parkedProv, cfg); err != nil || claimed != 1 {
+		t.Fatalf("parked-no-timestamp: first claim: claimed=%d err=%v, want 1", claimed, err)
+	}
+	execOK(t, pool, `
+		UPDATE tasks SET status = 'pending_approval'
+		WHERE metadata->>'ticket_issue_id' = $1`, parked.ID)
+	seen, claimed, err := claimReady(ctx, pool, &fakeTickets{todo: []Issue{parked}}, cfg)
+	if err != nil || seen != 1 || claimed != 0 {
+		t.Fatalf("parked-no-timestamp: second tick: seen=%d claimed=%d err=%v, want 1/0", seen, claimed, err)
+	}
+	var parkedTasks int
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*) FROM tasks WHERE metadata->>'ticket_issue_id' = $1`, parked.ID).Scan(&parkedTasks); err != nil || parkedTasks != 1 {
+		t.Errorf("parked-no-timestamp: task rows = %d (err=%v), want exactly 1", parkedTasks, err)
+	}
+
+	// A failed mapping without a provider timestamp still keeps the
+	// Todo-is-intake rule: unlike a park it is not a bridge-authored human
+	// wait, and its old task already ran, so Todo means run it again.
+	failedZero := seedIssue(63)
+	failedZeroProv := &fakeTickets{todo: []Issue{failedZero}}
+	if _, claimed, err := claimReady(ctx, pool, failedZeroProv, cfg); err != nil || claimed != 1 {
+		t.Fatalf("failed-no-timestamp: first claim: claimed=%d err=%v, want 1", claimed, err)
+	}
+	execOK(t, pool, `
+		UPDATE tasks SET status = 'failed'
+		WHERE metadata->>'ticket_issue_id' = $1`, failedZero.ID)
+	seen, claimed, err = claimReady(ctx, pool, &fakeTickets{todo: []Issue{failedZero}}, cfg)
+	if err != nil || seen != 1 || claimed != 1 {
+		t.Fatalf("failed-no-timestamp: second tick: seen=%d claimed=%d err=%v, want 1/1", seen, claimed, err)
+	}
+
 	// A stale timestamp is not a board move: the card simply has not been
 	// mirrored since the task parked. Reclaiming here would duplicate work
 	// on the next bridge tick, before sync has a chance to push Needs Human.
@@ -729,7 +769,7 @@ func TestClaimReady_ReclaimsNonLiveMappings(t *testing.T) {
 		UPDATE tasks SET status = 'pending_approval'
 		WHERE metadata->>'ticket_issue_id' = $1`, lagging.ID)
 	lagging.UpdatedAt = time.Now().Add(-time.Hour)
-	seen, claimed, err := claimReady(ctx, pool, &fakeTickets{todo: []Issue{lagging}}, cfg)
+	seen, claimed, err = claimReady(ctx, pool, &fakeTickets{todo: []Issue{lagging}}, cfg)
 	if err != nil || seen != 1 || claimed != 0 {
 		t.Fatalf("lagging: second tick: seen=%d claimed=%d err=%v, want 1/0", seen, claimed, err)
 	}
