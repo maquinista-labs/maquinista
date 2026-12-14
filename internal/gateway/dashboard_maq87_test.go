@@ -24,8 +24,25 @@ func TestDashboardRoutes_ReadActAndAudit(t *testing.T) {
 		t.Fatalf("GET /api/agents = %d (%v); want 200", resp.StatusCode, body)
 	}
 	agents, ok := body["agents"].([]any)
-	if !ok || len(agents) != 2 {
-		t.Fatalf("agents payload = %v; want the two seeded agents", body)
+	if !ok {
+		t.Fatalf("agents payload = %v; want an agents array", body)
+	}
+	// Migrations seed synthetic notifier agents, so assert the fixture agents
+	// are present rather than pinning the fleet to exactly two rows.
+	seen := map[string]bool{}
+	for _, raw := range agents {
+		row, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if id, _ := row["id"].(string); id != "" {
+			seen[id] = true
+		}
+	}
+	for _, want := range []string{"atlas", "beta"} {
+		if !seen[want] {
+			t.Fatalf("agents payload = %v; missing seeded agent %q", body, want)
+		}
 	}
 
 	// /dashboard/* is the explicit UI alias for the same canonical surface.
