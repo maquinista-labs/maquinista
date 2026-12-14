@@ -55,7 +55,7 @@ func (i linearIssue) labelNames() []string {
 }
 
 func (i linearIssue) toIssue() Issue {
-	return Issue{ID: i.ID, Key: i.Identifier, Title: i.Title, Description: i.Description, URL: i.URL, Labels: i.labelNames()}
+	return Issue{ID: i.ID, Key: i.Identifier, Title: i.Title, Description: i.Description, URL: i.URL, UpdatedAt: i.UpdatedAt, Labels: i.labelNames()}
 }
 
 func (i linearIssue) toOperatorIssue() OperatorIssue {
@@ -210,7 +210,7 @@ func (c *LinearClient) TodoIssues(ctx context.Context, teamID string) ([]linearI
 	    labels: { some: { name: { in: ["pipeline", "heal"] } } }
 	  },
 	  first: 250, after: $after
-	) { nodes { id identifier title description url labels { nodes { name } } }
+	) { nodes { id identifier title description url updatedAt labels { nodes { name } } }
 	    pageInfo { hasNextPage endCursor } } }`
 	// labels { nodes { name } } rides the SAME query shape (ADR-0016 R-01,
 	// R-00 spike MAQ-63/PR #73 proved it live, filter unchanged); the target-

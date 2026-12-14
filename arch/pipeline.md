@@ -33,13 +33,20 @@ provider implementation (`linear.go` for Linear).
   - a `ticket_issue_map` row — `pending_state` = "In Progress"
 - the map row's primary key is the provider issue ID, so the INSERT **is**
   the claim: `ON CONFLICT DO NOTHING` + rollback makes re-claims no-ops
-- **board-driven re-entry:** a card moved back to Todo after its mapped task
-  reached `done` is intake again. The intake pass claims it as a fresh task
-  and repoints `ticket_issue_map.task_id` in the same transaction (the completed
-  task stays in the record, with a re-entry observation on the new row). A
-  mapping to any non-`done` task keeps the single-owner no-op. Without this the
-  map row would block the issue forever — the other MAQ-86 shape (Todo +
-  pipeline label, no active task)
+- **board-driven re-entry:** a card in Todo whose mapped task no longer owns
+  the pipeline is intake again. "Owns" means a live status (`ready`,
+  `claimed`, `review`, `changes_requested`, `ready_to_merge`); `done`,
+  `failed`, and the `pending_approval` park do not. The intake pass claims it
+  as a fresh task and repoints `ticket_issue_map.task_id` in the same
+  transaction (the old task stays in the record, with a re-entry observation
+  on the new row). A mapping to a live task keeps the single-owner no-op.
+  For non-`done` stale mappings the card's provider `updatedAt` must be newer
+  than the task's `status_since`: that is the difference between a deliberate
+  move back to Todo and a card the sync loop simply has not mirrored yet
+  (providers without timestamps keep the Todo-is-intake rule). Without this
+  the map row would block the issue forever — the other MAQ-86 shape (Todo +
+  pipeline label, no active task), and the MAQ-358 class where a promoted
+  card's old mapping was failed/pending
 - **Repo registry (ADR-0016 R-02):** `MAQUINISTA_REPOS` (`internal/pipeline/repos.go`)
   maps a ticket's `repo:<slug>` label to the repo it targets — slug →
   `{path, base, gate}` (inline JSON env value or `@/path/to/file`). Defaults:

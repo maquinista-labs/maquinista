@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/maquinista-labs/maquinista/internal/db"
@@ -651,5 +652,105 @@ func TestClaimReady_ReclaimsCompletedMapping(t *testing.T) {
 	seen, claimed, err = claimReady(ctx, pool, prov, cfg)
 	if err != nil || seen != 1 || claimed != 0 {
 		t.Fatalf("post-reclaim tick: seen=%d claimed=%d err=%v, want 1/0", seen, claimed, err)
+	}
+}
+
+// TestClaimReady_ReclaimsNonLiveMappings pins the MAQ-358 fix: a Todo card
+// whose mapped task is parked or terminal (not just done) was blocked by the
+// single-owner map row forever. A card promoted back to Todo must re-enter
+// intake as a fresh task; a mapping to a live task keeps the no-op.
+func TestClaimReady_ReclaimsNonLiveMappings(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	cfg := TicketsConfig{TeamID: "team-maq", Project: "brisa"}
+
+	for i, stale := range []string{"pending_approval", "failed"} {
+		iss := seedIssue(50 + i)
+		prov := &fakeTickets{todo: []Issue{iss}}
+
+		seen, claimed, err := claimReady(ctx, pool, prov, cfg)
+		if err != nil || seen != 1 || claimed != 1 {
+			t.Fatalf("%s: first claim: seen=%d claimed=%d err=%v, want 1/1", stale, seen, claimed, err)
+		}
+		var oldTaskID string
+		if err := pool.QueryRow(ctx, `
+			SELECT task_id FROM ticket_issue_map WHERE issue_id = $1`, iss.ID).Scan(&oldTaskID); err != nil {
+			t.Fatalf("%s: map row: %v", stale, err)
+		}
+		execOK(t, pool, `UPDATE tasks SET status = $2 WHERE id = $1`, oldTaskID, stale)
+
+		// The board already recorded the old derived column (the exact drift
+		// shape: sync has nothing left to push, so only intake can recover).
+		execOK(t, pool, `
+			UPDATE ticket_issue_map
+			SET pending_state = 'Needs Human', last_synced_state = 'Needs Human'
+			WHERE issue_id = $1`, iss.ID)
+
+		seen, claimed, err = claimReady(ctx, pool, prov, cfg)
+		if err != nil || seen != 1 || claimed != 1 {
+			t.Fatalf("%s: reclaim: seen=%d claimed=%d err=%v, want 1/1", stale, seen, claimed, err)
+		}
+		var newTaskID, status, oldStatus, note string
+		if err := pool.QueryRow(ctx, `
+			SELECT m.task_id, t.status
+			FROM   ticket_issue_map m JOIN tasks t ON t.id = m.task_id
+			WHERE  m.issue_id = $1`, iss.ID).Scan(&newTaskID, &status); err != nil {
+			t.Fatalf("%s: remapped task: %v", stale, err)
+		}
+		if newTaskID == oldTaskID {
+			t.Errorf("%s: map row still points at the stale task; want a fresh task", stale)
+		}
+		if status != "ready" {
+			t.Errorf("%s: new task status = %q, want ready", stale, status)
+		}
+		if err := pool.QueryRow(ctx, `SELECT status FROM tasks WHERE id = $1`, oldTaskID).Scan(&oldStatus); err != nil || oldStatus != stale {
+			t.Errorf("%s: old task status = %q (err=%v), want %q preserved", stale, oldStatus, err, stale)
+		}
+		if err := pool.QueryRow(ctx, `
+			SELECT content FROM task_context
+			WHERE task_id = $1 AND kind = 'observation'
+			ORDER BY created_at DESC LIMIT 1`, newTaskID).Scan(&note); err != nil {
+			t.Fatalf("%s: reclaim observation: %v", stale, err)
+		}
+		if !strings.Contains(note, "re-entered the pipeline") || !strings.Contains(note, stale) {
+			t.Errorf("%s: observation %q must name the re-entry and the stale status", stale, note)
+		}
+	}
+
+	// A stale timestamp is not a board move: the card simply has not been
+	// mirrored since the task parked. Reclaiming here would duplicate work
+	// on the next bridge tick, before sync has a chance to push Needs Human.
+	lagging := seedIssue(61)
+	laggingProv := &fakeTickets{todo: []Issue{lagging}}
+	if _, claimed, err := claimReady(ctx, pool, laggingProv, cfg); err != nil || claimed != 1 {
+		t.Fatalf("lagging: first claim: claimed=%d err=%v, want 1", claimed, err)
+	}
+	execOK(t, pool, `
+		UPDATE tasks SET status = 'pending_approval'
+		WHERE metadata->>'ticket_issue_id' = $1`, lagging.ID)
+	lagging.UpdatedAt = time.Now().Add(-time.Hour)
+	seen, claimed, err := claimReady(ctx, pool, &fakeTickets{todo: []Issue{lagging}}, cfg)
+	if err != nil || seen != 1 || claimed != 0 {
+		t.Fatalf("lagging: second tick: seen=%d claimed=%d err=%v, want 1/0", seen, claimed, err)
+	}
+
+	// A live mapping is still a single-owner no-op: the card may merely be
+	// lagging one sync tick, and reclaiming it would duplicate active work.
+	live := seedIssue(60)
+	prov := &fakeTickets{todo: []Issue{live}}
+	if _, claimed, err := claimReady(ctx, pool, prov, cfg); err != nil || claimed != 1 {
+		t.Fatalf("live: first claim: claimed=%d err=%v, want 1", claimed, err)
+	}
+	execOK(t, pool, `
+		UPDATE tasks SET status = 'review'
+		WHERE metadata->>'ticket_issue_id' = $1`, live.ID)
+	seen, claimed, err = claimReady(ctx, pool, prov, cfg)
+	if err != nil || seen != 1 || claimed != 0 {
+		t.Fatalf("live: second tick: seen=%d claimed=%d err=%v, want 1/0", seen, claimed, err)
+	}
+	var n int
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*) FROM tasks WHERE metadata->>'ticket_issue_id' = $1`, live.ID).Scan(&n); err != nil || n != 1 {
+		t.Errorf("live: task rows = %d (err=%v), want exactly 1", n, err)
 	}
 }
