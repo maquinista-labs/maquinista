@@ -1744,6 +1744,21 @@ in lockstep again).
 rebase/conflict legs, and the merge-mode gate are unchanged. Full pattern
 + extension rules: [outbox.md](outbox.md).
 
+### No-artifact re-dispatch (MAQ-367)
+
+An `open_pr` intent whose branch fails the MAQ-350 delivery gate (empty
+branch, lost guest tree, a leg that never pushed) can never create a PR,
+so retrying it only burns attempts until `failIntent` parks the task.
+Since MAQ-367 that refusal is a state transition instead: the drainer
+flips `ready_to_merge → ready` (`redispatchUndelivered` in
+`outbox.go`), records the delivery fact in `task_context`, clears the
+claim/done/PR-state, completes the intent, and lets the task scheduler
+mint a fresh implementor. Three such re-dispatches on one task are the
+budget; the next lands `pending_approval` so a reviewer that keeps
+approving an empty tree reaches a human. This is the class fix behind a
+NOPR stint (the `readyNoPRAlertPass` / doctor card stay as the loud
+fallback for states the drainer cannot reach).
+
 ### Ready-to-merge ghost backfill (MAQ-326)
 
 The intent insert lives in the transition tx, but tasks that landed under

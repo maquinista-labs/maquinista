@@ -246,6 +246,15 @@ func runOpenPRIntent(ctx context.Context, pool *pgxpool.Pool, g GhRunner, cfg Ou
 	key := taskIssueKey(ctx, pool, intent.TaskID)
 	prURL, err = openPRForTask(ctx, g, intent.TaskID, worktree, title, key, "")
 	if err != nil {
+		// MAQ-367: an approved task whose branch carries NO delivered
+		// artifact is not a mergeable round — the approval was a verdict on
+		// work that never left the agent's tree (a first-token stall or a
+		// lost guest filesystem is not a verdict). Retrying `gh pr create`
+		// can never produce the artifact, so re-dispatch instead of burning
+		// the intent's attempts and parking needs-human.
+		if errors.Is(err, git.ErrNothingDelivered) {
+			return redispatchUndelivered(ctx, pool, intent, err)
+		}
 		return failIntent(ctx, pool, g, cfg, intent, err)
 	}
 
@@ -323,40 +332,33 @@ func openPRForTask(ctx context.Context, g GhRunner, taskID, worktree, title, key
 }
 
 // recordPRURL applies the PR URL to the task with the exact guarded,
-// state-aware semantics of tasks.SetPRUrl (replicated inline —
-// internal/tools/tasks imports this package, so importing it back would be
-// a cycle): the guarded UPDATE only fires when something actually changes,
-// a task already in 'ready_to_merge' KEEPS that status (the approval is
-// banked — the merge enqueue pass picks the task up as soon as the URL
-// stamps in, no reviewer round re-derives it), and the notify wording
-// follows the landed status exactly like SetPRUrl's.
+// state-aware semantics of tasks.SetPRUrl's ready_to_merge arm (replicated
+// inline — internal/tools/tasks imports this package, so importing it back
+// would be a cycle): the guarded UPDATE only fires when something actually
+// changes, the task KEEPS 'ready_to_merge' (the approval is banked — the
+// merge enqueue pass picks the task up as soon as the URL stamps in, no
+// reviewer round re-derives it), and the notify wording follows SetPRUrl's.
 //
-// The template has been state-aware since MAQ-325 (PR #117, on main).
-// Until MAQ-326 this replica deliberately kept the status = 'review' flip,
-// framed as MAQ-320's "PR-exists → re-review" — but that rationale never
-// applied here: the stale-guard in runIntent completes any intent whose
-// task is not 'ready_to_merge', so every PR this drainer records belongs
-// to an already-approved task, and flipping it to 'review' discarded the
-// approval and hid the task from the merge enqueue pass. MAQ-326 (finding
-// B) closes the divergence: parity is now full — guarded UPDATE,
-// exactly-once notify, AND status semantics. Both copies MUST move
-// together (D3).
+// The `status = 'ready_to_merge'` guard is load-bearing for the MAQ-367
+// re-dispatch: runIntent's stale-guard normally proves the status before
+// calling this, but a drainer that claimed the intent just before
+// redispatchUndelivered flipped the task to 'ready' must not resurrect it
+// as 'review' behind a fresh implementor's back. A raced write is a no-op,
+// and the intent still completes (nothing owed).
 func recordPRURL(ctx context.Context, pool *pgxpool.Pool, taskID, url string) error {
-	var landedTitle, landedStatus string
+	var landedTitle string
 	err := pool.QueryRow(ctx, `
 		UPDATE tasks
-		SET pr_url = $2, pr_state = 'open',
-		    status = CASE WHEN status = 'ready_to_merge' THEN status ELSE 'review' END
+		SET pr_url = $2, pr_state = 'open'
 		WHERE id = $1
+		  AND status = 'ready_to_merge'
 		  AND (pr_url IS DISTINCT FROM $2
-		       OR COALESCE(pr_state, '') IS DISTINCT FROM 'open'
-		       OR (status IS DISTINCT FROM 'review'
-		           AND status IS DISTINCT FROM 'ready_to_merge'))
-		RETURNING title, status`, taskID, url).Scan(&landedTitle, &landedStatus)
+		       OR COALESCE(pr_state, '') IS DISTINCT FROM 'open')
+		RETURNING title`, taskID, url).Scan(&landedTitle)
 	if errors.Is(err, pgx.ErrNoRows) {
-		// Guard found nothing to change: either the task is already in the
-		// target state (idempotent re-set — no-op, like SetPRUrl) or it is
-		// gone.
+		// Guard found nothing to change: either the task already records the
+		// URL (idempotent re-set — no-op, like SetPRUrl), it raced out of
+		// ready_to_merge (redispatchUndelivered won), or it is gone.
 		var exists bool
 		if e := pool.QueryRow(ctx,
 			`SELECT EXISTS(SELECT 1 FROM tasks WHERE id = $1)`, taskID).Scan(&exists); e != nil {
@@ -370,12 +372,7 @@ func recordPRURL(ctx context.Context, pool *pgxpool.Pool, taskID, url string) er
 	if err != nil {
 		return fmt.Errorf("record PR url for %s: %w", taskID, err)
 	}
-	if landedStatus == "ready_to_merge" {
-		NotifyTaskf(ctx, pool, taskID, "🔗 %s: PR linked → ready_to_merge kept (no review downgrade).\n🔗 PR: %s",
-			TaskTitle(ctx, pool, taskID), url)
-		return nil
-	}
-	NotifyTaskf(ctx, pool, taskID, "📤 %s: PR opened → review.\n🔗 PR: %s",
+	NotifyTaskf(ctx, pool, taskID, "🔗 %s: PR linked → ready_to_merge kept (no review downgrade).\n🔗 PR: %s",
 		TaskTitle(ctx, pool, taskID), url)
 	return nil
 }
@@ -414,6 +411,128 @@ func readyIntentBackfillPass(ctx context.Context, pool *pgxpool.Pool) error {
 			return err
 		}
 		log.Printf("pipeline: ready-intent backfill: minted open_pr intent for ghost task %s", taskID)
+	}
+	return nil
+}
+
+// noArtifactLedgerPrefix is the task_context prefix redispatchUndelivered
+// stamps. It doubles as the re-dispatch budget ledger: a task that keeps
+// getting approved without a delivered artifact is not allowed to loop
+// forever, so the cap below parks it needs-human (the same terminal escape
+// every other pipeline retry arm has).
+const noArtifactLedgerPrefix = "pipeline: no delivered artifact"
+
+// noArtifactRedispatchCap bounds how many times one task may be sent back
+// to implementation after an approve whose branch carried nothing. The
+// first re-dispatch is the self-heal; repeated approvals of an empty tree
+// are a reviewer/implementor defect and need a human.
+const noArtifactRedispatchCap = 3
+
+// redispatchUndelivered heals a ready_to_merge task whose open_pr intent
+// failed the MAQ-350 delivery gate: the approval is banked, but the branch
+// carries zero commits/files past origin/main, so no PR can ever be opened
+// from it. Instead of failing the intent until the attempt cap parks the
+// task, the state transition is ready_to_merge → ready — the same re-queue
+// the task scheduler already understands — so a fresh implementor redoes
+// the work and the normal review/verdict path re-derives the round.
+//
+// This is the MAQ-367 class fix ("a first-token stall is not a verdict:
+// re-dispatch"). Three identical re-dispatches on one task mean the
+// empty-artifact condition is not transient; the task then parks
+// pending_approval with the delivery fact in its ledger.
+func redispatchUndelivered(ctx context.Context, pool *pgxpool.Pool, intent db.OutboxIntent, cause error) error {
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("redispatch undelivered: begin: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	// completeNoOwed terminalises the intent inside the same transaction that
+	// holds the task lock, then commits. The early-return branches change no
+	// task state, but completing through the pool while this tx is open would
+	// leave the transaction boundary ambiguous (and the FOR UPDATE lock held
+	// while a second connection writes the intent).
+	completeNoOwed := func() error {
+		if err := db.CompleteOutboxIntent(ctx, tx, intent.ID, intent.TaskID); err != nil {
+			return fmt.Errorf("redispatch undelivered: complete intent: %w", err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return fmt.Errorf("redispatch undelivered: commit completion: %w", err)
+		}
+		return nil
+	}
+
+	var status, prURL string
+	if err := tx.QueryRow(ctx, `
+		SELECT status, COALESCE(pr_url, '') FROM tasks WHERE id = $1 FOR UPDATE
+	`, intent.TaskID).Scan(&status, &prURL); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return completeNoOwed()
+		}
+		return fmt.Errorf("redispatch undelivered: load task: %w", err)
+	}
+	if status != "ready_to_merge" || prURL != "" {
+		// Raced out of the stint (a human moved it, or another leg recorded
+		// the PR) — nothing owed by this intent.
+		return completeNoOwed()
+	}
+
+	var prior int
+	if err := tx.QueryRow(ctx, `
+		SELECT count(*) FROM task_context
+		WHERE task_id = $1 AND kind = 'observation'
+		  AND content LIKE $2
+	`, intent.TaskID, noArtifactLedgerPrefix+"%").Scan(&prior); err != nil {
+		return fmt.Errorf("redispatch undelivered: count: %w", err)
+	}
+
+	why := fmt.Sprintf("%s: %v — re-dispatching for a fresh implementation", noArtifactLedgerPrefix, cause)
+	landed, ledgerKind := "ready", "observation"
+	if prior >= noArtifactRedispatchCap {
+		landed, ledgerKind = "pending_approval", "verdict"
+		tag, err := tx.Exec(ctx, `
+			UPDATE tasks SET status = 'pending_approval', claimed_by = NULL, claimed_at = NULL
+			WHERE id = $1 AND status = 'ready_to_merge'
+		`, intent.TaskID)
+		if err != nil {
+			return fmt.Errorf("redispatch undelivered: park: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			return completeNoOwed()
+		}
+		why = fmt.Sprintf("VERDICT: request_changes — %s; %d re-dispatches already spent, parking needs-human", noArtifactLedgerPrefix, prior)
+	} else {
+		tag, err := tx.Exec(ctx, `
+			UPDATE tasks
+			SET    status = 'ready', claimed_by = NULL, claimed_at = NULL,
+			       done_at = NULL, pr_state = NULL
+			WHERE  id = $1 AND status = 'ready_to_merge'
+		`, intent.TaskID)
+		if err != nil {
+			return fmt.Errorf("redispatch undelivered: requeue: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			return completeNoOwed()
+		}
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO task_context (task_id, kind, content)
+		VALUES ($1, $2, $3)
+	`, intent.TaskID, ledgerKind, why); err != nil {
+		return fmt.Errorf("redispatch undelivered: ledger: %w", err)
+	}
+	if err := completeNoOwed(); err != nil {
+		return err
+	}
+
+	if landed == "ready" {
+		NotifyTaskf(ctx, pool, intent.TaskID,
+			"🔁 %s: approval had no delivered artifact (%v) — sent back to implementation for a fresh attempt. No action needed.",
+			TaskTitle(ctx, pool, intent.TaskID), cause)
+	} else {
+		NotifyTaskf(ctx, pool, intent.TaskID,
+			"🆘 %s: approved work repeatedly carried no delivered artifact (%v) — the machine gave up and is waiting for you.",
+			TaskTitle(ctx, pool, intent.TaskID), cause)
 	}
 	return nil
 }
