@@ -224,7 +224,7 @@ func TestGateFlowThroughRouter(t *testing.T) {
 		saw = append(saw, r.URL.Path)
 		mu.Unlock()
 		switch r.URL.Path {
-		case "/healthz":
+		case "/healthz", "/kpis":
 			w.WriteHeader(http.StatusOK)
 		case "/stream":
 			w.Header().Set("Content-Type", "text/event-stream")
@@ -281,6 +281,19 @@ func TestGateFlowThroughRouter(t *testing.T) {
 		t.Fatalf("authenticated /api/healthz = %d; want 200", resp.StatusCode)
 	}
 
+	// The router token must carry dashboard:read for the UI's authenticated
+	// REST surface, not merely the gateway's unauthenticated probe.
+	kpisReq, _ := http.NewRequest(http.MethodGet, router.URL+"/api/kpis", nil)
+	kpisReq.Header.Set("Cookie", cookie)
+	resp, err = http.DefaultClient.Do(kpisReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("authenticated /api/kpis = %d; want 200", resp.StatusCode)
+	}
+
 	streamReq, _ := http.NewRequest(http.MethodGet, router.URL+"/api/stream", nil)
 	streamReq.Header.Set("Cookie", cookie)
 	resp, err = http.DefaultClient.Do(streamReq)
@@ -295,9 +308,14 @@ func TestGateFlowThroughRouter(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	want := []string{"/healthz", "/stream"}
-	if len(saw) != len(want) || saw[0] != want[0] || saw[1] != want[1] {
+	want := []string{"/healthz", "/kpis", "/stream"}
+	if len(saw) != len(want) {
 		t.Fatalf("upstream paths = %v; want %v", saw, want)
+	}
+	for i := range want {
+		if saw[i] != want[i] {
+			t.Fatalf("upstream paths = %v; want %v", saw, want)
+		}
 	}
 }
 
