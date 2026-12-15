@@ -1,19 +1,22 @@
 // Review dispatch (EX-03/EX-04, ADR-0005): pipeline tasks completing their
 // worker enter 'review' (done-path branch in db.MarkDone). This loop
 //
-//  1. spawns a fresh, zero-author reviewer agent per review task (soul
+//  1. proves the branch compiles on the host (build + vet) before any
+//     reviewer leg spawns — red trees go back to implementation without
+//     spending a review round (MAQ-362),
+//  2. spawns a fresh, zero-author reviewer agent per review task (soul
 //     template pipeline-reviewer, runner/model resolved from the template's
 //     frozen extras contract),
-//  2. heals a missing review prompt (crash between spawn and enqueue),
-//  3. parses the reviewer's outbox for the contract verdict line and
+//  3. heals a missing review prompt (crash between spawn and enqueue),
+//  4. parses the reviewer's outbox for the contract verdict line and
 //     transitions the task,
-//  4. spawns a fresh fixer per changes_requested episode (pipeline-fixer
+//  5. spawns a fresh fixer per changes_requested episode (pipeline-fixer
 //     soul, same worktree) fed with the reviewer's findings — the fixer
 //     completes via maquinista-done, which re-enters 'review' through the
 //     done-path branch and closes the loop,
-//  5. caps the loop: a request_changes landing at/after the review-round cap
+//  6. caps the loop: a request_changes landing at/after the review-round cap
 //     parks the task in Needs Human instead of cycling forever,
-//  6. freeze-watchdogs silent agents via agent_outbox freshness (MAQ-31):
+//  7. freeze-watchdogs silent agents via agent_outbox freshness (MAQ-31):
 //     a frozen reviewer/fixer is auto-retired and its work re-dispatches
 //     in place (see freeze.go).
 //
@@ -286,6 +289,13 @@ func RunDispatch(ctx context.Context, pool *pgxpool.Pool, cfg DispatchConfig, sp
 		if err := orphanSweepPass(ctx, pool); err != nil {
 			log.Printf("pipeline: dispatch: orphan sweep pass: %v", err)
 		}
+		// MAQ-362: prove the review candidate compiles (build + vet) on the
+		// host BEFORE any reviewer leg spawns. Red trees go back to
+		// implementation without spending a review round; infra trouble parks
+		// without a code verdict.
+		if err := preReviewGatePass(ctx, pool); err != nil {
+			log.Printf("pipeline: dispatch: pre-review gate pass: %v", err)
+		}
 		if err := dispatchPassWith(ctx, pool, cfg.Gh, spawn, cfg.ImplementorIdleAfter, cfg.MaxDispatchAttempts, fan); err != nil {
 			log.Printf("pipeline: dispatch: spawn pass: %v", err)
 		}
@@ -402,6 +412,18 @@ func dispatchPassWith(ctx context.Context, pool *pgxpool.Pool, g GhRunner, spawn
 	}
 
 	for _, c := range cands {
+		// MAQ-362: a reviewer leg is spawned only for a tree the host has
+		// proven compiles. In production preReviewGatePass already ran this
+		// tick (and left a SHA-keyed pass marker); this call is the seam's
+		// safety net and makes dispatchPass/direct callers gate too. A
+		// non-git fixture worktree is skipped by the gate itself.
+		allowed, gateErr := gateOneReviewCandidate(ctx, pool, c.taskID, c.worktree)
+		if gateErr != nil {
+			log.Printf("pipeline: dispatch: pre-review gate %s: %v", c.taskID, gateErr)
+		}
+		if !allowed {
+			continue
+		}
 		author, err := taskAuthor(ctx, pool, c.taskID)
 		if err != nil {
 			// A real lookup failure is transient DB trouble, not a review

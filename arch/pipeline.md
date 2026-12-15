@@ -465,6 +465,45 @@ results only through the sync mirror.
 review is part of the done path, not an optional extra. Plain tasks are
 unaffected.
 
+**Pre-review compile gate (MAQ-362).** Before the spawn pass, a host gate
+proves the review candidate's fetched branch tip compiles — the guest
+rootfs has no Go toolchain (ADR-0021) and the review sandbox is read-only,
+so neither leg could catch a red tree. For every candidate (`review`, no
+live reviewer) the gate:
+
+- resolves the task branch and pins `origin/<branch>` to a SHA (`Fetch` +
+  `RevParse`), then materializes **that SHA** in the merge gate's throwaway
+  `--shared` clone tree (`gateTree`) — never the task worktree's dirty or
+  stale checkout;
+- runs `go build ./...` and then `go vet ./...` per module (`goModuleRoots`,
+  same nested-module rule as the merge gate) under `gateEnv`; `GO*` is
+  preserved so `GOMODCACHE`/`GOCACHE` stay warm. The merge gate already
+  measures ~60–90 s for the build leg alone on this repo with a warm cache;
+  vet adds tens of seconds, so a typical pre-review gate is ~1–2 min.
+  `preReviewGateTimeout` (10m, `internal/pipeline/pre_review_gate.go`) is
+  runaway insurance, and a timeout is reported as infrastructure.
+- **green** — records `pre-review gate passed on <sha>` in `task_context`
+  and leaves the task in `review`; the same tick's spawn pass dispatches
+  the reviewer. The SHA-keyed marker makes a later spawn retry reuse the
+  verdict instead of recompiling.
+- **deterministic build/vet failure** — transitions `review → ready` with
+  the failing command and its first 20 output lines attached as a task
+  observation (and the Pipeline notification), so the implementation is
+  re-dispatched with the compiler output. `review_rounds` is untouched: a
+  red tree never reaches the reviewer and never consumes a review round.
+  The `n`th failure (`maxPreReviewGateFailures`, 3) parks
+  `pending_approval` instead of cycling.
+- **infrastructure failure** (missing toolchain, timeout, fetch/materialize
+  error) — parks `pending_approval` with a `needs_human` infra verdict and
+  an observation explicitly saying the branch was **not** rejected. It is
+  never routed back as `ready`/`changes_requested`, so a broken host
+  toolchain cannot be mistaken for broken code.
+
+Per-repo `gate: "none"` (ADR-0016 R-04) skips the pre-review legs exactly
+as it skips the merge legs; a non-Go worktree takes the same loud vacuous
+pass as the merge gate. The clone is cleaned up on every outcome via
+`gateTree`'s cleanup.
+
 **Spawn pass.** For every pipeline task in `review` with a worktree and no
 live reviewer agent:
 
