@@ -15,7 +15,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"strings"
 	"sync"
 	"time"
 
@@ -293,15 +292,23 @@ func openPRForTask(ctx context.Context, g GhRunner, taskID, worktree, title, key
 			return url, nil
 		}
 	}
-	// A created PR must itself be key-matchable (the next adopt pass — and
-	// the writeback sync — key off the same [MAQ-n] carrier): prefix the
-	// bracketed key when the title lacks it.
-	createTitle := title
-	if key != "" && !strings.Contains(strings.ToLower(title), "["+strings.ToLower(key)+"]") {
-		createTitle = "[" + key + "] " + title
-	}
-	if body == "" {
-		body = fmt.Sprintf("Automated PR for task %s (pipeline outbox, MAQ-320).", taskID)
+	// MAQ-363: the pipeline owns PR shape. The title is normalized to the
+	// repo's sentence-case + [MAQ-n] convention, and the body is rendered
+	// from the repo template (exactly `## What?` / `## Why?`, citing the
+	// key) instead of the old improvised one-liner. A guest-supplied body is
+	// kept when it already satisfies the contract; otherwise it is repaired.
+	template := loadPRTemplate(worktree)
+	res := LintPRHygiene(template, key, title, body, title)
+	createTitle := res.Title
+	if res.Unfixable != "" {
+		if key != "" {
+			return "", fmt.Errorf("create PR for %s: PR hygiene lint: %s", taskID, res.Unfixable)
+		}
+		// Keyless non-ticket task: still create a well-shaped body; there is
+		// simply no MAQ-NN to cite.
+		body = BuildPRBody(template, "", title, title)
+	} else {
+		body = res.Body
 	}
 	url, err := g.PRCreate(ctx, branch, createTitle, body)
 	if err != nil {

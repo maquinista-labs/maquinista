@@ -519,6 +519,19 @@ as it skips the merge legs; a non-Go worktree takes the same loud vacuous
 pass as the merge gate. The clone is cleaned up on every outcome via
 `gateTree`'s cleanup.
 
+**PR hygiene pre-lint (MAQ-363).** Before spawning a reviewer, dispatch
+normalizes the PR shape through `prhygiene.go`: the title must carry its
+sentence-case `[MAQ-n]` form, and the body must contain `## What?` then
+`## Why?` and cite the key. Violations are repaired in place through the
+optional `PRHygieneClient` seam (`gh pr view` / `gh pr edit`); no reviewer
+round or verdict is involved. Only an unrepairable shape (no resolvable
+issue key, gh read/write failure) parks `pending_approval` with a distinct
+`pr_hygiene_failure` context row and 🆘 note — a mechanical failure, not a
+review verdict. The PR-creation drainer renders the same contract from the
+repo's `.github/pull_request_template.md`, so a pipeline-created PR is never
+empty or improvised. The reviewer prompt explicitly leaves PR shape out of
+scope; it judges the diff, not formatting.
+
 **Spawn pass.** For every pipeline task in `review` with a worktree and no
 live reviewer agent:
 
@@ -612,8 +625,8 @@ case), no worktree, an unreadable file, or an oversized one (capped at
 degraded section — criteria never block a round. The reviewed branch's own
 copy governs the round (a branch proposing new criteria is reviewed
 against its own proposal); a branch weakening or deleting its own copy is
-visible in the diff it ships, and the rest of the prompt's hygiene rules
-still apply. This repo's seeded `MAQUINISTA.md`: any change touching
+visible in the diff it ships, and the diff still decides the round (PR
+shape is handled by the MAQ-363 pre-lint). This repo's seeded `MAQUINISTA.md`: any change touching
 `DOMAIN.md` or `ARCH.md` requires human review/approval — the reviewer
 must not approve such a PR on its own.
 
@@ -1811,7 +1824,9 @@ claims those intents (`FOR UPDATE SKIP LOCKED`, per-task single-flight)
 and opens or adopts the PR on the task's branch — adopt-first (head
 branch, then the bracketed ticket key in title/body so a PR a role opened
 from its own branch name is still adopted rather than duplicated,
-MAQ-318), so a retried intent never double-opens — then records `pr_url`
+MAQ-318), so a retried intent never double-opens. A created PR's title is
+normalized and its body rendered from the repo template by the MAQ-363
+hygiene builder (`## What?` / `## Why?`, key cited), then records `pr_url`
 with `SetPRUrl`'s guarded, state-aware semantics (MAQ-325: a task already
 in `ready_to_merge` KEEPS that status — the URL stamping in makes it
 merge-enqueue-eligible immediately. MAQ-325 (PR #117) fixed the template

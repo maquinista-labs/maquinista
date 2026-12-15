@@ -160,15 +160,18 @@ func TestReviewPromptBody_CarriesTerminalActionContract(t *testing.T) {
 	}
 }
 
-func TestReviewPromptBody_CarriesPRHygieneRules(t *testing.T) {
-	// MAQ-29: every round prompt restates the PR hygiene rules so an
-	// all-lowercase title or missing What?/Why? sections draws
-	// request_changes even if the reviewer never re-reads AGENTS.md.
+func TestReviewPromptBody_LeavesPRHygieneOutOfReview(t *testing.T) {
+	// MAQ-363: the pipeline pre-lints/repairs PR shape before the reviewer
+	// spawns, so the round prompt must NOT ask for request_changes on title
+	// case or missing What?/Why? sections.
 	prompt := reviewPromptBody("tp", 1, "", "")
-	for _, want := range []string{"all-lowercase", "## What?", "## Why?"} {
+	for _, want := range []string{"pre-linted", "do not spend findings or a verdict on PR shape"} {
 		if !strings.Contains(prompt, want) {
-			t.Errorf("prompt missing PR hygiene rule %q: %s", want, prompt)
+			t.Errorf("prompt missing machine-owned hygiene framing %q: %s", want, prompt)
 		}
+	}
+	if strings.Contains(prompt, "request_changes when either rule is broken") {
+		t.Errorf("prompt still delegates PR hygiene to the reviewer: %s", prompt)
 	}
 }
 
