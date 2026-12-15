@@ -1,11 +1,11 @@
 package pipeline
 
-// Tests for the parked-branch merge-up pass (MAQ-42): a task parked
-// pending_approval with an open PR must not let its branch rot while main
-// moves. Same machinery and budget as the MAQ-26 gate leg — GitHub
-// update-branch first, local ref merge fallback, 2 failed attempts with a
-// PR comment each, then exactly one 🆘 and quiet. Repo side is the real git
-// remote trio; GitHub is faked at the GhRunner seam.
+// Tests for MAQ-364: a parked branch is frozen while the card waits for a
+// human. The old MAQ-42 periodic heal is gone; the only rematerialization is
+// the explicit approve-head decision, which folds the base in exactly once
+// before flipping the task to ready_to_merge and increments the observable
+// per-task heal counter. Repo side is the real git remote trio; GitHub is
+// faked at the GhRunner seam.
 
 import (
 	"context"
@@ -19,10 +19,9 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/git"
 )
 
-// seedParkedTask inserts a pipeline task parked pending_approval with a PR
-// URL and a worktree — the MAQ-34 shape: work done, PR open, needs-human
-// park, no merge_queue entry ever (the gate never saw it).
-func seedParkedTask(t *testing.T, pool *pgxpool.Pool, worktree string) string {
+// seedParkedTaskRow inserts a pipeline task parked pending_approval with a
+// PR URL and a worktree — the shape a review/merge park leaves.
+func seedParkedTaskRow(t *testing.T, pool *pgxpool.Pool, worktree string) string {
 	t.Helper()
 	taskID := fmt.Sprintf("t-%d", nextTaskNum())
 	execOK(t, pool, `
@@ -34,27 +33,13 @@ func seedParkedTask(t *testing.T, pool *pgxpool.Pool, worktree string) string {
 	return taskID
 }
 
-// seedGateParkedLedger gives a parked task the terminal conflict entry a
-// gate-era park leaves behind, with its merge-up budget already spent.
-func seedGateParkedLedger(t *testing.T, pool *pgxpool.Pool, taskID, worktree string) {
+func parkedHeals(t *testing.T, pool *pgxpool.Pool, taskID string) int {
 	t.Helper()
-	branch := gitRun(t, worktree, "rev-parse", "--abbrev-ref", "HEAD")
-	execOK(t, pool, `
-		INSERT INTO merge_queue (task_id, agent_id, branch, worktree_dir, base_branch,
-		                         status, conflict_files, completed_at, mergeup_attempts)
-		VALUES ($1, 'merger', $2, $3, 'main', 'conflict', ARRAY['feature.txt']::text[], NOW(), 2)
-	`, taskID, branch, worktree)
-}
-
-// parkedLedger is the merge_queue ledger the pass keeps for a parked task
-// (nil when the task has no entry at all).
-func parkedLedger(t *testing.T, pool *pgxpool.Pool, taskID string) *db.MergeQueueEntry {
-	t.Helper()
-	entry, err := db.LatestMergeEntryForTask(pool, taskID)
+	task, err := db.GetTask(pool, taskID)
 	if err != nil {
-		t.Fatalf("reading parked ledger for %s: %v", taskID, err)
+		t.Fatalf("GetTask %s: %v", taskID, err)
 	}
-	return entry
+	return task.ParkedMergeUpHeals
 }
 
 // branchContainsBase re-checks, from the task worktree, that origin/base is
@@ -72,226 +57,189 @@ func branchContainsBase(t *testing.T, worktree, base, branch string) bool {
 	return ok
 }
 
-// TestParkedMergeUpPass_HealsStaleParkedBranch (AC 1 success arm + AC 4):
-// a parked branch that merges cleanly with the advanced main is folded in
-// on the ref — no PR comment, no ledger entry, no budget — and the
-// approve-after-park path then merges WITHOUT hitting a conflict, because
-// the gate's up-to-date fast path sees the healed ref.
-func TestParkedMergeUpPass_HealsStaleParkedBranch(t *testing.T) {
+// TestParkedBranch_FrozenNoContinuousHeal: the dispatch-tick heal is inert.
+// A stale parked branch stays untouched no matter how many ticks run — no
+// update-branch call, no ledger, no note, no counter, still parked.
+func TestParkedBranch_FrozenNoContinuousHeal(t *testing.T) {
 	pool := testPool(t)
-	admin, worktree := initRemoteTrio(t, "pheal")
-	taskID := seedParkedTask(t, pool, worktree)
+	admin, worktree := initRemoteTrio(t, "pfreeze")
+	taskID := seedParkedTaskRow(t, pool, worktree)
+	branch := gitRun(t, worktree, "rev-parse", "--abbrev-ref", "HEAD")
+	mergeableStalenessFixture(t, admin, worktree, branch)
+
+	gh := &fakeGh{updateBranchFn: func() { fakeGitHubMergeUp(t, admin, branch, "main") }}
+	cfg := MergeConfig{Mode: MergeModeGH, Gh: gh}
+	ctx := context.Background()
+
+	for tick := 1; tick <= 3; tick++ {
+		acted, err := RunParkedMergeUpPass(ctx, pool, cfg, gh)
+		if err != nil || acted != 0 {
+			t.Fatalf("tick %d: acted=%d err=%v, want frozen no-op", tick, acted, err)
+		}
+	}
+	if gh.updateCalls != 0 || len(gh.postedBodies) != 0 {
+		t.Errorf("updateCalls=%d comments=%d, want none while parked", gh.updateCalls, len(gh.postedBodies))
+	}
+	if status, _ := taskRow(t, pool, taskID); status != "pending_approval" {
+		t.Errorf("task = %s, want still parked", status)
+	}
+	if n := parkedHeals(t, pool, taskID); n != 0 {
+		t.Errorf("parked_mergeup_heals = %d, want 0 (no periodic heal)", n)
+	}
+	if texts := pipelineNotifyTextsPool(t, pool); len(texts) != 0 {
+		t.Errorf("notes = %q, want silence while parked", texts)
+	}
+	if !branchContainsBase(t, worktree, "main", branch) {
+		// sanity: the fixture really is stale, so the assertion above was
+		// not vacuous
+		t.Log("fixture branch is stale as intended")
+	}
+}
+
+// TestApproveHead_RematerializesOnceAndAccepts: accept-head folds the stale
+// base in exactly once, increments the counter, and flips to
+// ready_to_merge. A later periodic tick still does nothing.
+func TestApproveHead_RematerializesOnceAndAccepts(t *testing.T) {
+	pool := testPool(t)
+	admin, worktree := initRemoteTrio(t, "phead")
+	taskID := seedParkedTaskRow(t, pool, worktree)
+	branch := gitRun(t, worktree, "rev-parse", "--abbrev-ref", "HEAD")
+	mergeableStalenessFixture(t, admin, worktree, branch)
+
+	gh := &fakeGh{updateBranchFn: func() { fakeGitHubMergeUp(t, admin, branch, "main") }}
+	cfg := MergeConfig{Mode: MergeModeGH, Gh: gh}
+	ctx := context.Background()
+
+	out, err := ApproveRefWithOptions(ctx, pool, cfg, &fakeProvider{}, "team-1", taskID, "",
+		ApproveOptions{Action: ApproveAcceptHead, Actor: "operator"})
+	if err != nil {
+		t.Fatalf("approve head: %v", err)
+	}
+	if !out.Accepted || !out.Rematerialized || out.Reround || out.Ran {
+		t.Fatalf("outcome = %+v, want accepted+rematerialized only", out)
+	}
+	if status, _ := taskRow(t, pool, taskID); status != "ready_to_merge" {
+		t.Fatalf("task = %s, want ready_to_merge", status)
+	}
+	if got := taskCol(t, pool, taskID, "COALESCE(approved_by, '')"); got != "operator" {
+		t.Errorf("approved_by = %q, want operator", got)
+	}
+	if n := parkedHeals(t, pool, taskID); n != 1 {
+		t.Errorf("parked_mergeup_heals = %d, want 1", n)
+	}
+	if !branchContainsBase(t, worktree, "main", branch) {
+		t.Error("branch was not rematerialized: origin/main is not an ancestor of origin/<branch>")
+	}
+	if gh.updateCalls != 1 {
+		t.Errorf("updateBranch calls = %d, want exactly 1", gh.updateCalls)
+	}
+
+	// Frozen even after the decision: a periodic tick must not heal again.
+	if acted, err := RunParkedMergeUpPass(ctx, pool, cfg, gh); err != nil || acted != 0 {
+		t.Fatalf("post-approve parked pass: acted=%d err=%v, want no-op", acted, err)
+	}
+	if n := parkedHeals(t, pool, taskID); n != 1 {
+		t.Errorf("parked_mergeup_heals after extra ticks = %d, want still 1", n)
+	}
+	if gh.updateCalls != 1 {
+		t.Errorf("updateBranch calls = %d after extra ticks, want still 1", gh.updateCalls)
+	}
+}
+
+// TestApproveHead_ConflictStaysParked: if the single rematerialization hits
+// a deterministic conflict, the approve does not flip the card — it stays
+// parked for a human resolution and the counter does not move.
+func TestApproveHead_ConflictStaysParked(t *testing.T) {
+	pool := testPool(t)
+	_, worktree := initRemoteTrio(t, "pconflict")
+	taskID := seedParkedTaskRow(t, pool, worktree)
+	branch := gitRun(t, worktree, "rev-parse", "--abbrev-ref", "HEAD")
+	conflictingFixture(t, worktree, branch)
+
+	gh := &fakeGh{updateErr: errors.New("gh: api unavailable")}
+	cfg := MergeConfig{Mode: MergeModeGH, Gh: gh}
+
+	_, err := ApproveRefWithOptions(context.Background(), pool, cfg, &fakeProvider{}, "team-1", taskID, "",
+		ApproveOptions{Action: ApproveAcceptHead, Actor: "operator"})
+	if err == nil {
+		t.Fatal("accept-head over a conflicting parked branch must fail, not flip")
+	}
+	if status, _ := taskRow(t, pool, taskID); status != "pending_approval" {
+		t.Errorf("task = %s, want still parked", status)
+	}
+	if got := taskCol(t, pool, taskID, "COALESCE(approved_by, '')"); got != "" {
+		t.Errorf("approved_by = %q, want empty (no approval landed)", got)
+	}
+	if n := parkedHeals(t, pool, taskID); n != 0 {
+		t.Errorf("parked_mergeup_heals = %d, want 0 (no successful heal)", n)
+	}
+	var note string
+	if err := pool.QueryRow(context.Background(),
+		`SELECT coalesce(string_agg(content, ' '), '') FROM task_context WHERE task_id = $1`, taskID).Scan(&note); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(note, "conflicted with origin/main") {
+		t.Errorf("journal = %q, want the conflict observation", note)
+	}
+}
+
+// TestApproveReround_DoesNotTouchBranch: the other explicit decision
+// re-dispatches the implementor and leaves the parked branch to that round —
+// no rematerialization, no counter move, no ready_to_merge.
+func TestApproveReround_DoesNotTouchBranch(t *testing.T) {
+	pool := testPool(t)
+	admin, worktree := initRemoteTrio(t, "preround")
+	taskID := seedParkedTaskRow(t, pool, worktree)
 	branch := gitRun(t, worktree, "rev-parse", "--abbrev-ref", "HEAD")
 	mergeableStalenessFixture(t, admin, worktree, branch)
 
 	gh := &fakeGh{updateBranchFn: func() { fakeGitHubMergeUp(t, admin, branch, "main") }}
 	cfg := MergeConfig{Mode: MergeModeGH, Gh: gh}
 
-	acted, err := RunParkedMergeUpPass(context.Background(), pool, cfg, gh)
+	out, err := ApproveRefWithOptions(context.Background(), pool, cfg, &fakeProvider{}, "team-1", taskID, "",
+		ApproveOptions{Action: ApproveAnotherRound, Actor: "operator"})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("approve reround: %v", err)
 	}
-	if acted != 1 {
-		t.Fatalf("acted = %d, want 1", acted)
+	if !out.Reround || out.Accepted || out.Rematerialized || out.Ran {
+		t.Fatalf("outcome = %+v, want reround only", out)
 	}
-	if !branchContainsBase(t, worktree, "main", branch) {
-		t.Error("branch was not healed: origin/main is not an ancestor of origin/<branch>")
+	if status, _ := taskRow(t, pool, taskID); status != "ready" {
+		t.Fatalf("task = %s, want ready (implementor re-dispatch)", status)
 	}
-	if status, _ := taskRow(t, pool, taskID); status != "pending_approval" {
-		t.Errorf("task = %s, want still parked (a heal never merges)", status)
+	if gh.updateCalls != 0 {
+		t.Errorf("updateBranch calls = %d, want 0 (reround never touches the branch)", gh.updateCalls)
 	}
-	if e := parkedLedger(t, pool, taskID); e != nil {
-		t.Errorf("ledger entry %d created on success, want none (heals are not conflicts)", e.ID)
-	}
-	if len(gh.postedBodies) != 0 {
-		t.Errorf("PR comments = %q, want none on a successful heal", gh.postedBodies)
-	}
-	texts := pipelineNotifyTextsPool(t, pool)
-	if len(texts) != 1 || !strings.Contains(texts[0], "mergeable again") {
-		t.Errorf("notes = %q, want exactly the 🔀 healed note", texts)
-	}
-	if observationCount(t, pool, taskID, "merger") == 0 {
-		t.Error("expected a heal observation")
-	}
-
-	// AC 4: the approve verb after the park re-enters the gate and merges
-	// clean — the up-to-date fast path, no rebase, no conflict, no
-	// merge-up comment.
-	if err := db.RequeueTask(pool, taskID, "tester"); err != nil {
-		t.Fatalf("requeue: %v", err)
-	}
-	execOK(t, pool, `UPDATE tasks SET status = 'ready_to_merge' WHERE id = $1`, taskID)
-	approveCfg := MergeConfig{Mode: MergeModeGH, Gh: &fakeGh{checks: ChecksGreen}}
-	if err := RunMergeOnApprove(context.Background(), pool, approveCfg, &fakeProvider{}, "team-1", taskID); err != nil {
-		t.Fatalf("approve after park: %v", err)
-	}
-	if status, prState := taskRow(t, pool, taskID); status != "done" || prState != "merged" {
-		t.Errorf("task = %s/%s, want done/merged (AC 4: rebasable parked branch merges clean)", status, prState)
+	if n := parkedHeals(t, pool, taskID); n != 0 {
+		t.Errorf("parked_mergeup_heals = %d, want 0", n)
 	}
 }
 
-// TestParkedMergeUpPass_ConflictAttemptsCapThenQuiet (AC 1, 2, 3): park a
-// task with a PR, advance main into a conflict, and the pass attempts the
-// merge-up — one PR comment per attempt, at the cap (2) exactly one 🆘 and
-// the third tick is silent. The task never leaves pending_approval.
-func TestParkedMergeUpPass_ConflictAttemptsCapThenQuiet(t *testing.T) {
+// TestApproveHead_CurrentBranchNoHeal: an already current branch costs zero
+// update calls and zero counter movement but still accepts the head.
+func TestApproveHead_CurrentBranchNoHeal(t *testing.T) {
 	pool := testPool(t)
-	_, worktree := initRemoteTrio(t, "pcap")
-	taskID := seedParkedTask(t, pool, worktree)
-	branch := gitRun(t, worktree, "rev-parse", "--abbrev-ref", "HEAD")
-	conflictingFixture(t, worktree, branch)
-
-	// The update-branch API is down → the pass takes the local fallback,
-	// which really conflicts in git and names the file.
-	gh := &fakeGh{updateErr: errors.New("gh: api unavailable")}
-	cfg := MergeConfig{Mode: MergeModeGH, Gh: gh}
-	ctx := context.Background()
-
-	// Tick 1 (AC 3: the next tick after main moved attempts the merge-up).
-	acted, err := RunParkedMergeUpPass(ctx, pool, cfg, gh)
-	if err != nil || acted != 1 {
-		t.Fatalf("tick 1: acted=%d err=%v", acted, err)
-	}
-	if n := len(gh.postedBodies); n != 1 || !strings.Contains(gh.postedBodies[0], "attempt 1/2") ||
-		!strings.Contains(gh.postedBodies[0], "feature.txt") {
-		t.Fatalf("tick 1: comments = %q, want one attempt-1 comment naming feature.txt", gh.postedBodies)
-	}
-	ledger := parkedLedger(t, pool, taskID)
-	if ledger == nil || ledger.Status != "conflict" || ledger.MergeupAttempts != 1 {
-		t.Fatalf("tick 1: ledger = %+v, want conflict entry with attempt 1", ledger)
-	}
-	if texts := pipelineNotifyTextsPool(t, pool); len(texts) != 0 {
-		t.Errorf("tick 1: notes = %q, want none below the cap", texts)
-	}
-	if status, _ := taskRow(t, pool, taskID); status != "pending_approval" {
-		t.Errorf("tick 1: task = %s, want still parked", status)
-	}
-
-	// Tick 2: cap reached — second comment, exactly one 🆘.
-	if acted, err := RunParkedMergeUpPass(ctx, pool, cfg, gh); err != nil || acted != 1 {
-		t.Fatalf("tick 2: acted=%d err=%v", acted, err)
-	}
-	if len(gh.postedBodies) != 2 || !strings.Contains(gh.postedBodies[1], "attempt 2/2") ||
-		!strings.Contains(gh.postedBodies[1], "budget exhausted") {
-		t.Fatalf("tick 2: comments = %q, want the attempt-2 cap comment", gh.postedBodies)
-	}
-	texts := pipelineNotifyTextsPool(t, pool)
-	if len(texts) != 1 || !strings.Contains(texts[0], "🆘") || !strings.Contains(texts[0], "parked for you") {
-		t.Fatalf("tick 2: notes = %q, want exactly one needs-human question", texts)
-	}
-	if ledger := parkedLedger(t, pool, taskID); ledger.MergeupAttempts != 2 {
-		t.Errorf("tick 2: mergeup_attempts = %d, want 2", ledger.MergeupAttempts)
-	}
-
-	// Tick 3: quiet — no new comments, no new note, no new attempts
-	// (AC 2: no repeat loop).
-	if acted, err := RunParkedMergeUpPass(ctx, pool, cfg, gh); err != nil || acted != 0 {
-		t.Fatalf("tick 3: acted=%d err=%v, want a silent no-op", acted, err)
-	}
-	if len(gh.postedBodies) != 2 {
-		t.Errorf("tick 3: comments = %d, want still 2 (quiet after exhaustion)", len(gh.postedBodies))
-	}
-	if texts := pipelineNotifyTextsPool(t, pool); len(texts) != 1 {
-		t.Errorf("tick 3: notes = %q, want still exactly the one 🆘", texts)
-	}
-	if ledger := parkedLedger(t, pool, taskID); ledger.MergeupAttempts != 2 {
-		t.Errorf("tick 3: mergeup_attempts = %d, want still 2", ledger.MergeupAttempts)
-	}
-	if status, _ := taskRow(t, pool, taskID); status != "pending_approval" {
-		t.Errorf("tick 3: task = %s, want parked (stays parked through everything)", status)
-	}
-}
-
-// TestParkedMergeUpPass_GateParkedBudgetIsSpent: a task parked by the gate
-// itself carries a conflict entry with mergeup_attempts at the cap — the
-// pass must not re-attempt (the gate already burned both tries before
-// parking) and must not re-ask.
-func TestParkedMergeUpPass_GateParkedBudgetIsSpent(t *testing.T) {
-	pool := testPool(t)
-	_, worktree := initRemoteTrio(t, "pgate")
-	taskID := seedParkedTask(t, pool, worktree)
-	seedGateParkedLedger(t, pool, taskID, worktree)
-	conflictingFixture(t, worktree, gitRun(t, worktree, "rev-parse", "--abbrev-ref", "HEAD"))
-
-	gh := &fakeGh{updateErr: errors.New("gh: api unavailable")}
-	acted, err := RunParkedMergeUpPass(context.Background(), pool, MergeConfig{Mode: MergeModeGH, Gh: gh}, gh)
-	if err != nil || acted != 0 {
-		t.Fatalf("acted=%d err=%v, want 0 (budget already spent at the gate)", acted, err)
-	}
-	if len(gh.postedBodies) != 0 || gh.updateCalls != 0 {
-		t.Errorf("comments=%d updateCalls=%d, want the pass untouched",
-			len(gh.postedBodies), gh.updateCalls)
-	}
-	if len(pipelineNotifyTextsPool(t, pool)) != 0 {
-		t.Error("notes fired for an exhausted park, want silence")
-	}
-	if ledger := parkedLedger(t, pool, taskID); ledger == nil || ledger.MergeupAttempts != 2 {
-		t.Errorf("ledger = %+v, want the gate entry untouched at 2", ledger)
-	}
-}
-
-// TestParkedMergeUpPass_UpToDateNoop: a parked task whose branch is current
-// costs one ancestry read — no entry, no comment, no note, no attempt.
-func TestParkedMergeUpPass_UpToDateNoop(t *testing.T) {
-	pool := testPool(t)
-	_, worktree := initRemoteTrio(t, "pnoop")
-	taskID := seedParkedTask(t, pool, worktree)
+	_, worktree := initRemoteTrio(t, "pcurrent")
+	taskID := seedParkedTaskRow(t, pool, worktree)
 
 	gh := &fakeGh{}
-	acted, err := RunParkedMergeUpPass(context.Background(), pool, MergeConfig{Mode: MergeModeGH, Gh: gh}, gh)
-	if err != nil || acted != 0 {
-		t.Fatalf("acted=%d err=%v, want 0", acted, err)
-	}
-	if gh.updateCalls != 0 || len(gh.postedBodies) != 0 {
-		t.Errorf("updateCalls=%d comments=%d, want none", gh.updateCalls, len(gh.postedBodies))
-	}
-	if e := parkedLedger(t, pool, taskID); e != nil {
-		t.Errorf("ledger entry %d created for an up-to-date branch, want none", e.ID)
-	}
-	if len(pipelineNotifyTextsPool(t, pool)) != 0 {
-		t.Error("notes fired for an up-to-date branch, want silence")
-	}
-}
+	cfg := MergeConfig{Mode: MergeModeGH, Gh: gh}
 
-// TestParkedMergeUpPass_MergerEpisodeGuard: while a `resolve` merger
-// session is live on a parked task, the pass must not push under it — the
-// same in-flight guard the gate's conflict leg runs (MAQ-15).
-func TestParkedMergeUpPass_MergerEpisodeGuard(t *testing.T) {
-	pool := testPool(t)
-	_, worktree := initRemoteTrio(t, "pmerger")
-	taskID := seedParkedTask(t, pool, worktree)
-	execOK(t, pool, `
-		INSERT INTO agents (id, tmux_session, tmux_window, role, task_id, status,
-		                    runner_type, cwd, window_name, started_at, last_seen, stop_requested)
-		VALUES ('merger-`+taskID+`', 'sess', 'w', 'merger', $1, 'running',
-		        'pi', $2, 'w', NOW(), NOW(), FALSE)
-	`, taskID, worktree)
-	conflictingFixture(t, worktree, gitRun(t, worktree, "rev-parse", "--abbrev-ref", "HEAD"))
-
-	gh := &fakeGh{updateErr: errors.New("gh: api unavailable")}
-	acted, err := RunParkedMergeUpPass(context.Background(), pool, MergeConfig{Mode: MergeModeGH, Gh: gh}, gh)
-	if err != nil || acted != 0 {
-		t.Fatalf("acted=%d err=%v, want 0 (merger episode in flight)", acted, err)
+	out, err := ApproveRefWithOptions(context.Background(), pool, cfg, &fakeProvider{}, "team-1", taskID, "",
+		ApproveOptions{Action: ApproveAcceptHead, Actor: "operator"})
+	if err != nil {
+		t.Fatalf("approve head: %v", err)
 	}
-	if gh.updateCalls != 0 || len(gh.postedBodies) != 0 {
-		t.Errorf("updateCalls=%d comments=%d, want none under a live merger", gh.updateCalls, len(gh.postedBodies))
+	if !out.Accepted || out.Rematerialized {
+		t.Fatalf("outcome = %+v, want accepted without rematerialization", out)
 	}
-}
-
-// TestParkedMergeUpPass_InertGuards: local mode and a nil runner are
-// no-ops — the pass is gh-mode machinery.
-func TestParkedMergeUpPass_InertGuards(t *testing.T) {
-	pool := testPool(t)
-	_, worktree := initRemoteTrio(t, "pinert")
-	taskID := seedParkedTask(t, pool, worktree)
-
-	if n, err := RunParkedMergeUpPass(context.Background(), pool, MergeConfig{Mode: MergeModeLocal}, &fakeGh{}); err != nil || n != 0 {
-		t.Fatalf("local mode: acted=%d err=%v, want inert", n, err)
+	if status, _ := taskRow(t, pool, taskID); status != "ready_to_merge" {
+		t.Errorf("task = %s, want ready_to_merge", status)
 	}
-	if n, err := RunParkedMergeUpPass(context.Background(), pool, MergeConfig{Mode: MergeModeGH}, nil); err != nil || n != 0 {
-		t.Fatalf("nil runner: acted=%d err=%v, want inert", n, err)
+	if gh.updateCalls != 0 {
+		t.Errorf("updateBranch calls = %d, want 0 for a current branch", gh.updateCalls)
 	}
-	if e := parkedLedger(t, pool, taskID); e != nil {
-		t.Errorf("inert pass created ledger entry %d", e.ID)
+	if n := parkedHeals(t, pool, taskID); n != 0 {
+		t.Errorf("parked_mergeup_heals = %d, want 0", n)
 	}
 }

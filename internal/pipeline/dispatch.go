@@ -364,9 +364,6 @@ func RunDispatch(ctx context.Context, pool *pgxpool.Pool, cfg DispatchConfig, sp
 		if err := readyNoPRAlertPass(ctx, pool); err != nil {
 			log.Printf("pipeline: dispatch: ready-no-pr alert pass: %v", err)
 		}
-		if err := parkedMergeUpPass(ctx, pool, cfg.Gh); err != nil {
-			log.Printf("pipeline: dispatch: parked merge-up pass: %v", err)
-		}
 	}
 }
 

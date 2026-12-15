@@ -51,10 +51,15 @@ func (h *ApprovalHandler) HandlePendingApproval(ev listener.TaskEvent) {
 	text := fmt.Sprintf("Approval required\n\n%s\nProject: %s\n\n%s",
 		detail.Task.Title, project, body)
 
-	// Build inline keyboard.
+	// Build inline keyboard. MAQ-364: approve is an explicit decision —
+	// accept the current head (→ ready_to_merge) or request another round
+	// (→ ready, implementor re-dispatched).
 	kb := tgbotapi.NewInlineKeyboardMarkup(
 		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("Approve", "approval_approve:"+ev.TaskID),
+			tgbotapi.NewInlineKeyboardButtonData("Accept current head", "approval_head:"+ev.TaskID),
+			tgbotapi.NewInlineKeyboardButtonData("Another round", "approval_reround:"+ev.TaskID),
+		),
+		tgbotapi.NewInlineKeyboardRow(
 			tgbotapi.NewInlineKeyboardButtonData("Revise", "approval_revise:"+ev.TaskID),
 			tgbotapi.NewInlineKeyboardButtonData("Reject", "approval_reject:"+ev.TaskID),
 		),
@@ -92,9 +97,19 @@ func (b *Bot) processApprovalCallback(cq *tgbotapi.CallbackQuery) {
 	action, taskID := parts[0], parts[1]
 
 	switch action {
-	case "approval_approve":
+	case "approval_approve", "approval_head", "approval_reround":
 		userID := strconv.FormatInt(cq.From.ID, 10)
-		_, err := b.minuanoBridge.Run("approve", taskID, "--by", userID)
+		args := []string{"approve", taskID, "--by", userID}
+		verdict := "Accepted current head"
+		sqlStatus := "the branch was accepted; the card moved to Ready to Merge"
+		if action == "approval_reround" {
+			args = append(args, "--reround")
+			verdict = "Another round requested"
+			sqlStatus = "the implementor was re-dispatched on the same worktree/PR"
+		} else if action == "approval_head" {
+			args = append(args, "--head")
+		}
+		_, err := b.minuanoBridge.Run(args...)
 		if err != nil {
 			b.answerCallback(cq.ID, fmt.Sprintf("Error: %v", err))
 			return
@@ -110,11 +125,11 @@ func (b *Bot) processApprovalCallback(cq *tgbotapi.CallbackQuery) {
 			edit := tgbotapi.NewEditMessageText(
 				cq.Message.Chat.ID,
 				cq.Message.MessageID,
-				fmt.Sprintf("Approved by %s. Task is now ready.\n\nTask: %s", username, taskID),
+				fmt.Sprintf("%s by %s — %s.\n\nTask: %s", verdict, username, sqlStatus, taskID),
 			)
 			b.api.Send(edit)
 		}
-		b.answerCallback(cq.ID, "Approved")
+		b.answerCallback(cq.ID, verdict)
 
 	case "approval_reject":
 		// Send a prompt asking for optional rejection reason.
