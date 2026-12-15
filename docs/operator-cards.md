@@ -12,6 +12,12 @@ and `operator` is mutually exclusive with the machine-claimable labels.
 
 ## File an operator card
 
+> **Machine cards are not operator cards.** A `pipeline` (or `heal`) card
+> placed in `Todo` must also carry a defined priority (never Linear
+> "No priority"/0). Intake's validator rejects a card missing either the
+> machine queue label or the priority, and the periodic watcher audit reports
+> any such card already sitting in Todo.
+
 1. **Team / state.** File in team MAQ and put it in `Todo` when the human
    action is ready to be picked up. It may sit there indefinitely — intake
    only ever claims `Todo + pipeline` or `Todo + heal`, so an operator card
