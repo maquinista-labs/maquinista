@@ -43,11 +43,12 @@ binary when the tracked source fingerprint differs from the tarball's
 tarball but refuses when it is stale (`make dashboard-check`). Binary
 behavior and the `dashboard start` extraction path are unchanged.
 
-The UI's embedded `src/app/api/*` routes still talk to Postgres directly for
-the legacy embedded path. MAQ-87 has landed the complete gateway dashboard
-surface (every route mirrored; `dashboard:read` / `dashboard:act`), so the
-router + k8s UI path no longer needs a DSN. MAQ-88 removes the DSN from the
-UI deployment; MAQ-89 decommissions the embedded route handlers.
+The embedded `src/app/api/*` route handlers are now a catch-all proxy to
+`maquinista-router`; Server Components fetch through the router as well. MAQ-87
+has landed the complete gateway dashboard surface (every route mirrored;
+`dashboard:read` / `dashboard:act`), so neither the UI nor the router holds a
+DSN or a database client. MAQ-88 removes the DSN from the UI deployment;
+MAQ-89 decommissions the embedded serve path.
 
 ## Gates
 
