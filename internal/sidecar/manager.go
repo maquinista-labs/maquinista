@@ -38,7 +38,7 @@ func isTmuxWindowMissing(err error) bool {
 // managedSidecar tracks a running SidecarRunner goroutine.
 type managedSidecar struct {
 	cancel context.CancelFunc
-	done   <-chan struct{}
+	done   chan struct{}
 }
 
 // Manager supervises one SidecarRunner per live agent. It starts sidecars
