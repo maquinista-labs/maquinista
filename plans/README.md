@@ -44,6 +44,7 @@
 | [`reference/maquinista_plan.md`](reference/maquinista_plan.md) | Foundational unified-binary plan that merged tramuntana + minuano. |
 | [`reference/architecture-comparison.md`](reference/architecture-comparison.md) | Comparison to openclaw, tinyclaw, gas town/beads. Design rationale, not an implementation track. |
 | [`reference/agents-micro-vm-review.md`](reference/agents-micro-vm-review.md) | Review of Anton Nau's `agents-micro-vm` (Firecracker + vsock + idle checkpointing): component map, measured facts, the three gaps vs maquinista (PTY, file RPC, per-agent disk), reuse verdicts, and the no-license constraint. Evidence base for the sandbox plan. |
+| [`reference/microvm-memory-tiering-review.md`](reference/microvm-memory-tiering-review.md) | Review of arXiv 2612.21578 (Mooring, memory tiering/pooling) and 2612.20824 (Shale, forkable microVM storage) against our MAQ-290 hibernation + MAQ-291 admission path: transferable policies, eight ranked ideas with cost, four open measurements, and what we reject (CXL, VMM fork). |
 | [`reference/delegation-livelock-review.md`](reference/delegation-livelock-review.md) | Review of arXiv 2612.09306 (delegation-induced livelock + D-MTD defense) against the verdict-gated review loop: threat mapping, adoption verdict (observability now, reviewer rotation parked, full D-MTD rejected), and a DL- task checklist gated on the falsifier query. |
 
 ### Archive (done or obsolete)
