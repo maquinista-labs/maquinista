@@ -439,10 +439,14 @@ func (Runner) PRCreate(ctx context.Context, head, title, body string) (string, e
 // PRView returns the PR's title and body — the read half of the MAQ-363
 // pre-review hygiene lint.
 func (Runner) PRView(ctx context.Context, pr int) (pipeline.PRSnapshot, error) {
-	out, err := exec.CommandContext(ctx, "gh", "pr", "view", fmt.Sprint(pr),
-		"--json", "title,body").Output()
+	var stderr bytes.Buffer
+	cmd := exec.CommandContext(ctx, "gh", "pr", "view", fmt.Sprint(pr),
+		"--json", "title,body")
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
 	if err != nil {
-		return pipeline.PRSnapshot{}, fmt.Errorf("gh pr view %d title,body: %w", pr, err)
+		return pipeline.PRSnapshot{}, fmt.Errorf("gh pr view %d title,body: %s: %w",
+			pr, strings.TrimSpace(stderr.String()), err)
 	}
 	var v struct {
 		Title string `json:"title"`
