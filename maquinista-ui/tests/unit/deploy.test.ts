@@ -62,6 +62,13 @@ describe("stateless deployment manifests", () => {
     expect(gate).toContain("$UI_URL/api/stream");
     expect(gate).toMatch(/DATABASE_URL\|PG\(USER\|PASSWORD\|HOST\|DATABASE\)/);
   });
+
+  it("loads the Operator page through the router, never Postgres", () => {
+    const page = read("src/app/(dash)/operator/page.tsx");
+    expect(page).toContain('serverGetJSON<{ cards?: OperatorCard[] }>');
+    expect(page).toContain('"/api/operator"');
+    expect(page).not.toMatch(/@\/lib\/db|getPool|listOperatorCards/);
+  });
 });
 
 describe("dashboard middleware auth posture", () => {

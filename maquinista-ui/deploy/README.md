@@ -85,9 +85,10 @@ maquinista-ui/deploy/gate.sh
 
 The script proves (a) unauthenticated pages redirect (307) and APIs 401, (b) login
 through the router sets the shared session cookie, (c) `/`, `/agents`, `/inbox`,
-`/jobs` render, (d) agents/KPIs/jobs/health data arrives via
-router → tunnel → gateway, (e) SSE delivers frames through tunnel + ingress +
-router, and (f) neither the manifests nor the live Deployment carry a DSN.
+`/jobs` and `/operator` render, (d) agents/KPIs/jobs/inbox/operator data arrives
+via router → tunnel → gateway while `/api/healthz` stays the UI pod's own probe,
+(e) SSE delivers frames through tunnel + ingress + router, and (f) neither the
+manifests nor the live Deployment carry a DSN.
 
 ## 4. Real-time updates
 
