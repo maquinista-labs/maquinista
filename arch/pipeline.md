@@ -538,6 +538,13 @@ scope; it judges the diff, not formatting.
 **Spawn pass.** For every pipeline task in `review` with a worktree and no
 live reviewer agent:
 
+- **delivery gate (MAQ-364)**: the branch is checked against `origin/main`
+  with `git.CheckDelivery` before a reviewer is minted. A branch with zero
+  commits or zero changed files is not a reviewable round: the task goes
+  back to `ready` (fresh implementation) with a `pipeline: no delivered
+  artifact` observation and no review round burned; three empty deliveries
+  park it `pending_approval`. Infrastructure git errors are logged and
+  fall through to the normal spawn path, never treated as a verdict.
 - mints a fresh id `reviewer-<task>[-rN]` (never reuses an id)
 - **zero-author guard**: the task's author is the agent that recorded the
   latest `task_context` result; a minted id equal to that author is
