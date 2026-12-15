@@ -26,8 +26,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/maquinista-labs/maquinista/internal/db"
 	"github.com/maquinista-labs/maquinista/internal/mailbox"
 )
 
@@ -154,40 +154,28 @@ func (s *SidecarRunner) Run(ctx context.Context) error {
 }
 
 func (s *SidecarRunner) runInboxLoop(ctx context.Context) error {
-	// Use a dedicated raw connection for LISTEN so we don't consume a pool
-	// slot for the sidecar's lifetime. Pool connections are reserved for
-	// short-lived queries (claim, ack, fail, outbox).
-	listenerConn, err := pgx.ConnectConfig(ctx, s.pool.Config().ConnConfig)
-	if err != nil {
-		return fmt.Errorf("listener connect: %w", err)
-	}
-	defer listenerConn.Close(context.Background())
-	if _, err := listenerConn.Exec(ctx, "LISTEN agent_inbox_new"); err != nil {
-		return fmt.Errorf("LISTEN: %w", err)
-	}
-
-	for {
-		// Drain all eligible rows for this agent.
-		for {
-			processed, perr := s.processOneInbox(ctx)
-			if perr != nil {
-				log.Printf("sidecar %s: inbox: %v", s.cfg.AgentID, perr)
-				break
+	// A dedicated raw LISTEN connection (not a pool slot) owned by
+	// db.NotifyLoop. It reconnects if PostgreSQL terminates the backend, and
+	// exits only when this sidecar's ctx is cancelled (agent retired /
+	// daemon shutdown).
+	return db.NotifyLoop{
+		ConnConfig: s.pool.Config().ConnConfig,
+		Channels:   []string{"agent_inbox_new"},
+		Poll:       s.cfg.Poll,
+		Drain: func(ctx context.Context) {
+			// Drain all eligible rows for this agent.
+			for {
+				processed, perr := s.processOneInbox(ctx)
+				if perr != nil {
+					log.Printf("sidecar %s: inbox: %v", s.cfg.AgentID, perr)
+					break
+				}
+				if !processed {
+					break
+				}
 			}
-			if !processed {
-				break
-			}
-		}
-		waitCtx, cancel := context.WithTimeout(ctx, s.cfg.Poll)
-		_, nerr := listenerConn.WaitForNotification(waitCtx)
-		cancel()
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if nerr != nil && !errors.Is(nerr, context.DeadlineExceeded) {
-			return fmt.Errorf("wait notify: %w", nerr)
-		}
-	}
+		},
+	}.Run(ctx)
 }
 
 func (s *SidecarRunner) processOneInbox(ctx context.Context) (bool, error) {

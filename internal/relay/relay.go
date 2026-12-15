@@ -12,50 +12,35 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/maquinista-labs/maquinista/internal/db"
 )
 
 // Run starts the relay loop. It subscribes to NOTIFY agent_outbox_new and,
 // on each wake (or a 10 s poll fallback), drains all pending outbox rows.
 // The loop exits when ctx is cancelled.
 func Run(ctx context.Context, pool *pgxpool.Pool, workerID string) error {
-	listener, err := pool.Acquire(ctx)
-	if err != nil {
-		return fmt.Errorf("acquire listener: %w", err)
-	}
-	defer listener.Release()
-
-	if _, err := listener.Exec(ctx, "LISTEN agent_outbox_new"); err != nil {
-		return fmt.Errorf("LISTEN: %w", err)
-	}
-
-	for {
-		// Drain anything queued up before blocking on the next notify.
-		for {
-			processed, err := ProcessOne(ctx, pool, workerID)
-			if err != nil {
-				log.Printf("relay: process: %v", err)
-				break
+	return db.NotifyLoop{
+		ConnConfig: pool.Config().ConnConfig,
+		Channels:   []string{"agent_outbox_new"},
+		Poll:       db.DefaultListenPoll,
+		Drain: func(ctx context.Context) {
+			// Drain anything queued up before blocking on the next notify.
+			for {
+				processed, err := ProcessOne(ctx, pool, workerID)
+				if err != nil {
+					log.Printf("relay: process: %v", err)
+					break
+				}
+				if !processed {
+					break
+				}
 			}
-			if !processed {
-				break
-			}
-		}
-
-		waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		_, notifyErr := listener.Conn().WaitForNotification(waitCtx)
-		cancel()
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if notifyErr != nil && !errors.Is(notifyErr, context.DeadlineExceeded) {
-			return fmt.Errorf("wait notify: %w", notifyErr)
-		}
-	}
+		},
+	}.Run(ctx)
 }
 
 // ProcessOne claims a single pending outbox row and routes it. Returns

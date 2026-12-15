@@ -44,7 +44,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/maquinista-labs/maquinista/internal/db"
 	"github.com/maquinista-labs/maquinista/internal/mailbox"
 )
 
@@ -241,16 +240,16 @@ func init() {
 }
 
 // approveCommentHandler is the `approve` verb. Two arms, both shared with
-// the CLI (MAQ-333: the park fan-out advertises `approve` on a parked PR —
-// the verb must honor it):
+// the CLI (MAQ-333/MAQ-364):
 //
 //   - ready_to_merge (gh mode): merge the PR now — the id-less form of the
 //     `maquinista approve <task-id>` CLI merge arm; the PR context IS the
-//     target.
-//   - pending_approval: the human-gate approve — the same guarded
-//     pending_approval → ready flip the CLI takes (db.ApproveTask), so a
-//     parked task unblocks from the PR conversation without a repo
-//     checkout.
+//     target. `approve reround` here is refused: an accepted head is never
+//     re-implemented over.
+//   - pending_approval: the explicit human decision. A bare `approve` (or
+//     `approve head`) accepts the current head — one rematerialization, then
+//     pending_approval → ready_to_merge. `approve reround` re-dispatches the
+//     implementor (pending_approval → ready).
 func approveCommentHandler(ctx context.Context, hc CommentContext) error {
 	var status string
 	if err := hc.Pool.QueryRow(ctx,
@@ -258,13 +257,24 @@ func approveCommentHandler(ctx context.Context, hc CommentContext) error {
 		return fmt.Errorf("pipeline: approve comment: loading task %s: %w", hc.TaskID, err)
 	}
 	forceRequested := false
+	action := ApproveAcceptHead
 	for _, arg := range hc.Args {
-		if arg == "--force" {
+		switch strings.ToLower(strings.TrimSpace(arg)) {
+		case "--force":
 			forceRequested = true
+		case "head", "accept", "accept-head":
+			action = ApproveAcceptHead
+		case "reround", "round", "another-round":
+			action = ApproveAnotherRound
+		default:
+			return fmt.Errorf("%w: unknown approve argument %q (want head or reround)", ErrNotApplicable, arg)
 		}
 	}
 	switch {
 	case status == "ready_to_merge":
+		if action == ApproveAnotherRound {
+			return fmt.Errorf("%w: task %s is already ready_to_merge — its head was accepted; a reround would re-implement over the approved branch", ErrNotApplicable, hc.TaskID)
+		}
 		if hc.Merge.Mode != MergeModeGH {
 			return fmt.Errorf("%w: merge mode is %s, not gh", ErrNotApplicable, hc.Merge.Mode)
 		}
@@ -298,18 +308,25 @@ func approveCommentHandler(ctx context.Context, hc CommentContext) error {
 		hc.ack(ctx)
 		return nil
 	case status == "pending_approval":
-		// db.ApproveTask is the guarded single-winner flip (AND status =
-		// pending_approval): a concurrent CLI approve makes this a no-op
-		// error whose disposition reads clean in gh_comment_commands.
-		if err := db.ApproveTask(hc.Pool, hc.TaskID, hc.Actor); err != nil {
+		out, err := ApproveRefWithOptions(ctx, hc.Pool, hc.Merge, hc.Prov, hc.TeamID, hc.TaskID,
+			fmt.Sprintf("approve via PR #%d comment by @%s", hc.PR, hc.Actor), ApproveOptions{
+				Action: action,
+				Actor:  hc.Actor,
+			})
+		if err != nil {
 			return fmt.Errorf("pipeline: approve comment: task %s: %w", hc.TaskID, err)
 		}
-		notifyTaskf(ctx, hc.Pool, hc.TaskID, "👍 %s: human gate cleared via PR #%d comment by @%s — task re-queued.",
-			taskTitle(ctx, hc.Pool, hc.TaskID), hc.PR, hc.Actor)
+		if out.Accepted {
+			notifyTaskf(ctx, hc.Pool, hc.TaskID, "👍 %s: current head accepted via PR #%d comment by @%s — moved to Ready to Merge (no implementor re-dispatch).",
+				taskTitle(ctx, hc.Pool, hc.TaskID), hc.PR, hc.Actor)
+		} else if out.Reround {
+			notifyTaskf(ctx, hc.Pool, hc.TaskID, "🔁 %s: another round requested via PR #%d comment by @%s — implementor re-dispatched.",
+				taskTitle(ctx, hc.Pool, hc.TaskID), hc.PR, hc.Actor)
+		}
 		hc.ack(ctx)
 		return nil
 	default:
-		return fmt.Errorf("%w: task %s is %s, want ready_to_merge (merge) or pending_approval (human-gate approve)",
+		return fmt.Errorf("%w: task %s is %s, want ready_to_merge (merge) or pending_approval (head/reround decision)",
 			ErrNotApplicable, hc.TaskID, status)
 	}
 }

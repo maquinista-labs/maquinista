@@ -28,6 +28,7 @@ type linearIssue struct {
 	Title       string    `json:"title"`
 	Description string    `json:"description"`
 	URL         string    `json:"url"`
+	Priority    int       `json:"priority"`
 	CreatedAt   time.Time `json:"createdAt"`
 	UpdatedAt   time.Time `json:"updatedAt"`
 	State       struct {
@@ -55,7 +56,7 @@ func (i linearIssue) labelNames() []string {
 }
 
 func (i linearIssue) toIssue() Issue {
-	return Issue{ID: i.ID, Key: i.Identifier, Title: i.Title, Description: i.Description, URL: i.URL, UpdatedAt: i.UpdatedAt, Labels: i.labelNames()}
+	return Issue{ID: i.ID, Key: i.Identifier, Title: i.Title, Description: i.Description, URL: i.URL, Priority: i.Priority, UpdatedAt: i.UpdatedAt, Labels: i.labelNames()}
 }
 
 func (i linearIssue) toOperatorIssue() OperatorIssue {
@@ -210,7 +211,7 @@ func (c *LinearClient) TodoIssues(ctx context.Context, teamID string) ([]linearI
 	    labels: { some: { name: { in: ["pipeline", "heal"] } } }
 	  },
 	  first: 250, after: $after
-	) { nodes { id identifier title description url updatedAt labels { nodes { name } } }
+	) { nodes { id identifier title description url priority updatedAt labels { nodes { name } } }
 	    pageInfo { hasNextPage endCursor } } }`
 	// labels { nodes { name } } rides the SAME query shape (ADR-0016 R-01,
 	// R-00 spike MAQ-63/PR #73 proved it live, filter unchanged); the target-
@@ -225,7 +226,7 @@ func (c *LinearClient) TodoIssues(ctx context.Context, teamID string) ([]linearI
 // card in Todo therefore appears once. Both selections share the label
 // shape the intake query already proved live.
 func (c *LinearClient) OperatorQueueIssues(ctx context.Context, teamID string) ([]linearIssue, error) {
-	const fields = `id identifier title description url createdAt updatedAt state { name } labels { nodes { name } }`
+	const fields = `id identifier title description url priority createdAt updatedAt state { name } labels { nodes { name } }`
 	todoDoc := `query($t: ID!, $after: String) { issues(
 	  filter: { team: { id: { eq: $t } }, state: { name: { eq: "Todo" } } },
 	  first: 250, after: $after

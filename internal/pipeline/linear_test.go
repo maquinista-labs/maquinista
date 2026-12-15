@@ -80,13 +80,13 @@ func TestLinearProvider_FetchTodoDocument(t *testing.T) {
 	var cap captured
 	c := stubLinear(t, http.StatusOK, `{"data": {"issues": {"nodes": [{
 		"id": "u1", "identifier": "MAQ-9", "title": "Ship it",
-		"description": "the body", "url": "https://linear.app/maq/MAQ-9"
+		"description": "the body", "url": "https://linear.app/maq/MAQ-9", "priority": 2
 	}]}}}`, &cap)
 	issues, err := c.TodoIssues(context.Background(), "team-maq")
 	if err != nil {
 		t.Fatalf("TodoIssues: %v", err)
 	}
-	for _, want := range []string{`$t: ID!`, `state:`, `"Todo"`, `labels:`, `"pipeline"`, `"heal"`, `team:`} {
+	for _, want := range []string{`$t: ID!`, `state:`, `"Todo"`, `labels:`, `"pipeline"`, `"heal"`, `team:`, `priority`} {
 		if !strings.Contains(cap.query, want) {
 			t.Errorf("query missing %s in: %s", want, cap.query)
 		}
@@ -99,7 +99,7 @@ func TestLinearProvider_FetchTodoDocument(t *testing.T) {
 	}
 	got := issues[0]
 	if got.ID != "u1" || got.Identifier != "MAQ-9" || got.Title != "Ship it" ||
-		got.Description != "the body" || got.URL != "https://linear.app/maq/MAQ-9" {
+		got.Description != "the body" || got.URL != "https://linear.app/maq/MAQ-9" || got.Priority != 2 {
 		t.Errorf("issue round-trip mismatch: %+v", got)
 	}
 }

@@ -80,8 +80,11 @@ fix is layering, not retry:
   and park `pending_approval` instead of looping →
   adopt-first (`gh pr list --head`) → key match (`gh pr list` filtered on
   the bracketed `[MAQ-n]` carrier in title/body, MAQ-318) → else create
-  (`gh pr create --head`, title prefixed with `[MAQ-n]` when the task
-  title lacks it, so the created PR is itself key-matchable) → record
+  (`gh pr create --head`, title normalized to sentence case and prefixed
+  with `[MAQ-n]` when the task title lacks it, so the created PR is itself
+  key-matchable; the body is rendered from the repo's
+  `.github/pull_request_template.md` with `## What?` / `## Why?` and the key
+  cited — MAQ-363) → record
   `pr_url`/`pr_state` with `SetPRUrl`'s exact guarded, state-aware
   semantics — a task already in `ready_to_merge` keeps that status
   (MAQ-325 made the template state-aware — PR #117, on main. Until

@@ -63,6 +63,7 @@ type fakeGh struct {
 	prCreateCalls int
 	createdPRs    []string // heads passed to PRCreate, in order
 	createdTitles []string // titles passed to PRCreate, in order (MAQ-318)
+	createdBodies []string // bodies passed to PRCreate, in order (MAQ-363)
 	// openPRs is the fake's open-PR population for PROpenForKey (MAQ-318):
 	// the same title/body carrier contract as production filtering.
 	openPRs []fakeOpenPR
@@ -134,6 +135,7 @@ func (f *fakeGh) PRCreate(ctx context.Context, head, title, body string) (string
 	f.prCreateCalls++
 	f.createdPRs = append(f.createdPRs, head)
 	f.createdTitles = append(f.createdTitles, title)
+	f.createdBodies = append(f.createdBodies, body)
 	if f.prCreateErr != nil {
 		return "", f.prCreateErr
 	}

@@ -87,6 +87,29 @@ points directly at a pre-built `.next/standalone` directory.
 | GET | `/api/sandbox/disk` | Overlay store summary (mirrors `sandbox disk ls --json`) + budget + GC dry-run candidates (MAQ-58) |
 | POST | `/api/sandbox/disk/gc` | Surface the existing `maquinista sandbox disk gc` verb via `MAQUINISTA_BIN` (MAQ-58) |
 | GET | `/api/sandbox/egress` | Recent `sandbox_egress_audit` rows, optional `?agent_id=` + `?limit=` (MAQ-58) |
+| GET | `/api/operator` | Active human-action cards from the local `operator_queue_state` mirror, oldest first (ADR-0017 OC-3) |
+
+## Operator view — "what do I owe the machine" (ADR-0017 OC-3)
+
+`/operator` is a read-only mirror page, not a second source of truth. It
+answers one question: which human-action cards are still waiting. The OC-2
+watcher syncs Linear's `operator`-labelled cards into
+`operator_queue_state`; the page reads that local table (Postgres) and never
+calls the Linear API — the same doctrine as every other dashboard read.
+
+- **Rows** — `operator_label = TRUE AND active = TRUE AND closed_at IS NULL`,
+  sorted by `queued_at` ascending (the longest-waiting debt first).
+- **Fields** — board ID (`issue_key`), title, Linear link, age from the
+  queue anchor, and the last watcher-ledger event (`queue-entry` or
+  `aging re-ping`).
+- **Empty state** — the explicit, proud **"no human action pending"**; an
+  empty queue is success, not a missing-data state.
+- **Data path** — `maquinista-ui` server component + `GET /api/operator`
+  read Postgres directly in this phase. When the ADR-0019 slice refactor
+  lands, MAQ-87 turns the endpoint into a gateway `dashboard:read` wrapper
+  and MAQ-88/89 move the page off the direct DSN; semantics stay unchanged.
+- **Freshness** — the mirror table has no NOTIFY trigger, so the client
+  polls while open (30 s) and a reload always reads the latest ledger.
 
 ## Sandbox / VM surface (MAQ-58, ADR-0010/0012 amendment)
 

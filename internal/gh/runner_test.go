@@ -403,3 +403,40 @@ func TestPrForKey(t *testing.T) {
 		t.Fatalf("bracketless mention matched: %q", got)
 	}
 }
+
+// MAQ-363: the pre-review lint's read half must surface gh's stderr —
+// a bare exit status hides the auth/network cause the mechanical-failure
+// record is supposed to name.
+func TestPRView_ErrCarriesStderr(t *testing.T) {
+	stubGh(t, "gh: (HTTP 404) not found")
+	_, err := New().PRView(context.Background(), 363)
+	if err == nil {
+		t.Fatal("PRView must fail when gh exits non-zero")
+	}
+	if !strings.Contains(err.Error(), "(HTTP 404)") {
+		t.Errorf("error = %v — want the captured stderr text in it", err)
+	}
+}
+
+// MAQ-363: the repair writes the PR shape through `gh pr edit` with the
+// exact title/body arguments the lint produced.
+func TestPRUpdate_Argv(t *testing.T) {
+	rec := stubGh(t, "")
+	if err := New().PRUpdate(context.Background(), 363, "[MAQ-363] Fix PR hygiene", "## What?\n\nx\n\n## Why?\n\nImplements [MAQ-363]."); err != nil {
+		t.Fatalf("PRUpdate: %v", err)
+	}
+	args := readStubbedArgs(t, rec)
+	joined := strings.Join(args, " ")
+	for _, want := range []string{
+		"pr edit 363",
+		"--title [MAQ-363] Fix PR hygiene",
+		"--body",
+		"## What?",
+		"## Why?",
+		"Implements [MAQ-363].",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("gh argv %q missing %q", args, want)
+		}
+	}
+}

@@ -585,8 +585,8 @@ func TestRetireFrozenClaims_NeverStreamedClassifiedStall(t *testing.T) {
 		t.Fatalf("retire note = %q, want the never-streamed clause", note)
 	}
 
-	// More than three stall retries: unlike a true_freeze, these never spend
-	// the cap — every cycle retires and leaves the task for the reaper.
+	// Below the per-round infrastructure retry cap, retries retire and leave
+	// the task for the reaper (requeue to ready for a fresh leg).
 	reseed := func(agentID string) {
 		exec(t, pool, `UPDATE tasks SET status='claimed', claimed_by=$1, claimed_at=NOW() - interval '10 minutes' WHERE id='FS'`, "@"+agentID)
 		exec(t, pool, `
@@ -596,7 +596,7 @@ func TestRetireFrozenClaims_NeverStreamedClassifiedStall(t *testing.T) {
 			        $1, NOW() - interval '31 minutes', NOW(), FALSE)
 		`, agentID)
 	}
-	for i := 2; i <= 5; i++ {
+	for i := 2; i <= 3; i++ {
 		agentID := "impl-fs-r" + strconv.Itoa(i)
 		reseed(agentID)
 		retired, err := RetireFrozenClaims(ctx, pool, 30*time.Minute, 10*time.Minute, 3, "maquinista", nil, nil, nil)
@@ -606,9 +606,31 @@ func TestRetireFrozenClaims_NeverStreamedClassifiedStall(t *testing.T) {
 		if retired != 1 {
 			t.Fatalf("cycle %d: retired = %d, want 1", i, retired)
 		}
-		if got := taskStatus(t, pool, "FS"); got == "pending_approval" {
-			t.Fatalf("cycle %d: never-streamed retries must not park needs-human", i)
+		if got := taskStatus(t, pool, "FS"); got == "pending_approval" || got == "failed" {
+			t.Fatalf("cycle %d: below-cap stall retry must requeue, got %q", i, got)
 		}
+	}
+	// The next stall exhausts the per-round infra retry cap: explicit infra
+	// stop, never Needs Human.
+	reseed("impl-fs-r4")
+	retired, err = RetireFrozenClaims(ctx, pool, 30*time.Minute, 10*time.Minute, 3, "maquinista", nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if retired != 1 {
+		t.Fatalf("cap cycle: retired = %d, want 1", retired)
+	}
+	if got := taskStatus(t, pool, "FS"); got != "failed" {
+		t.Fatalf("status after infra cap = %q, want failed (distinct from Needs Human)", got)
+	}
+	var stopNote string
+	if err := pool.QueryRow(ctx, `
+		SELECT content FROM task_context WHERE task_id='FS' AND kind='verdict' ORDER BY id DESC LIMIT 1
+	`).Scan(&stopNote); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stopNote, "infrastructure") || !strings.Contains(stopNote, "no VERDICT") {
+		t.Fatalf("infra stop note = %q, want explicit infra reason + no VERDICT", stopNote)
 	}
 	spent, err := pipeline.CountFreezeRetires(ctx, pool, "FS", "watchdog: implementor")
 	if err != nil {
@@ -617,15 +639,6 @@ func TestRetireFrozenClaims_NeverStreamedClassifiedStall(t *testing.T) {
 	if spent != 0 {
 		t.Fatalf("infra retries spent %d respawn-budget slots, want 0", spent)
 	}
-	// The hand-off is the ordinary requeue: the reaper releases the claim to
-	// ready for a fresh attempt.
-	reaped, err := ReapStaleClaims(ctx, pool)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if reaped != 1 || taskStatus(t, pool, "FS") != "ready" {
-		t.Fatalf("reaped = %d status = %q, want 1/ready (requeue, not park)", reaped, taskStatus(t, pool, "FS"))
-	}
 	var stalls int
 	if err := pool.QueryRow(ctx, `
 		SELECT COUNT(*) FROM task_context
@@ -633,8 +646,8 @@ func TestRetireFrozenClaims_NeverStreamedClassifiedStall(t *testing.T) {
 	`).Scan(&stalls); err != nil {
 		t.Fatal(err)
 	}
-	if stalls != 5 {
-		t.Fatalf("stall rows = %d, want 5 (every never-streamed retire labelled)", stalls)
+	if stalls != 4 {
+		t.Fatalf("stall rows = %d, want 4 (every never-streamed retire labelled)", stalls)
 	}
 }
 

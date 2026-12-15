@@ -6,6 +6,7 @@ import (
 	"log"
 	"path/filepath"
 	"sync"
+	"unicode/utf16"
 
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -69,6 +70,9 @@ type Bot struct {
 	// Approve-verb backend (MAQ-11): pipeline.ApproveRef wired with
 	// provider + gh by cmd_start. Nil → verb replies "not wired".
 	approveFn ApproveFunc
+	// Decision-aware approve backend (MAQ-364): head vs reround. When set
+	// it takes precedence over approveFn.
+	approveDecisionFn ApproveDecisionFunc
 	// Reply-comment backend (MAQ-24): pipeline.PostPRComment wired with gh
 	// by cmd_start. Nil → replies answer "not wired".
 	pipelineReplyFn PipelineReplyFunc
@@ -157,7 +161,7 @@ func (b *Bot) registerCommands() {
 		tgbotapi.BotCommand{Command: "t_batch", Description: "Work a list of tasks in order"},
 		tgbotapi.BotCommand{Command: "t_unclaim", Description: "Release a claimed task back to ready"},
 		tgbotapi.BotCommand{Command: "t_merge", Description: "Merge a branch (auto-resolve conflicts)"},
-		tgbotapi.BotCommand{Command: "approve", Description: "Approve a ready_to_merge pipeline task: /approve <task-id-prefix>"},
+		tgbotapi.BotCommand{Command: "approve", Description: "Approve a pipeline task: /approve <task-id-prefix> [head|reround]"},
 		tgbotapi.BotCommand{Command: "t_plan", Description: "Plan and create tasks from a description"},
 		tgbotapi.BotCommand{Command: "plan", Description: "Open a planner session in this topic"},
 		tgbotapi.BotCommand{Command: "runner", Description: fmt.Sprintf("Show/switch default runner (%s)", runner.NamesJoined())},
@@ -357,10 +361,52 @@ func (b *Bot) DefaultRunner() runner.AgentRunner {
 	return b.defaultRunner
 }
 
+// callbackToastMaxRunes is the hard ceiling for a callback-answer toast.
+// Telegram rejects callback payloads whose text exceeds 200 UTF-16 units with
+// MESSAGE_TOO_LONG. The cap is expressed in UTF-16 units (what Telegram
+// actually counts) so emoji-heavy errors cannot overflow it; every rune is at
+// least one unit, so the rune count also stays at or below 180.
+const callbackToastMaxRunes = 180
+
 // answerCallback answers an inline callback query with a toast message.
+// Every call goes through the cap, so long error strings can never make the
+// answer silently fail at the Telegram boundary.
 func (b *Bot) answerCallback(callbackID, text string) {
-	cb := tgbotapi.NewCallback(callbackID, text)
-	if _, err := b.api.Request(cb); err != nil {
-		log.Printf("Error answering callback: %v", err)
+	toast := text
+	if callbackToastUTF16Len(text) > callbackToastMaxRunes {
+		toast = truncateCallbackToast(text, callbackToastMaxRunes)
+		log.Printf("answerCallback %s: truncated toast to %d UTF-16 units; full text: %s", callbackID, callbackToastMaxRunes, text)
 	}
+	cb := tgbotapi.NewCallback(callbackID, toast)
+	if _, err := b.api.Request(cb); err != nil {
+		log.Printf("Error answering callback %s: %v", callbackID, err)
+	}
+}
+
+// truncateCallbackToast shortens text to at most maxUnits UTF-16 code units,
+// including the trailing ellipsis. Iterating runes avoids splitting surrogate
+// pairs while staying under Telegram's callback-answer limit.
+func truncateCallbackToast(text string, maxUnits int) string {
+	budget := maxUnits - utf16.RuneLen('…')
+	out := make([]rune, 0, maxUnits)
+	used := 0
+	for _, r := range text {
+		n := utf16.RuneLen(r)
+		if used+n > budget {
+			break
+		}
+		out = append(out, r)
+		used += n
+	}
+	return string(out) + "…"
+}
+
+// callbackToastUTF16Len reports how many UTF-16 code units text occupies, the
+// length Telegram applies before rejecting a callback answer.
+func callbackToastUTF16Len(text string) int {
+	n := 0
+	for _, r := range text {
+		n += utf16.RuneLen(r)
+	}
+	return n
 }

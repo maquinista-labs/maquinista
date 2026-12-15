@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/maquinista-labs/maquinista/internal/db"
 )
 
 // TelegramClient is the narrow sending interface. *dispatcher.BotAPIClient
@@ -37,38 +38,23 @@ func DefaultDispatchConfig() DispatchConfig {
 // rows, sending each to Telegram prefixed with "👤 <sender>:". Exits when
 // ctx is cancelled.
 func RunDispatch(ctx context.Context, pool *pgxpool.Pool, client TelegramClient, cfg DispatchConfig) error {
-	listener, err := pool.Acquire(ctx)
-	if err != nil {
-		return fmt.Errorf("acquire listener: %w", err)
-	}
-	defer listener.Release()
-
-	if _, err := listener.Exec(ctx, "LISTEN inbox_echo_new"); err != nil {
-		return fmt.Errorf("LISTEN: %w", err)
-	}
-
-	for {
-		for {
-			processed, err := DispatchOne(ctx, pool, client, cfg)
-			if err != nil {
-				log.Printf("inbox_echo dispatch: %v", err)
-				break
+	return db.NotifyLoop{
+		ConnConfig: pool.Config().ConnConfig,
+		Channels:   []string{"inbox_echo_new"},
+		Poll:       db.DefaultListenPoll,
+		Drain: func(ctx context.Context) {
+			for {
+				processed, err := DispatchOne(ctx, pool, client, cfg)
+				if err != nil {
+					log.Printf("inbox_echo dispatch: %v", err)
+					break
+				}
+				if !processed {
+					break
+				}
 			}
-			if !processed {
-				break
-			}
-		}
-
-		waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		_, notifyErr := listener.Conn().WaitForNotification(waitCtx)
-		cancel()
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if notifyErr != nil && !errors.Is(notifyErr, context.DeadlineExceeded) {
-			return fmt.Errorf("wait notify: %w", notifyErr)
-		}
-	}
+		},
+	}.Run(ctx)
 }
 
 // DispatchOne claims a single pending inbox_echoes row and sends it.

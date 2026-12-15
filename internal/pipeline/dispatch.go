@@ -1,19 +1,22 @@
 // Review dispatch (EX-03/EX-04, ADR-0005): pipeline tasks completing their
 // worker enter 'review' (done-path branch in db.MarkDone). This loop
 //
-//  1. spawns a fresh, zero-author reviewer agent per review task (soul
+//  1. proves the branch compiles on the host (build + vet) before any
+//     reviewer leg spawns — red trees go back to implementation without
+//     spending a review round (MAQ-362),
+//  2. spawns a fresh, zero-author reviewer agent per review task (soul
 //     template pipeline-reviewer, runner/model resolved from the template's
 //     frozen extras contract),
-//  2. heals a missing review prompt (crash between spawn and enqueue),
-//  3. parses the reviewer's outbox for the contract verdict line and
+//  3. heals a missing review prompt (crash between spawn and enqueue),
+//  4. parses the reviewer's outbox for the contract verdict line and
 //     transitions the task,
-//  4. spawns a fresh fixer per changes_requested episode (pipeline-fixer
+//  5. spawns a fresh fixer per changes_requested episode (pipeline-fixer
 //     soul, same worktree) fed with the reviewer's findings — the fixer
 //     completes via maquinista-done, which re-enters 'review' through the
 //     done-path branch and closes the loop,
-//  5. caps the loop: a request_changes landing at/after the review-round cap
+//  6. caps the loop: a request_changes landing at/after the review-round cap
 //     parks the task in Needs Human instead of cycling forever,
-//  6. freeze-watchdogs silent agents via agent_outbox freshness (MAQ-31):
+//  7. freeze-watchdogs silent agents via agent_outbox freshness (MAQ-31):
 //     a frozen reviewer/fixer is auto-retired and its work re-dispatches
 //     in place (see freeze.go).
 //
@@ -286,6 +289,13 @@ func RunDispatch(ctx context.Context, pool *pgxpool.Pool, cfg DispatchConfig, sp
 		if err := orphanSweepPass(ctx, pool); err != nil {
 			log.Printf("pipeline: dispatch: orphan sweep pass: %v", err)
 		}
+		// MAQ-362: prove the review candidate compiles (build + vet) on the
+		// host BEFORE any reviewer leg spawns. Red trees go back to
+		// implementation without spending a review round; infra trouble parks
+		// without a code verdict.
+		if err := preReviewGatePass(ctx, pool); err != nil {
+			log.Printf("pipeline: dispatch: pre-review gate pass: %v", err)
+		}
 		if err := dispatchPassWith(ctx, pool, cfg.Gh, spawn, cfg.ImplementorIdleAfter, cfg.MaxDispatchAttempts, fan); err != nil {
 			log.Printf("pipeline: dispatch: spawn pass: %v", err)
 		}
@@ -354,9 +364,6 @@ func RunDispatch(ctx context.Context, pool *pgxpool.Pool, cfg DispatchConfig, sp
 		if err := readyNoPRAlertPass(ctx, pool); err != nil {
 			log.Printf("pipeline: dispatch: ready-no-pr alert pass: %v", err)
 		}
-		if err := parkedMergeUpPass(ctx, pool, cfg.Gh); err != nil {
-			log.Printf("pipeline: dispatch: parked merge-up pass: %v", err)
-		}
 	}
 }
 
@@ -402,6 +409,24 @@ func dispatchPassWith(ctx context.Context, pool *pgxpool.Pool, g GhRunner, spawn
 	}
 
 	for _, c := range cands {
+		// MAQ-364: a review task whose branch carries no delivered artifact
+		// cannot produce a reviewable round — re-dispatch it before minting a
+		// reviewer (and before spending a review round on a zero diff).
+		if gateReviewDelivery(ctx, pool, c.taskID, c.worktree) {
+			continue
+		}
+		// MAQ-362: a reviewer leg is spawned only for a tree the host has
+		// proven compiles. In production preReviewGatePass already ran this
+		// tick (and left a SHA-keyed pass marker); this call is the seam's
+		// safety net and makes dispatchPass/direct callers gate too. A
+		// non-git fixture worktree is skipped by the gate itself.
+		allowed, gateErr := gateOneReviewCandidate(ctx, pool, c.taskID, c.worktree)
+		if gateErr != nil {
+			log.Printf("pipeline: dispatch: pre-review gate %s: %v", c.taskID, gateErr)
+		}
+		if !allowed {
+			continue
+		}
 		author, err := taskAuthor(ctx, pool, c.taskID)
 		if err != nil {
 			// A real lookup failure is transient DB trouble, not a review
@@ -419,6 +444,12 @@ func dispatchPassWith(ctx context.Context, pool *pgxpool.Pool, g GhRunner, spawn
 		if agentID == author {
 			log.Printf("pipeline: dispatch: zero-author violation on %s (reviewer %s == author) — parking needs_human", c.taskID, agentID)
 			_, _ = pool.Exec(ctx, `UPDATE tasks SET status='pending_approval' WHERE id=$1 AND status='review'`, c.taskID)
+			continue
+		}
+		// MAQ-363: PR hygiene is machine-owned. Repair title/body BEFORE the
+		// reviewer leg; an unrepairable shape parks as a mechanical failure
+		// (never a reviewer request_changes, never a consumed round).
+		if !preReviewPRLint(ctx, pool, g, c.taskID, c.worktree, fan) {
 			continue
 		}
 		runnerType, model, err := resolveTemplateExec(ctx, pool)
@@ -922,8 +953,9 @@ func reviewerStallReuseRound(ctx context.Context, pool *pgxpool.Pool, taskID str
 		SELECT tc.cause, tc.created_at
 		FROM task_context tc
 		WHERE tc.task_id = $1 AND tc.kind = 'observation'
-		  AND tc.content LIKE 'watchdog: reviewer frozen%'
-		ORDER BY tc.created_at DESC
+		  AND (tc.content LIKE 'watchdog: reviewer frozen%'
+		       OR tc.content LIKE 'watchdog: reviewer turn-ended%')
+		ORDER BY tc.created_at DESC, tc.id DESC
 		LIMIT 1
 	`, taskID).Scan(&cause, &retiredAt)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -958,10 +990,10 @@ func reviewerStallReuseRound(ctx context.Context, pool *pgxpool.Pool, taskID str
 }
 
 // reviewPromptBody is the per-round task briefing. The reviewer soul carries
-// the full method + verdict contract; this carries the round specifics plus
-// the PR hygiene rules (MAQ-29: title must not be all-lowercase, body must
-// start with `## What?` / `## Why?`) so a violation draws request_changes
-// even if the reviewer never re-reads AGENTS.md.
+// the full method + verdict contract; this carries the round specifics. PR
+// hygiene is explicitly OUT of the reviewer's scope (MAQ-363): the pipeline
+// pre-lints and repairs title/body before the leg spawns, so a shape issue
+// must not become a request_changes or consume a round.
 // criteria (rendered by renderReviewCriteria) is inserted when non-empty:
 // the repo's MAQUINISTA.md review criteria, BINDING (MAQ-35) — it precedes
 // the human comments so its "check the comments below" framing holds.
@@ -981,8 +1013,8 @@ func reviewPromptBody(taskID string, round int, criteria, humanComments string) 
 		"Review round %d for task %s. The implementation is committed in your cwd (the task worktree). "+
 			"Run `git fetch origin && git diff origin/main...HEAD` (plus `git log origin/main..HEAD`) to see the change, "+
 			"read the spec under .specs/ if present, run the validators the spec names, and judge the change on its merits. "+
-			"Enforce PR hygiene (AGENTS.md): the PR title must not be all-lowercase — sentence/title case, keeping its [MAQ-n] identifier — "+
-			"and the body must start with `## What?` and `## Why?` sections; request_changes when either rule is broken. "+
+			"PR hygiene (title case, `## What?`/`## Why?` body, [MAQ-n] reference) was pre-linted and repaired by the pipeline before this round — "+
+			"do not spend findings or a verdict on PR shape. "+
 			"TERMINAL ACTION — the round ends ONLY on verdict delivery. The pipeline parses nothing but the final `VERDICT:` line of your reply "+
 			"(that line is what becomes the round's verdict comment on the PR); your findings prose is invisible to the state machine. "+
 			"A complete findings write-up whose reply never ends with the verdict line does NOT finish the round: "+
@@ -1339,6 +1371,12 @@ func fixerPass(ctx context.Context, pool *pgxpool.Pool, g GhRunner, spawn Review
 	}
 
 	for _, c := range cands {
+		// MAQ-365: a fixer round on a branch that delivered nothing cannot
+		// resolve findings — re-dispatch implementation before minting a
+		// fixer and spending a fixer/review round on an empty tree.
+		if gateFixerDelivery(ctx, pool, c.taskID, c.worktree) {
+			continue
+		}
 		agentID, err := mintAgentID(ctx, pool, fixerRole, c.taskID)
 		if err != nil {
 			log.Printf("pipeline: dispatch: mint fixer %s: %v", c.taskID, err)

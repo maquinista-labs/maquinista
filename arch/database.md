@@ -48,12 +48,12 @@ All consumers use `LISTEN` + a poll fallback (10 s) so a missed `NOTIFY`
 | `topic_agent_bindings` | Telegram topic → agent routing |
 | `agent_workspaces` | Per-agent git worktrees / workspace records |
 | `conversations` | Multi-turn conversation threads (A2A + human) |
-| `tasks` | Orchestrator task graph. `status_since` (migration 051) is the wall clock of the last status change — trigger `tasks_status_since` bumps it only on a real transition (no-op writes to the same value don't); the time-in-state signal the doctor's state-vs-artifact checks (MAQ-321) threshold on. Rows pre-dating the migration start their clock at the migration instant (conservative: stuck tasks wait one grace before carding). `spawn_failures` + `spawn_backoff_until` (migration 055, MAQ-339) are the scheduler's spawn ladder: the claim pass skips a `ready` task until its window closes, and 5 consecutive failures park the task instead of churning |
+| `tasks` | Orchestrator task graph. `status_since` (migration 051) is the wall clock of the last status change — trigger `tasks_status_since` bumps it only on a real transition (no-op writes to the same value don't); the time-in-state signal the doctor's state-vs-artifact checks (MAQ-321) threshold on. Rows pre-dating the migration start their clock at the migration instant (conservative: stuck tasks wait one grace before carding). `spawn_failures` + `spawn_backoff_until` (migration 055, MAQ-339) are the scheduler's spawn ladder: the claim pass skips a `ready` task until its window closes, and 5 consecutive failures park the task instead of churning. `parked_mergeup_heals` (migration 058, MAQ-364) counts successful explicit approve-head rematerializations of a parked branch — observable per task in `maquinista show` / task JSON |
 | `ticket_issue_map` | Ticket issue ↔ task mirror; the row is the bridge claim |
 | `ticket_comment_log` | Consumed ticket-comment ids (comment-verb exactly-once) |
 | `operator_cards` | Operator cards (ADR-0017) filed by the daemon doctor (ADR-0018 D5): live `agents` rows with empty `session_id` become one open card per agent until the session registers or the row goes non-live. Runner-aware (MAQ-274): hook runners card as env-injection failure; hookless runners (pi, transcript is lazy — created on the first prompt) card only with `agent_inbox` delivery evidence (`dead` row → undelivered-prompt card, `processed` row → runner-never-started card), else the sweep skips the row as healthy-waiting. Tmux-backed only — firecracker deployments skip the sweep (MAQ-284: session binding is the VM mirror's job there, and carding empty-session rows feeds the heal-card recursion). Task-state cards (MAQ-321, kinds `doctor_ready_no_pr` / `doctor_stalled_no_artifact`) use `task_id` as the subject and run for every backend: silent pipeline skips mirrored as cards — `ready_to_merge` without `pr_url` (the merge enqueue pass can never see it) and pipeline `review`/`pending_approval` stalls without a PR and without a live agent (MarkReview's designed PR-less park, no ticket mapping, is excluded). The open-only partial unique index on `(kind, dedup_key)` IS the dedup (session cards key on `COALESCE(handle, agent_id)`, task cards on task id); `issue_*` stamps the Linear copy carrying the `heal` label (MAQ-221 heal queue); `metadata` embeds the tier-1 auto-heal history on escalation cards (MAQ-273) |
 | `heal_attempts` | Doctor tier-1 attempt counter (MAQ-273): one row per (finding kind, dedup key) with the count + JSON history of deterministic auto-heal attempts the registry applied before escalation. Incremented by the doctor seam (`internal/doctor` via `internal/heal`) on every fix; reaching the budget (`MAQUINISTA_DOCTOR_MAX_AUTO_HEALS`, default 3) files exactly one heal card carrying the history; the row is deleted when the finding stops being detected (episode over — a later recurrence starts fresh) |
-| `merge_queue` | One row per merge attempt (pending → merging → merged\|conflict\|failed); terminal `conflict` rows also ledger parked tasks' merge-up budgets (MAQ-42) |
+| `merge_queue` | One row per merge attempt (pending → merging → merged\|conflict\|failed); `mergeup_attempts` is the gate's failed auto-merge-up budget (MAQ-26). Parked branches are frozen since MAQ-364 and are rematerialized once only at approve-head |
 | `task_outbox` | Work-plane outbox (MAQ-320): one owed-intent row per (task, kind) — `applyVerdict` enqueues `open_pr` in the same tx as the `ready_to_merge` transition; the MAQ-303 guest completion channel enqueues `guest_open_pr` (payload = envelope title/body); the drainer claims (`FOR UPDATE SKIP LOCKED`, per-task single-flight) and executes adopt-first PR opening, kind-specific stale-guards and record legs (see [outbox.md](outbox.md)). `uq_task_outbox_live` partial unique index = one live intent per pair; `ON DELETE CASCADE` with the task. See [outbox.md](outbox.md) |
 | `task_run_logs` | Run-log as DB state (ADR-0016 R-08): one row per task, captured exactly-once at the guarded done-transition; `body` is the generated markdown `maquinista runlog export` writes for native tasks; foreign tasks get the row + links only (zero maquinista PRs) |
 | `task_context` | Per-task journal (observations, verdicts, results, fix/salvage rows); freeze observations carry `cause` — `silent_success` (no respawn budget burned), `true_freeze` (counts against `MAQUINISTA_WATCHDOG_RESPAWN_CAP`) or `first_token_stall` (MAQ-324/MAQ-343: never-streamed LLM hang — does NOT count against the cap; infrastructure retries requeue, and a stalled reviewer's respawn re-issues the round), NULL = unclassified (ADR-0008) |
@@ -62,17 +62,41 @@ All consumers use `LISTEN` + a poll fallback (10 s) so a missed `NOTIFY`
 | `sandbox_egress_rules` | P4-6 per-agent egress allowlist read by the host-side egress proxy (host, upstream scheme, credential_ref — never the secret); cascade-deletes with the agent |
 | `sandbox_egress_audit` | P4-6 egress audit trail: one row per allowed request/tunnel and per block (reason, status, bytes); no FK — the security log outlives agent rows |
 
-## Connection pooling
+## Connection pooling and LISTEN connections
 
-`db.Connect` returns a `*pgxpool.Pool`. A single pool is shared across
-all daemon goroutines. Each subsystem acquires connections from the pool
-as needed; long-lived `LISTEN` connections use `pool.Acquire` to hold a
-dedicated connection.
+`db.Connect` returns a `*pgxpool.Pool` with an explicit `MaxConns` cap:
+`MAQUINISTA_DB_MAX_CONNS` (default **20**). The pool is shared across the
+daemon's short-lived queries (claim/ack/insert per message).
+
+Long-lived `LISTEN` loops do **not** take pool slots. `db.NotifyLoop`
+(`internal/db/listen.go`) owns a dedicated raw connection per listener and
+reconnects with bounded backoff when PostgreSQL terminates the backend. This
+covers relay, dispatcher, both inbox-echo loops, the task scheduler, the
+work-plane outbox drainer, and every per-agent sidecar (one listener each).
+
+Budget for `max_connections` (100 on the local compose Postgres, with 3
+slots reserved for superusers):
+
+```
+3  superuser reserve
++  MAQUINISTA_DB_MAX_CONNS          (orchestrator pool, default 20)
++  6  singleton LISTEN connections  (relay, dispatcher, 2× inboxecho,
+                                     taskscheduler, task_outbox drainer)
++  N  sidecar LISTEN connections    (one per live agent)
++  interactive psql / CLI probes
+<  100
+```
+
+The `maquinista db conns` probe prints this role's connections grouped by
+state and last query using only `pg_stat_activity` rows it is allowed to see
+(no superuser needed). The doctor sweep records the same footprint and logs a
+`CONNECTION WARNING` with the breakdown when it exceeds
+`MAQUINISTA_DOCTOR_CONN_WARN` (default **60**) — a top bucket of
+`LISTEN agent_inbox_new` is the retired-sidecar leak signature (MAQ-372).
 
 ## TODO
 
 - [ ] Document schema_migrations table
 - [ ] Document backfill migrations (db/backfill.go)
 - [ ] Write migration checklist for operators
-- [ ] Connection pool sizing guidance
 - [ ] plans/active/json-state-migration.md — completion status

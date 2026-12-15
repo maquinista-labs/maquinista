@@ -239,6 +239,35 @@ export type JobsList = {
   webhooks: WebhookHandler[];
 };
 
+// --- operator queue (ADR-0017 OC-3) --------------------------------------
+// One active human-action card, mirrored from the watcher's local
+// operator_queue_state table (migration 057). The dashboard never calls
+// Linear: the watcher syncs labels/state and this view reads the mirror.
+export type OperatorEventKind =
+  | "queue-entry"
+  | "aging re-ping"
+  | "observed";
+
+export type OperatorCard = {
+  /** Provider issue id — stable key for the mirror row. */
+  issue_id: string;
+  /** Board identifier, e.g. "MAQ-60". */
+  issue_key: string;
+  title: string;
+  /** Linear issue URL, for the link out to the board. */
+  url: string;
+  /** Workflow state name at the last watcher observation. */
+  board_state: string;
+  /** Label stamps from the intake/provider Labels lineage + watcher sync. */
+  labels: string[];
+  /** Age anchor: state entry / first observation, ISO 8601. */
+  queued_at: string;
+  /** Most recent watcher-ledger event for this card, ISO 8601. */
+  last_event_at: string;
+  /** Human-readable last event kind. */
+  last_event: OperatorEventKind;
+};
+
 import type { WatchdogBounds } from "@/lib/watchdog";
 
 export type SystemHealth = {

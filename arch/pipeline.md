@@ -16,13 +16,22 @@ provider implementation (`linear.go` for Linear).
 - fetches the team's issues in workflow state **Todo** carrying the
   **pipeline** label — via `TicketProvider.IntakeIssues` (provider chosen by
   `MAQUINISTA_TICKETS_PROVIDER`, default `linear`); since ADR-0016 R-01 the
-  same query also selects `labels { nodes { name } }`, surfaced as
-  `Issue.Labels`; the `repo:<slug>` pointer travels here and drives per-task
-  worktree provisioning (R-03). **Intake pages the connection to exhaustion**
+  same query also selects `labels { nodes { name } }` and `priority`,
+  surfaced as `Issue.Labels` and `Issue.Priority`; the `repo:<slug>` pointer
+  travels here and drives per-task worktree provisioning (R-03). **Intake
+  pages the connection to exhaustion**
   (`first: 250` + `pageInfo.endCursor`): an unpaged Linear connection stops at
   its default first page, so an old Todo card beyond it was invisible to the
   bridge while newer cards claimed and the heartbeat stayed green — the
   MAQ-86 "Todo + pipeline label, no task" stall
+- **Intake validator (MAQ-366):** before provisioning a worktree or claiming,
+  `ValidateIntakeIssue` requires a defined board priority and a machine queue
+  label (`pipeline` or `heal`). A card with priority 0 (Linear "No priority")
+  or no machine label is rejected with an explicit intake-validator log line
+  and creates no `tasks` / `ticket_issue_map` row. `claimIssue` repeats the
+  guard so no direct code path can mint a task for a non-promotable card.
+  Cards already parked in Todo are listed by the periodic watcher audit
+  (below) — the safety net for invalid cards that predate the validator.
 - `ClaimIssue` inserts, in ONE transaction:
   - a `tasks` row — status `ready`, project `MAQUINISTA_TICKETS_PROJECT`
     (fallback `MAQUINISTA_PROJECT`), title `[<Key>] <title>`, metadata
@@ -163,11 +172,16 @@ source for the maquinista-ops ticket-authoring section).
 
 **Anomaly invariant:** an active (`Todo`) card carrying *none* of the
 queue-class labels must not exist. Such a card is untyped — invisible to
-intake by construction and invisible to the human queue too. Since OC-2 the
-watcher enforces this: past the grace window it posts an anomaly line on
-the Operator queue topic, so MAQ-60's silent morning cannot recur. The
-board audit (`state = Todo AND labels none of (pipeline, heal, operator)`)
-remains the manual cross-check; expected empty.
+intake by construction and invisible to the human queue too. Since MAQ-366
+the same audit also flags a machine-labelled (`pipeline`/`heal`) Todo card
+with **no priority**: the intake validator rejects it, so the card would sit
+in Todo pretending to be queue work. Operator cards deliberately carry no
+machine label and are exempt. Since OC-2 the watcher enforces this: past the
+grace window it posts an anomaly line on the Operator queue topic, so
+MAQ-60's silent morning cannot recur. The board audit
+(`state = Todo AND (labels none of (pipeline, heal, operator) OR (labels any
+of (pipeline, heal) AND priority = 0))`) remains the manual cross-check;
+expected empty.
 
 The label is a Linear board marker, not the local `operator_cards` table:
 the latter is the daemon doctor's dedup ledger for cards it files
@@ -195,13 +209,21 @@ remains the source of truth.
     ledger line. A card already closed before the watcher first saw it is
     history, not a fresh closure.
   - **anomaly** — a `Todo` card carrying neither `operator` nor a machine
-    queue label (`pipeline`/`heal`) past `MAQUINISTA_OPERATOR_ANOMALY_GRACE`
-    posts the "unclaimed and untyped" alarm once per episode.
+    queue label (`pipeline`/`heal`), or a machine-labelled `Todo` card with
+    no priority, past `MAQUINISTA_OPERATOR_ANOMALY_GRACE` posts the
+    "unclaimed/untyped" or "no priority" alarm once per episode.
 - **State (migration 057, `operator_queue_state`)** — one row per observed
   card: board state/labels, active flag, aging and anomaly anchors, and the
   announcement ledgers (`entry_announced_at`, `last_ping_at`,
   `anomaly_announced_at`, `closed_at`). This is also the local mirror the
-  OC-3 dashboard Operator view will read; it never calls Linear.
+  dashboard Operator view reads; the view never calls Linear.
+- **Dashboard view (OC-3)** — `/operator` in `maquinista-ui` answers "what do
+  I owe the machine": active `operator` rows from `operator_queue_state`,
+  sorted oldest first, with ID, title, Linear link, age, and last watcher
+  event. Empty state is the explicit **"no human action pending"**. The
+  page's `GET /api/operator` is a direct local-mirror read in this phase;
+  MAQ-87/88 move it behind the gateway `dashboard:read` surface without
+  changing the semantics.
 - **Topic provisioning** — the bot's topic provisioner (`ensureOperatorQueueTopic`,
   same path as `ensurePipelineTopic`) creates the "Operator queue" topic +
   owner binding for the synthetic `operator` agent when the seed row exists
@@ -448,19 +470,81 @@ column ids via `TicketProvider.Columns` before pushing (`SetIssueColumn`).
 `pipeline.RunDispatch` (in `internal/pipeline/dispatch.go`) runs its passes
 per tick (default 10 s, same cadence as sync): orphan sweep (MAQ-41),
 reviewer spawn, prompt heal, verdict parse + transition, fixer, merger
-spawn/verdict/watchdog, freeze watchdog, merge enqueue, and the
-parked-branch merge-up (MAQ-42). It never talks to the ticket system —
-everything below is `tasks`/`agents` bookkeeping, and the board sees the
-results only through the sync mirror.
+spawn/verdict/watchdog, freeze watchdog, and merge enqueue. It never talks
+to the ticket system — everything below is `tasks`/`agents` bookkeeping,
+and the board sees the results only through the sync mirror. Parked
+branches are frozen (MAQ-364): the old MAQ-42 periodic heal is gone.
 
 **Entry.** `db.MarkDone` branches: a pipeline task (metadata
 `ticket_issue_id`) marked done by its worker goes to `review`, not `done` —
 review is part of the done path, not an optional extra. Plain tasks are
 unaffected.
 
+**Pre-review compile gate (MAQ-362).** Before the spawn pass, a host gate
+proves the review candidate's fetched branch tip compiles — the guest
+rootfs has no Go toolchain (ADR-0021) and the review sandbox is read-only,
+so neither leg could catch a red tree. For every candidate (`review`, no
+live reviewer) the gate:
+
+- resolves the task branch and pins `origin/<branch>` to a SHA (`Fetch` +
+  `RevParse`), then materializes **that SHA** in the merge gate's throwaway
+  `--shared` clone tree (`gateTree`) — never the task worktree's dirty or
+  stale checkout;
+- runs `go build ./...` and then `go vet ./...` per module (`goModuleRoots`,
+  same nested-module rule as the merge gate) under `gateEnv`; `GO*` is
+  preserved so `GOMODCACHE`/`GOCACHE` stay warm. The merge gate already
+  measures ~60–90 s for the build leg alone on this repo with a warm cache;
+  vet adds tens of seconds, so a typical pre-review gate is ~1–2 min.
+  `preReviewGateTimeout` (10m, `internal/pipeline/pre_review_gate.go`) is
+  runaway insurance, and a timeout is reported as infrastructure.
+- **green** — records `pre-review gate passed on <sha>` in `task_context`
+  and leaves the task in `review`; the same tick's spawn pass dispatches
+  the reviewer. The SHA-keyed marker makes a later spawn retry reuse the
+  verdict instead of recompiling.
+- **deterministic build/vet failure** — transitions `review → ready` with
+  the failing command and its first 20 output lines attached as a task
+  observation (and the Pipeline notification), so the implementation is
+  re-dispatched with the compiler output. `review_rounds` is untouched: a
+  red tree never reaches the reviewer and never consumes a review round.
+  The `n`th failure (`maxPreReviewGateFailures`, 3) parks
+  `pending_approval` instead of cycling.
+- **infrastructure failure** (missing toolchain, timeout, fetch/materialize
+  error) — parks `pending_approval` with a `needs_human` infra verdict and
+  an observation explicitly saying the branch was **not** rejected. It is
+  never routed back as `ready`/`changes_requested`, so a broken host
+  toolchain cannot be mistaken for broken code.
+
+Per-repo `gate: "none"` (ADR-0016 R-04) skips the pre-review legs exactly
+as it skips the merge legs; a non-Go worktree takes the same loud vacuous
+pass as the merge gate. The clone is cleaned up on every outcome via
+`gateTree`'s cleanup.
+
+**PR hygiene pre-lint (MAQ-363).** Before spawning a reviewer, dispatch
+normalizes the PR shape through `prhygiene.go`: the title must carry its
+sentence-case `[MAQ-n]` form, and the body must contain `## What?` then
+`## Why?` and cite the key. Violations are repaired in place through the
+optional `PRHygieneClient` seam (`gh pr view` / `gh pr edit`); no reviewer
+round or verdict is involved. The key must be cited in `## Why?` (the
+section that anchors the change to the ticket). Transient `gh` reads/writes
+are retried with a short bounded backoff before parking. Only an
+unrepairable shape (no resolvable issue key, gh read/write failure after
+those retries) parks `pending_approval` with a distinct
+`pr_hygiene_failure` context row and 🆘 note — a mechanical failure, not a
+review verdict. The PR-creation drainer renders the same contract from the
+repo's `.github/pull_request_template.md`, so a pipeline-created PR is never
+empty or improvised. The reviewer prompt explicitly leaves PR shape out of
+scope; it judges the diff, not formatting.
+
 **Spawn pass.** For every pipeline task in `review` with a worktree and no
 live reviewer agent:
 
+- **delivery gate (MAQ-364)**: the branch is checked against `origin/main`
+  with `git.CheckDelivery` before a reviewer is minted. A branch with zero
+  commits or zero changed files is not a reviewable round: the task goes
+  back to `ready` (fresh implementation) with a `pipeline: no delivered
+  artifact` observation and no review round burned; three empty deliveries
+  park it `pending_approval`. Infrastructure git errors are logged and
+  fall through to the normal spawn path, never treated as a verdict.
 - mints a fresh id `reviewer-<task>[-rN]` (never reuses an id)
 - **zero-author guard**: the task's author is the agent that recorded the
   latest `task_context` result; a minted id equal to that author is
@@ -551,8 +635,8 @@ case), no worktree, an unreadable file, or an oversized one (capped at
 degraded section — criteria never block a round. The reviewed branch's own
 copy governs the round (a branch proposing new criteria is reviewed
 against its own proposal); a branch weakening or deleting its own copy is
-visible in the diff it ships, and the rest of the prompt's hygiene rules
-still apply. This repo's seeded `MAQUINISTA.md`: any change touching
+visible in the diff it ships, and the diff still decides the round (PR
+shape is handled by the MAQ-363 pre-lint). This repo's seeded `MAQUINISTA.md`: any change touching
 `DOMAIN.md` or `ARCH.md` requires human review/approval — the reviewer
 must not approve such a PR on its own.
 
@@ -648,6 +732,14 @@ line is logged loudly and never transitions. On a verdict:
 worktree and a `request_changes` verdict row is re-claimed by a fresh fixer
 session in the SAME worktree/PR:
 
+- **delivery gate (MAQ-365)**: before a fixer is minted, the branch is
+  checked against `origin/main` with `git.CheckDelivery`. A branch with
+  zero commits or zero changed files has nothing for the fixer to resolve:
+  the task goes back to `ready` (fresh implementation) with a `pipeline:
+  no delivered artifact` observation, sharing the same re-dispatch
+  ledger/cap as the approval and review arms; the cap parks it
+  `pending_approval`. Infrastructure git errors are logged and fall
+  through to the normal spawn path, never treated as a verdict.
 - mints `fixer-<task>[-rN]` (role `fixer`), resolves exec from the
   `pipeline-fixer` template's frozen extras (class `standard` →
   `MAQUINISTA_PI_MODEL`), spawns via the same `ReviewSpawner`
@@ -843,19 +935,24 @@ false needs-human park):
   the third arm: it transitions straight to review and never re-arms the
   same findings (MAQ-92). Mergers are out of scope: the money path
   keeps its needs-human park (unclassified cause).
-- **First-token stall class (MAQ-324).** Within the true freezes there is
-  a finer split, decided at the retire site by `AgentProducedOutput` (≥1
-  outbox row ever, or transcript growth during the row's life): a leg
-  that NEVER streamed hung before the model's first token — the
-  LLM-boundary class the sidecar's first-token watch already retried in
-  place (see arch/sidecar.md). Its retire carries cause
-  `first_token_stall`, and the two budget/round semantics follow the
-  "is there lost work?" question:
-  - **Budget:** stall rows do NOT count (`CountFreezeRetires` excludes
-    the cause, MAQ-343): a leg that never streamed did no work, so
-    infrastructure retries requeue rather than parking a task
-    needs-human with zero work. `true_freeze` (streamed, then hung)
-    remains the only budget-burning class.
+- **First-token stall class (MAQ-324/MAQ-343/MAQ-361).** Within the true
+  freezes there is a finer split, decided at the retire site by
+  `AgentStalledBeforeFirstToken`: it trusts the sidecar's explicit
+  `first_token_stall` observation (no outbox row, no transcript advance
+  after that observation) so pre-drive transcript noise (boot banner,
+  prompt echo) cannot misclassify a never-started leg as `true_freeze`;
+  with no sidecar observation it falls back to `AgentProducedOutput` (≥1
+  outbox row ever, or transcript growth during the row's life). Its retire
+  carries cause `first_token_stall`, and the stall policy is:
+  - **Budget & infra stop (MAQ-361):** stall rows do NOT count against
+    `CountFreezeRetires` (`true_freeze` remains the only budget-burning
+    class), but they have their own per-round infrastructure retry cap
+    (`CountStallRetries` + `MAQUINISTA_WATCHDOG_RESPAWN_CAP`). Below the
+    cap the task requeues / re-issues its round for a fresh leg; at the cap
+    it stops with status `failed` + metadata `stop_reason=infra` and an
+    explicit infra verdict note — never `pending_approval` / Needs Human,
+    and the board mirror skips that infra stop instead of putting it in
+    the human gate.
   - **Review rounds:** a reviewer respawn whose predecessor was a stall
     RE-ISSUES the same round (`dispatchReviewerRound` →
     `reviewerStallReuseRound`: newest reviewer-freeze observation is a
@@ -868,11 +965,13 @@ false needs-human park):
     (`true_freeze`) still means a genuine new round: there was review
     work to lose. The reuse un-pins once a verdict lands after the stall
     (the round completed; the next review entry is real).
-  - **Observability:** the sidecar's give-up path files the stall events
-    (task_context observations, one Pipeline note, one deduped
-    `first_token_stall` operator card); every guarded retire resolves
-    the retired leg's open card (a dead leg cannot produce its first
-    token), and the watch itself resolves on recovery.
+  - **Observability & parked diagnosis (MAQ-361):** the sidecar's give-up
+    path files the stall events (task_context observations, one Pipeline
+    note, one deduped `first_token_stall` operator card); every guarded
+    retire resolves the retired leg's open card (a dead leg cannot produce
+    its first token), and the watch itself resolves on recovery. Every
+    parked-card diagnosis (doctor task card + park fan-out) names the
+    VERDICT that parked the task or explicitly says no VERDICT landed.
   - **Drive-time sibling (MAQ-342):** a prompt that never leaves the input
     box is not a model stall — the sidecar files cause `prompt_parked` as
     soon as the clean Enter retries are exhausted, so the inbox row owns
@@ -937,8 +1036,10 @@ respawn budget: `MAQUINISTA_WATCHDOG_RESPAWN_CAP` (default 3)
 for the implementor arm — plus, since MAQ-92, a fixer's commit-less
 `silent_success_no_work` retires — the `watchdog:` observation rows each
 guarded retire writes are the ledger. `first_token_stall` retires never
-spend it (MAQ-343): three infrastructure retries must requeue, not park.
-Once the budget is spent, the next freeze parks the task needs-human in
+spend this true-freeze budget (MAQ-343), but they are bounded separately
+per round (MAQ-361): past the cap the task stops as an explicit infra
+failure (`failed` + `stop_reason=infra`, never Needs Human).
+Once the true-freeze budget is spent, the next freeze parks the task needs-human in
 the same retire tx (guarded `pending_approval` transition + verdict row,
 exactly once with the 🆘; the fixer's episode is released too, so a human
 flip back re-arms clean). At the default bounds that spans ~2h — the old
@@ -985,8 +1086,10 @@ CI gates nothing.
 
 The human side of the same rule: releasing a parked task is a VERB, not a
 shell UPDATE. `maquinista requeue <task-id>` (`db.RequeueTask`, MAQ-40) is
-the sanctioned `pending_approval → ready` transition — and only from there
-(`approve`/`reject` stay the terminal exits). It re-enters the machine at
+the sanctioned `pending_approval → ready` transition, and MAQ-364 gives the
+same node an explicit approve spelling (`approve --reround`); `approve
+--head` is the other exit (`pending_approval → ready_to_merge`), while
+`reject` stays terminal. Requeue re-enters the machine at
 the normal `ready` node with worktree/branch/metadata untouched, so the
 next implementor round updates the same PR instead of spawning a
 duplicate; it releases stale claim fields (the reaper's requeue
@@ -1275,28 +1378,21 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
   still spawns a merger session). Below the cap the entry is released for
   a later pass. The MAQ-15 merger-agent leg, when armed, takes precedence
   and is unchanged.
-- **Parked branches — merge-up pass (MAQ-42)** — the gate leg above only
-  sees `ready_to_merge` tasks, so a task parked `pending_approval` held a
-  branch that rotted while main moved (the MAQ-34 park sat CONFLICTING for
-  a day; no pass ever considered the branch). A dispatch-tick pass
-  (`parkedMergeUpPass`, next to the enqueue pass, gh mode regardless of
-  auto-merge — the approve verb benefits identically) scans parked tasks
-  holding a PR + worktree and no live queue entry, and runs the SAME
-  merge-up machinery on their branch: up-to-date branches cost one
-  ancestry read and nothing else; a stale branch that folds main in
-  cleanly is healed on the ref (🔀 note + observation, task stays parked,
-  no ledger, no comment) so the eventual approve takes the gate's
-  up-to-date fast path instead of re-conflicting; a deterministic
-  conflict consumes the same 2-attempt `mergeup_attempts` budget with a PR
-  comment per attempt. The budget lives on the task's newest merge_queue
-  entry — created as a terminal `conflict` ledger row
-  (`EnsureParkedMergeUpLedger`) when the park never reached the gate — so
-  a gate-parked conflict arrives at 2/2 and is never re-attempted, and a
-  fresh gate entry (requeue path) re-arms clean. After the second failure
-  exactly one 🆘 fires (the cap branch of the bump; the exhausted pre-
-  check keeps later ticks silent) and the task stays parked — the human
-  escapes are `resolve` / requeue, unchanged. A live merger episode
-  (`resolve` verb) blocks the pass, same as it blocks the gate.
+- **Parked branches freeze; rematerialize once at approve-head (MAQ-364)**
+  — the MAQ-42 dispatch-tick heal is retired: a task parked
+  `pending_approval` is waiting for a human, so its branch is frozen and
+  no pass touches it. The old behavior healed minute after minute with
+  nobody asking (22 parked merge-up heals in 4 days). The explicit
+  approve-head decision is now the only rematerialization: before
+  `pending_approval → ready_to_merge`, `RematerializeParkedBranch` runs
+  the SAME merge-up machinery exactly once on the branch (GitHub
+  update-branch first, local ref merge fallback). A current branch is a
+  no-op; a successful stale-branch heal increments the observable
+  `tasks.parked_mergeup_heals` counter and the task then moves to
+  `ready_to_merge`, where the gate's up-to-date fast path applies. A
+  deterministic conflict or infrastructure failure leaves the task parked
+  (no flip) for `resolve` / requeue. The approve-reround decision never
+  touches the branch — the fresh implementor owns it.
 - **Conflicts — merger-agent leg (MAQ-15)** — under `PIPELINE_MERGE_AGENT=1`, a
   rebase conflict no longer parks immediately: the processor bumps the
   entry's `attempts` (the same budget as the CI cap), parks a
@@ -1326,9 +1422,13 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
 - **Human gate** — `PIPELINE_AUTO_MERGE=0` (default) makes every processing
   pass release the entry untouched; `maquinista approve <task>` on a
   `ready_to_merge` task runs the full flow immediately, overriding the gate
-  for that one merge. (MAQ-12 adds the id-less third surface: comment
-  `maquinista approve` on the PR itself — see "GitHub comment commands"
-  below; the Telegram/CLI id-carrying verbs are unchanged.)
+  for that one merge. A `pending_approval` task takes the explicit decision
+  (MAQ-364): bare `approve` / `--head` accepts the current head
+  (`ready_to_merge`, one rematerialization first); `--reround` re-dispatches
+  the implementor (`ready`). There is no implicit path — an approved head is
+  never re-implemented. (MAQ-12 adds the id-less third surface: comment
+  `maquinista approve [head|reround]` on the PR itself — see "GitHub
+  comment commands" below.)
 - **Telegram plumbing (EX-06)** — merge lifecycle notes (merged, conflict,
   infra failure, CI-cap) ride the stock delivery path via the synthetic
   `pipeline` notifier agent (migration `036`): `Notify` opens a tx, appends
@@ -1425,10 +1525,12 @@ task via `tasks.pr_url`).
   insensitive, tolerant of a leading `/` and whitespace. A first line that
   is EXACTLY `approve` also parses as the approve verb (MAQ-333: the park
   fan-out advertises bare `approve` and humans type it — the ticket-comment
-  surface already accepts the same shape; anything longer — "approved",
-  "approve this please" — stays prose). Anything else is prose — which
-  since MAQ-30 is itself a trigger candidate (see the re-round leg, below),
-  not dead traffic.
+  surface already accepts the same shape). The approve verb takes the
+  MAQ-364 decision args: `approve head` accepts the current head, `approve
+  reround` re-dispatches the implementor (bare `approve` = head). Anything
+  longer — "approved", "approve this please" — stays prose. Anything else
+  is prose — which since MAQ-30 is itself a trigger candidate (see the
+  re-round leg, below), not dead traffic.
 - **Dispatch table** — verb → `CommentVerbHandler` via
   `RegisterCommentVerb`; `approve` and `resolve` ship. Adding a verb is exactly one
   registration call: parser, auth, resolution, idempotency and acks are
@@ -1449,11 +1551,10 @@ task via `tasks.pr_url`).
 - **Target resolution (id-less)** — primary: `tasks.pr_url` ending in
   `/pull/<n>`; fallback: `merge_queue.branch` matching the PR head branch.
   No task, or the verb not applicable to its state (`approve` wants
-  `ready_to_merge` — merge — or `pending_approval` — the human-gate flip,
-  MAQ-333: the same guarded `pending_approval → ready` transition the CLI
-  takes, so a parked task unblocks from the PR conversation) → one clean
-  `no_op`, no state damage. Handlers re-check state; the merge transitions
-  themselves are status-guarded.
+  `ready_to_merge` — merge — or `pending_approval` — the explicit head /
+  reround decision from MAQ-364; `reround` on an already accepted head is a
+  clean no-op) → one clean `no_op`, no state damage. Handlers re-check
+  state; the merge transitions themselves are status-guarded.
 - **Auth** — commenter login ∈ `PIPELINE_GH_ALLOWED_LOGINS`; unset →
   repo-collaborator check via gh (cached 10 min per login). Non-allowed
   logins are ignored silently — but claimed, so the silence is remembered.
@@ -1588,24 +1689,26 @@ consumed fix row and an orphaned live fixer. It is available as
 `maquinista approve <ref> --force` and as
 `maquinista approve --force` on the PR comment surface.
 
-- **Telegram** — `/approve <task-ref>` as a bot command (any topic,
-  `ALLOWED_USERS` gate is the stock one in `handleUpdate`), or a bare
-  `approve <task-ref>` typed in the Pipeline topic
+- **Telegram** — `/approve <task-ref> [head|reround]` as a bot command (any
+  topic, `ALLOWED_USERS` gate is the stock one in `handleUpdate`), or a
+  bare `approve <task-ref> [head|reround]` typed in the Pipeline topic
   (`handlePipelineApproveText` intercepts BEFORE the routing ladder — the
   synthetic pipeline agent has no sidecar, so the ladder would strand the
   message in its inbox). The in-topic form is regex-strict (`approve <one
-  ref>`) and gated on the thread's owner binding being the `pipeline`
-  agent, so ordinary agent conversations are never hijacked. The ack is
-  immediate; the merge runs async and its outcome rides the standard
-  notifier notes into the same topic.
+  ref> [head|reround]`) and gated on the thread's owner binding being the
+  `pipeline` agent, so ordinary agent conversations are never hijacked.
+  The Approvals-topic card carries both decisions as buttons (Accept
+  current head / Another round) plus Reject. The ack is immediate; the
+  transition/merge runs async and its outcome rides the standard notifier
+  notes into the same topic.
 - **Reply comments (MAQ-24)** — a plain reply to a pipeline notification in
   the Pipeline topic is posted verbatim as a PR comment on that task's open
   PR (`internal/bot/pipeline_reply.go` intercept, after the verb arm;
   `internal/pipeline/telegram_comment.go` for resolution/claim/post). See
   "Telegram reply → PR comment" below.
 - **Ticket comments** — `RunCommentApprovals` polls at the sync cadence
-  (10 s, same pass family). Each pass: ready_to_merge tasks with a
-  `ticket_issue_map` row → `CommentFetcher.RecentComments` (optional
+  (10 s, same pass family). Each pass: ready_to_merge / pending_approval
+  tasks with a `ticket_issue_map` row → `CommentFetcher.RecentComments` (optional
   provider extension; Linear implements it, providers without comments are
   a logged no-op) → verb parse (whole body must be `approve` or
   `maquinista approve`, punctuation-tolerant — prose mentioning the word
@@ -1733,7 +1836,9 @@ claims those intents (`FOR UPDATE SKIP LOCKED`, per-task single-flight)
 and opens or adopts the PR on the task's branch — adopt-first (head
 branch, then the bracketed ticket key in title/body so a PR a role opened
 from its own branch name is still adopted rather than duplicated,
-MAQ-318), so a retried intent never double-opens — then records `pr_url`
+MAQ-318), so a retried intent never double-opens. A created PR's title is
+normalized and its body rendered from the repo template by the MAQ-363
+hygiene builder (`## What?` / `## Why?`, key cited), then records `pr_url`
 with `SetPRUrl`'s guarded, state-aware semantics (MAQ-325: a task already
 in `ready_to_merge` KEEPS that status — the URL stamping in makes it
 merge-enqueue-eligible immediately. MAQ-325 (PR #117) fixed the template
