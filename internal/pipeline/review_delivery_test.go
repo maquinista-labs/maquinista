@@ -45,6 +45,9 @@ func reviewRepo(t *testing.T, withCommit bool) string {
 		}
 		reviewGit(t, work, "add", "work.txt")
 		reviewGit(t, work, "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-m", "work")
+		// A delivered branch is pushed: the pre-review compile gate resolves
+		// the immutable origin/<branch> tip, not the local checkout.
+		reviewGit(t, work, "push", "-u", "origin", "task/review")
 	}
 	return work
 }
