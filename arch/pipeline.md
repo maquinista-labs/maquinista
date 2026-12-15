@@ -524,8 +524,11 @@ normalizes the PR shape through `prhygiene.go`: the title must carry its
 sentence-case `[MAQ-n]` form, and the body must contain `## What?` then
 `## Why?` and cite the key. Violations are repaired in place through the
 optional `PRHygieneClient` seam (`gh pr view` / `gh pr edit`); no reviewer
-round or verdict is involved. Only an unrepairable shape (no resolvable
-issue key, gh read/write failure) parks `pending_approval` with a distinct
+round or verdict is involved. The key must be cited in `## Why?` (the
+section that anchors the change to the ticket). Transient `gh` reads/writes
+are retried with a short bounded backoff before parking. Only an
+unrepairable shape (no resolvable issue key, gh read/write failure after
+those retries) parks `pending_approval` with a distinct
 `pr_hygiene_failure` context row and 🆘 note — a mechanical failure, not a
 review verdict. The PR-creation drainer renders the same contract from the
 repo's `.github/pull_request_template.md`, so a pipeline-created PR is never

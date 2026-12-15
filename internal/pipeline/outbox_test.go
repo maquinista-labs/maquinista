@@ -566,7 +566,7 @@ func TestOutbox_AdoptByKey_TitleFallback(t *testing.T) {
 // TestOutbox_AdoptByKey_NoCarrier_Creates: no key anywhere (no map row, no
 // [MAQ-n] title) → the key leg is skipped entirely and the create fallback
 // runs as before; the created PR title stays un-prefixed (nothing to
-// prefix with).
+// prefix with) but is still normalized to sentence case.
 func TestOutbox_AdoptByKey_NoCarrier_Creates(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
@@ -590,7 +590,8 @@ func TestOutbox_AdoptByKey_NoCarrier_Creates(t *testing.T) {
 
 // TestOutbox_Create_TitleKeyPrefix: the created PR must itself be
 // key-matchable (the next adopt pass keys off the same carrier) — a task
-// whose title lacks the [MAQ-n] prefix gets it added on the created PR.
+// whose title lacks the [MAQ-n] prefix gets it added on the created PR,
+// normalized to sentence case like every pipeline PR title.
 func TestOutbox_Create_TitleKeyPrefix(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()

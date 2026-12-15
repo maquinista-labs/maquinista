@@ -5,7 +5,8 @@ package pipeline
 // a reviewer leg is spawned. A missing `## What?`/`## Why?` section or an
 // all-lowercase title is therefore never a review finding — it is repaired
 // in place, and only an unrepairable shape (no issue key, gh read/write
-// failure) parks the task, as a MECHANICAL failure distinct from a verdict.
+// failure after bounded retries) parks the task, as a MECHANICAL failure
+// distinct from a verdict.
 
 import (
 	"context"
@@ -15,6 +16,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -270,17 +272,20 @@ func LintPRHygiene(template, key, title, body, summary string) PRHygieneResult {
 }
 
 // prBodyShape reports whether body carries the two mandated sections in
-// order and cites the key. It returns the section bodies when true.
+// order and cites the key in Why? (the section that anchors the change to
+// its ticket). It returns the section bodies when true.
 func prBodyShape(body, key string) (ok bool, what, why string) {
 	whatLoc := prBodyWhatRe.FindStringIndex(body)
 	whyLoc := prBodyWhyRe.FindStringIndex(body)
 	if whatLoc == nil || whyLoc == nil || whatLoc[0] >= whyLoc[0] {
 		return false, "", ""
 	}
-	if key != "" && !strings.Contains(strings.ToLower(body), strings.ToLower(key)) {
+	what = extractPRSection(body, prBodyWhatRe)
+	why = extractPRSection(body, prBodyWhyRe)
+	if key != "" && !strings.Contains(strings.ToLower(why), strings.ToLower(key)) {
 		return false, "", ""
 	}
-	return true, extractPRSection(body, prBodyWhatRe), extractPRSection(body, prBodyWhyRe)
+	return true, what, why
 }
 
 // repairPRBody salvages any existing section content and rebuilds the body
@@ -334,6 +339,36 @@ func inferIssueKey(title, body string) string {
 // PR-shape failure is distinct from a reviewer's judgement.
 const prHygieneFailureKind = "pr_hygiene_failure"
 
+// Transient gh failures are retried before the mechanical-failure park: a
+// short auth/network blip must not hand the task to a human. Writes are
+// idempotent (setting the same title/body twice is safe), so the same budget
+// applies to both halves.
+const prHygieneRetryAttempts = 3
+
+var prHygieneRetryDelay = 100 * time.Millisecond
+
+// retryPRHygiene runs one gh read/write with a bounded retry budget. It
+// returns the last error once the budget is exhausted (or the context ends).
+func retryPRHygiene[T any](ctx context.Context, what string, fn func() (T, error)) (T, error) {
+	var zero T
+	for attempt := 1; ; attempt++ {
+		val, err := fn()
+		if err == nil {
+			return val, nil
+		}
+		if attempt >= prHygieneRetryAttempts {
+			return zero, err
+		}
+		log.Printf("pipeline: dispatch: PR hygiene %s attempt %d/%d: %v (retrying)",
+			what, attempt, prHygieneRetryAttempts, err)
+		select {
+		case <-ctx.Done():
+			return zero, ctx.Err()
+		case <-time.After(prHygieneRetryDelay):
+		}
+	}
+}
+
 // preReviewPRLint runs before a reviewer spawn. It views the task's PR,
 // repairs title/body in place, and returns proceed=false only after parking
 // the task with an explicit mechanical-failure record. No round is touched:
@@ -354,9 +389,11 @@ func preReviewPRLint(ctx context.Context, pool *pgxpool.Pool, g GhRunner, taskID
 	if !hasPR {
 		return true // no PR yet — nothing to lint (creation will shape it)
 	}
-	snap, err := client.PRView(ctx, pr)
+	snap, err := retryPRHygiene(ctx, fmt.Sprintf("reading PR #%d", pr), func() (PRSnapshot, error) {
+		return client.PRView(ctx, pr)
+	})
 	if err != nil {
-		parkPRHygieneFailure(ctx, pool, taskID, fan, fmt.Errorf("reading PR #%d: %w", pr, err))
+		parkPRHygieneFailure(ctx, pool, taskID, fan, fmt.Errorf("reading PR #%d after %d attempts: %w", pr, prHygieneRetryAttempts, err))
 		return false
 	}
 	key := taskIssueKey(ctx, pool, taskID)
@@ -374,8 +411,10 @@ func preReviewPRLint(ctx context.Context, pool *pgxpool.Pool, g GhRunner, taskID
 	if !res.Changed() {
 		return true
 	}
-	if err := client.PRUpdate(ctx, pr, res.Title, res.Body); err != nil {
-		parkPRHygieneFailure(ctx, pool, taskID, fan, fmt.Errorf("updating PR #%d: %w", pr, err))
+	if _, err := retryPRHygiene(ctx, fmt.Sprintf("updating PR #%d", pr), func() (struct{}, error) {
+		return struct{}{}, client.PRUpdate(ctx, pr, res.Title, res.Body)
+	}); err != nil {
+		parkPRHygieneFailure(ctx, pool, taskID, fan, fmt.Errorf("updating PR #%d after %d attempts: %w", pr, prHygieneRetryAttempts, err))
 		return false
 	}
 	log.Printf("pipeline: dispatch: pre-review PR hygiene repaired PR #%d for %s (%s)",

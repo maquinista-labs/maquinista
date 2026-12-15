@@ -55,6 +55,41 @@ func TestLintPRHygiene_ValidShapeUntouched(t *testing.T) {
 	}
 }
 
+func TestLintPRHygiene_KeyMustBeInWhy(t *testing.T) {
+	body := "## What?\n\nImplements [MAQ-363].\n\n## Why?\n\nMotivation only.\n"
+	res := LintPRHygiene(defaultPRTemplate, "MAQ-363", "[MAQ-363] Add pre-lint", body, "")
+	if res.Unfixable != "" {
+		t.Fatalf("unfixable: %s", res.Unfixable)
+	}
+	if !res.Changed() {
+		t.Fatalf("key outside Why? was accepted unchanged: %+v", res)
+	}
+	if !strings.Contains(strings.ToLower(extractPRSection(res.Body, prBodyWhyRe)), "maq-363") {
+		t.Fatalf("repaired Why? does not cite the key: %q", res.Body)
+	}
+}
+
+func TestRetryPRHygiene_RetriesTransientFailures(t *testing.T) {
+	oldDelay := prHygieneRetryDelay
+	prHygieneRetryDelay = 0
+	defer func() { prHygieneRetryDelay = oldDelay }()
+
+	calls := 0
+	snap, err := retryPRHygiene(context.Background(), "reading PR #1", func() (PRSnapshot, error) {
+		calls++
+		if calls < prHygieneRetryAttempts {
+			return PRSnapshot{}, fmt.Errorf("transient")
+		}
+		return PRSnapshot{Title: "ok"}, nil
+	})
+	if err != nil {
+		t.Fatalf("retryPRHygiene: %v", err)
+	}
+	if snap.Title != "ok" || calls != prHygieneRetryAttempts {
+		t.Fatalf("snapshot = %+v after %d calls, want ok after %d", snap, calls, prHygieneRetryAttempts)
+	}
+}
+
 func TestLintPRHygiene_NoKeyIsMechanicalFailure(t *testing.T) {
 	res := LintPRHygiene(defaultPRTemplate, "", "some title", "no sections", "some title")
 	if res.Unfixable == "" {
