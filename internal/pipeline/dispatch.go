@@ -443,6 +443,12 @@ func dispatchPassWith(ctx context.Context, pool *pgxpool.Pool, g GhRunner, spawn
 			_, _ = pool.Exec(ctx, `UPDATE tasks SET status='pending_approval' WHERE id=$1 AND status='review'`, c.taskID)
 			continue
 		}
+		// MAQ-363: PR hygiene is machine-owned. Repair title/body BEFORE the
+		// reviewer leg; an unrepairable shape parks as a mechanical failure
+		// (never a reviewer request_changes, never a consumed round).
+		if !preReviewPRLint(ctx, pool, g, c.taskID, c.worktree, fan) {
+			continue
+		}
 		runnerType, model, err := resolveTemplateExec(ctx, pool)
 		if err != nil {
 			log.Printf("pipeline: dispatch: resolve exec for %s: %v", c.taskID, err)
@@ -981,10 +987,10 @@ func reviewerStallReuseRound(ctx context.Context, pool *pgxpool.Pool, taskID str
 }
 
 // reviewPromptBody is the per-round task briefing. The reviewer soul carries
-// the full method + verdict contract; this carries the round specifics plus
-// the PR hygiene rules (MAQ-29: title must not be all-lowercase, body must
-// start with `## What?` / `## Why?`) so a violation draws request_changes
-// even if the reviewer never re-reads AGENTS.md.
+// the full method + verdict contract; this carries the round specifics. PR
+// hygiene is explicitly OUT of the reviewer's scope (MAQ-363): the pipeline
+// pre-lints and repairs title/body before the leg spawns, so a shape issue
+// must not become a request_changes or consume a round.
 // criteria (rendered by renderReviewCriteria) is inserted when non-empty:
 // the repo's MAQUINISTA.md review criteria, BINDING (MAQ-35) — it precedes
 // the human comments so its "check the comments below" framing holds.
@@ -1004,8 +1010,8 @@ func reviewPromptBody(taskID string, round int, criteria, humanComments string) 
 		"Review round %d for task %s. The implementation is committed in your cwd (the task worktree). "+
 			"Run `git fetch origin && git diff origin/main...HEAD` (plus `git log origin/main..HEAD`) to see the change, "+
 			"read the spec under .specs/ if present, run the validators the spec names, and judge the change on its merits. "+
-			"Enforce PR hygiene (AGENTS.md): the PR title must not be all-lowercase — sentence/title case, keeping its [MAQ-n] identifier — "+
-			"and the body must start with `## What?` and `## Why?` sections; request_changes when either rule is broken. "+
+			"PR hygiene (title case, `## What?`/`## Why?` body, [MAQ-n] reference) was pre-linted and repaired by the pipeline before this round — "+
+			"do not spend findings or a verdict on PR shape. "+
 			"TERMINAL ACTION — the round ends ONLY on verdict delivery. The pipeline parses nothing but the final `VERDICT:` line of your reply "+
 			"(that line is what becomes the round's verdict comment on the PR); your findings prose is invisible to the state machine. "+
 			"A complete findings write-up whose reply never ends with the verdict line does NOT finish the round: "+

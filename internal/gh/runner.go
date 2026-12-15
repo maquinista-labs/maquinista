@@ -435,3 +435,38 @@ func (Runner) PRCreate(ctx context.Context, head, title, body string) (string, e
 	}
 	return url, nil
 }
+
+// PRView returns the PR's title and body — the read half of the MAQ-363
+// pre-review hygiene lint.
+func (Runner) PRView(ctx context.Context, pr int) (pipeline.PRSnapshot, error) {
+	var stderr bytes.Buffer
+	cmd := exec.CommandContext(ctx, "gh", "pr", "view", fmt.Sprint(pr),
+		"--json", "title,body")
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return pipeline.PRSnapshot{}, fmt.Errorf("gh pr view %d title,body: %s: %w",
+			pr, strings.TrimSpace(stderr.String()), err)
+	}
+	var v struct {
+		Title string `json:"title"`
+		Body  string `json:"body"`
+	}
+	if err := json.Unmarshal(out, &v); err != nil {
+		return pipeline.PRSnapshot{}, fmt.Errorf("gh pr view %d payload: %w", pr, err)
+	}
+	return pipeline.PRSnapshot{Title: v.Title, Body: v.Body}, nil
+}
+
+// PRUpdate writes the repaired title/body back — the write half of the
+// MAQ-363 pre-review hygiene lint. Uses the pipeline bot identity when one
+// is configured, like every other machine-authored PR mutation.
+func (r Runner) PRUpdate(ctx context.Context, pr int, title, body string) error {
+	cmd := exec.CommandContext(ctx, "gh", "pr", "edit", fmt.Sprint(pr),
+		"--title", title, "--body", body)
+	cmd.Env = r.commentPostEnv()
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("gh pr edit %d: %s: %w", pr, strings.TrimSpace(string(out)), err)
+	}
+	return nil
+}
