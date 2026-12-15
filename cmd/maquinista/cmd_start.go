@@ -413,6 +413,7 @@ func runOrchestratorSupervised(ctx context.Context) error {
 		} else {
 			log.Printf("sidecar manager: booted with %d agent sidecar(s)", n)
 		}
+		go runSidecarSync(ctx, sidecarMgr)
 
 		// Declarative jobreg reconcile: upsert every YAML under
 		// config/schedules + config/hooks, soft-disable rows whose
@@ -433,10 +434,10 @@ func runOrchestratorSupervised(ctx context.Context) error {
 
 		// Periodic dashboard agent reconcile: spawn panes for agents
 		// created via dashboard (status='stopped', tmux_window='').
-		// Also syncs the sidecar manager so newly-online agents get
-		// their own inbox goroutine within the next reconcile tick.
+		// Sidecar lifecycle (spawn AND retire) is owned by runSidecarSync,
+		// independent of pane provisioning.
 		if cwd, cwdErr := resolveStartCWD(cfg); cwdErr == nil {
-			go runDashboardAgentReconcile(ctx, cfg, pool, b.State(), cwd, sidecarMgr, prov)
+			go runDashboardAgentReconcile(ctx, cfg, pool, b.State(), cwd, prov)
 			log.Println("dashboard: periodic agent reconcile started")
 		}
 
@@ -837,12 +838,33 @@ func runOrchestratorSupervised(ctx context.Context) error {
 	return err
 }
 
+// runSidecarSync reconciles the per-agent sidecar set every 5 s. It owns both
+// halves of the lifecycle — spawning newly-online agents and retiring sidecars
+// whose agent left the live set (which closes their LISTEN connections). It is
+// independent of pane provisioning so connection cleanup never depends on a
+// successful dashboard reconcile tick.
+func runSidecarSync(ctx context.Context, mgr *sidecar.Manager) {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			log.Println("sidecar manager: sync loop stopped")
+			return
+		case <-ticker.C:
+			if _, err := mgr.Sync(ctx); err != nil {
+				log.Printf("sidecar manager: sync error: %v", err)
+			}
+		}
+	}
+}
+
 // runDashboardAgentReconcile periodically scans for dashboard-spawned
 // agents (status='stopped', tmux_window=”) and provisions their tmux
-// panes. After each reconcile pass it syncs the sidecar manager so that
-// newly-online agents get their own inbox goroutine within the same tick.
-// Runs as a background goroutine; terminates on ctx cancel.
-func runDashboardAgentReconcile(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, botState *state.State, defaultCWD string, mgr *sidecar.Manager, prov sandbox.Provider) {
+// panes. Sidecar lifecycle is owned by runSidecarSync. Runs as a background
+// goroutine; terminates on ctx cancel.
+func runDashboardAgentReconcile(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, botState *state.State, defaultCWD string, prov sandbox.Provider) {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 
@@ -861,12 +883,6 @@ func runDashboardAgentReconcile(ctx context.Context, cfg *config.Config, pool *p
 			// the periodic half of the leak sweep (covers retires that
 			// raced the boot sweep and stop-deleted rows between boots).
 			sweepRetiredVMLegs(ctx, pool, prov)
-			// Sync sidecars so newly-online agents get an inbox goroutine.
-			if mgr != nil {
-				if _, err := mgr.Sync(ctx); err != nil {
-					log.Printf("sidecar manager: sync error: %v", err)
-				}
-			}
 		}
 	}
 }

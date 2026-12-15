@@ -62,17 +62,41 @@ All consumers use `LISTEN` + a poll fallback (10 s) so a missed `NOTIFY`
 | `sandbox_egress_rules` | P4-6 per-agent egress allowlist read by the host-side egress proxy (host, upstream scheme, credential_ref — never the secret); cascade-deletes with the agent |
 | `sandbox_egress_audit` | P4-6 egress audit trail: one row per allowed request/tunnel and per block (reason, status, bytes); no FK — the security log outlives agent rows |
 
-## Connection pooling
+## Connection pooling and LISTEN connections
 
-`db.Connect` returns a `*pgxpool.Pool`. A single pool is shared across
-all daemon goroutines. Each subsystem acquires connections from the pool
-as needed; long-lived `LISTEN` connections use `pool.Acquire` to hold a
-dedicated connection.
+`db.Connect` returns a `*pgxpool.Pool` with an explicit `MaxConns` cap:
+`MAQUINISTA_DB_MAX_CONNS` (default **20**). The pool is shared across the
+daemon's short-lived queries (claim/ack/insert per message).
+
+Long-lived `LISTEN` loops do **not** take pool slots. `db.NotifyLoop`
+(`internal/db/listen.go`) owns a dedicated raw connection per listener and
+reconnects with bounded backoff when PostgreSQL terminates the backend. This
+covers relay, dispatcher, both inbox-echo loops, the task scheduler, the
+work-plane outbox drainer, and every per-agent sidecar (one listener each).
+
+Budget for `max_connections` (100 on the local compose Postgres, with 3
+slots reserved for superusers):
+
+```
+3  superuser reserve
++  MAQUINISTA_DB_MAX_CONNS          (orchestrator pool, default 20)
++  6  singleton LISTEN connections  (relay, dispatcher, 2× inboxecho,
+                                     taskscheduler, task_outbox drainer)
++  N  sidecar LISTEN connections    (one per live agent)
++  interactive psql / CLI probes
+<  100
+```
+
+The `maquinista db conns` probe prints this role's connections grouped by
+state and last query using only `pg_stat_activity` rows it is allowed to see
+(no superuser needed). The doctor sweep records the same footprint and logs a
+`CONNECTION WARNING` with the breakdown when it exceeds
+`MAQUINISTA_DOCTOR_CONN_WARN` (default **60**) — a top bucket of
+`LISTEN agent_inbox_new` is the retired-sidecar leak signature (MAQ-372).
 
 ## TODO
 
 - [ ] Document schema_migrations table
 - [ ] Document backfill migrations (db/backfill.go)
 - [ ] Write migration checklist for operators
-- [ ] Connection pool sizing guidance
 - [ ] plans/active/json-state-migration.md — completion status

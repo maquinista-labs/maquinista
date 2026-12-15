@@ -88,9 +88,13 @@ func (m *Manager) Boot(ctx context.Context) (int, error) {
 	return m.Sync(ctx)
 }
 
-// Sync queries all live agents and starts a sidecar for any that don't
-// already have one. Safe to call repeatedly; already-running sidecars are
-// untouched. Returns the number of new sidecars started.
+// Sync reconciles the running sidecar set with the DB's live-agent set. It
+// starts sidecars for agents that just came online AND retires the sidecars
+// of agents that left the live set (retired/dead/stop_requested). Retiring
+// cancels the sidecar's ctx, which closes its LISTEN connection immediately —
+// without this, every agent that ever ran leaked one Postgres connection
+// until daemon shutdown (MAQ-372: 90 stale listeners exhausted
+// max_connections and froze the pipeline). Returns the number started.
 func (m *Manager) Sync(ctx context.Context) (int, error) {
 	rows, err := m.pool.Query(ctx, `
 		SELECT id FROM agents
@@ -102,6 +106,7 @@ func (m *Manager) Sync(ctx context.Context) (int, error) {
 		return 0, fmt.Errorf("sidecar manager sync: %w", err)
 	}
 	var ids []string
+	live := make(map[string]bool)
 	for rows.Next() {
 		var id string
 		if err := rows.Scan(&id); err != nil {
@@ -109,12 +114,14 @@ func (m *Manager) Sync(ctx context.Context) (int, error) {
 			return 0, err
 		}
 		ids = append(ids, id)
+		live[id] = true
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	started := 0
 	for _, id := range ids {
 		if _, exists := m.running[id]; !exists {
@@ -122,11 +129,34 @@ func (m *Manager) Sync(ctx context.Context) (int, error) {
 			started++
 		}
 	}
+	retired := m.retireMissingLocked(live)
+	m.mu.Unlock()
+
 	if started > 0 {
 		log.Printf("sidecar manager: started %d new sidecar(s) (%d total)",
-			started, len(m.running))
+			started, len(live))
+	}
+	if len(retired) > 0 {
+		log.Printf("sidecar manager: retired %d sidecar(s) whose agent left the live set", len(retired))
 	}
 	return started, nil
+}
+
+// retireMissingLocked removes and cancels every running sidecar whose agent is
+// not in the live set. Entries leave the map before cancellation so a
+// concurrent Sync can start a fresh sidecar if the agent comes back; the exit
+// path only deletes its own managedSidecar pointer.
+func (m *Manager) retireMissingLocked(live map[string]bool) []*managedSidecar {
+	var retired []*managedSidecar
+	for id, ms := range m.running {
+		if live[id] {
+			continue
+		}
+		delete(m.running, id)
+		ms.cancel()
+		retired = append(retired, ms)
+	}
+	return retired
 }
 
 // Spawn starts a sidecar for agentID immediately without querying the DB.
@@ -278,7 +308,7 @@ func (m *Manager) driveVM(ctx context.Context, agentID, vmID, text string) error
 
 func (m *Manager) spawnLocked(agentID string) {
 	ctx, cancel := context.WithCancel(m.parentCtx)
-	done := make(chan struct{})
+	ms := &managedSidecar{cancel: cancel, done: make(chan struct{})}
 
 	cfg := DefaultConfig(agentID)
 	cfg.OnClaim = m.onClaim
@@ -287,10 +317,14 @@ func (m *Manager) spawnLocked(agentID string) {
 	s := New(m.pool, cfg, driver, noopTailer{})
 
 	go func() {
-		defer close(done)
+		defer close(ms.done)
 		defer func() {
 			m.mu.Lock()
-			delete(m.running, agentID)
+			// Only remove our own entry: a retire+respawn can install a new
+			// managedSidecar for the same agent before this goroutine exits.
+			if m.running[agentID] == ms {
+				delete(m.running, agentID)
+			}
 			m.mu.Unlock()
 		}()
 		if err := s.Run(ctx); err != nil && ctx.Err() == nil {
@@ -298,7 +332,7 @@ func (m *Manager) spawnLocked(agentID string) {
 		}
 	}()
 
-	m.running[agentID] = &managedSidecar{cancel: cancel, done: done}
+	m.running[agentID] = ms
 	log.Printf("sidecar manager: spawned sidecar for agent %s", agentID)
 }
 

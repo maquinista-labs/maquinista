@@ -4,7 +4,10 @@ import (
 	"context"
 	"embed"
 	"fmt"
+	"log"
+	"os"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -13,9 +16,41 @@ import (
 //go:embed migrations/*.sql
 var migrationsFS embed.FS
 
-// Connect creates a connection pool and verifies connectivity.
+const (
+	// DefaultMaxConns is the per-process pool cap. The daemon's connection
+	// budget is deliberately explicit: Postgres max_connections is 100 with a
+	// 3-slot superuser reserve, and long-lived LISTEN loops (sidecars +
+	// singleton listeners) use dedicated raw connections outside this pool.
+	// Keep 3 + MaxConns + listeners + interactive psql below max_connections.
+	DefaultMaxConns = 20
+	// MaxConnsEnv overrides DefaultMaxConns for one deployment.
+	MaxConnsEnv = "MAQUINISTA_DB_MAX_CONNS"
+)
+
+// MaxConnsFromEnv reads the pool budget, falling back to DefaultMaxConns.
+func MaxConnsFromEnv() int {
+	v := strings.TrimSpace(os.Getenv(MaxConnsEnv))
+	if v == "" {
+		return DefaultMaxConns
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 {
+		log.Printf("db: invalid %s %q — using %d", MaxConnsEnv, v, DefaultMaxConns)
+		return DefaultMaxConns
+	}
+	return n
+}
+
+// Connect creates a connection pool with an explicit MaxConns and verifies
+// connectivity. Using pgxpool.New directly silently took max(4, NumCPU) per
+// process; this cap is the documented budget shared by every subsystem.
 func Connect(databaseURL string) (*pgxpool.Pool, error) {
-	pool, err := pgxpool.New(context.Background(), databaseURL)
+	cfg, err := pgxpool.ParseConfig(databaseURL)
+	if err != nil {
+		return nil, fmt.Errorf("parsing database URL: %w", err)
+	}
+	cfg.MaxConns = int32(MaxConnsFromEnv())
+	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
 	if err != nil {
 		return nil, fmt.Errorf("creating pool: %w", err)
 	}
