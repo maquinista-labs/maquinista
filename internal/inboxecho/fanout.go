@@ -10,48 +10,35 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/maquinista-labs/maquinista/internal/db"
 )
 
 // Run subscribes to agent_inbox_new and fans out eligible inbox rows to
-// inbox_echoes. Exits when ctx is cancelled.
+// inbox_echoes. The listener owns a dedicated raw connection (db.NotifyLoop),
+// not a pool slot, and reconnects if PostgreSQL terminates the backend.
+// Exits when ctx is cancelled.
 func Run(ctx context.Context, pool *pgxpool.Pool, workerID string) error {
-	listener, err := pool.Acquire(ctx)
-	if err != nil {
-		return fmt.Errorf("acquire listener: %w", err)
-	}
-	defer listener.Release()
-
-	if _, err := listener.Exec(ctx, "LISTEN agent_inbox_new"); err != nil {
-		return fmt.Errorf("LISTEN: %w", err)
-	}
-
-	for {
-		for {
-			processed, err := ProcessOne(ctx, pool, workerID)
-			if err != nil {
-				log.Printf("inbox_echo fanout: %v", err)
-				break
+	return db.NotifyLoop{
+		ConnConfig: pool.Config().ConnConfig,
+		Channels:   []string{"agent_inbox_new"},
+		Poll:       db.DefaultListenPoll,
+		Drain: func(ctx context.Context) {
+			for {
+				processed, err := ProcessOne(ctx, pool, workerID)
+				if err != nil {
+					log.Printf("inbox_echo fanout: %v", err)
+					break
+				}
+				if !processed {
+					break
+				}
 			}
-			if !processed {
-				break
-			}
-		}
-
-		waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		_, notifyErr := listener.Conn().WaitForNotification(waitCtx)
-		cancel()
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if notifyErr != nil && !errors.Is(notifyErr, context.DeadlineExceeded) {
-			return fmt.Errorf("wait notify: %w", notifyErr)
-		}
-	}
+		},
+	}.Run(ctx)
 }
 
 // ProcessOne claims a single unprocessed inbox row (origin_channel not in

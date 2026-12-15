@@ -237,6 +237,11 @@ type Config struct {
 	// ConfigFromEnv supplies the default for production; hand-built test
 	// configs opt in explicitly.
 	DiskWatchPath string
+	// ConnWarnThreshold warns when the daemon role holds more Postgres
+	// connections than this (MAQUINISTA_DOCTOR_CONN_WARN; default
+	// DefaultConnWarn). Long-lived LISTEN loops are outside the pool, so this
+	// catches accumulation that pure pool sizing cannot.
+	ConnWarnThreshold int
 	// DiskFreeMin is the free-space floor that opens the low-disk card
 	// (default DefaultDiskFreeMin = 500 MiB).
 	DiskFreeMin int64
@@ -300,6 +305,13 @@ func ConfigFromEnv() Config {
 			cfg.ReadyNoPRGrace = d
 		} else {
 			log.Printf("doctor: invalid %s %q — using %s", NoPRGraceEnv, v, cfg.EffectiveReadyNoPRGrace())
+		}
+	}
+	if v := os.Getenv(ConnWarnEnv); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			cfg.ConnWarnThreshold = n
+		} else {
+			log.Printf("doctor: invalid %s %q — using %d", ConnWarnEnv, v, DefaultConnWarn)
 		}
 	}
 	if v := os.Getenv(StallGraceEnv); v != "" {
@@ -462,6 +474,10 @@ type Result struct {
 	// MAQ-298 low-disk arm.
 	DiskOpened int // low-disk cards newly claimed this sweep
 	DiskHealed int // low-disk cards auto-resolved (free space recovered)
+	// MAQ-372 connection-accounting arm: daemon role connection count and
+	// whether it crossed the operator warning threshold this sweep.
+	Connections int
+	ConnWarn    bool
 }
 
 // claimCard inserts the open card; the partial unique index
@@ -498,6 +514,11 @@ func claimCard(ctx context.Context, pool *pgxpool.Pool, a UnregisteredAgent, det
 // so one check covers both.
 func SweepOnce(ctx context.Context, pool *pgxpool.Pool, cfg Config) (Result, error) {
 	var res Result
+	// MAQ-372 connection-accounting arm: always record the footprint; log a
+	// breakdown when it crosses the warning threshold. Best-effort.
+	if err := sweepConnections(ctx, pool, cfg, &res); err != nil {
+		log.Printf("doctor: connection sweep: %v", err)
+	}
 	// MAQ-298 disk arm: warn before a small temp partition fills and the
 	// merge gate dies with ENOSPC. Best-effort — a stat failure must not
 	// block the other sweeps.
