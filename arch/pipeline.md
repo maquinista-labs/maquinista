@@ -709,6 +709,14 @@ line is logged loudly and never transitions. On a verdict:
 worktree and a `request_changes` verdict row is re-claimed by a fresh fixer
 session in the SAME worktree/PR:
 
+- **delivery gate (MAQ-365)**: before a fixer is minted, the branch is
+  checked against `origin/main` with `git.CheckDelivery`. A branch with
+  zero commits or zero changed files has nothing for the fixer to resolve:
+  the task goes back to `ready` (fresh implementation) with a `pipeline:
+  no delivered artifact` observation, sharing the same re-dispatch
+  ledger/cap as the approval and review arms; the cap parks it
+  `pending_approval`. Infrastructure git errors are logged and fall
+  through to the normal spawn path, never treated as a verdict.
 - mints `fixer-<task>[-rN]` (role `fixer`), resolves exec from the
   `pipeline-fixer` template's frozen extras (class `standard` →
   `MAQUINISTA_PI_MODEL`), spawns via the same `ReviewSpawner`

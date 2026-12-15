@@ -1362,6 +1362,12 @@ func fixerPass(ctx context.Context, pool *pgxpool.Pool, g GhRunner, spawn Review
 	}
 
 	for _, c := range cands {
+		// MAQ-365: a fixer round on a branch that delivered nothing cannot
+		// resolve findings — re-dispatch implementation before minting a
+		// fixer and spending a fixer/review round on an empty tree.
+		if gateFixerDelivery(ctx, pool, c.taskID, c.worktree) {
+			continue
+		}
 		agentID, err := mintAgentID(ctx, pool, fixerRole, c.taskID)
 		if err != nil {
 			log.Printf("pipeline: dispatch: mint fixer %s: %v", c.taskID, err)
