@@ -583,8 +583,8 @@ func TestOutbox_AdoptByKey_NoCarrier_Creates(t *testing.T) {
 	if gh.prCreateCalls != 1 {
 		t.Fatalf("PRCreate calls = %d, want 1", gh.prCreateCalls)
 	}
-	if len(gh.createdTitles) != 1 || gh.createdTitles[0] != "plain task" {
-		t.Fatalf("created title = %v, want the un-prefixed task title", gh.createdTitles)
+	if len(gh.createdTitles) != 1 || gh.createdTitles[0] != "Plain task" {
+		t.Fatalf("created title = %v, want the un-prefixed, sentence-case task title", gh.createdTitles)
 	}
 }
 
@@ -606,8 +606,8 @@ func TestOutbox_Create_TitleKeyPrefix(t *testing.T) {
 	if err := runIntent(ctx, pool, gh, DefaultOutboxConfig(), it); err != nil {
 		t.Fatalf("runIntent: %v", err)
 	}
-	if len(gh.createdTitles) != 1 || gh.createdTitles[0] != "[MAQ-318] untitled heal work" {
-		t.Fatalf("created title = %v, want the [MAQ-318] prefix", gh.createdTitles)
+	if len(gh.createdTitles) != 1 || gh.createdTitles[0] != "[MAQ-318] Untitled heal work" {
+		t.Fatalf("created title = %v, want the [MAQ-318] prefix and sentence case", gh.createdTitles)
 	}
 }
 

@@ -10,9 +10,9 @@ import (
 )
 
 func TestBuildPRBody_FromTemplateContract(t *testing.T) {
-	tmpl := "## What?\n\n<!-- summary -->\n\n## Why?\n\n<!-- motivation -->\n"
+	tmpl := "Repo PR template guidance.\n\n## What?\n\n<!-- summary -->\n\n## Why?\n\n<!-- motivation -->\n"
 	body := BuildPRBody(tmpl, "MAQ-363", "[MAQ-363] Add PR pre-lint", "Add PR pre-lint")
-	for _, want := range []string{"## What?", "## Why?", "[MAQ-363]", "Add PR pre-lint"} {
+	for _, want := range []string{"Repo PR template guidance.", "## What?", "## Why?", "[MAQ-363]", "Add PR pre-lint"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("body missing %q:\n%s", want, body)
 		}

@@ -81,24 +81,43 @@ func loadPRTemplate(worktree string) string {
 }
 
 // BuildPRBody renders the canonical body FROM the repo template: the
-// template supplies the skeleton, the task supplies the content. The output
-// always carries exactly the two mandated sections in order and cites the
-// ticket key in Why?.
+// template supplies the skeleton (preamble and section headings), the task
+// supplies the content. The output always carries exactly the two mandated
+// sections in order and cites the ticket key in Why?.
 func BuildPRBody(template, key, title, summary string) string {
-	// The repo template is authoritative for the section labels. We
-	// normalize it to the two-section contract even if a local copy carries
-	// extra scaffolding: acceptance is exactly What?/Why?.
+	what, why := generatedPRSections(key, title, summary)
+	return renderPRBody(template, what, why)
+}
+
+// renderPRBody splices content under the template's own headings. The repo
+// template is authoritative for the skeleton; a template without the two
+// mandated headings falls back to the canonical contract.
+func renderPRBody(template, what, why string) string {
 	if template == "" {
 		template = defaultPRTemplate
 	}
-	what, why := generatedPRSections(key, title, summary)
-	// Keep the template in the loop: when it carries the mandated headings
-	// they are the labels used; anything else falls back to the contract.
-	whatLabel, whyLabel := "What?", "Why?"
-	if prBodyWhatRe.MatchString(template) && prBodyWhyRe.MatchString(template) {
-		whatLabel, whyLabel = "What?", "Why?"
+	// Strip template HTML comments before using it as the skeleton.
+	tmpl := prHTMLCommentRe.ReplaceAllString(template, "")
+	whatLoc := prBodyWhatRe.FindStringIndex(tmpl)
+	whyLoc := prBodyWhyRe.FindStringIndex(tmpl)
+	if whatLoc == nil || whyLoc == nil || whatLoc[0] >= whyLoc[0] {
+		return fmt.Sprintf("## What?\n\n%s\n\n## Why?\n\n%s\n", what, why)
 	}
-	return fmt.Sprintf("## %s\n\n%s\n\n## %s\n\n%s\n", whatLabel, what, whyLabel, why)
+
+	var b strings.Builder
+	if prefix := strings.TrimSpace(tmpl[:whatLoc[0]]); prefix != "" {
+		b.WriteString(prefix)
+		b.WriteString("\n\n")
+	}
+	b.WriteString(strings.TrimSpace(tmpl[whatLoc[0]:whatLoc[1]]))
+	b.WriteString("\n\n")
+	b.WriteString(what)
+	b.WriteString("\n\n")
+	b.WriteString(strings.TrimSpace(tmpl[whyLoc[0]:whyLoc[1]]))
+	b.WriteString("\n\n")
+	b.WriteString(why)
+	b.WriteString("\n")
+	return b.String()
 }
 
 // generatedPRSections builds the content under the two headings.
@@ -284,11 +303,7 @@ func repairPRBody(template, key, title, body, summary string) string {
 	} else if key != "" && !strings.Contains(strings.ToLower(why), strings.ToLower(key)) {
 		why += fmt.Sprintf("\n\nImplements [%s].", key)
 	}
-	body = fmt.Sprintf("## What?\n\n%s\n\n## Why?\n\n%s\n", strings.TrimSpace(what), strings.TrimSpace(why))
-	// BuildPRBody keeps the template in the contract path; here the salvage
-	// above is authoritative, so only the skeleton is borrowed.
-	_ = template
-	return body
+	return renderPRBody(template, strings.TrimSpace(what), strings.TrimSpace(why))
 }
 
 func generatedWhy(key, title string) string {
