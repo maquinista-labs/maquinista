@@ -1,0 +1,38 @@
+# Public HTTPS edge for the UI pages on brisakube (ADR-0020 Fase 2).
+#
+# The router Ingress owns /api + /healthz + /readyz and issues the shared
+# maquinista-edge-tls certificate for the host. This Ingress owns only "/" and
+# references the same TLS secret, so both slices share one public origin:
+#
+#   https://maquinista.<ip>.sslip.io/      -> maquinista-ui
+#   https://maquinista.<ip>.sslip.io/api/* -> maquinista-router -> gateway
+#
+# Replace the host IP with brisakube's public IPv4. MAQ-91 flips only the host
+# to maquinista.brisadigital.com.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: maquinista-ui
+  labels:
+    app.kubernetes.io/name: maquinista-ui
+    app.kubernetes.io/part-of: maquinista
+  annotations:
+    traefik.ingress.kubernetes.io/router.entrypoints: websecure
+    traefik.ingress.kubernetes.io/router.tls: "true"
+spec:
+  ingressClassName: traefik
+  tls:
+    - hosts:
+        - maquinista.46-225-43-58.sslip.io
+      secretName: maquinista-edge-tls
+  rules:
+    - host: maquinista.46-225-43-58.sslip.io
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: maquinista-ui
+                port:
+                  name: http

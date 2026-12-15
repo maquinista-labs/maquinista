@@ -1,0 +1,82 @@
+# maquinista-ui — stateless UI Deployment (ADR-0019 M3, ADR-0020 D2).
+#
+# This manifest deliberately carries ZERO database credentials. The only
+# data-path value is ROUTER_URL: the in-cluster maquinista-router Service.
+# The router owns the operator session and injects its own mqn_ token, so the
+# UI pod never holds a DSN or a gateway secret.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: maquinista-ui
+  labels:
+    app.kubernetes.io/name: maquinista-ui
+    app.kubernetes.io/part-of: maquinista
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: maquinista-ui
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: maquinista-ui
+        app.kubernetes.io/part-of: maquinista
+    spec:
+      containers:
+        - name: ui
+          image: ghcr.io/maquinista-labs/maquinista-ui:latest
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 3000
+          env:
+            # The UI is the only backend it may call.
+            - name: ROUTER_URL
+              value: http://maquinista-router.default.svc.cluster.local
+            # Mirror the edge: the public hostname is auth-gated from birth.
+            # The page middleware only checks cookie presence; the router is
+            # the authority for expiry and credentials.
+            - name: MAQUINISTA_DASHBOARD_AUTH
+              value: password
+            - name: NEXT_TELEMETRY_DISABLED
+              value: "1"
+          readinessProbe:
+            httpGet:
+              path: /api/healthz
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /api/healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 1000m
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: next-cache
+              mountPath: /app/.next/cache
+      volumes:
+        - name: next-cache
+          emptyDir: {}
