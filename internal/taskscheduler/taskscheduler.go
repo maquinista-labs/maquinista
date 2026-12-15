@@ -18,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/maquinista-labs/maquinista/internal/agentspawn"
+	"github.com/maquinista-labs/maquinista/internal/db"
 	"github.com/maquinista-labs/maquinista/internal/mailbox"
 	"github.com/maquinista-labs/maquinista/internal/orchestrator"
 	"github.com/maquinista-labs/maquinista/internal/pipeline"
@@ -150,15 +151,6 @@ func Run(ctx context.Context, pool *pgxpool.Pool, cfg Config) error {
 		cfg.MonitorPollInterval = 2 * time.Second
 	}
 
-	listener, err := pool.Acquire(ctx)
-	if err != nil {
-		return fmt.Errorf("acquire: %w", err)
-	}
-	defer listener.Release()
-	if _, err := listener.Exec(ctx, "LISTEN task_events"); err != nil {
-		return fmt.Errorf("LISTEN: %w", err)
-	}
-
 	// Freeze bounds + respawn cap (MAQ-31): shared with the pipeline's
 	// dispatch watchdog — one env trio tunes every freeze arm.
 	idleAfter, spawnGrace := pipeline.FreezeBoundsFromEnv()
@@ -180,75 +172,71 @@ func Run(ctx context.Context, pool *pgxpool.Pool, cfg Config) error {
 	sweepGrace := 3 * cfg.MonitorPollInterval
 	swept := false
 
-	for {
-		if !swept && time.Since(started) >= sweepGrace {
-			swept = true
-			if healed, err := HealRestartCohort(ctx, pool, started, spawnGrace, cfg.SessionName, cfg.KillWindow); err != nil {
-				log.Printf("taskscheduler: restart cohort sweep: %v", err)
-			} else if healed > 0 {
-				log.Printf("taskscheduler: restart cohort sweep healed %d frozen agent(s)", healed)
+	return db.NotifyLoop{
+		ConnConfig: pool.Config().ConnConfig,
+		Channels:   []string{"task_events"},
+		Poll:       cfg.PollInterval,
+		Drain: func(ctx context.Context) {
+			if !swept && time.Since(started) >= sweepGrace {
+				swept = true
+				if healed, err := HealRestartCohort(ctx, pool, started, spawnGrace, cfg.SessionName, cfg.KillWindow); err != nil {
+					log.Printf("taskscheduler: restart cohort sweep: %v", err)
+				} else if healed > 0 {
+					log.Printf("taskscheduler: restart cohort sweep healed %d frozen agent(s)", healed)
+				}
 			}
-		}
-		if err := drain(ctx, pool, cfg); err != nil {
-			log.Printf("taskscheduler: %v", err)
-		}
-		// MAQ-13 backstop: claimed tasks with no worktree_path and no live
-		// agent are unspawnable forever (the scheduler only claims 'ready'
-		// rows, so nothing revisits them). Park past grace, exactly once.
-		if parked, perr := ParkUnspawnable(ctx, pool, cfg.ParkGrace, cfg.ParkFanout); perr != nil {
-			log.Printf("taskscheduler: park unspawnable: %v", perr)
-		} else if parked > 0 {
-			log.Printf("taskscheduler: parked %d unspawnable claimed task(s) needs-human", parked)
-		}
-		// Self-heal: a claimed task whose agent has no inbox row (spawn
-		// raced the enqueue, mailbox dropped it, crash mid-dispatch) would
-		// otherwise sit idle forever. Re-enqueue on each wake.
-		healed, herr := HealMissingInbox(ctx, pool)
-		if herr != nil {
-			log.Printf("taskscheduler: heal missing inbox: %v", herr)
-		} else if healed > 0 {
-			log.Printf("taskscheduler: healed %d task(s) with missing inbox prompt", healed)
-		}
-		// ADR-0008 F2: one-shot completion nudges for turn-ended implementor
-		// rounds — BEFORE the freeze arm, which excludes nudged-fresh agents
-		// from its candidates (the arms are disjoint by predicate; at the
-		// boundary the nudge gets one tick to land before the retire).
-		if nudged, nerr := NudgeTurnEndedClaims(ctx, pool, idleAfter, spawnGrace); nerr != nil {
-			log.Printf("taskscheduler: nudge turn-ended claims: %v", nerr)
-		} else if nudged > 0 {
-			log.Printf("taskscheduler: nudged %d turn-ended implementor(s)", nudged)
-		}
-		// MAQ-31: retire implementor-phase freezes (claimed tasks whose live
-		// agent row went silent past the freeze bounds) BEFORE the reaper —
-		// the retire is what lets the reaper's all-rows-non-live check pass
-		// on the next line, same wake. ADR-0008: silent successes (turn end
-		// observed) retire without burning respawn budget; true freezes
-		// keep the cap/park circuit.
-		if retired, ferr := RetireFrozenClaims(ctx, pool, idleAfter, spawnGrace, respawnCap, cfg.SessionName, cfg.KillWindow, cfg.PaneExists, cfg.BranchUpToDate); ferr != nil {
-			log.Printf("taskscheduler: retire frozen claims: %v", ferr)
-		} else if retired > 0 {
-			log.Printf("taskscheduler: retired %d frozen claim agent(s)", retired)
-		}
-		// Reaper: a claimed task whose agent row died mid-flight (pane
-		// vanished, daemon restart raced the spawn) is released back to
-		// 'ready' once the claim is stale — otherwise nothing will ever
-		// pick it up again.
-		reaped, rerr := ReapStaleClaims(ctx, pool)
-		if rerr != nil {
-			log.Printf("taskscheduler: reap stale claims: %v", rerr)
-		} else if reaped > 0 {
-			log.Printf("taskscheduler: reaped %d stale claim(s) back to ready", reaped)
-		}
-		waitCtx, cancel := context.WithTimeout(ctx, cfg.PollInterval)
-		_, nerr := listener.Conn().WaitForNotification(waitCtx)
-		cancel()
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if nerr != nil && !errors.Is(nerr, context.DeadlineExceeded) {
-			log.Printf("taskscheduler: notify: %v", nerr)
-		}
-	}
+			if err := drain(ctx, pool, cfg); err != nil {
+				log.Printf("taskscheduler: %v", err)
+			}
+			// MAQ-13 backstop: claimed tasks with no worktree_path and no live
+			// agent are unspawnable forever (the scheduler only claims 'ready'
+			// rows, so nothing revisits them). Park past grace, exactly once.
+			if parked, perr := ParkUnspawnable(ctx, pool, cfg.ParkGrace, cfg.ParkFanout); perr != nil {
+				log.Printf("taskscheduler: park unspawnable: %v", perr)
+			} else if parked > 0 {
+				log.Printf("taskscheduler: parked %d unspawnable claimed task(s) needs-human", parked)
+			}
+			// Self-heal: a claimed task whose agent has no inbox row (spawn
+			// raced the enqueue, mailbox dropped it, crash mid-dispatch) would
+			// otherwise sit idle forever. Re-enqueue on each wake.
+			healed, herr := HealMissingInbox(ctx, pool)
+			if herr != nil {
+				log.Printf("taskscheduler: heal missing inbox: %v", herr)
+			} else if healed > 0 {
+				log.Printf("taskscheduler: healed %d task(s) with missing inbox prompt", healed)
+			}
+			// ADR-0008 F2: one-shot completion nudges for turn-ended implementor
+			// rounds — BEFORE the freeze arm, which excludes nudged-fresh agents
+			// from its candidates (the arms are disjoint by predicate; at the
+			// boundary the nudge gets one tick to land before the retire).
+			if nudged, nerr := NudgeTurnEndedClaims(ctx, pool, idleAfter, spawnGrace); nerr != nil {
+				log.Printf("taskscheduler: nudge turn-ended claims: %v", nerr)
+			} else if nudged > 0 {
+				log.Printf("taskscheduler: nudged %d turn-ended implementor(s)", nudged)
+			}
+			// MAQ-31: retire implementor-phase freezes (claimed tasks whose live
+			// agent row went silent past the freeze bounds) BEFORE the reaper —
+			// the retire is what lets the reaper's all-rows-non-live check pass
+			// on the next line, same wake. ADR-0008: silent successes (turn end
+			// observed) retire without burning respawn budget; true freezes
+			// keep the cap/park circuit.
+			if retired, ferr := RetireFrozenClaims(ctx, pool, idleAfter, spawnGrace, respawnCap, cfg.SessionName, cfg.KillWindow, cfg.PaneExists, cfg.BranchUpToDate); ferr != nil {
+				log.Printf("taskscheduler: retire frozen claims: %v", ferr)
+			} else if retired > 0 {
+				log.Printf("taskscheduler: retired %d frozen claim agent(s)", retired)
+			}
+			// Reaper: a claimed task whose agent row died mid-flight (pane
+			// vanished, daemon restart raced the spawn) is released back to
+			// 'ready' once the claim is stale — otherwise nothing will ever
+			// pick it up again.
+			reaped, rerr := ReapStaleClaims(ctx, pool)
+			if rerr != nil {
+				log.Printf("taskscheduler: reap stale claims: %v", rerr)
+			} else if reaped > 0 {
+				log.Printf("taskscheduler: reaped %d stale claim(s) back to ready", reaped)
+			}
+		},
+	}.Run(ctx)
 }
 
 func drain(ctx context.Context, pool *pgxpool.Pool, cfg Config) error {

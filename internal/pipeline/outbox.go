@@ -92,20 +92,10 @@ func (c OutboxConfig) withDefaults() OutboxConfig {
 func RunOutboxDrain(ctx context.Context, pool *pgxpool.Pool, g GhRunner, cfg OutboxConfig) error {
 	cfg = cfg.withDefaults()
 
-	listener, err := pool.Acquire(ctx)
-	if err != nil {
-		return fmt.Errorf("outbox drain: acquire listener: %w", err)
-	}
-	defer listener.Release()
-
-	if _, err := listener.Exec(ctx, "LISTEN task_outbox_new"); err != nil {
-		return fmt.Errorf("outbox drain: LISTEN: %w", err)
-	}
-
 	sem := make(chan struct{}, cfg.MaxConcurrent)
 	var wg sync.WaitGroup
 
-	drainBatch := func() {
+	drainBatch := func(ctx context.Context) {
 		intents, err := db.ClaimOutboxIntents(ctx, pool, cfg.MaxConcurrent)
 		if err != nil {
 			log.Printf("outbox drain: claim: %v", err)
@@ -126,20 +116,12 @@ func RunOutboxDrain(ctx context.Context, pool *pgxpool.Pool, g GhRunner, cfg Out
 		wg.Wait()
 	}
 
-	for {
-		// Drain anything queued up before blocking on the next notify.
-		drainBatch()
-
-		waitCtx, cancel := context.WithTimeout(ctx, cfg.PollInterval)
-		_, notifyErr := listener.Conn().WaitForNotification(waitCtx)
-		cancel()
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if notifyErr != nil && !errors.Is(notifyErr, context.DeadlineExceeded) {
-			return fmt.Errorf("outbox drain: wait notify: %w", notifyErr)
-		}
-	}
+	return db.NotifyLoop{
+		ConnConfig: pool.Config().ConnConfig,
+		Channels:   []string{"task_outbox_new"},
+		Poll:       cfg.PollInterval,
+		Drain:      drainBatch,
+	}.Run(ctx)
 }
 
 // runIntent executes one claimed intent. The stale-guard runs FIRST: a task

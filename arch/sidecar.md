@@ -152,6 +152,27 @@ Per `plans/active/per-agent-sidecar.md`:
    `ActiveInboxMap` shim.
 4. Retire the monitor's `OutboxWriter` path (task 1.9).
 
+## Listener lifecycle and connection budget (MAQ-372)
+
+Each sidecar owns one dedicated raw Postgres connection for
+`LISTEN agent_inbox_new`, opened through `db.NotifyLoop` — never a pool slot.
+The connection lives exactly as long as the sidecar's context:
+
+- `Manager.Sync` reconciles both halves of the live set every daemon tick: it
+  spawns sidecars for agents that came online **and retires (cancels) the
+  sidecars of agents that left it** (`status` no longer live, empty window, or
+  `stop_requested`). The cancelled listener closes immediately, so retired
+  agents no longer accumulate backends until daemon shutdown.
+- A terminated backend (Postgres restart, `pg_terminate_backend`) is not a
+  fatal sidecar exit: `db.NotifyLoop` reconnects with bounded backoff and
+  drains the inbox after each reconnect. A lost notification is therefore
+  healed by the poll/claim path, not by silently disabling the sidecar.
+
+The same loop backs every singleton listener (relay, dispatcher, inbox echo,
+task scheduler, outbox drainer), so pool `MaxConns` sizes only short-lived
+query concurrency; the connection budget including listeners is documented in
+[database.md](database.md#connection-pooling-and-listen-connections).
+
 ## Crash recovery
 
 A crashed sidecar leaves inbox rows in `status='processing'`. Lease

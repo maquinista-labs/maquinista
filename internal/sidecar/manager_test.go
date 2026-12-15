@@ -309,10 +309,68 @@ func TestManager_TwoAgents_ConcurrentInbox(t *testing.T) {
 	}
 }
 
+// TestManager_Sync_RetiresSidecarsAndClosesListeners is the MAQ-372
+// regression: a sidecar's dedicated LISTEN connection must vanish when its
+// agent leaves the live set, not persist until daemon shutdown. Without
+// Sync's retirement half, N spawned agents left N `LISTEN agent_inbox_new`
+// backends in pg_stat_activity forever.
+func TestManager_Sync_RetiresSidecarsAndClosesListeners(t *testing.T) {
+	ids := []string{"retire-a", "retire-b", "retire-c"}
+	pool := setupManager(t, ids...)
+
+	var drives sync.Map
+	mgr := newTestManager(pool, makeFakeDriver(&drives))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	if n, err := mgr.Boot(ctx); err != nil || n != len(ids) {
+		t.Fatalf("Boot: n=%d err=%v, want %d sidecars", n, err, len(ids))
+	}
+	waitListeners(t, pool, len(ids), 5*time.Second)
+
+	// Retire every agent: the row leaves the live set on the next Sync.
+	if _, err := pool.Exec(context.Background(), `
+		UPDATE agents SET status='stopped', stop_requested=TRUE
+		WHERE id = ANY($1::text[])
+	`, ids); err != nil {
+		t.Fatalf("retire agents: %v", err)
+	}
+	if _, err := mgr.Sync(ctx); err != nil {
+		t.Fatalf("Sync retire pass: %v", err)
+	}
+	if mgr.ActiveCount() != 0 {
+		t.Errorf("ActiveCount=%d after retirement, want 0", mgr.ActiveCount())
+	}
+	waitListeners(t, pool, 0, 5*time.Second)
+}
+
+// waitListeners polls the current test database for sidecar LISTEN backends.
+func waitListeners(t *testing.T, pool *pgxpool.Pool, want int, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	var got int
+	for time.Now().Before(deadline) {
+		if err := pool.QueryRow(context.Background(), `
+			SELECT count(*) FROM pg_stat_activity
+			WHERE datname = current_database()
+			  AND usename = current_user
+			  AND query LIKE 'LISTEN agent_inbox_new%'
+		`).Scan(&got); err != nil {
+			t.Fatalf("count listeners: %v", err)
+		}
+		if got == want {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("LISTEN agent_inbox_new connections = %d, want %d", got, want)
+}
+
 // --- Test-only Manager helpers ---
 
-// testManager embeds Manager but overrides spawnLocked to use injected drivers
-// instead of the production makeTmuxDriver.
+// testManager embeds Manager but overrides spawn to use injected drivers
+// instead of the production ptyDriver/tmux path.
 type testManager struct {
 	Manager
 	driverFactory func(agentID string) PtyDriver
@@ -343,7 +401,8 @@ func (m *testManager) Boot(ctx context.Context) (int, error) {
 	return m.Sync(ctx)
 }
 
-// Sync overrides Manager.Sync to use our spawnLocked.
+// Sync overrides Manager.Sync to use our spawnTestSidecar while reusing the
+// production live-set retirement path.
 func (m *testManager) Sync(ctx context.Context) (int, error) {
 	rows, err := m.pool.Query(ctx, `
 		SELECT id FROM agents
@@ -355,6 +414,7 @@ func (m *testManager) Sync(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	var ids []string
+	live := make(map[string]bool)
 	for rows.Next() {
 		var id string
 		if err := rows.Scan(&id); err != nil {
@@ -362,11 +422,14 @@ func (m *testManager) Sync(ctx context.Context) (int, error) {
 			return 0, err
 		}
 		ids = append(ids, id)
+		live[id] = true
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	started := 0
 	for _, id := range ids {
 		if _, exists := m.running[id]; !exists {
@@ -374,6 +437,8 @@ func (m *testManager) Sync(ctx context.Context) (int, error) {
 			started++
 		}
 	}
+	m.retireMissingLocked(live)
+	m.mu.Unlock()
 	return started, nil
 }
 
@@ -389,7 +454,7 @@ func (m *testManager) Spawn(agentID string) {
 
 func (m *testManager) spawnTestSidecar(agentID string) {
 	ctx, cancel := context.WithCancel(m.parentCtx)
-	done := make(chan struct{})
+	ms := &managedSidecar{cancel: cancel, done: make(chan struct{})}
 
 	cfg := DefaultConfig(agentID)
 	cfg.OnClaim = m.onClaim
@@ -398,17 +463,16 @@ func (m *testManager) spawnTestSidecar(agentID string) {
 	s := New(m.pool, cfg, driver, noopTailer{})
 
 	go func() {
-		defer close(done)
+		defer close(ms.done)
 		defer func() {
 			m.mu.Lock()
-			delete(m.running, agentID)
+			if m.running[agentID] == ms {
+				delete(m.running, agentID)
+			}
 			m.mu.Unlock()
 		}()
-		if err := s.Run(ctx); err != nil && ctx.Err() == nil {
-			// Ignore expected context cancel.
-		}
+		_ = s.Run(ctx)
 	}()
 
-	m.running[agentID] = &managedSidecar{cancel: cancel, done: done}
+	m.running[agentID] = ms
 }
-
