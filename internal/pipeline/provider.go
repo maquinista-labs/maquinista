@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -68,6 +69,11 @@ type Issue struct {
 	Title       string
 	Description string
 	URL         string
+	// Priority is the board priority (Linear: 1..4; 0 means "No priority").
+	// Machine intake requires a defined priority: a priority-less Todo card is
+	// not promotable and would otherwise sit in the column pretending to be
+	// queue work (MAQ-366).
+	Priority int
 	// UpdatedAt is the provider's last-update stamp for the card. Intake
 	// uses it to distinguish a deliberate board move back to Todo (stamped
 	// after the mapped task parked) from a card that merely has not been
@@ -81,6 +87,10 @@ type Issue struct {
 	// routing (MAQ-221: the heal label marks doctor findings).
 	Labels []string
 }
+
+// PipelineLabelName is the machine-claimable pipeline queue label. Together
+// with HealLabelName it marks a card as promotable intake (ADR-0017).
+const PipelineLabelName = "pipeline"
 
 // HasLabel reports whether the issue carries a label by name (nil-safe:
 // providers without label intake never match).
@@ -97,6 +107,30 @@ func (i Issue) HasLabel(name string) bool {
 // (ADR-0016). labeled=false means label-free — the deployment repo default.
 func (i Issue) RepoSlug() (slug string, labeled bool) {
 	return RepoSlugFromLabels(i.Labels)
+}
+
+// MachineQueue reports whether the issue carries a machine-claimable queue
+// label (`pipeline` or `heal`). Operator and untyped cards are not intake.
+func (i Issue) MachineQueue() bool {
+	return i.HasLabel(PipelineLabelName) || i.HasLabel(HealLabelName)
+}
+
+// ValidateIntakeIssue is the intake validator (MAQ-366): a card may only be
+// claimed when it is promotable — it carries a machine queue label and a
+// defined priority. The error names every missing field so the validator log
+// is actionable; the caller rejects the card without creating a task row.
+func ValidateIntakeIssue(iss Issue) error {
+	var missing []string
+	if iss.Priority <= 0 {
+		missing = append(missing, "priority is not set (Linear priority 0/No priority)")
+	}
+	if !iss.MachineQueue() {
+		missing = append(missing, fmt.Sprintf("missing the `%s` queue label (or `%s`)", PipelineLabelName, HealLabelName))
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("card %s is not promotable: %s", iss.Key, strings.Join(missing, "; "))
+	}
+	return nil
 }
 
 // TicketProvider abstracts the ticket/kanban system (ADR-0006). Adding a new

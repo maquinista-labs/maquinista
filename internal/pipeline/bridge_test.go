@@ -40,6 +40,8 @@ func seedIssue(n int) Issue {
 		Title:       fmt.Sprintf("Do thing %d", n),
 		Description: "the body",
 		URL:         fmt.Sprintf("https://linear.app/maq/MAQ-%d", 100+n),
+		Priority:    2,
+		Labels:      []string{PipelineLabelName},
 	}
 }
 
@@ -132,6 +134,107 @@ func TestClaim_Idempotent(t *testing.T) {
 	var pend string
 	if err := pool.QueryRow(ctx, `SELECT pending_state FROM ticket_issue_map WHERE issue_id = $1`, iss.ID).Scan(&pend); err != nil || pend != ColInProgress.String() {
 		t.Errorf("map row changed on re-claim: pend=%q err=%v", pend, err)
+	}
+}
+
+// TestValidateIntakeIssue pins MAQ-366's validator: a promotable card needs
+// BOTH a defined board priority and a machine queue label. The error names
+// every missing field so the intake log is actionable.
+func TestValidateIntakeIssue(t *testing.T) {
+	valid := seedIssue(80)
+	if err := ValidateIntakeIssue(valid); err != nil {
+		t.Fatalf("valid card rejected: %v", err)
+	}
+
+	heal := seedIssue(81)
+	heal.Labels = []string{HealLabelName}
+	if err := ValidateIntakeIssue(heal); err != nil {
+		t.Fatalf("heal card rejected: %v", err)
+	}
+
+	cases := []struct {
+		name string
+		card Issue
+		want []string
+	}{
+		{"missing priority", Issue{Key: "MAQ-1", Labels: []string{PipelineLabelName}}, []string{"priority"}},
+		{"missing queue label", Issue{Key: "MAQ-2", Priority: 2}, []string{"pipeline"}},
+		{"missing both", Issue{Key: "MAQ-3"}, []string{"priority", "pipeline"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateIntakeIssue(tc.card)
+			if err == nil {
+				t.Fatal("invalid card accepted")
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q missing %q", err, want)
+				}
+			}
+		})
+	}
+}
+
+// TestClaim_RejectsUnpromotableCard pins the claim primitive guard: even a
+// direct caller cannot mint a task for a Todo card with no priority or no
+// machine queue label.
+func TestClaim_RejectsUnpromotableCard(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+
+	for i, iss := range []Issue{
+		{ID: "uuid-invalid-priority", Key: "MAQ-201", Labels: []string{PipelineLabelName}},
+		{ID: "uuid-invalid-label", Key: "MAQ-202", Priority: 2},
+	} {
+		created, err := ClaimIssue(ctx, pool, iss, "team-maq", "brisa", nil)
+		if err == nil {
+			t.Fatalf("case %d: ClaimIssue accepted an unpromotable card (created=%v)", i, created)
+		}
+		if created {
+			t.Errorf("case %d: created = true, want false", i)
+		}
+		var tasks int
+		if qerr := pool.QueryRow(ctx, `SELECT count(*) FROM tasks WHERE metadata->>'ticket_issue_id' = $1`, iss.ID).Scan(&tasks); qerr != nil {
+			t.Fatalf("case %d: task count: %v", i, qerr)
+		}
+		if tasks != 0 {
+			t.Errorf("case %d: task rows = %d, want 0", i, tasks)
+		}
+	}
+}
+
+// TestClaimReady_RejectsUnpromotableCard pins the intake tick: invalid cards
+// are skipped (seen but never claimed) and leave no task or map row behind.
+func TestClaimReady_RejectsUnpromotableCard(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+
+	noPriority := seedIssue(82)
+	noPriority.Priority = 0
+	noLabel := seedIssue(83)
+	noLabel.Labels = nil
+	prov := &fakeTickets{todo: []Issue{noPriority, noLabel}}
+	cfg := TicketsConfig{TeamID: "team-maq", Project: "brisa"}
+
+	seen, claimed, err := claimReady(ctx, pool, prov, cfg)
+	if err != nil {
+		t.Fatalf("claimReady: %v", err)
+	}
+	if seen != 2 || claimed != 0 {
+		t.Fatalf("seen/claimed = %d/%d, want 2/0", seen, claimed)
+	}
+	for _, iss := range []Issue{noPriority, noLabel} {
+		var tasks, maps int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM tasks WHERE metadata->>'ticket_issue_id' = $1`, iss.ID).Scan(&tasks); err != nil {
+			t.Fatalf("task count %s: %v", iss.Key, err)
+		}
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM ticket_issue_map WHERE issue_id = $1`, iss.ID).Scan(&maps); err != nil {
+			t.Fatalf("map count %s: %v", iss.Key, err)
+		}
+		if tasks != 0 || maps != 0 {
+			t.Errorf("%s: tasks/maps = %d/%d, want 0/0 (rejected before claim)", iss.Key, tasks, maps)
+		}
 	}
 }
 
@@ -420,8 +523,8 @@ func repoWithForeignBase(t *testing.T) (repo, trunkSHA string) {
 // TestClaimReady_RepoLabels pins the R-03 claim paths end to end with one
 // disposable Postgres: a labeled ticket provisions the foreign repo's sibling
 // (registry base wins), an unknown label is refused into pending_approval with
-// one observation, and a label-free ticket keeps the deployment repo. One pool
-// keeps this addition to the package's test-database churn bounded.
+// one observation, and a ticket without a repo:<slug> label keeps the deployment
+// repo. One pool keeps this addition to the package's test-database churn bounded.
 func TestClaimReady_RepoLabels(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
@@ -545,12 +648,12 @@ func TestClaimReady_RepoLabels(t *testing.T) {
 		}
 	})
 
-	t.Run("label-free ticket keeps deployment repo", func(t *testing.T) {
+	t.Run("repo-label-free ticket keeps deployment repo", func(t *testing.T) {
 		deployment := initTestRepo(t)
-		// A populated registry must not affect a label-free ticket.
+		// A populated registry must not affect a ticket without a repo:<slug> label.
 		t.Setenv(ReposEnv, `{"arapuka":{"path":"/srv/arapuka","base":"origin/trunk"}}`)
 
-		iss := seedIssue(32) // no Labels at all
+		iss := seedIssue(32) // pipeline label, no repo:<slug>
 		cfg := TicketsConfig{TeamID: "team-maq", Project: "brisa", Repo: deployment}
 
 		seen, claimed, err := claimReady(ctx, pool, &fakeTickets{todo: []Issue{iss}}, cfg)
@@ -585,7 +688,7 @@ func TestClaimReady_RepoLabels(t *testing.T) {
 		}
 		wantBase := strings.TrimSpace(string(mustOut(t, ctx, "git", "-C", deployment, "rev-parse", "refs/remotes/origin/main")))
 		if head := strings.TrimSpace(string(mustOut(t, ctx, "git", "-C", *wt, "rev-parse", "HEAD"))); head != wantBase {
-			t.Errorf("label-free worktree HEAD = %s, want deployment origin/main %s", head, wantBase)
+			t.Errorf("repo-label-free worktree HEAD = %s, want deployment origin/main %s", head, wantBase)
 		}
 	})
 }

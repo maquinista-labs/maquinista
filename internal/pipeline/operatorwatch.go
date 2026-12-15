@@ -83,8 +83,12 @@ func WatchOperatorQueue(ctx context.Context, pool *pgxpool.Pool, src OperatorQue
 
 	now := time.Now()
 	var res OperatorWatchResult
+	var invalid []string
 	for _, card := range cards {
 		res.Observed++
+		if reason := todoAuditViolation(card); reason != "" {
+			invalid = append(invalid, fmt.Sprintf("%s (%s)", card.Key, reason))
+		}
 		event, err := applyOperatorCard(ctx, pool, card, cfg, now)
 		if err != nil {
 			log.Printf("pipeline: operator watcher %s: %v", card.Key, err)
@@ -101,7 +105,31 @@ func WatchOperatorQueue(ctx context.Context, pool *pgxpool.Pool, src OperatorQue
 			res.Anomalies++
 		}
 	}
+	if len(invalid) > 0 {
+		log.Printf("pipeline: intake audit: %d Todo card(s) not promotable: %s", len(invalid), strings.Join(invalid, ", "))
+	}
 	return res, nil
+}
+
+// todoAuditViolation is the periodic intake audit's per-card verdict. A Todo
+// card is valid when it is typed for the human queue (`operator`) or is a
+// promotable machine card: a machine queue label plus a defined priority.
+// Untyped cards and priority-less machine cards are the MAQ-366 parking
+// class; operator cards are exempt from the machine-label rule by design.
+func todoAuditViolation(card OperatorIssue) string {
+	if !strings.EqualFold(strings.TrimSpace(card.State), "Todo") {
+		return ""
+	}
+	operatorLabel := card.HasLabel(OperatorLabelName)
+	machineLabel := card.HasLabel(PipelineLabelName) || card.HasLabel(HealLabelName)
+	switch {
+	case !operatorLabel && !machineLabel:
+		return "untyped"
+	case machineLabel && card.Priority <= 0:
+		return "no-priority"
+	default:
+		return ""
+	}
 }
 
 type operatorEvent string
@@ -128,16 +156,22 @@ func applyOperatorCard(ctx context.Context, pool *pgxpool.Pool, card OperatorIss
 	// heal is machine-claimable too (MAQ-221 amendment); treating it as typed
 	// keeps the anomaly guard from crying wolf over doctor cards waiting for
 	// their healer. The ADR's wording predates the heal queue.
-	pipelineLabel := card.HasLabel("pipeline") || card.HasLabel(HealLabelName)
+	pipelineLabel := card.HasLabel(PipelineLabelName) || card.HasLabel(HealLabelName)
 	state := strings.TrimSpace(card.State)
 	terminal := operatorStateTerminal(state)
 	active := !terminal
-	isTodo := strings.EqualFold(state, "Todo")
+
+	// Anomaly guard (ADR-0017 §4, extended by MAQ-366): a Todo card must be
+	// promotable or typed for the human queue. Untyped cards are invisible
+	// to both; machine cards with priority 0 (Linear "No priority") are not
+	// promotable either and would sit in Todo pretending to be queue work.
+	// Operator cards deliberately carry no pipeline label and are exempt.
+	anomalyReason := todoAuditViolation(card)
 
 	// A machine-only card is not this watcher's business. Persist it only
 	// when a previous row exists (an anomaly that just got typed must clear)
-	// or when it is an untyped Todo card (the anomaly guard's subject).
-	anomaly := isTodo && !operatorLabel && !pipelineLabel
+	// or when it is an invalid Todo card (the anomaly guard's subject).
+	anomaly := anomalyReason != ""
 	if !operatorLabel && !anomaly && prev == nil {
 		return operatorEventNone, nil
 	}
@@ -246,8 +280,13 @@ func applyOperatorCard(ctx context.Context, pool *pgxpool.Pool, card OperatorIss
 		notifyOperatorf(ctx, pool, "✅ Operator queue closed: %s (%s)\n🎫 %s",
 			operatorCardLabel(card), state, card.URL)
 	case operatorEventAnomaly:
-		notifyOperatorf(ctx, pool, "⚠️ Operator queue anomaly: %s is in Todo with no queue label (neither `operator` nor `pipeline`/`heal`) — unclaimed and untyped. File it as `operator` or a machine queue label.\n🎫 %s",
-			operatorCardLabel(card), card.URL)
+		if anomalyReason == "no-priority" {
+			notifyOperatorf(ctx, pool, "⚠️ Operator queue anomaly: %s is in Todo with no priority (Linear priority 0/No priority) — the intake validator rejects it as not promotable. Set a priority before it can be claimed; a machine card in Todo must be promotable.\n🎫 %s",
+				operatorCardLabel(card), card.URL)
+		} else {
+			notifyOperatorf(ctx, pool, "⚠️ Operator queue anomaly: %s is in Todo with no queue label (neither `operator` nor `pipeline`/`heal`) — unclaimed and untyped. File it as `operator` or a machine queue label.\n🎫 %s",
+				operatorCardLabel(card), card.URL)
+		}
 	}
 	return event, nil
 }

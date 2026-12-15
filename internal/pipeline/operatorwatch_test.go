@@ -213,6 +213,33 @@ func TestOperatorWatch_AnomalyGrace(t *testing.T) {
 	}
 }
 
+func TestOperatorWatch_AnomalyMissingPriority(t *testing.T) {
+	pool := testPool(t)
+	card := operatorCard(8, "Todo", PipelineLabelName) // machine card, priority 0
+	src := &fakeOperatorSource{cards: []OperatorIssue{card}}
+	cfg := OperatorWatchConfig{Aging: 48 * time.Hour, AnomalyGrace: time.Hour}
+
+	res := watchOnce(t, pool, src, cfg)
+	if res.Anomalies != 1 {
+		t.Fatalf("anomalies = %d, want 1 (machine Todo card has no priority)", res.Anomalies)
+	}
+	notes := operatorOutbox(t, pool)
+	if len(notes) != 1 || !strings.Contains(notes[0], "priority") {
+		t.Fatalf("anomaly notes = %v, want one note naming the missing priority", notes)
+	}
+	if res := watchOnce(t, pool, src, cfg); res.Anomalies != 0 {
+		t.Fatalf("priority anomaly re-alarmed: %+v", res)
+	}
+
+	// Setting a priority makes the card promotable: the anomaly settles.
+	fixed := card
+	fixed.Priority = 2
+	src.cards = []OperatorIssue{fixed}
+	if res := watchOnce(t, pool, src, cfg); res.Anomalies != 0 {
+		t.Fatalf("promotable card still alarmed: %+v", res)
+	}
+}
+
 func TestOperatorStateTerminalAndAsk(t *testing.T) {
 	for state, want := range map[string]bool{
 		"Todo": false, "In Progress": false, "Done": true,

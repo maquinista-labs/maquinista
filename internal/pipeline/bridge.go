@@ -187,6 +187,12 @@ func taskStatusOwnsPipeline(status string) bool {
 // claims and "pending_approval" for a refused claim; observation is written
 // to task_context (kind observation) only when non-empty.
 func claimIssue(ctx context.Context, pool *pgxpool.Pool, iss Issue, teamID, project string, worktree *string, status, observation string, reclaimStale bool) (bool, error) {
+	// MAQ-366: the claim primitive is a guard too, not just the intake loop.
+	// A card with no priority or no machine queue label is not promotable;
+	// creating a task for it would make Todo lie about the queue.
+	if err := ValidateIntakeIssue(iss); err != nil {
+		return false, fmt.Errorf("pipeline: intake rejected: %w", err)
+	}
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		return false, fmt.Errorf("pipeline: begin claim tx: %w", err)
@@ -458,6 +464,15 @@ func claimReady(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider, cf
 	}
 	claimed := 0
 	for _, iss := range issues {
+		// MAQ-366: reject invalid cards before provisioning anything. The
+		// intake query already filters on the queue label, but the validator
+		// is the deterministic boundary for every provider and for cards
+		// whose priority is still 0 (Linear "No priority"): no priority or no
+		// machine label means no task row, with an explicit reason in the log.
+		if err := ValidateIntakeIssue(iss); err != nil {
+			log.Printf("pipeline: intake validator rejected %s (%s): %v", iss.Key, iss.Title, err)
+			continue
+		}
 		plan := planClaimWorktree(cfg, iss)
 		var created bool
 		var err error
