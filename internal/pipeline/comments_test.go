@@ -467,11 +467,12 @@ func TestApproveComment_MergesWithoutIds(t *testing.T) {
 	}
 }
 
-// TestApproveComment_ApprovesParkedTask (MAQ-333 AC 3): the SOS text tells
-// the human to comment `approve` on a PARKED task's PR — exactly what
-// otaviocarvalho typed on PR #125 (ingested as prose, rerounded, task stuck).
-// A bare `approve` on a pending_approval task now runs the CLI-equivalent
-// approve: the guarded pending_approval → ready flip, no merge, one ack.
+// TestApproveComment_ApprovesParkedTask (MAQ-333/MAQ-364): the SOS text
+// tells the human to comment `approve` on a PARKED task's PR — exactly what
+// otaviocarvalho typed on PR #125. A bare `approve` is now the explicit
+// accept-head decision: pending_approval → ready_to_merge, no implementor
+// re-dispatch, no merge in the same call, one ack. `approve reround` is the
+// other explicit decision.
 func TestApproveComment_ApprovesParkedTask(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
@@ -504,8 +505,8 @@ func TestApproveComment_ApprovesParkedTask(t *testing.T) {
 		`SELECT status, approved_by FROM tasks WHERE id = $1`, taskID).Scan(&status, &approvedBy); err != nil {
 		t.Fatal(err)
 	}
-	if status != "ready" {
-		t.Errorf("status = %s, want ready (same flip as ./maquinista approve)", status)
+	if status != "ready_to_merge" {
+		t.Errorf("status = %s, want ready_to_merge (accept-head, never ready/re-implement)", status)
 	}
 	if approvedBy != "otaviocarvalho" {
 		t.Errorf("approved_by = %q, want the GitHub commenter", approvedBy)

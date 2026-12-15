@@ -21,29 +21,71 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/db"
 )
 
+// ApproveAction is the explicit human decision for a parked task (MAQ-364).
+// There is no implicit third path: accept-head goes to ready_to_merge,
+// another-round goes back to ready for the implementor.
+type ApproveAction string
+
+const (
+	// ApproveAcceptHead accepts the current branch head: rematerialize it
+	// once (rebase/merge-up) and flip pending_approval -> ready_to_merge.
+	ApproveAcceptHead ApproveAction = "head"
+	// ApproveAnotherRound re-dispatches the implementor: pending_approval ->
+	// ready. It never touches the approved head and never sets approved_by.
+	ApproveAnotherRound ApproveAction = "reround"
+)
+
+// ApproveOptions carries the explicit decision plus the audit actor.
+type ApproveOptions struct {
+	// Action applies to pending_approval tasks. Empty defaults to
+	// ApproveAcceptHead (a bare `approve` means "accept this head").
+	Action ApproveAction
+	// Actor is the human identity recorded on the transition.
+	Actor string
+	// Force is the MAQ-92 changes_requested operator escape.
+	Force bool
+}
+
 // ApproveOutcome reports what ApproveRef saw and did.
 type ApproveOutcome struct {
 	TaskID string // resolved (full) task id
 	Status string // task status observed before acting
 	Ran    bool   // true when the gh merge flow ran for this task
 	Forced bool   // true when --force lifted changes_requested to ready_to_merge
+	// Accepted is true when a pending_approval task took the accept-head
+	// path into ready_to_merge (MAQ-364).
+	Accepted bool
+	// Rematerialized is true when accept-head actually folded the base into
+	// the parked branch once before the transition.
+	Rematerialized bool
+	// Reround is true when the explicit another-round decision re-dispatched
+	// the implementor (pending_approval -> ready).
+	Reround bool
 }
 
 // ApproveRef is the shared approve-verb arm behind the CLI, the Telegram
-// Pipeline-topic verb and ticket-comment approves. It resolves taskRef (full
-// UUID or unambiguous prefix) and — only when the task is ready_to_merge
-// under gh merge mode — runs the merge flow immediately, overriding the
-// auto-merge gate for this one merge. Any other status is a no-op: approve
-// never forces a state transition (use ApproveRefForce for the explicit
-// operator override). note (when non-empty) is recorded as a task
-// observation whenever the verb armed a merge, so the audit trail says who
-// pulled the trigger from which surface.
+// Pipeline-topic verb and ticket-comment approves. A bare approve now means
+// the explicit accept-head decision on a parked task (MAQ-364): rematerialize
+// the branch once and move to ready_to_merge, never back to ready. A task
+// already in ready_to_merge merges under gh mode exactly as before. The
+// variadic force retains the MAQ-92 changes_requested escape for old callers.
 func ApproveRef(ctx context.Context, pool *pgxpool.Pool, mCfg MergeConfig, prov TicketProvider, teamID, taskRef, note string, force ...bool) (*ApproveOutcome, error) {
-	f := false
-	if len(force) > 0 {
-		f = force[0]
+	opts := ApproveOptions{Action: ApproveAcceptHead}
+	if len(force) > 0 && force[0] {
+		opts.Force = true
 	}
-	return approveRef(ctx, pool, mCfg, prov, teamID, taskRef, note, f)
+	return ApproveRefWithOptions(ctx, pool, mCfg, prov, teamID, taskRef, note, opts)
+}
+
+// ApproveRefWithOptions is the explicit-decision approve arm (MAQ-364).
+func ApproveRefWithOptions(ctx context.Context, pool *pgxpool.Pool, mCfg MergeConfig, prov TicketProvider, teamID, taskRef, note string, opts ApproveOptions) (*ApproveOutcome, error) {
+	if opts.Action == "" {
+		opts.Action = ApproveAcceptHead
+	}
+	if opts.Action != ApproveAcceptHead && opts.Action != ApproveAnotherRound {
+		return nil, fmt.Errorf("pipeline: unknown approve decision %q (want %q or %q)", opts.Action, ApproveAcceptHead, ApproveAnotherRound)
+	}
+	return approveRef(ctx, pool, mCfg, prov, teamID, taskRef, note, opts)
 }
 
 // ApproveRefForce is ApproveRef with the explicit operator override. With
@@ -52,14 +94,16 @@ func ApproveRef(ctx context.Context, pool *pgxpool.Pool, mCfg MergeConfig, prov 
 // refused changes_requested while the fixer loop kept re-arming). The flip
 // is guarded on the status, records the audit note, and enqueues the same
 // open_pr obligation the verdict path uses; the gh merge flow then runs
-// exactly as a normal approve. Every other status keeps ApproveRef's
-// semantics (pending_approval still goes through db.ApproveTask at the CLI
-// layer).
+// exactly as a normal approve. A pending_approval task still takes the
+// explicit accept-head decision unless the caller supplies reround.
 func ApproveRefForce(ctx context.Context, pool *pgxpool.Pool, mCfg MergeConfig, prov TicketProvider, teamID, taskRef, note string) (*ApproveOutcome, error) {
-	return approveRef(ctx, pool, mCfg, prov, teamID, taskRef, note, true)
+	return ApproveRefWithOptions(ctx, pool, mCfg, prov, teamID, taskRef, note, ApproveOptions{
+		Action: ApproveAcceptHead,
+		Force:  true,
+	})
 }
 
-func approveRef(ctx context.Context, pool *pgxpool.Pool, mCfg MergeConfig, prov TicketProvider, teamID, taskRef, note string, force bool) (*ApproveOutcome, error) {
+func approveRef(ctx context.Context, pool *pgxpool.Pool, mCfg MergeConfig, prov TicketProvider, teamID, taskRef, note string, opts ApproveOptions) (*ApproveOutcome, error) {
 	taskID, err := db.ResolvePartialID(pool, taskRef)
 	if err != nil {
 		return nil, err
@@ -69,7 +113,7 @@ func approveRef(ctx context.Context, pool *pgxpool.Pool, mCfg MergeConfig, prov 
 		return nil, err
 	}
 	out := &ApproveOutcome{TaskID: taskID, Status: t.Status}
-	if force && t.Status == "changes_requested" {
+	if opts.Force && t.Status == "changes_requested" {
 		forced, err := forceChangesRequestedToReady(ctx, pool, mCfg, taskID, note)
 		if err != nil {
 			return out, err
@@ -93,18 +137,97 @@ func approveRef(ctx context.Context, pool *pgxpool.Pool, mCfg MergeConfig, prov 
 		}
 		out.Status = t.Status
 	}
-	if t.Status != "ready_to_merge" || mCfg.Mode != MergeModeGH {
+
+	switch t.Status {
+	case "pending_approval":
+		return approvePending(ctx, pool, mCfg, prov, taskID, note, opts, out)
+	case "ready_to_merge":
+		// An accepted head is never re-implemented. The only decision here
+		// is the merge itself; "another round" belongs to a human comment /
+		// reject flow, not an approve over an already accepted head.
+		if opts.Action == ApproveAnotherRound {
+			return out, fmt.Errorf("pipeline: task %s is already ready_to_merge — its head was accepted; a reround would re-implement over the approved branch", taskID)
+		}
+		if mCfg.Mode != MergeModeGH {
+			return out, nil
+		}
+		if note != "" {
+			// Audit first: the approve happened even if the merge then hits
+			// infrastructure trouble (the queue entry records that side).
+			db.AddObservation(pool, taskID, "merger", note)
+		}
+		if err := RunMergeOnApprove(ctx, pool, mCfg, prov, teamID, taskID); err != nil {
+			return out, err
+		}
+		out.Ran = true
+		return out, nil
+	default:
 		return out, nil
 	}
-	if note != "" {
-		// Audit first: the approve happened even if the merge then hits
-		// infrastructure trouble (the queue entry records that side).
-		db.AddObservation(pool, taskID, "merger", note)
+}
+
+// approvePending implements the only two exits from pending_approval
+// (MAQ-364). Accept-head rematerializes the parked branch ONCE before the
+// guarded flip; another-round deliberately leaves the branch alone for the
+// fresh implementor.
+func approvePending(ctx context.Context, pool *pgxpool.Pool, mCfg MergeConfig, prov TicketProvider, taskID, note string, opts ApproveOptions, out *ApproveOutcome) (*ApproveOutcome, error) {
+	actor := strings.TrimSpace(opts.Actor)
+	if actor == "" {
+		actor = "approve"
 	}
-	if err := RunMergeOnApprove(ctx, pool, mCfg, prov, teamID, taskID); err != nil {
+	if opts.Action == ApproveAnotherRound {
+		if err := db.RequeueTask(pool, taskID, actor); err != nil {
+			return out, err
+		}
+		msg := fmt.Sprintf("approve decision by %s: another round — re-dispatching the implementor (pending_approval→ready).", actor)
+		if note != "" {
+			msg += " " + note
+		}
+		db.AddObservation(pool, taskID, "merger", msg)
+		notifyTaskf(ctx, pool, taskID, "🔁 %s: another round requested by %s — the implementor is re-dispatched on the same worktree/PR.",
+			taskTitle(ctx, pool, taskID), actor)
+		out.Reround = true
+		return out, nil
+	}
+
+	// Accept-head: rematerialize once (only when there is a branch + PR to
+	// materialize). A failure leaves the task parked — never flip to
+	// ready_to_merge over a branch we could not prepare.
+	info, err := loadTaskMergeInfo(pool, taskID)
+	if err != nil {
 		return out, err
 	}
-	out.Ran = true
+	canRematerialize := info.WorktreePath != ""
+	if mCfg.Mode == MergeModeGH {
+		canRematerialize = canRematerialize && info.PRURL != "" && mCfg.Gh != nil
+	}
+	if canRematerialize {
+		healed, err := RematerializeParkedBranch(ctx, pool, mCfg, mCfg.Gh, taskID, info.PRURL, info.WorktreePath)
+		if err != nil {
+			return out, err
+		}
+		out.Rematerialized = healed
+	}
+	accepted, err := db.AcceptTaskHead(pool, taskID, actor)
+	if err != nil {
+		return out, err
+	}
+	if !accepted {
+		// Raced out of pending_approval (another decision won). Report the
+		// state the winner left; never apply a second transition.
+		if fresh, ferr := db.GetTask(pool, taskID); ferr == nil {
+			out.Status = fresh.Status
+		}
+		return out, nil
+	}
+	msg := fmt.Sprintf("approve decision by %s: accept current head — pending_approval→ready_to_merge (branch rematerialized=%v)", actor, out.Rematerialized)
+	if note != "" {
+		msg += ". " + note
+	}
+	db.AddObservation(pool, taskID, "merger", msg)
+	notifyTaskf(ctx, pool, taskID, "👍 %s: current head accepted by %s — the card moved to Ready to Merge (no implementor re-dispatch).",
+		taskTitle(ctx, pool, taskID), actor)
+	out.Accepted = true
 	return out, nil
 }
 
@@ -286,12 +409,14 @@ func CommentApprovalsOnce(ctx context.Context, pool *pgxpool.Pool, prov TicketPr
 		return 0, nil
 	}
 
-	// Candidates: pipeline tasks in ready_to_merge with a ticket mapping.
+	// Candidates: pipeline tasks waiting on an approve decision with a
+	// ticket mapping — ready_to_merge (merge) or pending_approval (explicit
+	// head/reround decision, MAQ-364).
 	rows, err := pool.Query(ctx, `
 		SELECT m.issue_id, m.task_id
 		FROM   ticket_issue_map m
 		JOIN   tasks t ON t.id = m.task_id
-		WHERE  t.status = 'ready_to_merge'
+		WHERE  t.status IN ('ready_to_merge', 'pending_approval')
 	`)
 	if err != nil {
 		return 0, fmt.Errorf("pipeline: comment approvals select: %w", err)

@@ -470,10 +470,10 @@ column ids via `TicketProvider.Columns` before pushing (`SetIssueColumn`).
 `pipeline.RunDispatch` (in `internal/pipeline/dispatch.go`) runs its passes
 per tick (default 10 s, same cadence as sync): orphan sweep (MAQ-41),
 reviewer spawn, prompt heal, verdict parse + transition, fixer, merger
-spawn/verdict/watchdog, freeze watchdog, merge enqueue, and the
-parked-branch merge-up (MAQ-42). It never talks to the ticket system —
-everything below is `tasks`/`agents` bookkeeping, and the board sees the
-results only through the sync mirror.
+spawn/verdict/watchdog, freeze watchdog, and merge enqueue. It never talks
+to the ticket system — everything below is `tasks`/`agents` bookkeeping,
+and the board sees the results only through the sync mirror. Parked
+branches are frozen (MAQ-364): the old MAQ-42 periodic heal is gone.
 
 **Entry.** `db.MarkDone` branches: a pipeline task (metadata
 `ticket_issue_id`) marked done by its worker goes to `review`, not `done` —
@@ -538,6 +538,13 @@ scope; it judges the diff, not formatting.
 **Spawn pass.** For every pipeline task in `review` with a worktree and no
 live reviewer agent:
 
+- **delivery gate (MAQ-364)**: the branch is checked against `origin/main`
+  with `git.CheckDelivery` before a reviewer is minted. A branch with zero
+  commits or zero changed files is not a reviewable round: the task goes
+  back to `ready` (fresh implementation) with a `pipeline: no delivered
+  artifact` observation and no review round burned; three empty deliveries
+  park it `pending_approval`. Infrastructure git errors are logged and
+  fall through to the normal spawn path, never treated as a verdict.
 - mints a fresh id `reviewer-<task>[-rN]` (never reuses an id)
 - **zero-author guard**: the task's author is the agent that recorded the
   latest `task_context` result; a minted id equal to that author is
@@ -1079,8 +1086,10 @@ CI gates nothing.
 
 The human side of the same rule: releasing a parked task is a VERB, not a
 shell UPDATE. `maquinista requeue <task-id>` (`db.RequeueTask`, MAQ-40) is
-the sanctioned `pending_approval → ready` transition — and only from there
-(`approve`/`reject` stay the terminal exits). It re-enters the machine at
+the sanctioned `pending_approval → ready` transition, and MAQ-364 gives the
+same node an explicit approve spelling (`approve --reround`); `approve
+--head` is the other exit (`pending_approval → ready_to_merge`), while
+`reject` stays terminal. Requeue re-enters the machine at
 the normal `ready` node with worktree/branch/metadata untouched, so the
 next implementor round updates the same PR instead of spawning a
 duplicate; it releases stale claim fields (the reaper's requeue
@@ -1369,28 +1378,21 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
   still spawns a merger session). Below the cap the entry is released for
   a later pass. The MAQ-15 merger-agent leg, when armed, takes precedence
   and is unchanged.
-- **Parked branches — merge-up pass (MAQ-42)** — the gate leg above only
-  sees `ready_to_merge` tasks, so a task parked `pending_approval` held a
-  branch that rotted while main moved (the MAQ-34 park sat CONFLICTING for
-  a day; no pass ever considered the branch). A dispatch-tick pass
-  (`parkedMergeUpPass`, next to the enqueue pass, gh mode regardless of
-  auto-merge — the approve verb benefits identically) scans parked tasks
-  holding a PR + worktree and no live queue entry, and runs the SAME
-  merge-up machinery on their branch: up-to-date branches cost one
-  ancestry read and nothing else; a stale branch that folds main in
-  cleanly is healed on the ref (🔀 note + observation, task stays parked,
-  no ledger, no comment) so the eventual approve takes the gate's
-  up-to-date fast path instead of re-conflicting; a deterministic
-  conflict consumes the same 2-attempt `mergeup_attempts` budget with a PR
-  comment per attempt. The budget lives on the task's newest merge_queue
-  entry — created as a terminal `conflict` ledger row
-  (`EnsureParkedMergeUpLedger`) when the park never reached the gate — so
-  a gate-parked conflict arrives at 2/2 and is never re-attempted, and a
-  fresh gate entry (requeue path) re-arms clean. After the second failure
-  exactly one 🆘 fires (the cap branch of the bump; the exhausted pre-
-  check keeps later ticks silent) and the task stays parked — the human
-  escapes are `resolve` / requeue, unchanged. A live merger episode
-  (`resolve` verb) blocks the pass, same as it blocks the gate.
+- **Parked branches freeze; rematerialize once at approve-head (MAQ-364)**
+  — the MAQ-42 dispatch-tick heal is retired: a task parked
+  `pending_approval` is waiting for a human, so its branch is frozen and
+  no pass touches it. The old behavior healed minute after minute with
+  nobody asking (22 parked merge-up heals in 4 days). The explicit
+  approve-head decision is now the only rematerialization: before
+  `pending_approval → ready_to_merge`, `RematerializeParkedBranch` runs
+  the SAME merge-up machinery exactly once on the branch (GitHub
+  update-branch first, local ref merge fallback). A current branch is a
+  no-op; a successful stale-branch heal increments the observable
+  `tasks.parked_mergeup_heals` counter and the task then moves to
+  `ready_to_merge`, where the gate's up-to-date fast path applies. A
+  deterministic conflict or infrastructure failure leaves the task parked
+  (no flip) for `resolve` / requeue. The approve-reround decision never
+  touches the branch — the fresh implementor owns it.
 - **Conflicts — merger-agent leg (MAQ-15)** — under `PIPELINE_MERGE_AGENT=1`, a
   rebase conflict no longer parks immediately: the processor bumps the
   entry's `attempts` (the same budget as the CI cap), parks a
@@ -1420,9 +1422,13 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
 - **Human gate** — `PIPELINE_AUTO_MERGE=0` (default) makes every processing
   pass release the entry untouched; `maquinista approve <task>` on a
   `ready_to_merge` task runs the full flow immediately, overriding the gate
-  for that one merge. (MAQ-12 adds the id-less third surface: comment
-  `maquinista approve` on the PR itself — see "GitHub comment commands"
-  below; the Telegram/CLI id-carrying verbs are unchanged.)
+  for that one merge. A `pending_approval` task takes the explicit decision
+  (MAQ-364): bare `approve` / `--head` accepts the current head
+  (`ready_to_merge`, one rematerialization first); `--reround` re-dispatches
+  the implementor (`ready`). There is no implicit path — an approved head is
+  never re-implemented. (MAQ-12 adds the id-less third surface: comment
+  `maquinista approve [head|reround]` on the PR itself — see "GitHub
+  comment commands" below.)
 - **Telegram plumbing (EX-06)** — merge lifecycle notes (merged, conflict,
   infra failure, CI-cap) ride the stock delivery path via the synthetic
   `pipeline` notifier agent (migration `036`): `Notify` opens a tx, appends
@@ -1519,10 +1525,12 @@ task via `tasks.pr_url`).
   insensitive, tolerant of a leading `/` and whitespace. A first line that
   is EXACTLY `approve` also parses as the approve verb (MAQ-333: the park
   fan-out advertises bare `approve` and humans type it — the ticket-comment
-  surface already accepts the same shape; anything longer — "approved",
-  "approve this please" — stays prose). Anything else is prose — which
-  since MAQ-30 is itself a trigger candidate (see the re-round leg, below),
-  not dead traffic.
+  surface already accepts the same shape). The approve verb takes the
+  MAQ-364 decision args: `approve head` accepts the current head, `approve
+  reround` re-dispatches the implementor (bare `approve` = head). Anything
+  longer — "approved", "approve this please" — stays prose. Anything else
+  is prose — which since MAQ-30 is itself a trigger candidate (see the
+  re-round leg, below), not dead traffic.
 - **Dispatch table** — verb → `CommentVerbHandler` via
   `RegisterCommentVerb`; `approve` and `resolve` ship. Adding a verb is exactly one
   registration call: parser, auth, resolution, idempotency and acks are
@@ -1543,11 +1551,10 @@ task via `tasks.pr_url`).
 - **Target resolution (id-less)** — primary: `tasks.pr_url` ending in
   `/pull/<n>`; fallback: `merge_queue.branch` matching the PR head branch.
   No task, or the verb not applicable to its state (`approve` wants
-  `ready_to_merge` — merge — or `pending_approval` — the human-gate flip,
-  MAQ-333: the same guarded `pending_approval → ready` transition the CLI
-  takes, so a parked task unblocks from the PR conversation) → one clean
-  `no_op`, no state damage. Handlers re-check state; the merge transitions
-  themselves are status-guarded.
+  `ready_to_merge` — merge — or `pending_approval` — the explicit head /
+  reround decision from MAQ-364; `reround` on an already accepted head is a
+  clean no-op) → one clean `no_op`, no state damage. Handlers re-check
+  state; the merge transitions themselves are status-guarded.
 - **Auth** — commenter login ∈ `PIPELINE_GH_ALLOWED_LOGINS`; unset →
   repo-collaborator check via gh (cached 10 min per login). Non-allowed
   logins are ignored silently — but claimed, so the silence is remembered.
@@ -1682,24 +1689,26 @@ consumed fix row and an orphaned live fixer. It is available as
 `maquinista approve <ref> --force` and as
 `maquinista approve --force` on the PR comment surface.
 
-- **Telegram** — `/approve <task-ref>` as a bot command (any topic,
-  `ALLOWED_USERS` gate is the stock one in `handleUpdate`), or a bare
-  `approve <task-ref>` typed in the Pipeline topic
+- **Telegram** — `/approve <task-ref> [head|reround]` as a bot command (any
+  topic, `ALLOWED_USERS` gate is the stock one in `handleUpdate`), or a
+  bare `approve <task-ref> [head|reround]` typed in the Pipeline topic
   (`handlePipelineApproveText` intercepts BEFORE the routing ladder — the
   synthetic pipeline agent has no sidecar, so the ladder would strand the
   message in its inbox). The in-topic form is regex-strict (`approve <one
-  ref>`) and gated on the thread's owner binding being the `pipeline`
-  agent, so ordinary agent conversations are never hijacked. The ack is
-  immediate; the merge runs async and its outcome rides the standard
-  notifier notes into the same topic.
+  ref> [head|reround]`) and gated on the thread's owner binding being the
+  `pipeline` agent, so ordinary agent conversations are never hijacked.
+  The Approvals-topic card carries both decisions as buttons (Accept
+  current head / Another round) plus Reject. The ack is immediate; the
+  transition/merge runs async and its outcome rides the standard notifier
+  notes into the same topic.
 - **Reply comments (MAQ-24)** — a plain reply to a pipeline notification in
   the Pipeline topic is posted verbatim as a PR comment on that task's open
   PR (`internal/bot/pipeline_reply.go` intercept, after the verb arm;
   `internal/pipeline/telegram_comment.go` for resolution/claim/post). See
   "Telegram reply → PR comment" below.
 - **Ticket comments** — `RunCommentApprovals` polls at the sync cadence
-  (10 s, same pass family). Each pass: ready_to_merge tasks with a
-  `ticket_issue_map` row → `CommentFetcher.RecentComments` (optional
+  (10 s, same pass family). Each pass: ready_to_merge / pending_approval
+  tasks with a `ticket_issue_map` row → `CommentFetcher.RecentComments` (optional
   provider extension; Linear implements it, providers without comments are
   a logged no-op) → verb parse (whole body must be `approve` or
   `maquinista approve`, punctuation-tolerant — prose mentioning the word

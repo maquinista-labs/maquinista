@@ -70,6 +70,9 @@ type Bot struct {
 	// Approve-verb backend (MAQ-11): pipeline.ApproveRef wired with
 	// provider + gh by cmd_start. Nil → verb replies "not wired".
 	approveFn ApproveFunc
+	// Decision-aware approve backend (MAQ-364): head vs reround. When set
+	// it takes precedence over approveFn.
+	approveDecisionFn ApproveDecisionFunc
 	// Reply-comment backend (MAQ-24): pipeline.PostPRComment wired with gh
 	// by cmd_start. Nil → replies answer "not wired".
 	pipelineReplyFn PipelineReplyFunc
@@ -158,7 +161,7 @@ func (b *Bot) registerCommands() {
 		tgbotapi.BotCommand{Command: "t_batch", Description: "Work a list of tasks in order"},
 		tgbotapi.BotCommand{Command: "t_unclaim", Description: "Release a claimed task back to ready"},
 		tgbotapi.BotCommand{Command: "t_merge", Description: "Merge a branch (auto-resolve conflicts)"},
-		tgbotapi.BotCommand{Command: "approve", Description: "Approve a ready_to_merge pipeline task: /approve <task-id-prefix>"},
+		tgbotapi.BotCommand{Command: "approve", Description: "Approve a pipeline task: /approve <task-id-prefix> [head|reround]"},
 		tgbotapi.BotCommand{Command: "t_plan", Description: "Plan and create tasks from a description"},
 		tgbotapi.BotCommand{Command: "plan", Description: "Open a planner session in this topic"},
 		tgbotapi.BotCommand{Command: "runner", Description: fmt.Sprintf("Show/switch default runner (%s)", runner.NamesJoined())},

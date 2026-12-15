@@ -71,46 +71,82 @@ func TestIsAllowedApprover(t *testing.T) {
 
 // ---- shared verb arm ----
 
-// TestApproveRef_GateNoOps: approve never forces a transition — a task not
-// in ready_to_merge (or a non-gh merge mode) is a no-op with the observed
-// status surfaced.
-func TestApproveRef_GateNoOps(t *testing.T) {
+// TestApproveRef_AcceptHeadMovesToReadyToMerge: MAQ-364 — a bare approve on
+// pending_approval is the explicit accept-head decision, never the implicit
+// implementor re-dispatch. No merge runs in the same call (the card lands in
+// ready_to_merge; a later approve merges it).
+func TestApproveRef_AcceptHeadMovesToReadyToMerge(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
 	taskID := fmt.Sprintf("t-%d", nextTaskNum())
 	execOK(t, pool, `
-		INSERT INTO tasks (id, title, status) VALUES ($1, 'gated', 'pending_approval')
+		INSERT INTO tasks (id, title, status, claimed_by, claimed_at)
+		VALUES ($1, 'parked', 'pending_approval', 'stale-claim', NOW())
 	`, taskID)
 
 	gh := &fakeGh{checks: ChecksGreen}
 	cfg := MergeConfig{Mode: MergeModeGH, AutoMerge: false, Gh: gh}
 
-	out, err := ApproveRef(ctx, pool, cfg, &fakeProvider{}, "team-1", taskID, "note")
+	out, err := ApproveRefWithOptions(ctx, pool, cfg, &fakeProvider{}, "team-1", taskID, "note",
+		ApproveOptions{Action: ApproveAcceptHead, Actor: "operator"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if out.Ran || out.Status != "pending_approval" {
-		t.Fatalf("outcome = %+v, want ran=false status=pending_approval", out)
+	if !out.Accepted || out.Reround || out.Ran || out.Status != "pending_approval" {
+		t.Fatalf("outcome = %+v, want accepted=true, observed status pending_approval, no merge", out)
+	}
+	if got := taskCol(t, pool, taskID, "status"); got != "ready_to_merge" {
+		t.Fatalf("status = %q, want ready_to_merge (never ready/re-implement)", got)
+	}
+	if got := taskCol(t, pool, taskID, "COALESCE(approved_by, '')"); got != "operator" {
+		t.Errorf("approved_by = %q, want operator", got)
+	}
+	if got := taskCol(t, pool, taskID, "COALESCE(claimed_by, '')"); got != "" {
+		t.Errorf("claimed_by = %q, want cleared", got)
 	}
 	if gh.mergeCalls != 0 {
-		t.Errorf("merge fired %d times on a pending_approval task", gh.mergeCalls)
+		t.Errorf("merge fired %d times on the accept-head transition", gh.mergeCalls)
 	}
 
-	// Local mode: even a ready_to_merge task must not run the gh flow.
-	execOK(t, pool, `UPDATE tasks SET status = 'ready_to_merge' WHERE id = $1`, taskID)
-	localCfg := MergeConfig{Mode: MergeModeLocal, Gh: gh}
-	if out, err = ApproveRef(ctx, pool, localCfg, &fakeProvider{}, "team-1", taskID, "note"); err != nil {
+	// Accepting an already-accepted head is the merge path; a reround there
+	// must be refused rather than re-implementing over the approved branch.
+	if _, err := ApproveRefWithOptions(ctx, pool, cfg, &fakeProvider{}, "team-1", taskID, "",
+		ApproveOptions{Action: ApproveAnotherRound, Actor: "operator"}); err == nil {
+		t.Fatal("reround on ready_to_merge must be refused")
+	}
+	if got := taskCol(t, pool, taskID, "status"); got != "ready_to_merge" {
+		t.Errorf("status after refused reround = %q, want ready_to_merge", got)
+	}
+}
+
+// TestApproveRef_AnotherRoundReDispatches: the explicit other exit goes back
+// to ready for a fresh implementor and never stamps approved_by.
+func TestApproveRef_AnotherRoundReDispatches(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	taskID := fmt.Sprintf("t-%d", nextTaskNum())
+	execOK(t, pool, `
+		INSERT INTO tasks (id, title, status, claimed_by, claimed_at)
+		VALUES ($1, 'parked', 'pending_approval', 'stale', NOW())
+	`, taskID)
+
+	out, err := ApproveRefWithOptions(ctx, pool, MergeConfig{Mode: MergeModeLocal}, &fakeProvider{}, "team-1", taskID, "",
+		ApproveOptions{Action: ApproveAnotherRound, Actor: "operator"})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if out.Ran {
-		t.Fatal("local-mode approve must not run the gh merge flow")
+	if !out.Reround || out.Accepted || out.Ran {
+		t.Fatalf("outcome = %+v, want reround=true only", out)
 	}
-	if gh.mergeCalls != 0 {
-		t.Errorf("merge fired %d times in local mode", gh.mergeCalls)
+	if got := taskCol(t, pool, taskID, "status"); got != "ready" {
+		t.Fatalf("status = %q, want ready (implementor re-dispatch)", got)
+	}
+	if got := taskCol(t, pool, taskID, "COALESCE(approved_by, '')"); got != "" {
+		t.Errorf("approved_by = %q, want empty (reround is not an approval)", got)
 	}
 
 	// Unknown reference: error, not a silent no-op.
-	if _, err := ApproveRef(ctx, pool, cfg, &fakeProvider{}, "team-1", "does-not-exist", ""); err == nil {
+	if _, err := ApproveRef(ctx, pool, MergeConfig{Mode: MergeModeLocal}, &fakeProvider{}, "team-1", "does-not-exist", ""); err == nil {
 		t.Fatal("approve of an unknown task must error")
 	}
 }
@@ -294,19 +330,19 @@ func TestCommentApprovalsOnce(t *testing.T) {
 	}
 }
 
-// TestCommentApprovalsOnce_NonRTMTask: comments on a task that left
-// ready_to_merge are ignored by construction (approve never forces a
-// transition).
-func TestCommentApprovalsOnce_NonRTMTask(t *testing.T) {
+// TestCommentApprovalsOnce_NonDecisionTask: comments are candidates only for
+// the two approve-decision states (ready_to_merge / pending_approval); a task
+// in review is ignored by construction.
+func TestCommentApprovalsOnce_NonDecisionTask(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
 	taskID := fmt.Sprintf("t-%d", nextTaskNum())
 	execOK(t, pool, `
-		INSERT INTO tasks (id, title, status) VALUES ($1, 'moved on', 'pending_approval')
+		INSERT INTO tasks (id, title, status) VALUES ($1, 'moved on', 'review')
 	`, taskID)
 	execOK(t, pool, `
 		INSERT INTO ticket_issue_map (issue_id, issue_key, team_id, task_id, pending_state)
-		VALUES ('issue-nortm', 'MAQ-12', 'team-1', $1, 'Needs Human')
+		VALUES ('issue-nortm', 'MAQ-12', 'team-1', $1, 'In Review')
 	`, taskID)
 
 	calls := 0
@@ -314,7 +350,7 @@ func TestCommentApprovalsOnce_NonRTMTask(t *testing.T) {
 		Approvers: []string{"op@example.com"},
 		Approve: func(ctx context.Context, tid, actor string) (*ApproveOutcome, error) {
 			calls++
-			return &ApproveOutcome{TaskID: tid, Status: "pending_approval"}, nil
+			return &ApproveOutcome{TaskID: tid, Status: "review"}, nil
 		},
 	}
 	prov := &fakeCommentProvider{comments: []IssueComment{
@@ -326,7 +362,7 @@ func TestCommentApprovalsOnce_NonRTMTask(t *testing.T) {
 		t.Fatal(err)
 	}
 	if n != 0 || calls != 0 {
-		t.Fatalf("processed = %d calls = %d, want nothing on a non-ready_to_merge task", n, calls)
+		t.Fatalf("processed = %d calls = %d, want nothing on a review task", n, calls)
 	}
 }
 

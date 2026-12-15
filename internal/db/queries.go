@@ -30,6 +30,9 @@ type Task struct {
 	ApprovedBy       *string         `json:"approved_by,omitempty"`
 	ApprovedAt       *time.Time      `json:"approved_at,omitempty"`
 	RejectionReason  *string         `json:"rejection_reason,omitempty"`
+	// ParkedMergeUpHeals counts successful explicit approve-head
+	// rematerializations of this task's parked branch (MAQ-364).
+	ParkedMergeUpHeals int `json:"parked_mergeup_heals"`
 }
 
 // TaskContext represents a persistent context entry for a task.
@@ -99,7 +102,8 @@ func scanMergeEntry(row pgx.Row) (*MergeQueueEntry, error) {
 // taskColumns is the canonical SELECT column list for tasks.
 const taskColumns = `id, title, body, status, priority, claimed_by, claimed_at,
 		       done_at, created_at, attempt, max_attempts, project_id, metadata,
-		       requires_approval, approved_by, approved_at, rejection_reason`
+		       requires_approval, approved_by, approved_at, rejection_reason,
+		       parked_mergeup_heals`
 
 // scanTask scans a single task row (must match taskColumns order).
 func scanTask(row pgx.Row) (Task, error) {
@@ -109,6 +113,7 @@ func scanTask(row pgx.Row) (Task, error) {
 		&t.ClaimedBy, &t.ClaimedAt, &t.DoneAt, &t.CreatedAt, &t.Attempt,
 		&t.MaxAttempts, &t.ProjectID, &t.Metadata,
 		&t.RequiresApproval, &t.ApprovedBy, &t.ApprovedAt, &t.RejectionReason,
+		&t.ParkedMergeUpHeals,
 	)
 	return t, err
 }
@@ -1204,7 +1209,50 @@ func ListMergeQueue(pool *pgxpool.Pool) ([]*MergeQueueEntry, error) {
 	return entries, rows.Err()
 }
 
+// AcceptTaskHead is the explicit approve-head decision (MAQ-364): a parked
+// task's current branch is accepted, so it moves to ready_to_merge instead
+// of ready. The guarded UPDATE is the single-winner transition — a task that
+// raced out of pending_approval is a clean no-op.
+func AcceptTaskHead(pool *pgxpool.Pool, taskID, approvedBy string) (bool, error) {
+	tag, err := pool.Exec(context.Background(), `
+		UPDATE tasks
+		SET    status      = 'ready_to_merge',
+		       approved_by = $2,
+		       approved_at = NOW(),
+		       claimed_by  = NULL,
+		       claimed_at  = NULL
+		WHERE  id     = $1
+		  AND  status = 'pending_approval'
+	`, taskID, approvedBy)
+	if err != nil {
+		return false, fmt.Errorf("accepting task head: %w", err)
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// BumpParkedMergeUpHeals increments the per-task counter of successful
+// parked-branch rematerializations (MAQ-364) and returns the new value.
+func BumpParkedMergeUpHeals(pool *pgxpool.Pool, taskID string) (int, error) {
+	var n int
+	err := pool.QueryRow(context.Background(), `
+		UPDATE tasks
+		SET    parked_mergeup_heals = parked_mergeup_heals + 1
+		WHERE  id = $1
+		RETURNING parked_mergeup_heals
+	`, taskID).Scan(&n)
+	if err != nil {
+		return 0, fmt.Errorf("bumping parked merge-up heals for %s: %w", taskID, err)
+	}
+	return n, nil
+}
+
 // ApproveTask transitions a task from pending_approval to ready.
+//
+// Deprecated for the approve verb since MAQ-364: a bare approve now accepts
+// the current head (AcceptTaskHead). The pending_approval → ready transition
+// remains the explicit "another round" decision and the sanctioned requeue
+// path (RequeueTask), so this helper is kept for callers that still mean the
+// implementor re-dispatch explicitly.
 func ApproveTask(pool *pgxpool.Pool, taskID, approvedBy string) error {
 	tag, err := pool.Exec(context.Background(), `
 		UPDATE tasks

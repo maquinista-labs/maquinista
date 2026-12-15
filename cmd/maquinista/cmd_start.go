@@ -642,16 +642,27 @@ func runOrchestratorSupervised(ctx context.Context) error {
 		if aErr != nil {
 			aProv = nil
 		}
-		b.SetApproveFunc(func(ctx context.Context, taskRef, actor string) (bool, string, error) {
+		approveFn := func(ctx context.Context, taskRef, actor, decision string) (bool, string, error) {
 			mCfg := pipeline.MergeConfigFromEnv()
 			mCfg.Gh = gh.New()
 			mCfg.Card = approvalCards // MAQ-333: approve-driven merge parks still card the topic
-			out, err := pipeline.ApproveRef(ctx, pool, mCfg, aProv, aCfg.TeamID, taskRef,
-				fmt.Sprintf("approved via Telegram by %s", actor))
+			action := pipeline.ApproveAcceptHead
+			if decision == "reround" {
+				action = pipeline.ApproveAnotherRound
+			}
+			out, err := pipeline.ApproveRefWithOptions(ctx, pool, mCfg, aProv, aCfg.TeamID, taskRef,
+				fmt.Sprintf("approved via Telegram by %s", actor), pipeline.ApproveOptions{
+					Action: action,
+					Actor:  actor,
+				})
 			if err != nil {
 				return false, "", err
 			}
-			return out.Ran, out.Status, nil
+			return out.Ran || out.Accepted || out.Reround || out.Forced, out.Status, nil
+		}
+		b.SetApproveDecisionFunc(approveFn)
+		b.SetApproveFunc(func(ctx context.Context, taskRef, actor string) (bool, string, error) {
+			return approveFn(ctx, taskRef, actor, "")
 		})
 
 		// MAQ-24 reply comments: a plain reply to a pipeline notification in
@@ -762,8 +773,11 @@ func runOrchestratorSupervised(ctx context.Context) error {
 					Approve: func(ctx context.Context, taskID, actor string) (*pipeline.ApproveOutcome, error) {
 						mCfg := pipeline.MergeConfigFromEnv()
 						mCfg.Gh = gh.New()
-						return pipeline.ApproveRef(ctx, pool, mCfg, prov, tCfg.TeamID, taskID,
-							fmt.Sprintf("approved via ticket comment by %s", actor))
+						return pipeline.ApproveRefWithOptions(ctx, pool, mCfg, prov, tCfg.TeamID, taskID,
+							fmt.Sprintf("approved via ticket comment by %s", actor), pipeline.ApproveOptions{
+								Action: pipeline.ApproveAcceptHead,
+								Actor:  actor,
+							})
 					},
 				}
 				if err := pipeline.RunCommentApprovals(ctx, pool, prov, tCfg.TeamID, 10*time.Second, ca); err != nil && ctx.Err() == nil {

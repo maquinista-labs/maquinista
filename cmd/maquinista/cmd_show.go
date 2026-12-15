@@ -53,6 +53,9 @@ var showCmd = &cobra.Command{
 		}
 		fmt.Println()
 		fmt.Printf("Priority: %d\n", task.Priority)
+		if task.ParkedMergeUpHeals > 0 {
+			fmt.Printf("Parked merge-up heals: %d (explicit approve-head rematerializations)\n", task.ParkedMergeUpHeals)
+		}
 		if task.ClaimedBy != nil {
 			fmt.Printf("Claimed by: %s\n", *task.ClaimedBy)
 		}

@@ -364,9 +364,6 @@ func RunDispatch(ctx context.Context, pool *pgxpool.Pool, cfg DispatchConfig, sp
 		if err := readyNoPRAlertPass(ctx, pool); err != nil {
 			log.Printf("pipeline: dispatch: ready-no-pr alert pass: %v", err)
 		}
-		if err := parkedMergeUpPass(ctx, pool, cfg.Gh); err != nil {
-			log.Printf("pipeline: dispatch: parked merge-up pass: %v", err)
-		}
 	}
 }
 
@@ -412,6 +409,12 @@ func dispatchPassWith(ctx context.Context, pool *pgxpool.Pool, g GhRunner, spawn
 	}
 
 	for _, c := range cands {
+		// MAQ-364: a review task whose branch carries no delivered artifact
+		// cannot produce a reviewable round — re-dispatch it before minting a
+		// reviewer (and before spending a review round on a zero diff).
+		if gateReviewDelivery(ctx, pool, c.taskID, c.worktree) {
+			continue
+		}
 		// MAQ-362: a reviewer leg is spawned only for a tree the host has
 		// proven compiles. In production preReviewGatePass already ran this
 		// tick (and left a SHA-keyed pass marker); this call is the seam's
