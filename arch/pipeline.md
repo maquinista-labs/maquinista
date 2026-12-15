@@ -16,13 +16,22 @@ provider implementation (`linear.go` for Linear).
 - fetches the team's issues in workflow state **Todo** carrying the
   **pipeline** label — via `TicketProvider.IntakeIssues` (provider chosen by
   `MAQUINISTA_TICKETS_PROVIDER`, default `linear`); since ADR-0016 R-01 the
-  same query also selects `labels { nodes { name } }`, surfaced as
-  `Issue.Labels`; the `repo:<slug>` pointer travels here and drives per-task
-  worktree provisioning (R-03). **Intake pages the connection to exhaustion**
+  same query also selects `labels { nodes { name } }` and `priority`,
+  surfaced as `Issue.Labels` and `Issue.Priority`; the `repo:<slug>` pointer
+  travels here and drives per-task worktree provisioning (R-03). **Intake
+  pages the connection to exhaustion**
   (`first: 250` + `pageInfo.endCursor`): an unpaged Linear connection stops at
   its default first page, so an old Todo card beyond it was invisible to the
   bridge while newer cards claimed and the heartbeat stayed green — the
   MAQ-86 "Todo + pipeline label, no task" stall
+- **Intake validator (MAQ-366):** before provisioning a worktree or claiming,
+  `ValidateIntakeIssue` requires a defined board priority and a machine queue
+  label (`pipeline` or `heal`). A card with priority 0 (Linear "No priority")
+  or no machine label is rejected with an explicit intake-validator log line
+  and creates no `tasks` / `ticket_issue_map` row. `claimIssue` repeats the
+  guard so no direct code path can mint a task for a non-promotable card.
+  Cards already parked in Todo are listed by the periodic watcher audit
+  (below) — the safety net for invalid cards that predate the validator.
 - `ClaimIssue` inserts, in ONE transaction:
   - a `tasks` row — status `ready`, project `MAQUINISTA_TICKETS_PROJECT`
     (fallback `MAQUINISTA_PROJECT`), title `[<Key>] <title>`, metadata
@@ -163,11 +172,16 @@ source for the maquinista-ops ticket-authoring section).
 
 **Anomaly invariant:** an active (`Todo`) card carrying *none* of the
 queue-class labels must not exist. Such a card is untyped — invisible to
-intake by construction and invisible to the human queue too. Since OC-2 the
-watcher enforces this: past the grace window it posts an anomaly line on
-the Operator queue topic, so MAQ-60's silent morning cannot recur. The
-board audit (`state = Todo AND labels none of (pipeline, heal, operator)`)
-remains the manual cross-check; expected empty.
+intake by construction and invisible to the human queue too. Since MAQ-366
+the same audit also flags a machine-labelled (`pipeline`/`heal`) Todo card
+with **no priority**: the intake validator rejects it, so the card would sit
+in Todo pretending to be queue work. Operator cards deliberately carry no
+machine label and are exempt. Since OC-2 the watcher enforces this: past the
+grace window it posts an anomaly line on the Operator queue topic, so
+MAQ-60's silent morning cannot recur. The board audit
+(`state = Todo AND (labels none of (pipeline, heal, operator) OR (labels any
+of (pipeline, heal) AND priority = 0))`) remains the manual cross-check;
+expected empty.
 
 The label is a Linear board marker, not the local `operator_cards` table:
 the latter is the daemon doctor's dedup ledger for cards it files
@@ -195,8 +209,9 @@ remains the source of truth.
     ledger line. A card already closed before the watcher first saw it is
     history, not a fresh closure.
   - **anomaly** — a `Todo` card carrying neither `operator` nor a machine
-    queue label (`pipeline`/`heal`) past `MAQUINISTA_OPERATOR_ANOMALY_GRACE`
-    posts the "unclaimed and untyped" alarm once per episode.
+    queue label (`pipeline`/`heal`), or a machine-labelled `Todo` card with
+    no priority, past `MAQUINISTA_OPERATOR_ANOMALY_GRACE` posts the
+    "unclaimed/untyped" or "no priority" alarm once per episode.
 - **State (migration 057, `operator_queue_state`)** — one row per observed
   card: board state/labels, active flag, aging and anomaly anchors, and the
   announcement ledgers (`entry_announced_at`, `last_ping_at`,
