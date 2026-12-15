@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/maquinista-labs/maquinista/internal/a2a"
 	"github.com/maquinista-labs/maquinista/internal/mailbox"
@@ -362,6 +363,16 @@ func (s *Server) serveEvents(w http.ResponseWriter, r *http.Request, client *Cli
 		FROM conversations c WHERE c.id = $1
 	`, conversationID).Scan(&closedAt, &turnEndAt)
 
+	// The dashboard (and any UI client) reads the same conversation through
+	// the flat inbox/outbox projection instead of the event envelope. It is
+	// a second view over the same rows — no extra business logic.
+	items, err := s.conversationItems(r.Context(), conversationID, 100)
+	if err != nil {
+		s.audit(r, client, "GET conversation", "db_error", http.StatusInternalServerError, subject)
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return fmt.Errorf("conversation items: %w", err)
+	}
+
 	subject["events"] = len(events)
 	s.audit(r, client, "GET conversation", "", http.StatusOK, subject)
 	writeJSON(w, map[string]any{
@@ -371,6 +382,7 @@ func (s *Server) serveEvents(w http.ResponseWriter, r *http.Request, client *Cli
 			"turn_end_at": turnEndAt,
 		},
 		"events":      events,
+		"items":       items,
 		"has_more":    hasMore,
 		"next_cursor": nextCursor,
 	})
@@ -401,13 +413,88 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request, client *Cl
 		return nil
 	}
 
-	ticker := time.NewTicker(15 * time.Second)
-	defer ticker.Stop()
+	// The UI's live-update path multiplexes pg NOTIFY channels over this one
+	// SSE connection. That is transport, not business logic: the gateway
+	// listens and forwards the same channels the old Next.js handler did.
+	// The dedicated connection prevents a LISTEN session from occupying a
+	// pooled query connection; it is released (after UNLISTEN) on disconnect.
+	channels := []string{
+		"agent_inbox_new", "agent_outbox_new", "channel_delivery_new",
+		"agent_stop", "tool_event", "agent_status", "agent_turn_cost_new",
+		"scheduled_jobs_change", "webhook_handlers_change",
+	}
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	notifications := make(chan *pgconn.Notification, 64)
+	// Open a dedicated raw connection instead of checking one out of the
+	// pool. An SSE client lives for minutes or hours; holding a pooled member
+	// that long would starve every other gateway query once a handful of
+	// dashboard tabs are open.
+	if conn, err := pgx.ConnectConfig(ctx, s.pool.Config().ConnConfig); err == nil {
+		allListening := true
+		for _, ch := range channels {
+			if _, err := conn.Exec(ctx, "LISTEN "+ch); err != nil {
+				allListening = false
+				break
+			}
+		}
+		var listenerDone chan struct{}
+		if allListening {
+			listenerDone = make(chan struct{})
+			go func() {
+				defer close(listenerDone)
+				for {
+					n, err := conn.WaitForNotification(ctx)
+					if err != nil {
+						return
+					}
+					select {
+					case notifications <- n:
+					case <-ctx.Done():
+						return
+					}
+				}
+			}()
+		}
+		defer func() {
+			cancel()
+			if listenerDone != nil {
+				<-listenerDone // no concurrent use of the LISTEN connection
+			}
+			uctx, ucancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer ucancel()
+			for _, ch := range channels {
+				_, _ = conn.Exec(uctx, "UNLISTEN "+ch)
+			}
+			_ = conn.Close(uctx)
+		}()
+	}
+
+	keepalive := time.NewTicker(15 * time.Second)
+	defer keepalive.Stop()
+	healthTick := time.NewTicker(5 * time.Second)
+	defer healthTick.Stop()
 	for {
 		select {
 		case <-r.Context().Done():
 			return nil
-		case <-ticker.C:
+		case n := <-notifications:
+			body, _ := json.Marshal(map[string]string{"payload": n.Payload})
+			if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\nid: %d\n\n",
+				n.Channel, body, time.Now().UnixMilli()); err != nil {
+				return nil
+			}
+			if err := rc.Flush(); err != nil {
+				return nil
+			}
+		case <-healthTick.C:
+			if _, err := fmt.Fprintf(w, "event: dash.health_tick\ndata: {\"at\":%d}\n\n", time.Now().UnixMilli()); err != nil {
+				return nil
+			}
+			if err := rc.Flush(); err != nil {
+				return nil
+			}
+		case <-keepalive.C:
 			if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil {
 				return nil
 			}
@@ -516,11 +603,15 @@ func (s *Server) readBody(w http.ResponseWriter, r *http.Request) ([]byte, bool)
 	if err != nil {
 		var mbe *http.MaxBytesError
 		if errors.As(err, &mbe) {
-			s.audit(r, nil, r.Method+" "+r.URL.Path, "body_too_large", http.StatusRequestEntityTooLarge, nil)
+			if !dashHandlerAudits(r) {
+				s.audit(r, nil, r.Method+" "+r.URL.Path, "body_too_large", http.StatusRequestEntityTooLarge, nil)
+			}
 			writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
 			return nil, false
 		}
-		s.audit(r, nil, r.Method+" "+r.URL.Path, "body_read", http.StatusBadRequest, nil)
+		if !dashHandlerAudits(r) {
+			s.audit(r, nil, r.Method+" "+r.URL.Path, "body_read", http.StatusBadRequest, nil)
+		}
 		writeError(w, http.StatusBadRequest, "could not read request body")
 		return nil, false
 	}

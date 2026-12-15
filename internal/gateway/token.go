@@ -46,11 +46,19 @@ const (
 	ScopeEventsRead     = "events:read"
 	ScopeAskRun         = "ask:run"
 	ScopeWebhooksManage = "webhooks:manage"
+
+	// Dashboard scopes (ADR-0019 / ADR-0020, MAQ-87). The router holds
+	// dashboard:read + dashboard:act and is the only intended holder of
+	// these UI-facing scopes.
+	ScopeDashboardRead = "dashboard:read"
+	ScopeDashboardAct  = "dashboard:act"
 )
 
-// AllScopes is the full set; `gateway-token add --scopes all` expands
-// to this.
-var AllScopes = []string{ScopeInboxWrite, ScopeEventsRead, ScopeAskRun, ScopeWebhooksManage}
+// AllScopes is the full set; `gateway token add --all` expands to this.
+var AllScopes = []string{
+	ScopeInboxWrite, ScopeEventsRead, ScopeAskRun, ScopeWebhooksManage,
+	ScopeDashboardRead, ScopeDashboardAct,
+}
 
 // ErrUnknownToken is returned by Authenticate when the bearer token
 // does not match any live (unrevoked) client.

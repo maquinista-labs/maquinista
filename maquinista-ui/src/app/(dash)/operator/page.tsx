@@ -1,10 +1,9 @@
 // Operator queue — "what do I owe the machine" (ADR-0017 OC-3). Reads the
-// local watcher mirror (operator_queue_state), never the Linear API, exactly
-// like every other dashboard read.
+// operator mirror through the gateway (router), never the Linear API and never
+// a database: this slice holds no DSN, exactly like every other dashboard read.
 
 import { OperatorPageClient } from "@/components/dash/operator-page-client";
-import { getPool } from "@/lib/db";
-import { listOperatorCards } from "@/lib/queries";
+import { serverGetJSON } from "@/lib/server-api";
 import type { OperatorCard } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
@@ -14,7 +13,10 @@ export default async function OperatorPage() {
   let cards: OperatorCard[] = [];
   let error: string | null = null;
   try {
-    cards = await listOperatorCards(getPool());
+    const body = await serverGetJSON<{ cards?: OperatorCard[] }>(
+      "/api/operator",
+    );
+    cards = body.cards ?? [];
   } catch (err) {
     error = err instanceof Error ? err.message : String(err);
   }

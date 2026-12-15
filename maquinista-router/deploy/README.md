@@ -28,7 +28,9 @@ Generate the operator JSON from the live `operator_credentials` table (run on
 the engine host, where the DB lives):
 
 ```sh
-psql "$DATABASE_URL" -Atc \
+# Run on the engine host with that host's Postgres DSN environment; the
+# router itself never receives this credential.
+psql "$ENGINE_DB_DSN" -Atc \
   "select json_agg(json_build_object('username',username,'salt',salt,'hash',pbkdf2_hash,'iter',iter))
      from operator_credentials"
 ```
@@ -36,10 +38,11 @@ psql "$DATABASE_URL" -Atc \
 Mint the router's own gateway token from the engine host:
 
 ```sh
-./maquinista gateway token add router --all
-# prints mqn_<48 hex> once; store it only in the k8s Secret
-# (MAQ-87 adds dashboard:read/dashboard:act; until then --all is the
-# available successor to the router's future scoped token)
+./maquinista gateway token add router --scopes dashboard:read,dashboard:act
+# prints mqn_<48 hex> once; store it only in the k8s Secret.
+# /stream accepts dashboard:read, so these two scopes are sufficient for
+# the UI's REST + SSE surface (add inbox:write etc. only if the router is
+# also used as an external-client edge).
 ```
 
 Create the Secret (replace every value; never commit it):
@@ -93,8 +96,9 @@ maquinista-router/deploy/gate.sh
 ```
 
 The script checks both probes, rejects an unauthenticated API call, logs in
-through the router, proxies a real authenticated REST request, and holds an
-SSE connection long enough to receive a frame/keepalive. The router strips the
+through the router, proxies an authenticated dashboard REST request
+(`/api/kpis`, which requires the router token's `dashboard:read` scope), and
+holds an SSE connection long enough to receive a frame/keepalive. The router strips the
 browser `/api` prefix, so `/api/healthz` reaches the gateway's unauthenticated
 `/healthz` and `/api/stream` reaches the gateway's authenticated SSE `/stream`.
 Run the gate from outside the tailnet (or via the public URL) so the tunnel

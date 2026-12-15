@@ -47,7 +47,7 @@ export function SystemHealthCard() {
         {humanDuration(h.watchdog.spawn_ms)} / cap {h.watchdog.respawn_cap}
       </span>
       <span className="text-muted-foreground">pid {h.pid}</span>
-      <span className="text-muted-foreground">node {h.node_version}</span>
+      <span className="text-muted-foreground">runtime {h.node_version}</span>
       <span className="text-muted-foreground">{h.platform}</span>
     </Card>
   );

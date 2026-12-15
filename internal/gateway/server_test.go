@@ -46,7 +46,14 @@ func mustExec(t *testing.T, pool *pgxpool.Pool, sql string, args ...any) {
 // the test server.
 func harness(t *testing.T, pool *pgxpool.Pool, scopes []string) (token string, clientID uuid.UUID, srv *httptest.Server) {
 	t.Helper()
-	token, clientID, err := CreateClient(context.Background(), pool, "hermes", scopes)
+	ctx := context.Background()
+	// Keep the default client name for the single-client tests (they assert
+	// from_id/client == "hermes"), but allow a test to stand up a second
+	// client with different scopes in the same fresh database.
+	token, clientID, err := CreateClient(ctx, pool, "hermes", scopes)
+	if err != nil && (strings.Contains(err.Error(), "23505") || strings.Contains(err.Error(), "duplicate key")) {
+		token, clientID, err = CreateClient(ctx, pool, "hermes-"+uuid.NewString(), scopes)
+	}
 	if err != nil {
 		t.Fatalf("create client: %v", err)
 	}

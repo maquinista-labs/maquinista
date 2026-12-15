@@ -59,6 +59,20 @@ func New(pool *pgxpool.Pool, cfg Config) *Server {
 // ServeHTTP routes the v1 surface. Everything unauthenticated except
 // /healthz 401s at the door.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// /dashboard/* and /api/* are aliases for the canonical prefix-free
+	// surface. The router strips /api before proxying; /dashboard makes the
+	// UI-facing contract explicit; and accepting /api directly keeps a
+	// gateway-first UI/client working without a rewriting proxy.
+	for _, prefix := range []string{"/dashboard", "/api"} {
+		if norm, ok := strings.CutPrefix(r.URL.Path, prefix); ok && (norm == "" || norm[0] == '/') {
+			if norm == "" {
+				norm = "/"
+			}
+			r.URL.Path = norm
+			break
+		}
+	}
+
 	if r.URL.Path == "/healthz" {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))
@@ -68,6 +82,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	client, action := s.authenticate(w, r)
 	if client == nil {
 		return // authenticate already wrote 401 + audited
+	}
+
+	// Dashboard REST surface (MAQ-87). It mirrors the former Next.js
+	// /api routes one-for-one; /conversations/{id} is served below by the
+	// existing events handler, which also carries the dashboard's items.
+	if s.routeDashboard(w, r, client, action) {
+		return
 	}
 
 	// Conversation read paths share the events:read scope and the same
@@ -87,11 +108,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodPost && r.URL.Path == "/inbox":
 		s.requireScope(w, r, client, action, ScopeInboxWrite, s.handleInbox)
 	case r.Method == http.MethodGet && isConvRead:
-		s.requireScope(w, r, client, action, ScopeEventsRead, s.handleConversationGet)
+		s.requireAnyScope(w, r, client, action, []string{ScopeEventsRead, ScopeDashboardRead}, s.handleConversationGet)
 	case r.Method == http.MethodGet && isEvents:
-		s.requireScope(w, r, client, action, ScopeEventsRead, s.handleEvents)
+		s.requireAnyScope(w, r, client, action, []string{ScopeEventsRead, ScopeDashboardRead}, s.handleEvents)
 	case r.Method == http.MethodGet && r.URL.Path == "/stream":
-		s.requireScope(w, r, client, action, ScopeEventsRead, s.handleStream)
+		s.requireAnyScope(w, r, client, action, []string{ScopeEventsRead, ScopeDashboardRead}, s.handleStream)
 	case r.Method == http.MethodPost && r.URL.Path == "/a2a/ask":
 		s.requireScope(w, r, client, action, ScopeAskRun, s.handleAsk)
 	case r.Method == http.MethodPost && r.URL.Path == "/webhooks":
@@ -148,9 +169,23 @@ func bearerToken(r *http.Request) string {
 
 // requireScope enforces scope then runs the handler. 403s are audited.
 func (s *Server) requireScope(w http.ResponseWriter, r *http.Request, client *Client, action, scope string, h func(http.ResponseWriter, *http.Request, *Client) error) {
-	if !clientHasScope(r.Context(), s.pool, client.ID, scope) {
-		s.audit(r, client, action, "scope_denied:"+scope, http.StatusForbidden, nil)
-		writeError(w, http.StatusForbidden, "missing scope "+scope)
+	s.requireAnyScope(w, r, client, action, []string{scope}, h)
+}
+
+// requireAnyScope accepts any one of scopes. It exists for routes shared by
+// the external surface and the dashboard surface (notably /stream, which the
+// router reaches with dashboard:read while Hermes uses events:read).
+func (s *Server) requireAnyScope(w http.ResponseWriter, r *http.Request, client *Client, action string, scopes []string, h func(http.ResponseWriter, *http.Request, *Client) error) {
+	allowed := false
+	for _, scope := range scopes {
+		if clientHasScope(r.Context(), s.pool, client.ID, scope) {
+			allowed = true
+			break
+		}
+	}
+	if !allowed {
+		s.audit(r, client, action, "scope_denied:"+strings.Join(scopes, "|"), http.StatusForbidden, nil)
+		writeError(w, http.StatusForbidden, "missing scope "+strings.Join(scopes, " or "))
 		return
 	}
 	if err := h(w, r, client); err != nil {

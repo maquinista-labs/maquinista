@@ -14,14 +14,18 @@ the existing conveyor — `agent_inbox` / `agent_outbox` / `internal/a2a`.
 No pipeline orchestration, no brain retries, no tenant rules. If an
 endpoint starts making decisions, it has stopped being a gateway.
 
-> **Target state (2026-12-06):** per
-> [ADR-0019](../ADRs/0019-monorepo-vertical-slices.md) (MAQ-87) the gateway
-> grows dashboard read/act endpoints — thin wrappers, `mqn_` scopes
+> **Dashboard API (MAQ-87, 2026-12-06):** per
+> [ADR-0019](../ADRs/0019-monorepo-vertical-slices.md) the gateway carries
+> dashboard read/act endpoints — thin wrappers, `mqn_` scopes
 > `dashboard:read` / `dashboard:act` — and the k8s `maquinista-router`
-> ([ADR-0020](../ADRs/0020-edge-delivery-topology.md)) becomes its first
+> ([ADR-0020](../ADRs/0020-edge-delivery-topology.md)) is its first
 > UI-facing client. The one law still binds: a dashboard route that needs
 > business logic goes into the agent core behind an endpoint, never into
-> the gateway.
+> the gateway. The old Next.js `/api/*` handlers are mirrored one-for-one;
+> the router strips `/api`, so `/api/agents` becomes `GET /agents` here.
+> The UI slice itself keeps no database client: its `/api/[...path]` route
+> is a catch-all proxy to the router and Server Components fetch through the
+> router too.
 
 ```
 Hermes (MCP client)                         any HTTP client
@@ -46,9 +50,11 @@ mcp-maquinista shim ──1:1 tool→endpoint──► internal/gateway  (authn,
   403, and HTTP status codes are the whole error protocol
   (`{"error": "…"}` bodies).
 - Scopes: `inbox:write` (POST /inbox), `events:read` (conversation
-  reads), `ask:run` (POST /a2a/ask), `webhooks:manage`. The scope set is
-  re-read on every request — revoke takes effect immediately and fails
-  closed.
+  reads), `ask:run` (POST /a2a/ask), `webhooks:manage`, plus the dashboard
+  surface's `dashboard:read` (GET) and `dashboard:act` (mutations). The
+  router's token carries only the two dashboard scopes; `/stream` accepts
+  either `events:read` or `dashboard:read`. The scope set is re-read on
+  every request — revoke takes effect immediately and fails closed.
 - Secrets doctrine (ADR-0011): audit/resolve/policy the REQUEST, never
   the value. `gateway_audit.subject` carries client, endpoint, ids and
   status — never message text. The shim keeps `MAQUINISTA_TOKEN` in the
@@ -62,8 +68,40 @@ mcp-maquinista shim ──1:1 tool→endpoint──► internal/gateway  (authn,
 | `GET /conversations/{id}[/events]` | `events:read` | `agent_inbox` + `agent_outbox` merged read |
 | `POST /a2a/ask` | `ask:run` | `a2a.AskAgent` (synchronous, 1:1 wrapper) |
 | `POST /webhooks`, `GET /webhooks`, `DELETE /webhooks/{id}` | `webhooks:manage` | `gateway_webhooks` registration only |
-| `GET /stream` | `events:read` | SSE transport heartbeat (ready frame + keepalive every 15s) |
+| `GET /stream` | `events:read` or `dashboard:read` | SSE multiplexer over pg NOTIFY (ready frame, channel frames, health tick, keepalive) |
 | `GET /healthz` | — | unauthenticated |
+
+### Dashboard surface (MAQ-87)
+
+All routes are thin SELECT/UPDATE wrappers; `dashboard:read` for GETs and
+`dashboard:act` for mutations. Every call writes one `gateway_audit` row.
+`/dashboard/*` is an alias of the same paths.
+
+| Method | Route | Former UI handler |
+|--------|-------|-------------------|
+| GET | `/health` | `/api/health` (pg pool + watchdog bounds) |
+| GET/POST | `/agents` | list agents / spawn agent |
+| GET | `/agents/check-handle`, `/agents/new-catalog` | spawn modal helpers |
+| GET | `/agents/{id}` | agent detail |
+| GET/POST | `/agents/{id}/inbox` | list / enqueue dashboard message |
+| GET | `/agents/{id}/outbox`, `/agents/{id}/timeline` | conversation views |
+| POST | `/agents/{id}/interrupt`, `kill`, `respawn`, `rename`, `archive` | agent controls |
+| DELETE | `/agents/{id}/delete` | hard delete |
+| GET/POST | `/agents/{id}/workspaces` | list / create workspace |
+| PATCH/DELETE | `/agents/{id}/workspaces/{wsId}` | activate / archive workspace |
+| GET | `/agents/{id}/sandbox` | VM panel (backend, instance state, overlay, egress) |
+| GET | `/sandbox/disk` | overlay store summary + GC dry run |
+| POST | `/sandbox/disk/gc` | surface the existing disk GC verb |
+| GET | `/sandbox/egress` | egress audit tail |
+| GET | `/inbox`, `/inbox/count` | global inbox feed / badge |
+| GET | `/conversations/{id}` | conversation items (also returns the events envelope) |
+| GET | `/kpis` | fleet KPI strip |
+| GET | `/operator` | operator queue mirror (ADR-0017 OC-3) |
+| GET/POST | `/jobs` | list / create scheduled job |
+| PATCH/DELETE | `/jobs/{id}` | update / delete |
+| PATCH | `/jobs/{id}/toggle`, `GET /jobs/{id}/executions` | job controls / history |
+| POST | `/jobs/{id}/run` | queue now |
+| GET/POST | `/soul-templates` | list / create soul template |
 
 - **`POST /inbox`** returns `202 {inbox_id, conversation_id, inserted}`.
   The `conversation_id` is the client's durable handle (find-or-create
@@ -129,6 +167,7 @@ push receiver (P4); no dashboard changes.
 | `internal/gateway/server.go` | Router, Bearer auth middleware, scope re-check, audit writer |
 | `internal/gateway/token.go` | Token mint/hash/verify, client CRUD for the CLI |
 | `internal/gateway/handlers.go` | /inbox, /conversations/{id}[/events], /stream SSE, /a2a/ask, /webhooks |
+| `internal/gateway/dashboard*.go` | dashboard read/act surface (MAQ-87): agents, inbox/outbox/timeline, actions, workspaces, jobs, KPIs, VM/sandbox |
 | `cmd/maquinista/cmd_gateway.go` | `gateway serve` + `gateway token` verbs, in-daemon wiring |
 | `cmd/mcp-maquinista/main.go` | Stdio MCP binary (env config) |
 | `internal/mcpshim/mcp.go` | JSON-RPC layer + tool→endpoint mapping (testable core) |

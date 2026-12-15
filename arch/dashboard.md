@@ -1,46 +1,48 @@
 # Dashboard
 
-> **Target state (2026-12-06):** this file describes the *current* embedded
-> architecture. The owner-approved target deck
-> (`plans/reference/target-architecture-deck.html`) and
+> **MAQ-87 state:** the `maquinista-ui` slice is zero-credential: its route
+> handlers are a catch-all proxy to `maquinista-router`, Server Components
+> fetch through that router, and no `DATABASE_URL`/`pg` client exists in the
+> UI or router tier. The canonical dashboard API is the gateway's
+> `dashboard:read` / `dashboard:act` surface (MAQ-87); the router attaches
+> its own `mqn_` token upstream. The embedded `maquinista dashboard start`
+> path still serves the extracted `maquinista-ui` bundle until MAQ-89
+> decommissions it, but it now needs `MAQUINISTA_ROUTER_URL` (default
+> `http://127.0.0.1:8080`) to reach the router. See
 > [ADR-0019](../ADRs/0019-monorepo-vertical-slices.md) /
-> [ADR-0020](../ADRs/0020-edge-delivery-topology.md) move the dashboard out of
-> the binary into the `maquinista-ui` slice (stateless Deployment on
-> brisakube), route its data layer through the gateway via the new
-> `maquinista-router` (no more `node-postgres` DSN in the UI tier), and
-> replace the ephemeral quick tunnel with a named cloudflared tunnel + stable
-> hostname (MAQ-84, runbook below). MAQ-85 has already extracted the Next.js
-> app into the `maquinista-ui/` slice; the embedded path below stays live until
-> MAQ-89 decommissions it, and from that task on this file gets rewritten to
-> the target state. See [slices.md](slices.md).
+> [ADR-0020](../ADRs/0020-edge-delivery-topology.md).
 
 ## Architecture
 
 The dashboard is a Next.js app embedded inside the maquinista binary and
-served by a Go HTTP server. It connects to the same Postgres DB as the
-bot — there is no separate backend API layer beyond Next.js route handlers.
+served by a Go HTTP server. It holds no database credentials: all data comes
+from the router -> gateway path (or, in the k8s UI tier, the ingress routes
+`/api` straight to `maquinista-router`).
 
 ```
 operator browser
       │  HTTP
       ▼
-Go HTTP server (maquinista dashboard start)
-      │  reverse proxy to Next.js standalone server
-      ▼
-Next.js (node, standalone bundle extracted from binary)
-      │  pg (node-postgres) direct connection
-      ▼
-Postgres
+k8s ingress /api ──────────────────────────────┐
+      │ /                                     │
+      ▼                                       ▼
+maquinista-ui (Next.js)          maquinista-router (operator cookie)
+      │ server-side /api fetch               │ Bearer mqn_ (dashboard:read/act)
+      └──────────────────────────────────────▼
+                                    gateway -> Postgres
 ```
+
+The legacy embedded path (`maquinista dashboard start`) reverse-proxies the
+Next.js standalone server and needs `MAQUINISTA_ROUTER_URL` for its API and
+SSR fetches.
 
 The Go server handles:
 - Static asset serving / reverse proxy to Node.
 - Health check endpoint.
-- Authentication middleware (none / password / Telegram — phase 6).
 
-Next.js route handlers (`src/app/api/`) connect to Postgres directly via
-`node-postgres`. There is no Go API for the dashboard to call — it talks
-to the DB itself.
+Next.js route handlers (`src/app/api/[...path]`) and Server Components talk
+only to `maquinista-router`; the gateway is the only database client on the
+UI path (thin `dashboard:read` / `dashboard:act` SELECT/action wrappers).
 
 ## Embedding
 
@@ -56,6 +58,13 @@ For development, `--dashboard-no-embed <path>` skips extraction and
 points directly at a pre-built `.next/standalone` directory.
 
 ## Key API routes
+
+> **Target data path (MAQ-87):** every route below is mirrored by a gateway
+> endpoint (`dashboard:read` / `dashboard:act`) — see
+> [gateway.md](gateway.md#dashboard-surface-maq-87). The router strips `/api`,
+> so `/api/agents` → gateway `GET /agents`. Next.js route handlers are a
+> catch-all proxy to the router (zero SQL, zero DSN); the gateway is the only
+> database client on the UI path.
 
 | Method | Route | What it does |
 |--------|-------|--------------|

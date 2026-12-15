@@ -58,7 +58,8 @@ endpoint on the router and no WriteTimeout on its HTTP server.
 Generate `ROUTER_OPERATORS` from the existing table:
 
 ```sh
-psql "$DATABASE_URL" -Atc \
+# On the engine host, using that host's Postgres DSN environment:
+psql "$ENGINE_DB_DSN" -Atc \
   "select json_agg(json_build_object('username',username,'salt',salt,'hash',pbkdf2_hash,'iter',iter))
      from operator_credentials"
 ```

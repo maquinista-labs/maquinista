@@ -14,6 +14,8 @@ async function globalTeardown() {
         pid: number;
         homeDir: string;
         pgContainer?: string;
+        gatewayPid?: number;
+        routerPid?: number;
       }
     | undefined;
   try {
@@ -23,25 +25,36 @@ async function globalTeardown() {
   }
   if (!state) return;
 
-  try {
-    process.kill(state.pid, "SIGTERM");
-  } catch {
-    // already dead
+  const pids = [state.pid, state.routerPid, state.gatewayPid].filter(
+    (pid): pid is number => typeof pid === "number" && pid > 0,
+  );
+  for (const pid of pids) {
+    try {
+      process.kill(pid, "SIGTERM");
+    } catch {
+      // already dead
+    }
   }
 
   const deadline = Date.now() + 10_000;
   while (Date.now() < deadline) {
-    try {
-      process.kill(state.pid, 0);
-    } catch {
-      break;
-    }
+    const alive = pids.filter((pid) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    });
+    if (alive.length === 0) break;
     await new Promise((r) => setTimeout(r, 100));
   }
-  try {
-    process.kill(state.pid, "SIGKILL");
-  } catch {
-    /* already gone */
+  for (const pid of pids) {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      /* already gone */
+    }
   }
 
   if (state.pgContainer) {

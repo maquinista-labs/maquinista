@@ -1,5 +1,5 @@
-// Agent detail page — Server Component. Loads the agent row at
-// first paint, renders the three-tab shell below.
+// Agent detail page — Server Component. Loads the agent through the router
+// at first paint, renders the three-tab shell below.
 
 import { notFound } from "next/navigation";
 
@@ -8,9 +8,8 @@ import { AgentDetailTabs } from "@/components/dash/agent-detail-tabs";
 import { BackendBadge } from "@/components/dash/backend-badge";
 import { Composer } from "@/components/dash/composer";
 import { RenameAgent } from "@/components/dash/rename-agent";
-import { getPool } from "@/lib/db";
-import { getAgent } from "@/lib/queries";
-import { withVmState } from "@/lib/sandbox";
+import { serverFetch } from "@/lib/server-api";
+import type { AgentListItem } from "@/lib/types";
 import { displayName } from "@/lib/utils";
 
 export const dynamic = "force-dynamic";
@@ -23,11 +22,23 @@ export default async function AgentDetailPage(props: {
 
   let notFoundFlag = false;
   let error: string | null = null;
-  let agent: Awaited<ReturnType<typeof getAgent>> = null;
+  let agent: AgentListItem | null = null;
   try {
-    const found = await getAgent(getPool(), id);
-    agent = found ? (await withVmState([found]))[0] : null;
-    if (!agent) notFoundFlag = true;
+    const res = await serverFetch(
+      `/api/agents/${encodeURIComponent(id)}`,
+    );
+    if (res.status === 404) {
+      notFoundFlag = true;
+    } else if (!res.ok) {
+      const body = await res.text().catch(() => "");
+      throw new Error(
+        `GET /api/agents/${id} ${res.status}${body ? `: ${body.slice(0, 200)}` : ""}`,
+      );
+    } else {
+      const body = (await res.json()) as { agent: AgentListItem };
+      agent = body.agent ?? null;
+      if (!agent) notFoundFlag = true;
+    }
   } catch (err) {
     error = err instanceof Error ? err.message : String(err);
   }

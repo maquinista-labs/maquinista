@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Public gate for MAQ-86: probes -> auth -> proxied REST -> SSE.
+# Public gate for MAQ-86/MAQ-87: probes -> auth -> dashboard REST -> SSE.
 # Requires: ROUTER_URL, ROUTER_USERNAME, ROUTER_PASSWORD.
 set -euo pipefail
 
@@ -27,6 +27,10 @@ test "$(code -X POST -H 'content-type: application/json' \
   -c "$jar" "$ROUTER_URL/api/auth/login")" = 200
 test "$(code -b "$jar" "$ROUTER_URL/api/healthz")" = 200
 echo "   login session cookie accepted; gateway /healthz reached through tunnel"
+
+echo "== authenticated dashboard REST (router token carries dashboard:read)"
+test "$(code -b "$jar" "$ROUTER_URL/api/kpis")" = 200
+echo "   /api/kpis reached the gateway through the tunnel"
 
 echo "== SSE passthrough (first frame within 10s)"
 sse="$(curl -sS -N --max-time 10 -b "$jar" "$ROUTER_URL/api/stream" 2>/dev/null | head -c 4096 || true)"
