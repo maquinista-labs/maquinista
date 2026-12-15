@@ -357,10 +357,22 @@ func (b *Bot) DefaultRunner() runner.AgentRunner {
 	return b.defaultRunner
 }
 
+// callbackToastMaxRunes is the hard ceiling for a callback-answer toast.
+// Telegram rejects callback payloads whose text exceeds 200 UTF-16 units with
+// MESSAGE_TOO_LONG; 180 runes leaves headroom for emoji and the ellipsis.
+const callbackToastMaxRunes = 180
+
 // answerCallback answers an inline callback query with a toast message.
+// Every call goes through the cap, so long error strings can never make the
+// answer silently fail at the Telegram boundary.
 func (b *Bot) answerCallback(callbackID, text string) {
-	cb := tgbotapi.NewCallback(callbackID, text)
+	toast := text
+	if runes := []rune(text); len(runes) > callbackToastMaxRunes {
+		toast = string(runes[:callbackToastMaxRunes-1]) + "…"
+		log.Printf("answerCallback %s: truncated toast to %d runes; full text: %s", callbackID, callbackToastMaxRunes, text)
+	}
+	cb := tgbotapi.NewCallback(callbackID, toast)
 	if _, err := b.api.Request(cb); err != nil {
-		log.Printf("Error answering callback: %v", err)
+		log.Printf("Error answering callback %s: %v", callbackID, err)
 	}
 }
