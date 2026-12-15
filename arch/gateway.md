@@ -23,6 +23,9 @@ endpoint starts making decisions, it has stopped being a gateway.
 > business logic goes into the agent core behind an endpoint, never into
 > the gateway. The old Next.js `/api/*` handlers are mirrored one-for-one;
 > the router strips `/api`, so `/api/agents` becomes `GET /agents` here.
+> The UI slice itself keeps no database client: its `/api/[...path]` route
+> is a catch-all proxy to the router and Server Components fetch through the
+> router too.
 
 ```
 Hermes (MCP client)                         any HTTP client

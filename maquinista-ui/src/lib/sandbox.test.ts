@@ -7,7 +7,6 @@ import {
   deriveVmState,
   diskBudget,
   gcMinAgeRe,
-  gcDryRun,
   readDiskSummary,
   vmInfoFor,
   withVmState,
@@ -271,57 +270,6 @@ describe("readDiskSummary", () => {
     const b = diskBudget();
     expect(b.max_vms).toBe(3);
     expect(b.per_vm_bytes).toBe(256 * 1024 * 1024);
-  });
-});
-
-describe("gcDryRun", () => {
-  it("flags overlays whose agent row is gone and mtime is old", async () => {
-    const s = await tmpStore({ overlayAgent: "departed" });
-    try {
-      // age the overlay beyond the cutoff
-      const old = new Date(Date.now() - 48 * 3600 * 1000);
-      await fs.utimes(
-        path.join(s.sandboxDir, "overlay", "departed.img"),
-        old,
-        old,
-      );
-      const pool = {
-        query: vi.fn(async () => ({
-          rows: [{ id: "live-agent" }],
-        })),
-      } as unknown as import("pg").Pool;
-      const { candidates } = await gcDryRun(pool, {
-        minAgeMs: 24 * 3600 * 1000,
-        sandboxDir: s.sandboxDir,
-      });
-      expect(candidates.map((c) => c.agent_id)).toEqual(["departed"]);
-    } finally {
-      await s.restore();
-    }
-  });
-
-  it("never flags active agents regardless of age", async () => {
-    const s = await tmpStore({ overlayAgent: "live-agent" });
-    try {
-      const old = new Date(Date.now() - 48 * 3600 * 1000);
-      await fs.utimes(
-        path.join(s.sandboxDir, "overlay", "live-agent.img"),
-        old,
-        old,
-      );
-      const pool = {
-        query: vi.fn(async () => ({
-          rows: [{ id: "live-agent" }],
-        })),
-      } as unknown as import("pg").Pool;
-      const { candidates } = await gcDryRun(pool, {
-        minAgeMs: 24 * 3600 * 1000,
-        sandboxDir: s.sandboxDir,
-      });
-      expect(candidates).toEqual([]);
-    } finally {
-      await s.restore();
-    }
   });
 });
 

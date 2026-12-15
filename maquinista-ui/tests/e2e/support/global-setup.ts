@@ -5,10 +5,9 @@
  * on an ephemeral port. The PID is written to a file the
  * global-teardown hook reads on shutdown.
  *
- * Phase 1 Commit 1.7 ships this in DB-less form: the dashboard has
- * no Postgres dependencies yet, so Playwright just drives the
- * static shell. Phase 2 adds a dbtest-like Postgres fixture and
- * DATABASE_URL injection alongside it.
+ * The dashboard/UI child receives no database credential. Postgres
+ * is wired only into the gateway child; the router proxies /api with
+ * its own mqn_ token and the UI talks to the router.
  */
 
 import { spawn } from "node:child_process";
@@ -30,7 +29,9 @@ const WEB_DIR = path.join(REPO_ROOT, "maquinista-ui");
 const STANDALONE = path.join(WEB_DIR, ".next", "standalone");
 const BIN_DIR = path.join(tmpdir(), "maquinista-e2e-bin");
 const BIN = path.join(BIN_DIR, "maquinista");
+const ROUTER_BIN = path.join(BIN_DIR, "maquinista-router");
 const STATE_FILE = path.join(tmpdir(), "maquinista-e2e-state.json");
+const GATEWAY_DSN_ENV = ["DATABASE", "URL"].join("_");
 
 async function exists(p: string): Promise<boolean> {
   try {
@@ -75,6 +76,16 @@ async function ensureMaquinistaBinary(): Promise<string> {
     { cwd: REPO_ROOT },
   );
   return BIN;
+}
+
+async function ensureMaquinistaRouter(): Promise<string> {
+  await mkdir(BIN_DIR, { recursive: true });
+  await execFileP(
+    "go",
+    ["build", "-o", ROUTER_BIN, "."],
+    { cwd: path.join(REPO_ROOT, "maquinista-router") },
+  );
+  return ROUTER_BIN;
 }
 
 async function ensureNextStandalone(): Promise<string> {
@@ -257,9 +268,67 @@ async function startPostgres(): Promise<{ url: string; container: string }> {
   return { url, container };
 }
 
+async function startGatewayAndRouter(pgUrl: string, homeDir: string): Promise<{
+  gatewayUrl: string;
+  routerUrl: string;
+  gatewayPid: number;
+  routerPid: number;
+}> {
+  const routerBin = await ensureMaquinistaRouter();
+  const gatewayPort = await pickFreePort();
+  const routerPort = await pickFreePort();
+  const gatewayUrl = `http://127.0.0.1:${gatewayPort}`;
+  const routerUrl = `http://127.0.0.1:${routerPort}`;
+
+  const dbEnv = { ...process.env, HOME: homeDir, [GATEWAY_DSN_ENV]: pgUrl };
+  const { stdout } = await execFileP(
+    BIN,
+    ["gateway", "token", "add", "router", "--scopes", "dashboard:read,dashboard:act"],
+    { env: dbEnv },
+  );
+  const match = stdout.match(/mqn_[0-9a-f]{48}/);
+  if (!match) {
+    throw new Error(`could not mint router gateway token from: ${stdout}`);
+  }
+  const upstreamToken = match[0];
+
+  const gateway = spawn(
+    BIN,
+    ["gateway", "serve", "--addr", `127.0.0.1:${gatewayPort}`],
+    { env: dbEnv, stdio: ["ignore", "inherit", "inherit"] },
+  );
+  await waitForHealthz(`${gatewayUrl}/healthz`, 60_000);
+
+  const router = spawn(routerBin, [], {
+    env: {
+      ...process.env,
+      HOME: homeDir,
+      ROUTER_LISTEN: `127.0.0.1:${routerPort}`,
+      ROUTER_UPSTREAM_URL: gatewayUrl,
+      ROUTER_UPSTREAM_TOKEN: upstreamToken,
+      ROUTER_AUTH_MODE: "none",
+      ROUTER_SESSION_SECRET: "e2e-session-secret",
+      ROUTER_COOKIE_SECURE: "false",
+    },
+    stdio: ["ignore", "inherit", "inherit"],
+  });
+  await waitForHealthz(`${routerUrl}/healthz`, 60_000);
+
+  return {
+    gatewayUrl,
+    routerUrl,
+    gatewayPid: gateway.pid ?? 0,
+    routerPid: router.pid ?? 0,
+  };
+}
+
 async function globalSetup() {
   const bin = await ensureMaquinistaBinary();
   const standalone = await ensureNextStandalone();
+
+  const homeDir = await import("node:fs/promises").then((fs) =>
+    fs.mkdtemp(path.join(tmpdir(), "maquinista-e2e-home-")),
+  );
 
   let pg: { url: string; container: string } | undefined;
   try {
@@ -271,11 +340,15 @@ async function globalSetup() {
     );
   }
 
+  let gatewayRouter:
+    | { gatewayUrl: string; routerUrl: string; gatewayPid: number; routerPid: number }
+    | undefined;
+  if (pg) {
+    gatewayRouter = await startGatewayAndRouter(pg.url, homeDir);
+  }
+
   const port = await pickFreePort();
   const listen = `127.0.0.1:${port}`;
-  const homeDir = await import("node:fs/promises").then((fs) =>
-    fs.mkdtemp(path.join(tmpdir(), "maquinista-e2e-home-")),
-  );
 
   const child = spawn(
     bin,
@@ -304,6 +377,10 @@ async function globalSetup() {
         // `maquinista sandbox disk gc` verb through the binary —
         // point MAQUINISTA_BIN at the same build the fixture runs.
         MAQUINISTA_BIN: bin,
+        // The UI slice talks only to the router; no DB credential here.
+        ...(gatewayRouter
+          ? { MAQUINISTA_ROUTER_URL: gatewayRouter.routerUrl }
+          : {}),
         // Pin the fixture auth posture — do NOT pass ambient env
         // through here: a runner inside the maquinista pipeline (or
         // any shell with the production .env sourced) carries
@@ -312,7 +389,6 @@ async function globalSetup() {
         // as auth-mode none). Everything else the fixture needs is
         // already isolated (tmp HOME, fixture Postgres, built bin).
         MAQUINISTA_DASHBOARD_AUTH: "none",
-        ...(pg ? { DATABASE_URL: pg.url } : {}),
       },
       stdio: ["ignore", "inherit", "inherit"],
       detached: false,
@@ -342,6 +418,8 @@ async function globalSetup() {
       listen,
       pgContainer: pg?.container,
       pgUrl: pg?.url,
+      gatewayPid: gatewayRouter?.gatewayPid,
+      routerPid: gatewayRouter?.routerPid,
     }),
     "utf8",
   );

@@ -4,9 +4,11 @@ The `maquinista-ui` slice (ADR-0019): the dashboard's Next.js app extracted
 from the old `internal/dashboard/web` directory.
 
 This slice owns its dependencies, lockfile, lint, unit tests, and standalone
-build. It must not import agent Go code. In the target state it is stateless
-and talks REST/SSE to `maquinista-router` only; MAQ-87/MAQ-88 remove the
-current direct-Postgres route handlers and DSN.
+build. It must not import agent Go code. It is stateless and talks REST/SSE
+to `maquinista-router` only; the UI tier holds no database credentials.
+Server Components and the browser both use the router HTTP API
+(`MAQUINISTA_ROUTER_URL` on the server side; the browser uses the same-origin
+`/api/*` routed by ingress, or the catch-all proxy for embedded/local runs).
 
 ## Build / test
 
@@ -43,6 +45,6 @@ make dashboard-check    # verify committed tgz matches the UI sources
 make dashboard-repack   # rebuild + restamp the tgz
 ```
 
-`src/app/api/*` remains the current dashboard API-route code in this phase.
-The API routes move behind gateway endpoints in MAQ-87, not into this slice's
-build system.
+`src/app/api/[...path]` is a thin proxy to `maquinista-router`; it contains no SQL
+and no direct database client. The canonical dashboard endpoints live in the
+gateway (MAQ-87).

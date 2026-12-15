@@ -1,13 +1,9 @@
 // Inbox page — external signals entering the system that are pending,
-// in-flight, or failed. Shows Telegram messages, webhook payloads, and
-// scheduled jobs. Excludes operator-sent dashboard messages (those live
-// in Chats) and agent-to-agent / system control messages (plumbing).
-//
-// G.1 of plans/active/dashboard-gaps.md.
+// in-flight, or failed. Reads through the router (zero DB credential in
+// the UI slice).
 
 import { GlobalInboxList } from "@/components/dash/global-inbox-list";
-import { getPool } from "@/lib/db";
-import { listGlobalInbox } from "@/lib/queries";
+import { serverGetJSON } from "@/lib/server-api";
 import type { GlobalInboxRow } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
@@ -17,9 +13,10 @@ export default async function InboxPage() {
   let rows: GlobalInboxRow[] = [];
   let error: string | null = null;
   try {
-    // No explicit status filter — listGlobalInbox defaults to
-    // pending + processing + failed + dead (action-relevant only).
-    rows = await listGlobalInbox(getPool());
+    const body = await serverGetJSON<{ items: GlobalInboxRow[] }>(
+      "/api/inbox",
+    );
+    rows = body.items ?? [];
   } catch (err) {
     error = err instanceof Error ? err.message : String(err);
   }

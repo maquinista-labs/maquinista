@@ -1,8 +1,7 @@
-// Jobs page — scheduled_jobs + webhook_handlers, fed by /api/jobs.
+// Jobs page — scheduled_jobs + webhook_handlers, read through the router.
 
 import { JobsPageClient } from "@/components/dash/jobs-page-client";
-import { getPool } from "@/lib/db";
-import { listJobs } from "@/lib/queries";
+import { serverGetJSON } from "@/lib/server-api";
 import type { JobsList } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
@@ -12,7 +11,7 @@ export default async function JobsPage() {
   let jobs: JobsList = { scheduled: [], webhooks: [] };
   let error: string | null = null;
   try {
-    jobs = await listJobs(getPool());
+    jobs = await serverGetJSON<JobsList>("/api/jobs");
   } catch (err) {
     error = err instanceof Error ? err.message : String(err);
   }

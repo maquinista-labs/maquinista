@@ -36,11 +36,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 
-import type { Pool } from "pg";
-
 import type {
-  EgressAuditRow,
-  EgressRule,
   OverlayFile,
   SandboxDiskSummary,
   VmInfo,
@@ -368,102 +364,6 @@ export async function withVmState<T extends AgentLike>(
       };
     }),
   );
-}
-
-// --- egress audit (DB: migration 043) ----------------------------------------
-
-// listEgressRules reads the agent's allowlist. Read-only.
-export async function listEgressRules(
-  pool: Pool,
-  agentId: string,
-): Promise<EgressRule[]> {
-  const { rows } = await pool.query(
-    `
-    SELECT agent_id, host, scheme, COALESCE(credential_ref, '') AS credential_ref
-    FROM sandbox_egress_rules
-    WHERE agent_id = $1
-    ORDER BY host, scheme
-    `,
-    [agentId],
-  );
-  return rows.map((r) => ({
-    agent_id: r.agent_id,
-    host: r.host,
-    scheme: r.scheme,
-    credential_ref: r.credential_ref || null,
-  }));
-}
-
-export type EgressAuditOpts = {
-  agentId?: string;
-  limit?: number;
-};
-
-// listEgressAudit reads the proxy's audit trail — newest first. The
-// LEFT JOIN keeps rows whose agent has since been deleted: this is a
-// security log and must outlive agent rows (migration 043). Fail-
-// closed rows (allowed=false — the isolation proof) ride along with
-// everything else; the UI highlights them.
-export async function listEgressAudit(
-  pool: Pool,
-  opts: EgressAuditOpts = {},
-): Promise<EgressAuditRow[]> {
-  const limit = Math.min(opts.limit ?? 50, 200);
-  const params: unknown[] = [];
-  let where = "";
-  if (opts.agentId) {
-    params.push(opts.agentId);
-    where = `WHERE e.agent_id = $${params.length}`;
-  }
-  const { rows } = await pool.query(
-    `
-    SELECT e.id, e.agent_id, a.handle AS agent_handle, e.ts,
-           e.host, e.method, e.path, e.allowed, e.reason, e.status, e.bytes
-    FROM sandbox_egress_audit e
-    LEFT JOIN agents a ON a.id = e.agent_id
-    ${where}
-    ORDER BY e.ts DESC
-    LIMIT ${limit}
-    `.trim(),
-    params,
-  );
-  return rows.map((r) => ({
-    id: Number(r.id),
-    agent_id: r.agent_id,
-    agent_handle: r.agent_handle ?? null,
-    ts: r.ts.toISOString ? r.ts.toISOString() : String(r.ts),
-    host: r.host,
-    method: r.method,
-    path: r.path,
-    allowed: Boolean(r.allowed),
-    reason: r.reason,
-    status: r.status === null ? null : Number(r.status),
-    bytes: r.bytes === null ? null : Number(r.bytes),
-  }));
-}
-
-// --- GC (surfaces the existing verb; no new GC logic) ------------------------
-
-// gcDryRun computes what `maquinista sandbox disk gc --min-age` would
-// remove: overlay files whose agent row is gone AND whose mtime is
-// older than minAgeMs — the same filter as disk.Store.GC, evaluated
-// read-only for display next to the button.
-export async function gcDryRun(
-  pool: Pool,
-  opts: { minAgeMs: number; sandboxDir?: string } = {
-    minAgeMs: 24 * 3600 * 1000,
-  },
-): Promise<{ candidates: OverlayFile[] }> {
-  const { rows } = await pool.query(`SELECT id FROM agents`);
-  const active = new Set(rows.map((r) => String(r.id).trim()));
-  const summary = await readDiskSummary(opts.sandboxDir);
-  const cutoff = Date.now() - opts.minAgeMs;
-  const candidates = summary.files.filter(
-    (f) =>
-      !active.has(f.agent_id) &&
-      new Date(f.mod_time).getTime() < cutoff,
-  );
-  return { candidates };
 }
 
 // gcMinAgeRe: what the route accepts for --min-age. Strict on purpose:
