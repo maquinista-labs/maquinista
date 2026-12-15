@@ -6,6 +6,7 @@ import (
 	"log"
 	"path/filepath"
 	"sync"
+	"unicode/utf16"
 
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -359,7 +360,9 @@ func (b *Bot) DefaultRunner() runner.AgentRunner {
 
 // callbackToastMaxRunes is the hard ceiling for a callback-answer toast.
 // Telegram rejects callback payloads whose text exceeds 200 UTF-16 units with
-// MESSAGE_TOO_LONG; 180 runes leaves headroom for emoji and the ellipsis.
+// MESSAGE_TOO_LONG. The cap is expressed in UTF-16 units (what Telegram
+// actually counts) so emoji-heavy errors cannot overflow it; every rune is at
+// least one unit, so the rune count also stays at or below 180.
 const callbackToastMaxRunes = 180
 
 // answerCallback answers an inline callback query with a toast message.
@@ -367,12 +370,40 @@ const callbackToastMaxRunes = 180
 // answer silently fail at the Telegram boundary.
 func (b *Bot) answerCallback(callbackID, text string) {
 	toast := text
-	if runes := []rune(text); len(runes) > callbackToastMaxRunes {
-		toast = string(runes[:callbackToastMaxRunes-1]) + "…"
-		log.Printf("answerCallback %s: truncated toast to %d runes; full text: %s", callbackID, callbackToastMaxRunes, text)
+	if callbackToastUTF16Len(text) > callbackToastMaxRunes {
+		toast = truncateCallbackToast(text, callbackToastMaxRunes)
+		log.Printf("answerCallback %s: truncated toast to %d UTF-16 units; full text: %s", callbackID, callbackToastMaxRunes, text)
 	}
 	cb := tgbotapi.NewCallback(callbackID, toast)
 	if _, err := b.api.Request(cb); err != nil {
 		log.Printf("Error answering callback %s: %v", callbackID, err)
 	}
+}
+
+// truncateCallbackToast shortens text to at most maxUnits UTF-16 code units,
+// including the trailing ellipsis. Iterating runes avoids splitting surrogate
+// pairs while staying under Telegram's callback-answer limit.
+func truncateCallbackToast(text string, maxUnits int) string {
+	budget := maxUnits - utf16.RuneLen('…')
+	out := make([]rune, 0, maxUnits)
+	used := 0
+	for _, r := range text {
+		n := utf16.RuneLen(r)
+		if used+n > budget {
+			break
+		}
+		out = append(out, r)
+		used += n
+	}
+	return string(out) + "…"
+}
+
+// callbackToastUTF16Len reports how many UTF-16 code units text occupies, the
+// length Telegram applies before rejecting a callback answer.
+func callbackToastUTF16Len(text string) int {
+	n := 0
+	for _, r := range text {
+		n += utf16.RuneLen(r)
+	}
+	return n
 }

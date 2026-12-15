@@ -77,6 +77,35 @@ func TestAnswerCallbackTruncatesLongToast(t *testing.T) {
 	}
 }
 
+func TestAnswerCallbackTruncatesEmojiToastByUTF16Units(t *testing.T) {
+	b, gotTexts := newCallbackTestBot(t)
+
+	full := strings.Repeat("🙂", 600)
+	var logs bytes.Buffer
+	oldWriter := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(oldWriter) })
+
+	b.answerCallback("callback-emoji", full)
+
+	if len(*gotTexts) != 1 {
+		t.Fatalf("Request calls = %d, want exactly 1", len(*gotTexts))
+	}
+	toast := (*gotTexts)[0]
+	if got := callbackToastUTF16Len(toast); got > 180 {
+		t.Errorf("toast UTF-16 units = %d, want <= 180", got)
+	}
+	if !strings.HasSuffix(toast, "…") {
+		t.Errorf("toast %q should end with an ellipsis", toast)
+	}
+	if got, want := toast, strings.Repeat("🙂", 89)+"…"; got != want {
+		t.Errorf("toast = %q, want %q", got, want)
+	}
+	if !strings.Contains(logs.String(), full) {
+		t.Error("log should contain the full untruncated text")
+	}
+}
+
 func TestAnswerCallbackShortToastUnchanged(t *testing.T) {
 	b, gotTexts := newCallbackTestBot(t)
 
