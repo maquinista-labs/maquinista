@@ -48,3 +48,17 @@ make dashboard-repack   # rebuild + restamp the tgz
 `src/app/api/[...path]` is a thin proxy to `maquinista-router`; it contains no SQL
 and no direct database client. The canonical dashboard endpoints live in the
 gateway (MAQ-87).
+
+## Stateless deployment (MAQ-88)
+
+`deploy/` ships the brisakube Deployment + Service + Ingress. The Deployment
+holds no DB credential: `ROUTER_URL` points at the in-cluster
+`maquinista-router` Service, and the public Ingress sends `/api/*` to the
+router while `/` serves this app. The router owns the operator session and
+injects its own `mqn_` token upstream (MAQ-86/MAQ-87).
+
+```sh
+docker build -t ghcr.io/maquinista-labs/maquinista-ui:latest maquinista-ui
+kubectl apply -k maquinista-ui/deploy
+maquinista-ui/deploy/gate.sh   # public path + zero-DSN proof
+```
