@@ -16,11 +16,10 @@ metadata:
   labels:
     app.kubernetes.io/name: maquinista-ui
     app.kubernetes.io/part-of: maquinista
-  annotations:
-    traefik.ingress.kubernetes.io/router.entrypoints: websecure
-    traefik.ingress.kubernetes.io/router.tls: "true"
 spec:
-  ingressClassName: traefik
+  # brisakube's only IngressClass is nginx; the traefik class this file
+  # originally targeted does not exist there.
+  ingressClassName: nginx
   tls:
     - hosts:
         - maquinista.46-225-43-58.sslip.io

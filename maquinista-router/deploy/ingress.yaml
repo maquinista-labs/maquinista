@@ -17,10 +17,11 @@ metadata:
     app.kubernetes.io/part-of: maquinista
   annotations:
     cert-manager.io/cluster-issuer: letsencrypt-prod
-    traefik.ingress.kubernetes.io/router.entrypoints: websecure
-    traefik.ingress.kubernetes.io/router.tls: "true"
 spec:
-  ingressClassName: traefik
+  # brisakube runs ingress-nginx as its only IngressClass (the traefik class
+  # this file originally targeted does not exist there, so the manifests were
+  # unappliable). nginx is HTTPS-terminating through the tls block below.
+  ingressClassName: nginx
   tls:
     - hosts:
         - maquinista.46-225-43-58.sslip.io
