@@ -320,9 +320,9 @@ func (s *SidecarRunner) recordStall(ctx context.Context, li legInfo, attempt int
 	var action string
 	switch {
 	case final && !canInterrupt:
-		action = "driver cannot interrupt an in-flight request — no in-place retry possible; leg left to the freeze watchdog"
+		action = "driver cannot interrupt an in-flight request — no in-place retry possible; " + pipeline.FirstTokenStallGiveUpClause
 	case final:
-		action = "in-place retries exhausted — leg left to the freeze watchdog (its respawn of a never-streamed leg re-issues the round, no round burned)"
+		action = "in-place retries exhausted — " + pipeline.FirstTokenStallGiveUpClause + " (its respawn of a never-streamed leg re-issues the round, no round burned)"
 	default:
 		action = "interrupting the hung request (ESC) and re-driving the same prompt in place"
 	}
@@ -341,7 +341,7 @@ func (s *SidecarRunner) recordStall(ctx context.Context, li legInfo, attempt int
 	// Give-up: the event must be observable beyond the ledger (MAQ-324 AC 3)
 	// — one Pipeline note + one operator card, both deduped downstream.
 	pipeline.NotifyTaskf(ctx, s.pool, li.taskID,
-		"⏱️ %s: the model hung before its first token — no activity for %s after %d drive attempt(s); in-place retries are spent. The freeze watchdog re-dispatches the leg if it stays silent. No action needed.",
+		"⏱️ %s: the model hung before its first token — no activity for %s after %d drive attempt(s); in-place retries are spent. The pipeline re-dispatches the same round as an infrastructure retry; anything this abandoned leg emits later is ignored. No action needed.",
 		pipeline.TaskTitle(ctx, s.pool, li.taskID), bound, attempt)
 	s.fileStallCard(ctx, li, attempt, timeout, bound)
 }

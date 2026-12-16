@@ -935,15 +935,21 @@ false needs-human park):
   the third arm: it transitions straight to review and never re-arms the
   same findings (MAQ-92). Mergers are out of scope: the money path
   keeps its needs-human park (unclassified cause).
-- **First-token stall class (MAQ-324/MAQ-343/MAQ-361).** Within the true
-  freezes there is a finer split, decided at the retire site by
+- **First-token stall class (MAQ-324/MAQ-343/MAQ-361/MAQ-374).** Within
+  the true freezes there is a finer split, decided at the retire site by
   `AgentStalledBeforeFirstToken`: it trusts the sidecar's explicit
   `first_token_stall` observation (no outbox row, no transcript advance
   after that observation) so pre-drive transcript noise (boot banner,
   prompt echo) cannot misclassify a never-started leg as `true_freeze`;
   with no sidecar observation it falls back to `AgentProducedOutput` (≥1
-  outbox row ever, or transcript growth during the row's life). Its retire
-  carries cause `first_token_stall`, and the stall policy is:
+  outbox row ever, or transcript growth during the row's life). A sidecar
+  give-up observation (`FirstTokenStallGiveUpClause`) is terminal even if
+  a late token/outbox row arrives afterwards: `FirstTokenStallGaveUp`
+  keeps that abandoned leg in the stall class, and `verdictPass` retires
+  it BEFORE applying any late verdict. The late `request_changes` is
+  therefore never recorded and the round cap cannot park the task on
+  abandoned output (MAQ-374). Its retire carries cause
+  `first_token_stall`, and the stall policy is:
   - **Budget & infra stop (MAQ-361):** stall rows do NOT count against
     `CountFreezeRetires` (`true_freeze` remains the only budget-burning
     class), but they have their own per-round infrastructure retry cap
