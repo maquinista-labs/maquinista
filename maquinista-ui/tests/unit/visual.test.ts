@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  VISUAL_ROUTES,
   VISUAL_THRESHOLD_RATIO,
   decodePNG,
   diffPNGs,
@@ -53,6 +54,19 @@ describe("visual regression comparator", () => {
     const diff = diffPNGs(before, after);
     expect(diff.pixels).toBeGreaterThan(0);
     expect(diff.ratio).toBeGreaterThan(VISUAL_THRESHOLD_RATIO);
+  });
+
+  it("pins the documented threshold and the seven-route matrix", () => {
+    expect(VISUAL_THRESHOLD_RATIO).toBe(0.001);
+    expect(VISUAL_ROUTES.map((r) => r.label)).toEqual([
+      "/",
+      "/jobs",
+      "/operator",
+      "/agents",
+      "/agents/[id]",
+      "/inbox",
+      "/auth",
+    ]);
   });
 
   it("maps route labels to stable baseline filenames", () => {
