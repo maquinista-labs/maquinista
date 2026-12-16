@@ -1,9 +1,8 @@
 /**
- * Playwright global setup: build the maquinista binary (if missing
- * or stale), build the Next.js standalone bundle (if missing or
- * stale), and launch `maquinista dashboard start --no-embed ...`
- * on an ephemeral port. The PID is written to a file the
- * global-teardown hook reads on shutdown.
+ * Playwright global setup: build the maquinista binary (if missing or
+ * stale) for the gateway, build the Next.js standalone bundle (if missing
+ * or stale), and launch `node server.js` on an ephemeral port. The PID is
+ * written to a file the global-teardown hook reads on shutdown.
  *
  * The dashboard/UI child receives no database credential. Postgres
  * is wired only into the gateway child; the router proxies /api with
@@ -350,50 +349,32 @@ async function globalSetup() {
   const port = await pickFreePort();
   const listen = `127.0.0.1:${port}`;
 
-  const child = spawn(
-    bin,
-    [
-      "dashboard",
-      "start",
-      "--foreground",
-      "--listen",
-      listen,
-      "--no-embed",
-      standalone,
-    ],
-    {
-      env: {
-        ...process.env,
-        HOME: homeDir,
-        MAQUINISTA_DASHBOARD_LISTEN: listen,
-        // Minimal daemon env so config.Load succeeds and the auth
-        // posture below is honored: without TELEGRAM_BOT_TOKEN the
-        // load fails and superviseDashboard falls back to its safe
-        // "password" default, 401-ing every /api spec (the fixture
-        // has no login flow — auth.spec documents auth-mode none).
-        TELEGRAM_BOT_TOKEN: "e2e-fixture-token",
-        ALLOWED_USERS: "123456",
-        // MAQ-58: the sandbox GC route execs the existing
-        // `maquinista sandbox disk gc` verb through the binary —
-        // point MAQUINISTA_BIN at the same build the fixture runs.
-        MAQUINISTA_BIN: bin,
-        // The UI slice talks only to the router; no DB credential here.
-        ...(gatewayRouter
-          ? { MAQUINISTA_ROUTER_URL: gatewayRouter.routerUrl }
-          : {}),
-        // Pin the fixture auth posture — do NOT pass ambient env
-        // through here: a runner inside the maquinista pipeline (or
-        // any shell with the production .env sourced) carries
-        // MAQUINISTA_DASHBOARD_AUTH=password, and one ambient var
-        // would 401 every /api spec (auth.spec documents the fixture
-        // as auth-mode none). Everything else the fixture needs is
-        // already isolated (tmp HOME, fixture Postgres, built bin).
-        MAQUINISTA_DASHBOARD_AUTH: "none",
-      },
-      stdio: ["ignore", "inherit", "inherit"],
-      detached: false,
+  const child = spawn(process.execPath, [path.join(standalone, "server.js")], {
+    env: {
+      ...process.env,
+      HOME: homeDir,
+      PORT: String(port),
+      HOSTNAME: "127.0.0.1",
+      // MAQ-58: the sandbox GC route execs the existing
+      // `maquinista sandbox disk gc` verb through the binary —
+      // point MAQUINISTA_BIN at the same build the fixture runs.
+      MAQUINISTA_BIN: bin,
+      // The UI slice talks only to the router; no DB credential here.
+      ...(gatewayRouter
+        ? { MAQUINISTA_ROUTER_URL: gatewayRouter.routerUrl }
+        : {}),
+      // Pin the fixture auth posture — do NOT pass ambient env
+      // through here: a runner inside the maquinista pipeline (or
+      // any shell with the production .env sourced) carries
+      // MAQUINISTA_DASHBOARD_AUTH=password, and one ambient var
+      // would 401 every /api spec (auth.spec documents the fixture
+      // as auth-mode none). Everything else the fixture needs is
+      // already isolated (tmp HOME, fixture Postgres, built bin).
+      MAQUINISTA_DASHBOARD_AUTH: "none",
     },
-  );
+    stdio: ["ignore", "inherit", "inherit"],
+    detached: false,
+  });
 
   child.on("exit", (code, signal) => {
     if (code !== null && code !== 0) {

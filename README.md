@@ -14,10 +14,10 @@ This is a monorepo of three vertical slices (ADR-0019):
 
 `maquinista-agent` is the existing root module — the import path stays
 `github.com/maquinista-labs/maquinista/...`; `internal/` is not physically
-moved. During migration, `make build` packages the `maquinista-ui` build into
-`internal/dashboard/standalone.tgz`, which the agent binary still embeds.
-Run `make ci` for all slice gates. See [`arch/slices.md`](arch/slices.md) for
-the full mapping and migration seam.
+moved. `make build` links only the agent; the UI is built and deployed
+independently on brisakube (MAQ-89 removed the embedded serve path). Run
+`make ci` for all slice gates. See [`arch/slices.md`](arch/slices.md) for the
+full mapping and delivery model.
 
 ## Prerequisites
 
@@ -90,7 +90,7 @@ On a fresh install, run these three commands in order:
 make up               # start Docker dependencies (PostgreSQL)
 make build            # compile the binary
 ./maquinista migrate  # apply database schema
-./maquinista start    # start the full stack
+./maquinista start    # start the orchestrator daemon
 ```
 
 On subsequent runs only `./maquinista start` is needed (Docker and migrations persist).

@@ -82,7 +82,6 @@ func TestTasksStatusCommandFlags(t *testing.T) {
 func TestFormatDaemonStatusTable_Golden(t *testing.T) {
 	rows := []daemonStatusRow{
 		{Name: "orchestrator", PID: 12345, Alive: true, Log: "/home/x/.maquinista/logs/orchestrator.log"},
-		{Name: "dashboard", PID: 0, Alive: false, Log: "/home/x/.maquinista/logs/dashboard.log"},
 	}
 	got := formatDaemonStatusTable(rows)
 

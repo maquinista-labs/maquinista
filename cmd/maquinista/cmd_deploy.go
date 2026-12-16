@@ -74,8 +74,7 @@ value 'go version -m' prints) with origin/main after a fetch, alarms on
 divergence, and exits non-zero. That is the hourly guard; it never
 deploys by itself.
 
-Sequence: git pull --rebase origin main → make dashboard-check (refuse
-stale embedded UI) → SKIP_DASHBOARD=1 make build-go
+Sequence: git pull --rebase origin main → make build-go
 (staged) → staged binary ` + "`migrate`" + ` → systemctl stop → wait for the
 orchestrator process to exit → cp into place → systemctl start → health
 check (unit active + panic/fatal/ERROR journal scan over the first 30s)
@@ -242,14 +241,13 @@ func (dc *deployCtx) printPlan() {
 	}
 	fmt.Printf("    steps:\n")
 	fmt.Printf("      1. git pull --rebase origin main\n")
-	fmt.Printf("      2. make dashboard-check (refuse a stale embedded UI bundle)\n")
-	fmt.Printf("      3. SKIP_DASHBOARD=1 make build-go (staged → %s)\n", deployStagingName)
-	fmt.Printf("      4. %s migrate\n", deployStagingName)
-	fmt.Printf("      5. sudo -n systemctl stop %s\n", dc.unit)
-	fmt.Printf("      6. wait for %q processes to exit\n", deployWaitProc)
-	fmt.Printf("      7. cp %s → %s\n", deployStagingName, dc.binaryPath())
-	fmt.Printf("      8. sudo -n systemctl start %s\n", dc.unit)
-	fmt.Printf("      9. health check: unit active + journal scan over first %s (gates exit code)\n", deployHealthWindow)
+	fmt.Printf("      2. make build-go (staged → %s)\n", deployStagingName)
+	fmt.Printf("      3. %s migrate\n", deployStagingName)
+	fmt.Printf("      4. sudo -n systemctl stop %s\n", dc.unit)
+	fmt.Printf("      5. wait for %q processes to exit\n", deployWaitProc)
+	fmt.Printf("      6. cp %s → %s\n", deployStagingName, dc.binaryPath())
+	fmt.Printf("      7. sudo -n systemctl start %s\n", dc.unit)
+	fmt.Printf("      8. health check: unit active + journal scan over first %s (gates exit code)\n", deployHealthWindow)
 }
 
 // execute runs the plan for real.
@@ -269,27 +267,15 @@ func (dc *deployCtx) execute() error {
 	}
 	fmt.Printf("==> now at %s %s\n", short7(head), strings.TrimSpace(commit))
 
-	// 2. Dashboard bundle freshness — the embedded UI is whatever
-	// standalone.tgz is committed. Never silently ship a bundle built from
-	// different sources; the override is an explicit operator decision.
-	if os.Getenv("MAQ_DEPLOY_ALLOW_STALE_DASHBOARD") == "1" {
-		fmt.Println("==> WARN: MAQ_DEPLOY_ALLOW_STALE_DASHBOARD=1 — skipping dashboard freshness check")
-	} else {
-		fmt.Println("==> checking dashboard bundle freshness")
-		if out, err := runCaptureDir(dc.repoDir, "make", "dashboard-check"); err != nil {
-			return fmt.Errorf("dashboard bundle is stale — refusing to deploy: %w\n%s\nRepack with Node 22 (make dashboard-repack), commit standalone.tgz + maquinista-ui/SOURCE.sha, and deploy that commit. Explicit override: MAQ_DEPLOY_ALLOW_STALE_DASHBOARD=1", err, out)
-		}
-	}
-
-	// 3. build staged (SKIP_DASHBOARD=1 — dashboard ships as standalone.tgz).
+	// 2. build staged (agent only — the UI deploys from brisakube).
 	staging := filepath.Join(dc.repoDir, deployStagingName)
 	_ = os.Remove(staging)
-	fmt.Println("==> building (SKIP_DASHBOARD=1 make build-go)")
+	fmt.Println("==> building (make build-go)")
 	if out, err := dc.buildStaged(staging); err != nil {
 		return fmt.Errorf("build: %w\n%s", err, out)
 	}
 
-	// 4. migrate — migrations only ever ADD files, so running the staged
+	// 3. migrate — migrations only ever ADD files, so running the staged
 	// binary before the swap is safe and idempotent.
 	fmt.Println("==> migrating")
 	if out, err := runCaptureDir(dc.repoDir, "./"+deployStagingName, "migrate"); err != nil {
@@ -331,14 +317,14 @@ func (dc *deployCtx) execute() error {
 	return dc.healthCheck(startAt, head)
 }
 
-// buildStaged runs SKIP_DASHBOARD=1 make build-go with the binary output
-// redirected to `staging` (§9 keeps the running binary untouched until
-// the swap). PATH is augmented with /usr/local/go/bin — go is not on the
-// non-interactive ssh PATH on the box.
+// buildStaged runs make build-go with the binary output redirected to
+// `staging` (§9 keeps the running binary untouched until the swap). PATH is
+// augmented with /usr/local/go/bin — go is not on the non-interactive ssh
+// PATH on the box.
 func (dc *deployCtx) buildStaged(staging string) (string, error) {
 	cmd := exec.Command("make", "build-go", "BINARY="+staging)
 	cmd.Dir = dc.repoDir
-	cmd.Env = append(os.Environ(), "SKIP_DASHBOARD=1", "PATH="+augmentedPATH())
+	cmd.Env = append(os.Environ(), "PATH="+augmentedPATH())
 	out, err := cmd.CombinedOutput()
 	return string(out), err
 }

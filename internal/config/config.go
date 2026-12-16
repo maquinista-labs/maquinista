@@ -131,34 +131,21 @@ type Config struct {
 	// managed with `maquinista gateway token add|list|revoke`.
 	GatewayListen string
 
-	// Dashboard is the configuration for `maquinista dashboard`. See
-	// plans/active/dashboard.md.
+	// Dashboard is the public UI link configuration used by the Telegram
+	// /dashboard command. The UI itself runs outside the agent (MAQ-89).
 	Dashboard DashboardConfig
 }
 
-// DashboardConfig configures the supervised Next.js dashboard. All
-// fields are optional; sane defaults are applied at Load time.
+// DashboardConfig configures the operator-facing dashboard link. The UI is
+// no longer served by the agent binary (MAQ-89): it runs as the stateless
+// maquinista-ui slice on brisakube, so the agent only needs its public URL
+// for the Telegram /dashboard command.
 type DashboardConfig struct {
-	// Listen is the host:port the dashboard binds to. Default
-	// "127.0.0.1:8900"; set MAQUINISTA_DASHBOARD_LISTEN to override.
-	Listen string
-	// AuthMode selects one of "none", "password", or "telegram".
-	// Default "password" (requires login); set
-	// MAQUINISTA_DASHBOARD_AUTH=none to disable the auth gate for
-	// loopback-only deployments. Unknown values fall back to "password".
-	AuthMode string
-	// ThemeDefault is one of "system", "dark", "light". Default
-	// "system"; MAQUINISTA_DASHBOARD_THEME to override.
-	ThemeDefault string
-	// NodeBin is the Node executable used to run the Next.js
-	// standalone server. Default "node"; override with
-	// MAQUINISTA_DASHBOARD_NODE_BIN for operators who keep Node
-	// outside $PATH (e.g. asdf / nvm shims).
-	NodeBin string
-	// AutoTunnel starts a cloudflared Quick Tunnel at orchestrator boot
-	// with no TTL. The URL is logged to stdout and sent as a Telegram
-	// message. Set MAQUINISTA_DASHBOARD_AUTO_TUNNEL=1 to enable.
-	AutoTunnel bool
+	// PublicURL is the public HTTPS URL of the maquinista-ui deployment.
+	// Set MAQUINISTA_DASHBOARD_URL (preferred); MAQUINISTA_UI_URL and
+	// MAQUINISTA_DASHBOARD_PUBLIC_URL are accepted as aliases. Empty means
+	// the /dashboard command reports that the URL is not configured.
+	PublicURL string
 }
 
 // MailboxInboundEnabled reports whether the mailbox.inbound flag is active
@@ -394,47 +381,19 @@ func Load(envFile ...string) (*Config, error) {
 	}, nil
 }
 
-// loadDashboardConfig reads dashboard-related env vars with defaults.
+// loadDashboardConfig reads the public UI URL from the environment.
 // Separated from Load so tests can exercise it without Telegram /
-// ALLOWED_USERS plumbing.
+// ALLOWED_USERS plumbing. The legacy serve-path vars (LISTEN, AUTH,
+// THEME, NODE_BIN, AUTO_TUNNEL) are deliberately ignored now that the
+// embedded dashboard is gone.
 func loadDashboardConfig() DashboardConfig {
-	cfg := DashboardConfig{
-		Listen:       strings.TrimSpace(os.Getenv("MAQUINISTA_DASHBOARD_LISTEN")),
-		AuthMode:     strings.ToLower(strings.TrimSpace(os.Getenv("MAQUINISTA_DASHBOARD_AUTH"))),
-		ThemeDefault: strings.ToLower(strings.TrimSpace(os.Getenv("MAQUINISTA_DASHBOARD_THEME"))),
-		NodeBin:      strings.TrimSpace(os.Getenv("MAQUINISTA_DASHBOARD_NODE_BIN")),
+	url := strings.TrimSpace(os.Getenv("MAQUINISTA_DASHBOARD_URL"))
+	for _, alias := range []string{"MAQUINISTA_UI_URL", "MAQUINISTA_DASHBOARD_PUBLIC_URL"} {
+		if url == "" {
+			url = strings.TrimSpace(os.Getenv(alias))
+		}
 	}
-	if cfg.Listen == "" {
-		cfg.Listen = "127.0.0.1:8900"
-	}
-	switch cfg.AuthMode {
-	case "none":
-		// explicit opt-out
-	case "", "password":
-		cfg.AuthMode = "password"
-	case "telegram":
-		// pass through
-	default:
-		cfg.AuthMode = "password"
-	}
-	switch cfg.ThemeDefault {
-	case "", "system":
-		cfg.ThemeDefault = "system"
-	case "dark", "light":
-		// pass through
-	default:
-		cfg.ThemeDefault = "system"
-	}
-	if cfg.NodeBin == "" {
-		cfg.NodeBin = "node"
-	}
-	autoTunnelEnv := strings.TrimSpace(os.Getenv("MAQUINISTA_DASHBOARD_AUTO_TUNNEL"))
-	if autoTunnelEnv == "" {
-		cfg.AutoTunnel = true // on by default; set =0 to disable
-	} else {
-		cfg.AutoTunnel = parseBoolEnv(autoTunnelEnv)
-	}
-	return cfg
+	return DashboardConfig{PublicURL: strings.TrimRight(url, "/")}
 }
 
 func parseTopicList(v string) []string {

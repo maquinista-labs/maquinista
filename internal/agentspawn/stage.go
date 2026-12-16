@@ -16,9 +16,9 @@
 //	  state for the guest to see the branch structure and compute the
 //	  base…HEAD review diff with no network. A naive
 //	  `git bundle create f HEAD origin/main` packs the full shared history,
-//	  which on this repo measures 385 MB (every PR commits a ~19 MB
-//	  internal/dashboard/standalone.tgz; ~20 of those blobs are reachable
-//	  from the tips) and would not fit the staging budget. Instead the
+//	  which on this repo measured 385 MB while the agent still embedded the
+//	  ~19 MB dashboard tarball (retired in MAQ-89); those historical blobs are
+//	  still reachable from old tips and would not fit the staging budget. Instead the
 //	  bundle is REBUILT in a temp seed repo: one commit carrying the exact
 //	  merge-base tree, then one commit per task-branch commit replaying the
 //	  ORIGINAL tree and subject, chained linearly. The seed reads the

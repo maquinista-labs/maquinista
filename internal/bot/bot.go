@@ -16,7 +16,6 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/runner"
 	"github.com/maquinista-labs/maquinista/internal/state"
 	"github.com/maquinista-labs/maquinista/internal/tmux"
-	"github.com/maquinista-labs/maquinista/internal/tunnel"
 )
 
 // Bot is the main Telegram bot instance.
@@ -65,8 +64,6 @@ type Bot struct {
 	// itself (it owns cwd choice). Built in New; never nil after that.
 	repoPolicy routing.RepoPolicy
 
-	// Cloudflare Quick Tunnel manager (Phase 7 dashboard command).
-	tunnel *tunnel.Manager
 	// Approve-verb backend (MAQ-11): pipeline.ApproveRef wired with
 	// provider + gh by cmd_start. Nil → verb replies "not wired".
 	approveFn ApproveFunc
@@ -76,11 +73,6 @@ type Bot struct {
 	// Reply-comment backend (MAQ-24): pipeline.PostPRComment wired with gh
 	// by cmd_start. Nil → replies answer "not wired".
 	pipelineReplyFn PipelineReplyFunc
-	// tunnelNotify* stores the chat/thread the operator used to start the
-	// tunnel so expiry messages are sent to the right place.
-	tunnelNotifyMu       sync.Mutex
-	tunnelNotifyChatID   int64
-	tunnelNotifyThreadID int
 }
 
 // SetTopicAgentSpawner injects the tier-3 spawn callback. Call before Run.
@@ -126,18 +118,6 @@ func New(cfg *config.Config) (*Bot, error) {
 		minuanoBridge:      bridge.NewBridge(cfg.MaquinistaBin, cfg.DatabaseURL),
 	}
 
-	// Wire tunnel expiry notifications back through the bot so the operator
-	// receives a follow-up message when the time limit expires.
-	b.tunnel = tunnel.NewManager(func(text string) {
-		b.tunnelNotifyMu.Lock()
-		chatID := b.tunnelNotifyChatID
-		threadID := b.tunnelNotifyThreadID
-		b.tunnelNotifyMu.Unlock()
-		if chatID != 0 {
-			b.reply(chatID, threadID, text)
-		}
-	})
-
 	return b, nil
 }
 
@@ -179,8 +159,7 @@ func (b *Bot) registerCommands() {
 		tgbotapi.BotCommand{Command: "hooks", Description: "List webhook handlers"},
 		tgbotapi.BotCommand{Command: "job_runs", Description: "Show run history for a job"},
 		tgbotapi.BotCommand{Command: "ws", Description: "Manage agent workspaces (list/new/switch/archive)"},
-		tgbotapi.BotCommand{Command: "dashboard", Description: "Open a public tunnel to the dashboard [duration]"},
-		tgbotapi.BotCommand{Command: "dashboard_stop", Description: "Close the dashboard tunnel"},
+		tgbotapi.BotCommand{Command: "dashboard", Description: "Open the dashboard"},
 		tgbotapi.BotCommand{Command: "dashboard_user", Description: "Manage dashboard users: add <username> <password>"},
 	)
 	if _, err := b.api.Request(commands); err != nil {
@@ -200,9 +179,6 @@ func (b *Bot) Run(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			b.saveState()
-			if b.tunnel != nil {
-				b.tunnel.Stop()
-			}
 			log.Println("Bot shutting down.")
 			return nil
 		default:

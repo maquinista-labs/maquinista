@@ -117,7 +117,7 @@ func TestHasForegroundFlag(t *testing.T) {
 // --foreground appended). Regression guard for the bug where top-level
 // `maquinista start` was re-execing children as `maquinista start
 // --foreground` instead of `maquinista orchestrator start --foreground`
-// and `maquinista dashboard start --foreground`.
+// instead of the wrong top-level command path.
 func TestBuildDetachCmd_UsesChildArgsWhenSet(t *testing.T) {
 	origArgs := os.Args
 	defer func() { os.Args = origArgs }()
