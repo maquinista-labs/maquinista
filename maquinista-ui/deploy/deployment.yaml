@@ -27,6 +27,10 @@ spec:
         app.kubernetes.io/name: maquinista-ui
         app.kubernetes.io/part-of: maquinista
     spec:
+      # The UI image is stateless and carries no secret, but the
+      # packages still live private in the maquinista-labs GHCR org.
+      imagePullSecrets:
+        - name: ghcr-secret
       containers:
         - name: ui
           image: ghcr.io/maquinista-labs/maquinista-ui:latest
@@ -37,7 +41,7 @@ spec:
           env:
             # The UI is the only backend it may call.
             - name: ROUTER_URL
-              value: http://maquinista-router.default.svc.cluster.local
+              value: http://maquinista-router.brisaapps.svc.cluster.local
             # Mirror the edge: the public hostname is auth-gated from birth.
             # The page middleware only checks cookie presence; the router is
             # the authority for expiry and credentials.
