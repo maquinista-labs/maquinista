@@ -3,7 +3,17 @@
 import { useQuery } from "@tanstack/react-query";
 
 import { Card } from "@/components/ui/card";
-import type { SystemHealth } from "@/lib/types";
+
+// Local UI health. This slice is stateless: the pod holds no DSN, so there is
+// no Postgres pool or watchdog detail to report from the browser. `/api/healthz`
+// is the UI's own probe (exempt from the auth gate) and answers only what the
+// pod knows about itself; anything DB-derived lives behind the gateway.
+type UIHealth = {
+  ok: boolean;
+  version: string;
+  uptime_ms: number;
+  pid: number;
+};
 
 function humanDuration(ms: number): string {
   const s = Math.floor(ms / 1000);
@@ -15,12 +25,12 @@ function humanDuration(ms: number): string {
 }
 
 export function SystemHealthCard() {
-  const q = useQuery<SystemHealth, Error>({
-    queryKey: ["health"],
+  const q = useQuery<UIHealth, Error>({
+    queryKey: ["healthz"],
     queryFn: async () => {
-      const res = await fetch("/api/health", { cache: "no-store" });
-      if (!res.ok) throw new Error(`GET /api/health ${res.status}`);
-      return (await res.json()) as SystemHealth;
+      const res = await fetch("/api/healthz", { cache: "no-store" });
+      if (!res.ok) throw new Error(`GET /api/healthz ${res.status}`);
+      return (await res.json()) as UIHealth;
     },
     staleTime: 5_000,
     refetchOnWindowFocus: true,
@@ -34,21 +44,9 @@ export function SystemHealthCard() {
       data-testid="system-health-card"
       className="mt-3 flex flex-wrap gap-x-4 gap-y-1 p-3 text-xs"
     >
-      <span data-testid="health-pg">
-        pg: {h.pg.total} / idle {h.pg.idle}
-        {h.pg.waiting > 0 ? ` / waiting ${h.pg.waiting}` : ""}
-      </span>
       <span data-testid="health-uptime">up {humanDuration(h.uptime_ms)}</span>
-      <span
-        data-testid="health-watchdog"
-        title="Freeze watchdog: outbox+transcript silence bound / newborn grace / true-freeze retires before needs-human"
-      >
-        watchdog: idle {humanDuration(h.watchdog.idle_ms)} / spawn{" "}
-        {humanDuration(h.watchdog.spawn_ms)} / cap {h.watchdog.respawn_cap}
-      </span>
+      <span className="text-muted-foreground">ui {h.version}</span>
       <span className="text-muted-foreground">pid {h.pid}</span>
-      <span className="text-muted-foreground">runtime {h.node_version}</span>
-      <span className="text-muted-foreground">{h.platform}</span>
     </Card>
   );
 }

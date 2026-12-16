@@ -56,11 +56,20 @@ describe("stateless deployment manifests", () => {
     }
     // /api/healthz is the UI pod's own probe, checked outside the data loop.
     expect(gate).toContain('"$UI_URL/api/healthz"');
-    // Pages, including /operator, are rendered from the public host.
-    expect(gate).toContain("for path in / /agents /inbox /jobs /operator; do");
+    // Pages, including /operator, are rendered from the public host. `/` is a
+    // redirect (307 -> /agents), asserted separately, so the loop holds only
+    // real page bodies.
+    expect(gate).toContain('test "$(code -b "$jar" "$UI_URL/")" = 307');
+    expect(gate).toContain("for path in /agents /inbox /jobs /operator; do");
     expect(gate).toContain("$UI_URL$path");
     expect(gate).toContain("$UI_URL/api/stream");
     expect(gate).toMatch(/DATABASE_URL\|PG\(USER\|PASSWORD\|HOST\|DATABASE\)/);
+  });
+
+  it("keeps the health card on the UI's own probe, never the router's /api/health", () => {
+    const card = read("src/components/dash/system-health-card.tsx");
+    expect(card).toContain('fetch("/api/healthz"');
+    expect(card).not.toContain('"/api/health"');
   });
 
   it("loads the Operator page through the router, never Postgres", () => {

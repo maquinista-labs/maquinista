@@ -50,10 +50,13 @@ test "$(code -b "$jar" "$UI_URL/api/auth/session")" = 200
 echo "   operator session cookie accepted at the edge"
 
 echo "== dashboard pages render from the public URL"
-for path in / /agents /inbox /jobs /operator; do
+# `/` is not a page body: it redirects to /agents via Next `redirect()`, so it
+# answers 307 (the same method-preserving status the auth gate emits).
+test "$(code -b "$jar" "$UI_URL/")" = 307
+for path in /agents /inbox /jobs /operator; do
   test "$(code -b "$jar" "$UI_URL$path")" = 200
 done
-echo "   pages 200"
+echo "   pages 200 (root 307 -> /agents)"
 
 echo "== data path is router -> gateway (no local process)"
 for path in /api/agents /api/kpis /api/jobs /api/inbox /api/operator; do
