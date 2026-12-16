@@ -1928,3 +1928,27 @@ recovery is operator work (`tasks set-pr`) or a merge-leg re-arm.
 - worker spawn wiring: **shipped (EX-07)** — see "Task scheduler" above;
   task-scheduler in `orchestrator start`, ensureTaskWorker → SpawnFresh
 
+
+### Visual evidence gate (MAQ-376)
+
+The UI slice (`maquinista-ui/**`) has a second gate: a PR touching it must
+carry reviewable visual evidence. `make e2e-visual` captures the seven
+dashboard routes in both Playwright projects, compares them to the committed
+baselines under `maquinista-ui/tests/e2e/__screenshots__/`, and writes
+`maquinista-ui/tests/e2e/.artifacts/<sha>/visual-manifest.json` (one row per
+route/viewport with `ratio` + `status`, plus optional flow videos). Only the
+explicit `make e2e-visual-update` target writes baselines; a normal run never
+updates them.
+
+`make e2e-visual-report` appends/replaces the PR body's `## Evidence` section
+and embeds the manifest as a base64 `<!-- visual-manifest:... -->` marker.
+The reviewer prompt names this marker as required input for UI diffs. Before
+the Go quality legs, `ProcessMergeGH` checks whether the pinned branch touched
+`maquinista-ui/**` and, if so, parses the PR body: a missing/malformed marker
+or any route with `changed`/`new` status above the 0.10% pixel budget is a
+`visual` gate failure. Like the other gate legs it routes below the retry cap
+back through `changes_requested` (fresh fixer) and parks `pending_approval`
+at the cap; a baseline refresh committed in the same PR is the explicit
+reviewable resolution. The check rides the optional `PRView` seam, so a
+GhRunner without it (local/test stub) skips visual evidence rather than
+inventing a verdict.

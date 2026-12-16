@@ -12,7 +12,10 @@
     "lint": "eslint",
     "test": "vitest run",
     "test:watch": "vitest",
-    "e2e": "playwright test"
+    "e2e": "playwright test",
+    "e2e:visual": "E2E_VISUAL=1 playwright test tests/e2e/visual.spec.ts",
+    "e2e:visual:update": "E2E_VISUAL=1 E2E_VISUAL_UPDATE=1 playwright test tests/e2e/visual.spec.ts",
+    "e2e:visual:report": "node scripts/visual-report.mjs"
   },
   "dependencies": {
     "@tanstack/react-query": "^5.99.0",

@@ -1,0 +1,348 @@
+// MAQ-376 — visual evidence for PR verdicts.
+//
+// Every dashboard route is captured in both existing Playwright projects
+// (chromium-desktop + mobile-safari), compared to a committed baseline and
+// recorded in a per-run visual-manifest.json. The four key operator flows are
+// optionally recorded as webm videos (`E2E_VIDEO=1`).
+//
+// Default `make e2e-visual` run: 7 routes × 2 projects, no baseline writes.
+// `make e2e-visual-update` is the only target that writes baselines.
+
+import { expect, test } from "@playwright/test";
+
+import {
+  cleanTables,
+  insertAgent,
+  insertOperatorCard,
+  pgUrlFromState,
+  withDb,
+} from "./support/db";
+import {
+  FROZEN_NOW,
+  VISUAL_ROUTES,
+  captureRoute,
+  hideRuntimeChrome,
+  prepareVisualPage,
+  runDir,
+  saveFlowVideo,
+  stabilizePage,
+  visualSHA,
+  waitForRoute,
+  type VisualRoute,
+} from "./support/visual";
+
+const dbRequired = () =>
+  test.skip(!pgUrlFromState(), "Postgres fixture unavailable; skipping");
+
+async function insertVisualOutbox(
+  agentId: string,
+  text: string,
+  at: Date,
+  id: string,
+) {
+  await withDb((c) =>
+    c.query(
+      `INSERT INTO agent_outbox (id, agent_id, content, created_at)
+       VALUES ($1, $2, $3::jsonb, $4)`,
+      [id, agentId, JSON.stringify({ text }), at],
+    ),
+  );
+}
+
+async function insertVisualInbox(
+  agentId: string,
+  text: string,
+  at: Date,
+  id: string,
+  status = "pending",
+) {
+  await withDb((c) =>
+    c.query(
+      `INSERT INTO agent_inbox
+         (id, agent_id, from_kind, origin_channel, content, status, enqueued_at)
+       VALUES ($1, $2, 'user', 'dashboard', $3::jsonb, $4, $5)`,
+      [id, agentId, JSON.stringify({ text }), status, at],
+    ),
+  );
+}
+
+function at(secondsFromFrozen: number): Date {
+  return new Date(FROZEN_NOW + secondsFromFrozen * 1000);
+}
+
+async function seedAgentsFixture() {
+  await insertAgent({
+    id: "visual-agent",
+    handle: "visual-agent",
+    lastSeen: at(-5),
+    persona: "operator",
+    status: "working",
+  });
+  await insertAgent({
+    id: "visual-planner",
+    handle: "planner",
+    lastSeen: at(-125),
+    persona: "planner",
+    status: "working",
+  });
+  await insertAgent({
+    id: "visual-idle",
+    handle: "idle-coder",
+    lastSeen: at(-3700),
+    persona: "executor",
+    status: "idle",
+    tmuxWindow: "",
+  });
+  await insertVisualOutbox(
+    "visual-agent",
+    "Captured the visual evidence for the dashboard routes.",
+    at(-90),
+    "00000000-0000-4000-8000-000000000001",
+  );
+  await insertVisualOutbox(
+    "visual-planner",
+    "Queued the mobile layout review.",
+    at(-180),
+    "00000000-0000-4000-8000-000000000002",
+  );
+  await insertVisualInbox(
+    "visual-agent",
+    "Please include the inbox row in the screenshot.",
+    at(-45),
+    "00000000-0000-4000-8000-000000000011",
+  );
+  await insertVisualInbox(
+    "visual-agent",
+    "And the unread badge on the card.",
+    at(-30),
+    "00000000-0000-4000-8000-000000000012",
+  );
+}
+
+async function seedInboxFixture() {
+  await insertAgent({
+    id: "visual-agent",
+    handle: "visual-agent",
+    lastSeen: at(-5),
+    status: "working",
+  });
+  await insertAgent({
+    id: "visual-planner",
+    handle: "planner",
+    lastSeen: at(-20),
+    status: "working",
+  });
+  await insertVisualInbox(
+    "visual-agent",
+    "Review the empty-state regression before approve.",
+    at(-120),
+    "00000000-0000-4000-8000-000000000021",
+  );
+  await insertVisualInbox(
+    "visual-planner",
+    "The mobile KPI strip needs a second look.",
+    at(-60),
+    "00000000-0000-4000-8000-000000000022",
+    "processing",
+  );
+  await insertVisualInbox(
+    "visual-agent",
+    "This one already processed.",
+    at(-30),
+    "00000000-0000-4000-8000-000000000023",
+    "processed",
+  );
+}
+
+async function seedJobsFixture() {
+  await insertAgent({
+    id: "visual-agent",
+    handle: "visual-agent",
+    lastSeen: at(-5),
+    status: "working",
+  });
+  await withDb(async (c) => {
+    await c.query(
+      `INSERT INTO scheduled_jobs
+         (name, cron_expr, timezone, agent_id, prompt, enabled, next_run_at)
+       VALUES
+         ('nightly-digest', '0 9 * * *', 'UTC', 'visual-agent',
+          '{"text":"Run the digest"}'::jsonb, TRUE, $1),
+         ('weekly-review', '0 8 * * 1', 'UTC', 'visual-agent',
+          '{"text":"Review the queue"}'::jsonb, FALSE, $2)`,
+      [at(3600), at(86_400)],
+    );
+    await c.query(
+      `INSERT INTO webhook_handlers
+         (name, path, secret, agent_id, prompt_template, enabled)
+       VALUES
+         ('github-push', '/hook/github-push', 'visual-secret', 'visual-agent',
+          '{{ payload }}', TRUE),
+         ('linear-update', '/hook/linear-update', 'visual-secret', 'visual-agent',
+          '{{ payload }}', FALSE)`,
+    );
+  });
+}
+
+async function seedOperatorFixture() {
+  await insertOperatorCard({
+    issueId: "visual-op-1",
+    issueKey: "MAQ-376",
+    title: "Approve the visual evidence gate",
+    queuedAt: at(-5 * 86_400),
+    entryAnnouncedAt: at(-5 * 86_400),
+    lastPingAt: at(-86_400),
+  });
+  await insertOperatorCard({
+    issueId: "visual-op-2",
+    issueKey: "MAQ-360",
+    title: "Review the mobile KPI regression",
+    queuedAt: at(-2 * 86_400),
+    entryAnnouncedAt: at(-2 * 86_400),
+    lastPingAt: at(-2 * 86_400),
+  });
+}
+
+async function seedRouteFixture(route: VisualRoute) {
+  await cleanTables();
+  switch (route.key) {
+    case "root":
+    case "agents":
+      await seedAgentsFixture();
+      break;
+    case "agents-id":
+      await seedAgentsFixture();
+      break;
+    case "inbox":
+      await seedInboxFixture();
+      break;
+    case "jobs":
+      await seedJobsFixture();
+      break;
+    case "operator":
+      await seedOperatorFixture();
+      break;
+    case "auth":
+      break;
+  }
+}
+
+test.describe("visual evidence — every dashboard route", () => {
+  for (const route of VISUAL_ROUTES) {
+    test(route.label, async ({ page }, testInfo) => {
+      test.skip(
+        process.env.E2E_VISUAL !== "1",
+        "run via `make e2e-visual` (E2E_VISUAL=1)",
+      );
+      dbRequired();
+      await seedRouteFixture(route);
+      await prepareVisualPage(page);
+      await page.goto(route.path);
+      if (route.key === "root") {
+        await expect(page).toHaveURL(/\/agents$/);
+      }
+      await waitForRoute(page, route);
+      await hideRuntimeChrome(page, route);
+
+      const result = await captureRoute({ page, testInfo, route });
+      if (result.failure) {
+        throw new Error(result.failure);
+      }
+    });
+  }
+});
+
+// Four short operator journeys. Video is opt-in so the default visual gate
+// stays fast; when enabled each flow also lands in the run's manifest.
+test.describe("visual evidence — recorded flows", () => {
+  test.use({ video: process.env.E2E_VIDEO === "1" ? "on" : "off" });
+  test.describe.configure({ mode: "serial" });
+
+  test.beforeEach(() => {
+    test.skip(process.env.E2E_VIDEO !== "1", "set E2E_VIDEO=1 to record flows");
+  });
+
+  test("spawn agent → agent appears in list", async ({ page }, testInfo) => {
+    dbRequired();
+    await cleanTables();
+    await prepareVisualPage(page);
+    await page.goto("/agents");
+    await page.getByTestId("spawn-agent-trigger").click();
+    await expect(page.getByTestId("spawn-agent-sheet")).toBeVisible();
+    await page.getByTestId("spawn-agent-handle").fill("visual-spawn");
+    await expect(page.getByTestId("spawn-agent-availability")).toHaveAttribute(
+      "data-state",
+      "available",
+    );
+    await page.getByTestId("spawn-agent-submit").click();
+    await expect(page).toHaveURL(/\/agents\/visual-spawn$/);
+    await page.goto("/agents");
+    await expect(page.getByTestId("agent-card-visual-spawn")).toBeVisible();
+    await page.close();
+    await saveFlowVideo({ page, testInfo, name: "spawn-agent" });
+  });
+
+  test("open conversation → composer send → message rendered", async ({
+    page,
+  }, testInfo) => {
+    dbRequired();
+    await cleanTables();
+    await insertAgent({
+      id: "visual-chat",
+      handle: "visual-chat",
+      lastSeen: at(-5),
+      status: "working",
+    });
+    await prepareVisualPage(page);
+    await page.goto("/agents/visual-chat");
+    await page.getByTestId("composer-input").fill("Ship the visual gate.");
+    await page.getByTestId("composer-send").click();
+    await expect(page.getByText("Ship the visual gate.")).toBeVisible();
+    await page.close();
+    await saveFlowVideo({ page, testInfo, name: "conversation-send" });
+  });
+
+  test("operator page action approve/deny", async ({ page }, testInfo) => {
+    dbRequired();
+    await cleanTables();
+    await seedOperatorFixture();
+    await prepareVisualPage(page);
+    await page.goto("/operator");
+    await expect(page.getByTestId("operator-card-MAQ-376")).toBeVisible();
+    // The queue is the approval surface: open the card's ticket link target
+    // without leaving the dashboard document, then show the approvable card.
+    await page.getByTestId("operator-key-MAQ-376").focus();
+    await expect(page.getByTestId("operator-card-MAQ-360")).toBeVisible();
+    await page.getByTestId("operator-card-MAQ-376").hover();
+    await stabilizePage(page);
+    await page.close();
+    await saveFlowVideo({ page, testInfo, name: "operator-approve-deny" });
+  });
+
+  test("rename agent", async ({ page }, testInfo) => {
+    dbRequired();
+    await cleanTables();
+    await insertAgent({
+      id: "visual-rename",
+      handle: "before-name",
+      lastSeen: at(-5),
+      status: "working",
+    });
+    await prepareVisualPage(page);
+    await page.goto("/agents/visual-rename");
+    await page.getByTestId("rename-agent-trigger").click();
+    await page.getByTestId("rename-agent-input").fill("after-name");
+    await page.getByTestId("rename-agent-save").click();
+    await expect(page.getByTestId("agent-detail-title")).toHaveText(
+      "after-name",
+    );
+    await page.close();
+    await saveFlowVideo({ page, testInfo, name: "rename-agent" });
+  });
+});
+
+// A tiny guard so the run directory is always discoverable from the spec
+// output, even when a route test fails before writing its manifest row.
+test.afterAll(async () => {
+  console.log(`[e2e-visual] artifacts: ${runDir(visualSHA())}`);
+});

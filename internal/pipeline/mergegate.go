@@ -979,6 +979,10 @@ func parkGateFailure(ctx context.Context, pool *pgxpool.Pool, fan parkFanout, ta
 		cause, outLabel, stepHead = "fails",
 			fmt.Sprintf("Test failure digest (%d lines)", maxBuildErrLines), "Test"
 	}
+	if step == visualGateStep {
+		cause, outLabel, stepHead = "lacks reviewable visual evidence",
+			"Visual evidence payload", "Visual"
+	}
 	// The queue row is the first place an operator looks, and the only
 	// durable record of WHY this branch was refused: the header alone made
 	// every red entry identical (2026-12-13, four PRs failed

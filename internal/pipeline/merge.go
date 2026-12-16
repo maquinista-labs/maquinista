@@ -854,6 +854,24 @@ func finishMergeGH(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfig, fan
 		return fmt.Errorf("pipeline: recording gated sha for %d: %w", entry.ID, err)
 	}
 
+	// 3.45 Visual evidence gate (MAQ-376): a branch touching the UI slice
+	// must carry a reviewable manifest in its PR body, and no captured route
+	// may be changed/new above the 0.10% pixel budget. The manifest is
+	// produced by `make e2e-visual` and embedded by `make e2e-visual-report`.
+	// This is checked before the expensive Go gate so a missing manifest
+	// fails fast with an actionable payload.
+	if touchesUI, err := branchTouchesVisualUI(wt, gatedSHA, "origin/"+base); err != nil {
+		return failMerge(ctx, pool, fan, entry.ID, taskID, fmt.Sprintf("visual evidence check: %v", err))
+	} else if touchesUI {
+		ok, step, cmd, out, err := visualEvidenceGate(ctx, cfg.Gh, pr)
+		if err != nil {
+			return failMerge(ctx, pool, fan, entry.ID, taskID, fmt.Sprintf("%s gate could not run: %v", step, err))
+		}
+		if !ok {
+			return parkGateFailure(ctx, pool, fan, taskID, entry, step, cmd, out)
+		}
+	}
+
 	// 3.5 Quality gate (MAQ-20 build + MAQ-21 tests): compile the branch,
 	// then run the test suite on the packages it touches, before the squash.
 	// CI does not run on PRs, so this is the only point between the

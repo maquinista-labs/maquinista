@@ -18,8 +18,8 @@ GO_SRC := $(shell find . -type f -name '*.go' \
 
 .PHONY: build build-go test vet ci router-test ui-lint ui-build ui-test clean up down \
         dashboard-web-dev dashboard-web-test \
-        dashboard-e2e dashboard-e2e-install mcp-maquinista brisar-bridge \
-        guest-binaries
+        dashboard-e2e dashboard-e2e-install e2e-visual e2e-visual-update \
+        e2e-visual-report mcp-maquinista brisar-bridge guest-binaries
 
 # Default target: one-shot incremental agent build.
 build: $(BINARY)
@@ -98,7 +98,7 @@ ui-test: dashboard-web-test
 # Aggregate slice gate. The pipeline harness / CI runner invokes the same
 # per-slice targets independently; the agent gate itself stays `make test` +
 # `make vet` and is not weakened by this alias.
-ci: test vet router-test ui-lint ui-build ui-test
+ci: test vet router-test ui-lint ui-build ui-test e2e-visual
 
 clean:
 	rm -f $(BINARY)
@@ -121,6 +121,28 @@ dashboard-web-test: $(DASHBOARD_NODE_MODULES)
 # once with `make dashboard-e2e-install` (sudo).
 dashboard-e2e: $(DASHBOARD_NODE_MODULES)
 	cd $(DASHBOARD_WEB_DIR) && npx playwright test
+
+# Visual evidence gate (MAQ-376): capture every dashboard route in both
+# Playwright projects, compare against the committed baselines under
+# maquinista-ui/tests/e2e/__screenshots__, and write a per-run manifest under
+# maquinista-ui/tests/e2e/.artifacts/<sha>/. Any route above the 0.10% pixel
+# threshold exits non-zero. This target NEVER writes a baseline.
+#
+# Flow videos are opt-in: `E2E_VIDEO=1 make e2e-visual`.
+e2e-visual: $(DASHBOARD_NODE_MODULES)
+	cd $(DASHBOARD_WEB_DIR) && E2E_VISUAL=1 npx playwright test tests/e2e/visual.spec.ts
+
+# Explicit baseline refresh. Run this by hand after reviewing the diff, then
+# commit the PNGs with the same PR. Never part of `ci` or `e2e-visual`.
+e2e-visual-update: $(DASHBOARD_NODE_MODULES)
+	cd $(DASHBOARD_WEB_DIR) && E2E_VISUAL=1 E2E_VISUAL_UPDATE=1 npx playwright test tests/e2e/visual.spec.ts
+
+# Append/replace the PR body's `## Evidence` block from the latest (or SHA=
+# supplied) manifest. PR=<number> selects a PR when the current branch has
+# more than one; GH auth is the ambient `gh` identity.
+e2e-visual-report: $(DASHBOARD_NODE_MODULES)
+	cd $(DASHBOARD_WEB_DIR) && node scripts/visual-report.mjs \
+		$(if $(SHA),--sha $(SHA),) $(if $(PR),--pr $(PR),)
 
 # Install Playwright's browser binaries + OS libs (requires sudo).
 dashboard-e2e-install:
