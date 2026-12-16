@@ -1,0 +1,324 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Dashboard UI v2 — mockup board</title>
+<style>
+  :root{
+    --bg:#080a0d; --panel:#101318; --panel-2:#151a21; --card:#1b222b;
+    --line:#2a3440; --text:#eef2f5; --muted:#8e9aa7; --faint:#61707d;
+    --accent:#69e6c6; --accent-2:#83b7ff; --warn:#f0b66b; --danger:#ff7f8a;
+    --radius:16px;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:
+      radial-gradient(900px 500px at 10% -10%,rgba(105,230,198,.10),transparent 60%),
+      radial-gradient(900px 600px at 90% 0%,rgba(131,183,255,.08),transparent 55%),
+      var(--bg);
+    color:var(--text);font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+  .board{max-width:1500px;margin:0 auto;padding:32px 24px 60px}
+  .board-head{display:flex;gap:20px;align-items:flex-start;justify-content:space-between;margin-bottom:28px}
+  .board-head h1{font-size:26px;line-height:1.15;margin:0 0 6px;letter-spacing:-.02em}
+  .board-head p{margin:0;color:var(--muted);font-size:14px;max-width:760px}
+  .stamp{border:1px solid var(--line);border-radius:999px;padding:6px 12px;font-size:11px;color:var(--muted);white-space:nowrap}
+  .legend{display:flex;flex-wrap:wrap;gap:10px;margin:0 0 30px}
+  .legend span{font-size:12px;border:1px solid var(--line);background:var(--panel);border-radius:10px;padding:7px 10px;color:var(--muted)}
+  .legend b{color:var(--text)}
+  .screen{margin:0 0 42px}
+  .screen-title{display:flex;align-items:center;gap:12px;margin:0 0 14px}
+  .screen-title h2{font-size:19px;margin:0;letter-spacing:-.01em}
+  .screen-title span{color:var(--muted);font-size:12px}
+  .variants{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:18px}
+  .mock{border:1px solid var(--line);border-radius:22px;background:rgba(16,19,24,.78);padding:14px;min-width:0}
+  .mock-head{display:flex;align-items:center;gap:8px;margin:-2px 0 10px}
+  .tag{display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;border-radius:8px;font-weight:700;font-size:12px;background:var(--accent);color:#04221b}
+  .tag.b{background:var(--accent-2);color:#07162c}
+  .tag.c{background:var(--warn);color:#24180a}
+  .mock-head strong{font-size:13px}
+  .mock-head em{color:var(--muted);font-size:11px;font-style:normal;margin-left:auto}
+  .caption{font-size:11px;line-height:1.45;color:var(--muted);margin:0 0 10px}
+  .phone{border:1px solid var(--line);border-radius:20px;background:var(--panel);overflow:hidden;min-height:540px;display:flex;flex-direction:column}
+  .appbar{display:flex;align-items:center;gap:8px;padding:12px 14px;border-bottom:1px solid var(--line);background:rgba(10,13,16,.7)}
+  .appbar .brand{font-size:12px;font-weight:700;letter-spacing:.02em}
+  .appbar .sub{font-size:10px;color:var(--muted)}
+  .appbar .dot{width:7px;height:7px;border-radius:50%;background:var(--accent);box-shadow:0 0 0 4px rgba(105,230,198,.12)}
+  .appbar .right{margin-left:auto;font-size:10px;color:var(--muted);border:1px solid var(--line);border-radius:8px;padding:3px 6px}
+  .scroll{padding:12px;display:flex;flex-direction:column;gap:9px;min-height:0;flex:1;overflow:hidden}
+  .bottomnav{display:grid;grid-template-columns:repeat(4,1fr);border-top:1px solid var(--line);background:rgba(10,13,16,.82);padding:7px 4px 8px}
+  .bottomnav span{font-size:9px;text-align:center;color:var(--faint);display:flex;flex-direction:column;gap:2px;align-items:center}
+  .bottomnav span b{font-size:13px;color:var(--muted);line-height:1}
+  .bottomnav span.on{color:var(--text)}
+  .bottomnav span.on b{color:var(--accent)}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:10px}
+  .card.flat{background:transparent;border-style:dashed}
+  .row{display:flex;align-items:center;gap:8px}
+  .row .grow{flex:1;min-width:0}
+  .title{font-size:12px;font-weight:650;letter-spacing:-.01em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .meta{font-size:9.5px;line-height:1.5;color:var(--muted);margin-top:4px}
+  .muted{color:var(--muted)}
+  .pill{display:inline-flex;align-items:center;gap:5px;border:1px solid var(--line);background:rgba(255,255,255,.03);border-radius:999px;padding:3px 7px;font-size:9px;color:var(--muted);white-space:nowrap}
+  .pill.ok{border-color:rgba(105,230,198,.35);background:rgba(105,230,198,.08);color:#9ff5dd}
+  .pill.warn{border-color:rgba(240,182,107,.35);background:rgba(240,182,107,.08);color:#ffd29a}
+  .pill.danger{border-color:rgba(255,127,138,.35);background:rgba(255,127,138,.08);color:#ffb3bb}
+  .btn{display:inline-flex;align-items:center;justify-content:center;gap:5px;border-radius:9px;border:1px solid var(--line);background:rgba(255,255,255,.04);color:var(--text);font-size:9.5px;padding:5px 8px}
+  .btn.primary{background:var(--accent);border-color:var(--accent);color:#032018;font-weight:700}
+  .btn.blue{background:var(--accent-2);border-color:var(--accent-2);color:#04152b;font-weight:700}
+  .btn.ghost{background:transparent;color:var(--muted)}
+  .bubble{border-radius:12px;padding:8px 9px;font-size:10.5px;line-height:1.45;max-width:88%}
+  .bubble.user{background:rgba(131,183,255,.10);border:1px solid rgba(131,183,255,.22);align-self:flex-end}
+  .bubble.agent{background:rgba(255,255,255,.035);border:1px solid var(--line);align-self:flex-start}
+  .bubble strong{font-weight:650}
+  .toolcall{display:flex;align-items:center;gap:6px;border:1px solid rgba(105,230,198,.26);background:rgba(105,230,198,.07);border-radius:10px;padding:6px 8px;font:10px ui-monospace,SFMono-Regular,Menlo,monospace;color:#b8f5e8}
+  .toolcall .spin{animation:pulse 1.2s infinite ease-in-out}
+  @keyframes pulse{0%,100%{opacity:1}50%{opacity:.25}}
+  .composer{display:flex;gap:6px;align-items:center;border-top:1px solid var(--line);padding:8px;background:rgba(9,12,15,.82)}
+  .composer .input{flex:1;border:1px solid var(--line);border-radius:9px;background:var(--panel-2);padding:7px 8px;font-size:10px;color:var(--muted)}
+  .chips{display:flex;gap:5px;flex-wrap:wrap}
+  .kpis{display:grid;grid-template-columns:repeat(3,1fr);gap:5px}
+  .kpi{background:var(--panel-2);border:1px solid var(--line);border-radius:9px;padding:6px;text-align:center}
+  .kpi b{font-size:12px}
+  .kpi span{display:block;font-size:8px;color:var(--faint);letter-spacing:.06em;text-transform:uppercase;margin-bottom:2px}
+  .sectionlabel{font-size:9px;color:var(--faint);letter-spacing:.08em;text-transform:uppercase;margin:1px 0 2px}
+  .tabs{display:flex;gap:4px;border:1px solid var(--line);border-radius:10px;background:var(--panel-2);padding:3px}
+  .tabs span{flex:1;text-align:center;font-size:9px;padding:4px 3px;color:var(--muted);border-radius:7px}
+  .tabs span.on{background:rgba(105,230,198,.12);color:#aef5e5}
+  .rail{display:flex;gap:5px;align-items:center}
+  .rail .sep{height:1px;flex:1;background:var(--line)}
+  .split{display:grid;grid-template-columns:1.05fr .95fr;gap:7px}
+  .artifact{border:1px dashed rgba(131,183,255,.4);background:rgba(131,183,255,.05);border-radius:10px;padding:7px;font-size:9.5px;color:#b7d5ff;min-height:64px}
+  .artifact b{font-size:10px;color:#e8f3ff;display:block;margin-bottom:3px}
+  .code{font:9px ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--muted);line-height:1.45;white-space:pre-wrap}
+  .divider{height:1px;background:var(--line);margin:2px 0}
+  .decision{border-color:rgba(240,182,107,.32);background:linear-gradient(180deg,rgba(240,182,107,.08),rgba(240,182,107,.02))}
+  .decision .title{color:#ffe0b0}
+  .queue-dot{width:6px;height:6px;border-radius:50%;background:var(--warn);flex:0 0 auto}
+  .footnote{font-size:10px;color:var(--faint);line-height:1.55;margin-top:10px;border-top:1px dashed var(--line);padding-top:8px}
+  .variant-a .phone{background:#111419}
+  .variant-a .appbar{background:#15191f}
+  .variant-a .tabs span.on{background:#262f39;color:#fff}
+  .variant-b .phone{border-color:#34414f;box-shadow:0 0 0 1px rgba(131,183,255,.08)}
+  .variant-b .appbar{background:#0b1016}
+  .variant-b .card{background:#18222c}
+  .variant-c .phone{background:linear-gradient(180deg,#0d1217,#0a0d11);border-color:rgba(105,230,198,.35);box-shadow:0 0 0 1px rgba(105,230,198,.08)}
+  .variant-c .card{background:#151c22;border-color:#2c3b45}
+  .variant-c .composer{background:linear-gradient(180deg,rgba(9,12,15,.9),rgba(105,230,198,.04))}
+  .variant-c .toolcall{border-color:rgba(105,230,198,.5);background:rgba(105,230,198,.10)}
+  @media(max-width:1040px){.variants{grid-template-columns:1fr}.board-head{flex-direction:column}.legend{flex-direction:column}}
+</style>
+</head>
+<body>
+<main class="board">
+  <header class="board-head">
+    <div>
+      <h1>maquinista dashboard — UI v2 mockup board</h1>
+      <p>One board, three labeled variants, chosen by eye. Design final before code. Static/offline; no network at open time. Scope: Brisar mobile shell language × Muse/Grok bot affordances.</p>
+    </div>
+    <div class="stamp">docs/design/dashboard-ui-v2.md</div>
+  </header>
+
+  <div class="legend">
+    <span><b>A</b> — Restyle in place: cards on today's islands.</span>
+    <span><b>B</b> — Shell rewrite: Brisar mobile shell, surfaces re-ranked.</span>
+    <span><b>C</b> — Chat-first console: transcript is the dashboard.</span>
+  </div>
+
+  <!-- ================= SCREEN 1: RUN ================= -->
+  <section class="screen">
+    <div class="screen-title"><h2>1 · Run / agent detail</h2><span>the screen that decides whether this is a console or a monitoring page</span></div>
+    <div class="variants">
+
+      <!-- A -->
+      <article class="mock variant-a">
+        <div class="mock-head"><span class="tag">A</span><strong>Run — restyle in place</strong><em>today's tabs</em></div>
+        <p class="caption">Dark cards and rounder radii, but the transcript is still the first of three sibling tabs and the composer sits under the tab bar.</p>
+        <div class="phone">
+          <div class="appbar"><span class="dot"></span><span class="brand">maquinista</span><span class="sub">/agents/coder</span><span class="right">☾</span></div>
+          <div class="scroll">
+            <div class="row"><span class="title">coder</span><span class="pill">tmux</span><span class="pill ok">working</span><span class="btn ghost" style="margin-left:auto">Actions…</span></div>
+            <div class="tabs"><span class="on">Chat</span><span>Workspaces</span><span>VM</span></div>
+            <div class="bubble agent"><strong>Reviewing the PR.</strong><br>I’ve checked the migration, running the test suite now.</div>
+            <div class="bubble user">ship it</div>
+            <div class="bubble agent">Locally green. Opening the merge request next.</div>
+            <div class="card flat"><div class="sectionlabel">Fleet panels still on this page</div><div class="meta">Workspaces · VM · audit — each a full separate tab, none visible beside the run.</div></div>
+          </div>
+          <div class="composer"><div class="chips"><span class="pill">ship it</span><span class="pill">try again</span><span class="pill">stop</span></div></div>
+          <div class="composer"><div class="input">Message coder</div><span class="btn">Send</span></div>
+          <div class="bottomnav"><span class="on"><b>◈</b>Agents</span><span><b>▤</b>Inbox</span><span><b>◷</b>Jobs</span><span><b>☑</b>Operator</span></div>
+        </div>
+      </article>
+
+      <!-- B -->
+      <article class="mock variant-b">
+        <div class="mock-head"><span class="tag b">B</span><strong>Run — shell rewrite</strong><em>surface re-ranked</em></div>
+        <p class="caption">Brisar shell: one scroll, run identity fixed at top, transcript becomes the default surface. Context and history move behind a segmented control; actions live in the thumb zone.</p>
+        <div class="phone">
+          <div class="appbar"><span class="dot"></span><span class="brand">coder</span><span class="sub">working · 2s ago</span><span class="right">⋯</span></div>
+          <div class="scroll">
+            <div class="tabs"><span class="on">Run</span><span>Context</span><span>History</span></div>
+            <div class="bubble user">ship it</div>
+            <div class="bubble agent"><strong>Reviewing the PR.</strong><br>Migration checked. Test suite running now.</div>
+            <div class="toolcall"><span>✓</span><span>bash</span><span style="opacity:.6">npm test -- --runInBand</span><span style="margin-left:auto">42.1s</span></div>
+            <div class="bubble agent">Locally green. Opening the merge request next.</div>
+            <div class="card"><div class="row"><span class="title">Next likely asks</span><span class="pill warn" style="margin-left:auto">1 approval</span></div><div class="chips" style="margin-top:7px"><span class="pill">Approve merge</span><span class="pill">Show diff</span><span class="pill">Stop</span></div></div>
+            <div class="card"><div class="row"><span class="title">Context</span><span class="pill" style="margin-left:auto">workspace · VM</span></div><div class="meta">Worktree project-b · main · egress 3 allowed / 0 blocked</div></div>
+          </div>
+          <div class="composer"><div class="input">Message coder</div><span class="btn primary">Send</span></div>
+          <div class="bottomnav"><span class="on"><b>◈</b>Agents</span><span><b>▤</b>Signals</span><span><b>◷</b>Routines</span><span><b>☑</b>Decisions</span></div>
+        </div>
+      </article>
+
+      <!-- C -->
+      <article class="mock variant-c">
+        <div class="mock-head"><span class="tag c">C</span><strong>Run — chat-first console</strong><em>transcript is the screen</em></div>
+        <p class="caption">The transcript is the product. Tool calls are inline run cards, the artifact panel sits beside the conversation on desktop and as a sheet on phone, and bottom nav is the console, not four peer dashboards.</p>
+        <div class="phone">
+          <div class="appbar"><span class="dot"></span><span class="brand">coder</span><span class="sub">run 128 · PR #205</span><span class="right">Artifact ⤢</span></div>
+          <div class="scroll">
+            <div class="split">
+              <div style="display:flex;flex-direction:column;gap:9px">
+                <div class="bubble user">ship it</div>
+                <div class="bubble agent"><strong>Reviewing the PR.</strong><br>Migration checked. Test suite running now.</div>
+                <div class="toolcall"><span class="spin">···</span><span>bash</span><span style="opacity:.6">npm test</span><span style="margin-left:auto">running</span></div>
+                <div class="bubble agent">Locally green. Opening the merge request next.</div>
+                <div class="card decision"><div class="row"><span class="queue-dot"></span><span class="title">Approval needed — merge coder/MAQ-377</span></div><div class="meta">Independent review passed · 1 human decision · age 4m</div><div class="chips" style="margin-top:7px"><span class="btn primary">Approve</span><span class="btn">Request changes</span><span class="btn ghost">Ask context</span></div></div>
+              </div>
+              <div class="artifact"><b>Artifact</b>PR #205 · diff 6 files<br><span class="code">+ docs/design/…md<br>+ dashboard-ui-v2-mockup.html<br>~ README.md</span><div style="margin-top:6px"><span class="pill">open diff</span></div></div>
+            </div>
+            <div class="card flat"><div class="sectionlabel">Run history · coder</div><div class="meta">#205 review → merge queue · #204 merged 2h ago · #203 requested changes 1d ago</div></div>
+          </div>
+          <div class="composer"><div class="chips"><span class="pill">Approve merge</span><span class="pill">Show diff</span><span class="pill">Stop run</span></div></div>
+          <div class="composer"><div class="input">Message coder or ask for another run</div><span class="btn primary">Send</span></div>
+          <div class="bottomnav"><span class="on"><b>◈</b>Conversations</span><span><b>▦</b>Fleet</span><span><b>▤</b>Signals</span><span><b>☑</b>Approvals</span></div>
+        </div>
+      </article>
+    </div>
+  </section>
+
+  <!-- ================= SCREEN 2: FLEET ================= -->
+  <section class="screen">
+    <div class="screen-title"><h2>2 · Fleet / agents</h2><span>the first scroll: dashboards or runs?</span></div>
+    <div class="variants">
+
+      <!-- A -->
+      <article class="mock variant-a">
+        <div class="mock-head"><span class="tag">A</span><strong>Fleet — restyle in place</strong><em>four blocks</em></div>
+        <p class="caption">KPI tiles, run cards, sandbox budget and pod health all remain stacked before the operator sees a run. The page is prettier; the priority order is unchanged.</p>
+        <div class="phone">
+          <div class="appbar"><span class="dot"></span><span class="brand">maquinista</span><span class="sub">agents</span><span class="right">☾</span></div>
+          <div class="scroll">
+            <div class="kpis">
+              <div class="kpi"><span>Active</span><b>4/9</b></div><div class="kpi"><span>Messages</span><b>128</b></div><div class="kpi"><span>Today</span><b>$3.20</b></div>
+              <div class="kpi"><span>Tokens in</span><b>82k</b></div><div class="kpi"><span>Tokens out</span><b>21k</b></div><div class="kpi"><span>Month proj.</span><b>$71</b></div>
+            </div>
+            <div class="sectionlabel">Agents</div>
+            <div class="card"><div class="row"><span class="pill ok">●</span><span class="title">coder</span><span class="pill">tmux</span><span class="pill" style="margin-left:auto">3</span></div><div class="meta">last seen 2s ago · “Locally green. Opening the merge request next.”</div><div class="chips" style="margin-top:6px"><span class="pill">#executor</span><span class="pill">#coder</span></div></div>
+            <div class="card"><div class="row"><span class="pill warn">●</span><span class="title">reviewer</span><span class="pill">vm</span><span class="pill warn" style="margin-left:auto">running</span></div><div class="meta">last seen 48s ago · “Requested changes on MAQ-371.”</div></div>
+            <div class="card"><div class="row"><span class="title">Sandbox</span><span class="pill warn" style="margin-left:auto">71% budget</span></div><div class="meta">GC overlays (24h) · egress audit: 0 blocked</div></div>
+            <div class="card flat"><div class="meta">UI uptime 2h 14m · version 0.9.1 · pid 4412</div></div>
+          </div>
+          <div class="bottomnav"><span class="on"><b>◈</b>Agents</span><span><b>▤</b>Inbox</span><span><b>◷</b>Jobs</span><span><b>☑</b>Operator</span></div>
+        </div>
+      </article>
+
+      <!-- B -->
+      <article class="mock variant-b">
+        <div class="mock-head"><span class="tag b">B</span><strong>Fleet — shell rewrite</strong><em>runs first</em></div>
+        <p class="caption">Brisar card-first list: runs are the first scroll, each card carries the last message and state. KPIs/infra collapse into a drawer, not a hero block.</p>
+        <div class="phone">
+          <div class="appbar"><span class="dot"></span><span class="brand">Fleet</span><span class="sub">4 running · 9 total</span><span class="right">＋</span></div>
+          <div class="scroll">
+            <div class="card"><div class="row"><span class="pill ok">●</span><span class="title">coder</span><span class="pill">working</span><span class="pill" style="margin-left:auto">2s</span></div><div class="meta">“Locally green. Opening the merge request next.”</div><div class="chips" style="margin-top:7px"><span class="btn primary">Open run</span><span class="btn">History</span></div></div>
+            <div class="card"><div class="row"><span class="pill warn">●</span><span class="title">reviewer</span><span class="pill">working</span><span class="pill warn" style="margin-left:auto">48s</span></div><div class="meta">“Requested changes on MAQ-371.” · vm running</div><div class="chips" style="margin-top:7px"><span class="btn primary">Open run</span><span class="btn">History</span></div></div>
+            <div class="card"><div class="row"><span class="pill danger">●</span><span class="title">digest</span><span class="pill danger">parked</span><span class="pill" style="margin-left:auto">1h</span></div><div class="meta">Waiting on human approval · job daily-digest</div><div class="chips" style="margin-top:7px"><span class="btn primary">Decide</span><span class="btn">Open run</span></div></div>
+            <div class="card flat"><div class="row"><span class="title">Fleet details</span><span class="pill" style="margin-left:auto">KPIs · sandbox · health</span></div></div>
+          </div>
+          <div class="bottomnav"><span class="on"><b>◈</b>Agents</span><span><b>▤</b>Signals</span><span><b>◷</b>Routines</span><span><b>☑</b>Decisions</span></div>
+        </div>
+      </article>
+
+      <!-- C -->
+      <article class="mock variant-c">
+        <div class="mock-head"><span class="tag c">C</span><strong>Fleet — chat-first console</strong><em>continue, then discover</em></div>
+        <p class="caption">Fleet is a view inside the console. The top card is "continue where you left off", then persistent run history per agent. Metrics live behind the fleet disclosure.</p>
+        <div class="phone">
+          <div class="appbar"><span class="dot"></span><span class="brand">Fleet</span><span class="sub">conversations + runs</span><span class="right">＋ New run</span></div>
+          <div class="scroll">
+            <div class="card" style="border-color:rgba(105,230,198,.38);background:rgba(105,230,198,.06)">
+              <div class="row"><span class="pill ok">continue</span><span class="title" style="margin-left:auto">coder · run 128</span></div>
+              <div class="meta">“Locally green. Opening the merge request next.” · 2s ago</div>
+              <div class="chips" style="margin-top:8px"><span class="btn primary">Open transcript</span><span class="btn">Approve if ready</span></div>
+            </div>
+            <div class="card"><div class="row"><span class="pill warn">●</span><span class="title">reviewer</span><span class="pill" style="margin-left:auto">history 34 runs</span></div><div class="meta">run 77 · parked on MAQ-371 · last 48s ago</div></div>
+            <div class="card"><div class="row"><span class="pill danger">●</span><span class="title">digest</span><span class="pill" style="margin-left:auto">history 12 runs</span></div><div class="meta">run 41 · waiting for a human · job daily-digest</div></div>
+            <div class="card"><div class="row"><span class="title">Archived runs</span><span class="pill" style="margin-left:auto">204 → 128</span></div><div class="meta">per-agent timeline, reopen any run in place</div></div>
+            <div class="card flat"><div class="sectionlabel">Fleet details</div><div class="meta">4/9 active · $3.20 today · sandbox 71% · pod healthy</div></div>
+          </div>
+          <div class="bottomnav"><span><b>◈</b>Conversations</span><span class="on"><b>▦</b>Fleet</span><span><b>▤</b>Signals</span><span><b>☑</b>Approvals</span></div>
+        </div>
+      </article>
+    </div>
+  </section>
+
+  <!-- ================= SCREEN 3: DECISIONS ================= -->
+  <section class="screen">
+    <div class="screen-title"><h2>3 · Decisions / operator + signals</h2><span>what does the human owe the machine?</span></div>
+    <div class="variants">
+
+      <!-- A -->
+      <article class="mock variant-a">
+        <div class="mock-head"><span class="tag">A</span><strong>Decisions — restyle in place</strong><em>two islands</em></div>
+        <p class="caption">Operator and Inbox remain separate peer pages; operator cards are read-only snapshots that link to Linear. The human still leaves the product to act.</p>
+        <div class="phone">
+          <div class="appbar"><span class="dot"></span><span class="brand">maquinista</span><span class="sub">operator</span><span class="right">☾</span></div>
+          <div class="scroll">
+            <div class="card"><div class="row"><span class="pill">MAQ-60</span><span class="pill danger" style="margin-left:auto">operator</span></div><div class="meta"><strong style="color:#fff">Walk the P0 premise gate</strong><br>age 4d · last event: aging re-ping · state Todo</div><div class="chips" style="margin-top:7px"><span class="btn ghost">Open in Linear ↗</span></div></div>
+            <div class="card"><div class="row"><span class="pill">MAQ-377</span><span class="pill danger" style="margin-left:auto">operator</span></div><div class="meta"><strong style="color:#fff">Dashboard UI v2: design direction</strong><br>age 2h · last event: review needed · state In Review</div></div>
+            <div class="card flat"><div class="sectionlabel">Go to Inbox</div><div class="meta">Webhook and scheduled job triggers — pending, in-flight, failed. Separate page, separate reply composer.</div></div>
+          </div>
+          <div class="bottomnav"><span><b>◈</b>Agents</span><span><b>▤</b>Inbox</span><span><b>◷</b>Jobs</span><span class="on"><b>☑</b>Operator</span></div>
+        </div>
+      </article>
+
+      <!-- B -->
+      <article class="mock variant-b">
+        <div class="mock-head"><span class="tag b">B</span><strong>Decisions — shell rewrite</strong><em>one queue</em></div>
+        <p class="caption">A single Decisions destination combines approvals and signals, plain-language labels and thumb-zone verbs. Links out survive only as secondary.</p>
+        <div class="phone">
+          <div class="appbar"><span class="dot"></span><span class="brand">Decisions</span><span class="sub">2 approvals · 3 signals</span><span class="right">☾</span></div>
+          <div class="scroll">
+            <div class="sectionlabel">Needs a human</div>
+            <div class="card decision"><div class="row"><span class="queue-dot"></span><span class="title">MAQ-377 · pick a dashboard direction</span><span class="pill warn" style="margin-left:auto">2h</span></div><div class="meta">Operator · design final before code</div><div class="chips" style="margin-top:7px"><span class="btn primary">Pick A/B/C</span><span class="btn">Open run</span><span class="btn ghost">Linear ↗</span></div></div>
+            <div class="card decision"><div class="row"><span class="queue-dot"></span><span class="title">MAQ-60 · walk the P0 premise gate</span><span class="pill danger" style="margin-left:auto">4d</span></div><div class="meta">Operator · aging re-ping · state Todo</div><div class="chips" style="margin-top:7px"><span class="btn primary">Accept</span><span class="btn">Ask context</span></div></div>
+            <div class="sectionlabel">Signals</div>
+            <div class="card"><div class="row"><span class="pill">webhook</span><span class="title">reviewer</span><span class="pill" style="margin-left:auto">pending</span></div><div class="meta">“CI failed on MAQ-371 — rerun?” · 2m ago</div><div class="chips" style="margin-top:7px"><span class="btn primary">Reply</span><span class="btn">Open run</span></div></div>
+            <div class="card"><div class="row"><span class="pill">scheduled</span><span class="title">digest</span><span class="pill" style="margin-left:auto">in-flight</span></div><div class="meta">daily-digest fired 08:00 · run 41</div></div>
+          </div>
+          <div class="bottomnav"><span><b>◈</b>Agents</span><span><b>▤</b>Signals</span><span><b>◷</b>Routines</span><span class="on"><b>☑</b>Decisions</span></div>
+        </div>
+      </article>
+
+      <!-- C -->
+      <article class="mock variant-c">
+        <div class="mock-head"><span class="tag c">C</span><strong>Decisions — chat-first console</strong><em>in the transcript</em></div>
+        <p class="caption">The decision appears inline in the run that needs it, with the queue as a view for when the operator wants to triage across runs. Signals are destination-aware replies, not a second inbox.</p>
+        <div class="phone">
+          <div class="appbar"><span class="dot"></span><span class="brand">Approvals</span><span class="sub">2 open · oldest 4d</span><span class="right">Filters</span></div>
+          <div class="scroll">
+            <div class="card decision"><div class="row"><span class="queue-dot"></span><span class="title">coder · approve merge PR #205</span><span class="pill warn" style="margin-left:auto">4m</span></div><div class="meta">Inline in run 128 · independent review passed · artifact diff available</div><div class="chips" style="margin-top:7px"><span class="btn primary">Approve</span><span class="btn">Request changes</span><span class="btn ghost">Open transcript</span></div></div>
+            <div class="card decision"><div class="row"><span class="queue-dot"></span><span class="title">reviewer · walk the P0 premise gate</span><span class="pill danger" style="margin-left:auto">4d</span></div><div class="meta">Inline in run 77 · aging re-ping · asking the operator to confirm the premise</div><div class="chips" style="margin-top:7px"><span class="btn primary">Confirm</span><span class="btn">Ask context</span></div></div>
+            <div class="sectionlabel">Signals needing a reply</div>
+            <div class="card"><div class="row"><span class="pill">webhook</span><span class="title">reviewer</span><span class="pill" style="margin-left:auto">2m</span></div><div class="meta">“CI failed on MAQ-371 — rerun?” · reply lands in reviewer’s run</div><div class="chips" style="margin-top:7px"><span class="btn primary">Reply</span><span class="btn">Dismiss</span></div></div>
+            <div class="card flat"><div class="sectionlabel">Run history keeps the decision</div><div class="meta">Approvals resolved in the transcript are retained per agent — no separate audit island.</div></div>
+          </div>
+          <div class="composer"><div class="chips"><span class="pill">Approve</span><span class="pill">Request changes</span><span class="pill">Reply to signal</span></div></div>
+          <div class="bottomnav"><span><b>◈</b>Conversations</span><span><b>▦</b>Fleet</span><span><b>▤</b>Signals</span><span class="on"><b>☑</b>Approvals</span></div>
+        </div>
+      </article>
+    </div>
+  </section>
+
+  <p class="footnote">Board is illustrative, not implementation. It intentionally omits code, tokens and copy decisions beyond labels needed to distinguish A/B/C. Open <code>docs/design/dashboard-ui-v2.md</code> for the route inventory, component classification, comparison matrix, costs and the decisions needed before an implementation card exists.</p>
+</main>
+</body>
+</html>
