@@ -324,13 +324,16 @@ func TestLiveWorkerAgents(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	mustExec(t, pool, `INSERT INTO tasks (id, title) VALUES ('t1','one'), ('t2','two')`)
+	mustExec(t, pool, `INSERT INTO tasks (id, title) VALUES ('t1','one'), ('t2','two'), ('t3','three'), ('t4','four')`)
 	mustExec(t, pool, `
 		INSERT INTO agents (id, tmux_session, tmux_window, task_id, status) VALUES
 		('impl-1', 'maquinista', 'w1', 't1', 'working'),  -- mid-flight → reported
 		('impl-2', 'maquinista', 'w2', 't2', 'dead'),     -- dead → ignored
-		('idle-1', 'maquinista', 'w3', NULL, 'working')   -- not task-bound → ignored
+		('idle-1', 'maquinista', 'w3', NULL, 'working'),  -- not task-bound → ignored
+		('park-1', 'maquinista', 'w4', 't3', 'stopped'),  -- parked, pane gone → ignored
+		('arch-1', 'maquinista', '',   't4', 'archived')  -- archived, pane gone → ignored
 	`)
+	mustExec(t, pool, `UPDATE tasks SET status='done' WHERE id IN ('t3','t4')`)
 
 	got, err := liveWorkerAgents(ctx, pool)
 	if err != nil {
@@ -340,14 +343,15 @@ func TestLiveWorkerAgents(t *testing.T) {
 		t.Errorf("liveWorkerAgents() = %v, want [impl-1]", got)
 	}
 
-	// Retire the worker → deploy becomes safe (swap between rounds).
+	// Retire the worker → deploy becomes safe (swap between rounds). The
+	// parked/archived rows stay behind and must NOT keep the gate closed.
 	mustExec(t, pool, `UPDATE agents SET status='dead' WHERE id='impl-1'`)
 	got, err = liveWorkerAgents(ctx, pool)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(got) != 0 {
-		t.Errorf("after retire liveWorkerAgents() = %v, want empty", got)
+		t.Errorf("after retire liveWorkerAgents() = %v, want empty (parked rows hold the uq slot, not a pane)", got)
 	}
 }
 
