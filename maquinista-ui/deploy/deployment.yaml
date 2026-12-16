@@ -75,7 +75,13 @@ spec:
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
+            # The image declares `USER node`, a name the kubelet cannot map to
+            # a uid on its own: with runAsNonRoot alone the container dies with
+            # CreateContainerConfigError ("non-numeric user"). Pin the uid the
+            # node:22-alpine base uses so the non-root check is verifiable.
             runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
             capabilities:
               drop: ["ALL"]
           volumeMounts:
