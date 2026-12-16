@@ -29,8 +29,11 @@ Two constraints shape the mechanism:
    would kill a deploy child before the binary swap. The trigger must therefore
    start an independent unit.
 2. **A restart is destructive to tmux panes.** The deploy verb already refuses
-   `agents WHERE task_id IS NOT NULL AND status != 'dead'`. Post-merge automation
-   must turn that refusal into "wait, then retry", never into "restart anyway".
+   while a live task-bound agent exists — `agents WHERE task_id IS NOT NULL AND
+   status IN ('running','idle','working','spawning')`, the liveness predicate
+   (`taskscheduler.LiveAgentStatusSQL()`), not the `uq_agents_task_live`
+   uniqueness predicate. Post-merge automation must turn that refusal into
+   "wait, then retry", never into "restart anyway".
 
 ## Options considered
 
@@ -76,7 +79,8 @@ survive the stop/start it performs.
 ### 3. Drain gate (`--wait-idle`)
 
 Before the destructive restart, `--wait-idle` polls two facts from Postgres:
-no live task-bound agent (`tasks.task_id IS NOT NULL AND status != 'dead'`) and
+no live task-bound agent (`tasks.task_id IS NOT NULL AND status IN
+('running','idle','working','spawning')`) and
 no `merge_queue` row in `pending`/`merging`. It waits up to
 `MAQUINISTA_DEPLOY_WAIT_TIMEOUT` (default 6h, env-tunable), then refuses rather
 than restart under work. Because the build can take minutes, the gate is checked

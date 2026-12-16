@@ -25,6 +25,7 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/deploy"
 	"github.com/maquinista-labs/maquinista/internal/git"
 	"github.com/maquinista-labs/maquinista/internal/pipeline"
+	"github.com/maquinista-labs/maquinista/internal/taskscheduler"
 	"github.com/spf13/cobra"
 )
 
@@ -136,7 +137,9 @@ func runDeploy(cmd *cobra.Command, args []string) error {
 	}
 
 	// Guard 3: workers mid-flight. Restart kills every tmux pane,
-	// decapitating task-bound agents mid-task. --wait-idle turns the refusal
+	// decapitating task-bound agents mid-task. "Mid-flight" is the liveness
+	// predicate (running/idle/working/spawning), never the uq slot
+	// predicate — see liveWorkerAgents. --wait-idle turns the refusal
 	// into a drain wait (the post-merge service uses this mode); --yes keeps
 	// its explicit override meaning.
 	if deployWaitIdle {
@@ -431,11 +434,17 @@ func orchestratorSessionName() string {
 	return "maquinista"
 }
 
-// liveWorkerAgents returns agent ids that are task-bound and not dead —
-// exactly the uq_agents_task_live predicate. These are the workers a
-// restart would decapitate mid-task.
+// liveWorkerAgents returns agent ids whose pane a restart would decapitate:
+// task-bound AND actually live. The liveness predicate is
+// taskscheduler.LiveAgentStatusSQL(), NOT the uq_agents_task_live uniqueness
+// predicate (`status != 'dead'`): parked rows ('stopped'/'archived') still
+// hold the uq slot for claim purposes, but their pane is already gone — the
+// taskscheduler releases them on re-claim. Counting them here wedged the
+// deploy gate on zombie rows while the pipeline was in fact empty (993
+// consecutive "waiting for pipeline idle" polls, every merge of the day
+// queued behind it).
 func liveWorkerAgents(ctx context.Context, p *pgxpool.Pool) ([]string, error) {
-	rows, err := p.Query(ctx, `SELECT id FROM agents WHERE task_id IS NOT NULL AND status != 'dead' ORDER BY id`)
+	rows, err := p.Query(ctx, `SELECT id FROM agents WHERE task_id IS NOT NULL AND status IN (`+taskscheduler.LiveAgentStatusSQL()+`) ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
