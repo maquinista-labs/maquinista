@@ -403,3 +403,70 @@ func TestParkVerdictDiagnosis_NewestParkNoteWins(t *testing.T) {
 		t.Fatalf("diagnosis = %q, want VERDICT: approve", got)
 	}
 }
+
+// TestVerdictPass_DiscardsLateVerdictAfterFirstTokenGiveUp is the MAQ-374
+// regression: a reviewer whose sidecar declared the first-token stall FINAL
+// may still emit a late verdict from the abandoned request. That verdict must
+// neither count as a review round nor park the task at the round cap. The
+// leg retires as the same infra class the watchdog uses, and dispatch
+// re-issues the SAME round.
+func TestVerdictPass_DiscardsLateVerdictAfterFirstTokenGiveUp(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	seedReviewTask(t, pool, "fg", "uuid-fg", "/tmp/wt-fg")
+	seedReviewer(t, pool, "reviewer-fg", "fg")
+	execOK(t, pool, `UPDATE tasks SET review_rounds = 3 WHERE id = 'fg'`)
+
+	// The sidecar's give-up observation, then the model finally answers (the
+	// reported 19:16 stall → 19:18 request_changes pair). The transcript
+	// growth AFTER the observation is exactly the late-token shape.
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, agent_id, kind, content, cause, created_at)
+		VALUES ('fg', 'reviewer-fg', 'observation', $1, $2, NOW() - interval '1 minute')
+	`, "first-token stall: no transcript activity within 2m after drive — the model never emitted a first token; driver cannot interrupt an in-flight request — no in-place retry possible; "+FirstTokenStallGiveUpClause, CauseFirstTokenStall)
+	execOK(t, pool, `UPDATE agents SET last_transcript_at = NOW() WHERE id = 'reviewer-fg'`)
+	execOK(t, pool, `
+		INSERT INTO agent_outbox (agent_id, content)
+		VALUES ('reviewer-fg', '{"text":"1) tests missing\nVERDICT: request_changes\n"}'::jsonb)
+	`)
+
+	// The give-up stays authoritative despite the late outbox/transcript.
+	if stalled, err := AgentStalledBeforeFirstToken(ctx, pool, "reviewer-fg"); err != nil || !stalled {
+		t.Fatalf("late output after give-up: stalled = %v (err %v), want true", stalled, err)
+	}
+
+	if err := verdictPass(ctx, pool, nil, parkFanout{}, 3, "sess", nil); err != nil {
+		t.Fatalf("verdictPass: %v", err)
+	}
+	if got := taskCol(t, pool, "fg", "status"); got != "review" {
+		t.Fatalf("status after late verdict = %q, want review (never parked on the round cap)", got)
+	}
+	if got := taskCol(t, pool, "fg", "review_rounds"); got != "3" {
+		t.Fatalf("review_rounds after late verdict = %q, want 3 (no round burned)", got)
+	}
+	if n := count(t, pool, `
+		SELECT COUNT(*) FROM task_context
+		WHERE task_id='fg' AND kind='verdict' AND content LIKE 'VERDICT: request_changes%'
+	`); n != 0 {
+		t.Fatalf("request_changes verdict rows = %d, want 0 (late abandoned output discarded)", n)
+	}
+	if got := agentStatus(t, pool, "reviewer-fg"); got != "dead" {
+		t.Fatalf("stalled reviewer status = %q, want dead (retired as infra, not left to emit verdicts)", got)
+	}
+
+	// Dispatch re-issues round 3: the stall retire is the same ledger shape
+	// the watchdog writes, so reviewerStallReuseRound pins the round.
+	sp := &fakeSpawner{t: t, pool: pool, insertRow: true}
+	if err := dispatchPass(ctx, pool, nil, sp, 10*time.Minute); err != nil {
+		t.Fatalf("dispatchPass: %v", err)
+	}
+	if got := taskCol(t, pool, "fg", "review_rounds"); got != "3" {
+		t.Fatalf("review_rounds after re-dispatch = %q, want 3 (same round re-issued)", got)
+	}
+	if n := count(t, pool, `
+		SELECT COUNT(*) FROM agent_inbox
+		WHERE agent_id = 'reviewer-fg-r2' AND external_msg_id = 'review:fg:3'
+	`); n != 1 {
+		t.Fatalf("re-issued review prompt rows = %d, want 1 on round 3", n)
+	}
+}

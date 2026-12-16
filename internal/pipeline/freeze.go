@@ -278,6 +278,20 @@ func AgentStalledBeforeFirstToken(ctx context.Context, pool *pgxpool.Pool, agent
 	if err != nil {
 		return false, err
 	}
+	// A sidecar give-up is terminal evidence even when a late token/outbox
+	// row landed afterwards: the leg was already abandoned as infra and its
+	// output must not be re-classified as lost review work.
+	if lastStall != nil {
+		var stallContent string
+		if err := pool.QueryRow(ctx, `
+			SELECT content FROM task_context
+			WHERE agent_id = $1 AND kind = 'observation' AND cause = $2
+			ORDER BY created_at DESC, id DESC LIMIT 1
+		`, agentID, CauseFirstTokenStall).Scan(&stallContent); err == nil &&
+			strings.Contains(stallContent, FirstTokenStallGiveUpClause) {
+			return true, nil
+		}
+	}
 	if hasOutbox {
 		return false, nil // the leg produced assistant output — not a pre-first-token stall
 	}
@@ -348,6 +362,36 @@ const NeverStreamedSuffix = "; never streamed any output (first_token_stall: the
 // package) and every resolving side share one value and one meaning:
 // "this leg hung before the model's first token".
 const StallCardKind = "first_token_stall"
+
+// FirstTokenStallGiveUpClause is the stable marker carried by the sidecar's
+// FINAL first-token-stall observation (the give-up, as opposed to an in-place
+// retry window). Once this lands the leg has been declared an infrastructure
+// failure: anything it emits later is from a request the system already
+// abandoned. Keep the sidecar content and this consumer on one constant.
+const FirstTokenStallGiveUpClause = "leg left to the freeze watchdog"
+
+// FirstTokenStallGaveUp reports whether the agent's NEWEST first-token-stall
+// observation is the sidecar's give-up. Unlike AgentStalledBeforeFirstToken
+// this deliberately ignores later transcript growth/outbox rows: a token
+// that finally arrives after give-up cannot retroactively make the abandoned
+// leg's verdict a review round. false when the newest observation is an
+// in-place retry (the leg may still recover) or there is none.
+func FirstTokenStallGaveUp(ctx context.Context, pool *pgxpool.Pool, agentID string) (bool, error) {
+	var content string
+	err := pool.QueryRow(ctx, `
+		SELECT content FROM task_context
+		WHERE agent_id = $1 AND kind = 'observation' AND cause = $2
+		ORDER BY created_at DESC, id DESC
+		LIMIT 1
+	`, agentID, CauseFirstTokenStall).Scan(&content)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return strings.Contains(content, FirstTokenStallGiveUpClause), nil
+}
 
 // ParkVerdictDiagnosis answers the parked-card diagnosis contract (MAQ-361):
 // which VERDICT line parked this task, or an explicit statement that no

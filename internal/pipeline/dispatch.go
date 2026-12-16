@@ -1126,6 +1126,25 @@ func verdictPass(ctx context.Context, pool *pgxpool.Pool, g GhRunner, fan parkFa
 		return err
 	}
 	for _, r := range reviewers {
+		// MAQ-374: once the sidecar has given up on a first-token stall, the
+		// leg is an infrastructure failure. A token that finally arrives after
+		// the give-up must not turn the abandoned request into a review round:
+		// retire the leg here (before the verdict is even parsed/posted) and
+		// let dispatch re-issue the same round. The watchdog would otherwise
+		// wait out the freeze bound while the late verdict lands and parks the
+		// task at the round cap with no real review having happened.
+		gaveUp, serr := FirstTokenStallGaveUp(ctx, pool, r.agentID)
+		if serr != nil {
+			log.Printf("pipeline: dispatch: first-token give-up check %s: %v — leaving verdict for the next tick", r.agentID, serr)
+			continue
+		}
+		if gaveUp {
+			log.Printf("pipeline: dispatch: verdict on %s from reviewer %s ignored — sidecar gave up on a first-token stall (no VERDICT counted)", r.taskID, r.agentID)
+			if err := retireGaveUpReviewer(ctx, pool, r, sessionName, killWindow); err != nil {
+				log.Printf("pipeline: dispatch: retire gave-up reviewer %s on %s: %v", r.agentID, r.taskID, err)
+			}
+			continue
+		}
 		verdict, found, malformed := latestVerdict(ctx, pool, r.agentID)
 		if malformed {
 			log.Printf("pipeline: dispatch: reviewer %s emitted a malformed VERDICT line (contract violation) — waiting for a well-formed one", r.agentID)
@@ -1161,6 +1180,48 @@ func verdictPass(ctx context.Context, pool *pgxpool.Pool, g GhRunner, fan parkFa
 		// the needs-human question — emitted inside the applied
 		// transition, so exactly once per verdict.
 		notifyVerdict(ctx, pool, fan, r.taskID, r.taskTitle, verdict, landed, r.round, maxRounds)
+		killReviewerPane(sessionName, r.session, r.window, killWindow)
+	}
+	return nil
+}
+
+// retireGaveUpReviewer disposes of a reviewer whose sidecar declared the
+// first-token stall final (MAQ-374). The retire note uses the watchdog's
+// round-scoped prefix+stall cause so dispatch's reviewerStallReuseRound
+// re-issues the SAME round. The first-token retry budget stays bounded:
+// exhaustion stops the task as an explicit infrastructure failure (status
+// failed), never a Needs Human park. The caller kills the pane only on the
+// winning retire to keep the exactly-once surface intact.
+func retireGaveUpReviewer(ctx context.Context, pool *pgxpool.Pool, r liveReviewer, sessionName string, killWindow func(session, windowID string) error) error {
+	prefix := fmt.Sprintf("watchdog: reviewer frozen (round %d)", r.round)
+	cap := FreezeRespawnCapFromEnv()
+	spent, err := CountStallRetries(ctx, pool, r.taskID, prefix)
+	if err != nil {
+		return err
+	}
+	if spent >= cap {
+		note := fmt.Sprintf("%s — first-token stall: the sidecar gave up before the model emitted a first token; %d first_token_stall retries already spent (cap %d), stopping as infrastructure failure — no VERDICT landed", prefix, spent, cap)
+		human := fmt.Sprintf("the reviewer never received a first token after %d infrastructure retries — stopped the task for an infrastructure failure (not a needs-human verdict). No VERDICT was delivered.", spent)
+		applied, err := RetireFrozenAgentCause(ctx, pool, r.agentID, r.taskID, note, human, CauseFirstTokenStall, func(tx pgx.Tx) error {
+			return StopInfraTx(ctx, tx, r.taskID, "review", note)
+		})
+		if err != nil {
+			return err
+		}
+		if applied {
+			log.Printf("pipeline: dispatch: retired gave-up reviewer %s on %s — first_token_stall retry cap (%d) exhausted, stopped as infra failure", r.agentID, r.taskID, cap)
+			killReviewerPane(sessionName, r.session, r.window, killWindow)
+		}
+		return nil
+	}
+	note := fmt.Sprintf("%s — first-token stall: the sidecar gave up before the model emitted a first token; late output from the abandoned leg discarded — no VERDICT counted%s; auto-retired, same round re-dispatched", prefix, NeverStreamedSuffix)
+	human := "the reviewer hung before the model responded — retired the stalled leg and re-dispatched the same round. Its late output was ignored. No action needed."
+	applied, err := RetireFrozenAgentCause(ctx, pool, r.agentID, r.taskID, note, human, CauseFirstTokenStall, nil)
+	if err != nil {
+		return err
+	}
+	if applied {
+		log.Printf("pipeline: dispatch: retired gave-up reviewer %s on %s — same round will be re-issued (review_rounds untouched)", r.agentID, r.taskID)
 		killReviewerPane(sessionName, r.session, r.window, killWindow)
 	}
 	return nil
