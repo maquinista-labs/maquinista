@@ -41,7 +41,7 @@ spec:
           env:
             # The UI is the only backend it may call.
             - name: ROUTER_URL
-              value: http://maquinista-router.default.svc.cluster.local
+              value: http://maquinista-router.brisaapps.svc.cluster.local
             # Mirror the edge: the public hostname is auth-gated from birth.
             # The page middleware only checks cookie presence; the router is
             # the authority for expiry and credentials.
