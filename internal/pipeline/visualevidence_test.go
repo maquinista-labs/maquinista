@@ -82,6 +82,20 @@ func TestCheckVisualManifest_PassAboveThresholdStillBlocks(t *testing.T) {
 	}
 }
 
+func TestCheckVisualManifest_RejectsRaisedThreshold(t *testing.T) {
+	m := baseVisualManifest()
+	m.ThresholdRatio = 0.5 // a manifest must not widen its own budget
+	m.Routes[0].Ratio = 0.2
+	if err := CheckVisualManifest(&m); err == nil {
+		t.Fatal("manifest-raised threshold was accepted")
+	}
+	m = baseVisualManifest()
+	m.Routes[0].Project = "" // every row must name the viewport it proves
+	if err := CheckVisualManifest(&m); err == nil {
+		t.Fatal("row without a project was accepted")
+	}
+}
+
 func TestCheckVisualManifest_RequiresRowsAndSchema(t *testing.T) {
 	if err := CheckVisualManifest(nil); err == nil {
 		t.Fatal("nil manifest accepted")

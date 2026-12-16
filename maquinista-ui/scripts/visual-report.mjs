@@ -49,22 +49,35 @@ function sh(cmd, args, opts = {}) {
   }).trim();
 }
 
+function manifestExists(sha) {
+  try {
+    return statSync(path.join(ARTIFACTS, sha, "visual-manifest.json")).isFile();
+  } catch {
+    return false;
+  }
+}
+
 function latestSHA() {
   const fromEnv = process.env.E2E_VISUAL_SHA;
   if (fromEnv) return fromEnv;
+  // Prefer the run for HEAD, but do not assume it exists: a manifest can be
+  // generated before its branch is committed (or for a SHA the pipeline later
+  // rebases). Fall back to the newest artifact directory in that case.
   try {
-    return sh("git", ["rev-parse", "HEAD"]);
+    const head = sh("git", ["rev-parse", "HEAD"]);
+    if (manifestExists(head)) return head;
   } catch {
-    const dirs = readdirSync(ARTIFACTS, { withFileTypes: true })
-      .filter((d) => d.isDirectory())
-      .map((d) => ({
-        name: d.name,
-        at: statSync(path.join(ARTIFACTS, d.name)).mtimeMs,
-      }))
-      .sort((a, b) => b.at - a.at);
-    if (!dirs.length) throw new Error("no visual artifact run found");
-    return dirs[0].name;
+    // not a git workspace; the artifact directory is the only source
   }
+  const dirs = readdirSync(ARTIFACTS, { withFileTypes: true })
+    .filter((d) => d.isDirectory() && manifestExists(d.name))
+    .map((d) => ({
+      name: d.name,
+      at: statSync(path.join(ARTIFACTS, d.name)).mtimeMs,
+    }))
+    .sort((a, b) => b.at - a.at);
+  if (!dirs.length) throw new Error("no visual artifact run found");
+  return dirs[0].name;
 }
 
 function loadManifest(sha) {

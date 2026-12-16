@@ -110,11 +110,21 @@ func CheckVisualManifest(manifest *VisualManifest) error {
 	if len(manifest.Routes) == 0 {
 		return fmt.Errorf("visual manifest carries no route rows")
 	}
-	threshold := manifest.ThresholdRatio
-	if threshold <= 0 {
-		threshold = visualThresholdRatio
+	// The threshold is the repo's fixed pixel budget, never a value the
+	// manifest can raise for itself. A manifest that wants a different budget
+	// must change this constant in reviewable code; otherwise a single bad
+	// `threshold_ratio` field could turn any regression into a pass.
+	if manifest.ThresholdRatio > 0 && manifest.ThresholdRatio != visualThresholdRatio {
+		return fmt.Errorf(
+			"visual manifest threshold %.4f, want %.4f",
+			manifest.ThresholdRatio, visualThresholdRatio,
+		)
 	}
+	threshold := visualThresholdRatio
 	for _, r := range manifest.Routes {
+		if strings.TrimSpace(r.Project) == "" || strings.TrimSpace(r.Route) == "" {
+			return fmt.Errorf("visual manifest route row has no project/route: %+v", r)
+		}
 		status := strings.ToLower(strings.TrimSpace(r.Status))
 		if status != "pass" && status != "changed" && status != "new" {
 			return fmt.Errorf("route %s | %s has unknown status %q", r.Project, r.Route, r.Status)
