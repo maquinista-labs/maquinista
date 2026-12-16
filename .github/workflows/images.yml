@@ -1,0 +1,107 @@
+name: Images
+
+# Publish the two edge images of the dashboard split (ADR-0019/ADR-0020):
+#
+#   maquinista-ui      Next.js standalone bundle, no DB credential
+#   maquinista-router  static Go binary, the UI's only backend
+#
+# Until this workflow existed neither image had ever been built in CI: the
+# Dockerfiles were committed (MAQ-88) but the cluster manifests pointed at
+# ghcr.io/maquinista-labs/* tags that nobody produced. A manifest referencing
+# a tag that does not exist is a deploy that fails at ImagePullBackOff, not a
+# plan — so the images are the prerequisite of the k3s cutover, not a detail
+# of it.
+#
+# Tagging policy (house pattern, same as brisar):
+#   :<full sha>  canonical, immutable, what the manifests pin
+#   :latest      convenience only, so the first `kubectl apply` of the
+#                manifests as committed resolves; move pins to sha on deploy
+#
+# The build cache rides in the same registry under a disposable tag that can
+# never collide with a deploy tag.
+#
+# No manifest commit-back: maquinista is deployed by hand with kustomize
+# (deploy/*/README.md), there is no ArgoCD app watching this repo. CI stops at
+# "the image exists".
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  # One build per ref. An older main run must not overwrite a newer image tag,
+  # and the two matrix legs are cheap enough to finish rather than be killed
+  # mid-push. Scoped by ref so PR builds never queue behind main.
+  group: images-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: ${{ matrix.image }}
+    # Pinned to 24.04 on purpose: on the ubuntu-26.04 image every docker.io pull
+    # fails with `authentication required - incorrect username or password` —
+    # including the `moby/buildkit:buildx-stable-1` image that setup-buildx
+    # boots, which kills the job before the first FROM (run 49901829293). The
+    # 24.04 image pulls anonymously as expected.
+    runs-on: ubuntu-24.04
+    strategy:
+      # A broken Dockerfile in maquinista-ui must not hide the state of
+      # maquinista-router: both verdicts in one run.
+      fail-fast: false
+      matrix:
+        include:
+          - image: maquinista-ui
+            context: maquinista-ui
+          - image: maquinista-router
+            context: maquinista-router
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Log in to GitHub Container Registry
+        # Needed even on PRs, where the token is read-only: the push/registry
+        # lookup is only attempted authenticated.
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Classic `docker build` on purpose. The buildx container driver has to
+      # pull moby/buildkit from Docker Hub to bootstrap, and that pull fails on
+      # this org's hosted runners ("authentication required", 16/12) before any
+      # of our layers are even read. Plain build/push needs no extra daemon.
+      - name: Build ${{ matrix.image }}
+        run: |
+          docker build \
+            --label org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }} \
+            --label org.opencontainers.image.revision=${{ github.sha }} \
+            -t ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}:${{ github.sha }} \
+            -t ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}:latest \
+            ${{ matrix.context }}
+
+      - name: Push ${{ matrix.image }}
+        # PRs prove the Dockerfile still builds; only main publishes.
+        if: github.event_name != 'pull_request'
+        run: |
+          docker push ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}:${{ github.sha }}
+          docker push ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}:latest
+
+      - name: Summary
+        run: |
+          {
+            echo "### ${{ matrix.image }}"
+            echo
+            if [ "${{ github.event_name }}" = "pull_request" ]; then
+              echo "Built only (PR) — nothing pushed."
+            else
+              echo "Pushed \`ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}:${{ github.sha }}\`"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
