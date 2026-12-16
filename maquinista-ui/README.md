@@ -88,8 +88,8 @@ projects (`chromium-desktop` and `mobile-safari`):
 That is 7 routes × 2 viewports = 14 PNGs per run. Capture is deterministic:
 fixtures are seeded from a frozen clock (`2026-12-16T12:00:00Z`), animations
 and transitions are disabled, the caret is hidden, and runtime-only chrome
-(uptime/pid) is masked. Two runs on an unchanged tree must produce a pixel
-diff of exactly `0.00%`.
+(uptime/pid and the host overlay store) is masked. Two runs on an unchanged
+tree must produce a pixel diff of exactly `0.00%`.
 
 ```bash
 make e2e-visual          # capture + compare; non-zero on regression
