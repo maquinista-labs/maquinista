@@ -60,6 +60,9 @@ only; no SQL writes to `tasks`, `agents`, or `merge_queue`):
 5. Recorded it with `maquinista tasks set-pr` → target task
    `review | pr_url=https://github.com/maquinista-labs/maquinista/pull/208 |
    pr_state=open`; `maquinista tasks mark-review` was an idempotent no-op.
+   The pre-review gate then passed on `a8d5e9b` (build+vet 5.1 s), the
+   reviewer leg returned `VERDICT: approve` at 00:44:15, and MAQ-377
+   advanced to `ready_to_merge`.
 
 The delivered plan inventories every route and component, compares Brisar
 mobile shell patterns and Muse/Grok bot affordances with explicit

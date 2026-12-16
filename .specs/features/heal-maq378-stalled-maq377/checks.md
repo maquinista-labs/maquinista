@@ -101,6 +101,15 @@ psql "$PGURL" -c "SELECT status, pr_url, pr_state FROM tasks WHERE id='3f2bd4be-
 Observed after the heal: `review |
 https://github.com/maquinista-labs/maquinista/pull/208 | open`.
 
+```
+psql "$PGURL" -x -c "SELECT kind, agent_id, content, created_at FROM task_context WHERE task_id='3f2bd4be-c1ac-4c9b-89e0-a8b3b3cba3ca' ORDER BY created_at DESC LIMIT 3;"
+```
+
+Observed shortly after: the pre-review gate passed on `a8d5e9b`
+(`build+vet 5.102s`), the reviewer leg wrote `VERDICT: approve` at
+00:44:15, and the target task moved to `ready_to_merge` with PR #208 still
+`open`.
+
 ### C7 — UI gates
 
 The card's gate condition is "no UI source file changes in this card": C3
