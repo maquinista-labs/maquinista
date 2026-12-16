@@ -45,11 +45,10 @@ concurrency:
 jobs:
   build:
     name: ${{ matrix.image }}
-    # Pinned to 24.04 on purpose: on the ubuntu-26.04 image every docker.io pull
-    # fails with `authentication required - incorrect username or password` —
-    # including the `moby/buildkit:buildx-stable-1` image that setup-buildx
-    # boots, which kills the job before the first FROM (run 49901829293). The
-    # 24.04 image pulls anonymously as expected.
+    # Pinned to the 24.04 LTS image for determinism, not because it fixes
+    # anything: the docker.io authentication failures seen on 16/12 happened on
+    # both 26.04 and 24.04, so the cause was the registry side, not the runner
+    # OS (runs 49901829293, 49902208644).
     runs-on: ubuntu-24.04
     strategy:
       # A broken Dockerfile in maquinista-ui must not hide the state of
@@ -63,12 +62,12 @@ jobs:
             context: maquinista-router
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Log in to GitHub Container Registry
         # Needed even on PRs, where the token is read-only: the push/registry
         # lookup is only attempted authenticated.
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
