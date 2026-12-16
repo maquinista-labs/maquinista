@@ -45,7 +45,12 @@ concurrency:
 jobs:
   build:
     name: ${{ matrix.image }}
-    runs-on: ubuntu-latest
+    # Pinned to 24.04 on purpose: on the ubuntu-26.04 image every docker.io pull
+    # fails with `authentication required - incorrect username or password` —
+    # including the `moby/buildkit:buildx-stable-1` image that setup-buildx
+    # boots, which kills the job before the first FROM (run 49901829293). The
+    # 24.04 image pulls anonymously as expected.
+    runs-on: ubuntu-24.04
     strategy:
       # A broken Dockerfile in maquinista-ui must not hide the state of
       # maquinista-router: both verdicts in one run.
@@ -64,31 +69,33 @@ jobs:
         uses: docker/setup-buildx-action@v3
 
       - name: Log in to GitHub Container Registry
-        # Needed even on PRs, where the token is read-only: the registry cache
-        # is only readable authenticated.
+        # Needed even on PRs, where the token is read-only: the push/registry
+        # lookup is only attempted authenticated.
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push ${{ matrix.image }}
-        uses: docker/build-push-action@v6
-        with:
-          context: ${{ matrix.context }}
-          # PRs prove the Dockerfile still builds; only main publishes.
-          push: ${{ github.event_name != 'pull_request' }}
-          tags: |
-            ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}:${{ github.sha }}
-            ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}:latest
-          cache-from: type=registry,ref=ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}:buildcache
-          # cache-to is a write: it is skipped on PRs, where the token has no
-          # packages scope (fork PRs get a read-only GITHUB_TOKEN and the job
-          # would fail on an unauthenticated push).
-          cache-to: ${{ github.event_name != 'pull_request' && format('type=registry,ref=ghcr.io/{0}/{1}:buildcache,mode=max', github.repository_owner, matrix.image) || '' }}
-          labels: |
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
+      # Classic `docker build` on purpose. The buildx container driver has to
+      # pull moby/buildkit from Docker Hub to bootstrap, and that pull fails on
+      # this org's hosted runners ("authentication required", 16/12) before any
+      # of our layers are even read. Plain build/push needs no extra daemon.
+      - name: Build ${{ matrix.image }}
+        run: |
+          docker build \
+            --label org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }} \
+            --label org.opencontainers.image.revision=${{ github.sha }} \
+            -t ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}:${{ github.sha }} \
+            -t ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}:latest \
+            ${{ matrix.context }}
+
+      - name: Push ${{ matrix.image }}
+        # PRs prove the Dockerfile still builds; only main publishes.
+        if: github.event_name != 'pull_request'
+        run: |
+          docker push ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}:${{ github.sha }}
+          docker push ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}:latest
 
       - name: Summary
         run: |
