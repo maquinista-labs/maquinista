@@ -46,8 +46,14 @@ Preflight — all refusals are hard except where `--yes` is noted:
    Being *behind* origin/main is the normal deploy case. Never
    overridable — deploy ships pushed main only.
 3. **Workers mid-flight** — `agents WHERE task_id IS NOT NULL AND
-   status != 'dead'` (the `uq_agents_task_live` predicate): a restart
-   kills every tmux pane, decapitating task-bound workers. Refused
+   status IN ('running','idle','working','spawning')`: a restart kills
+   every tmux pane, decapitating task-bound workers. This is the
+   **liveness** predicate (`taskscheduler.LiveAgentStatusSQL()`), not the
+   `uq_agents_task_live` uniqueness predicate (`status != 'dead'`): parked
+   rows ('stopped'/'archived') still hold the uq slot so a re-claim can
+   replace them, but their pane is already gone — counting them as
+   mid-flight wedges the drain on zombies while nothing is running (see
+   ADR-0024 §3). Refused
    unless `--yes`; swaps are only safe between rounds. DB unreachable ⇒
    refuse without `--yes` (can't verify safety). With `--wait-idle` this
    refusal becomes a drain wait instead: poll until no live task-bound

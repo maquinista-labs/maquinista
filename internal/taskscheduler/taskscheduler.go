@@ -120,6 +120,15 @@ type Config struct {
 // this package reasons about.
 const liveAgentStatusSQL = `'running','idle','working','spawning'`
 
+// LiveAgentStatusSQL exposes the liveness predicate as a SQL list literal
+// (`'running','idle','working','spawning'`). Callers that ask "would a
+// restart decapitate someone?" MUST use this, not the uq_agents_task_live
+// uniqueness predicate (`status != 'dead'`): that one also matches parked
+// rows ('stopped'/'archived') — panes that are already gone — so a single
+// zombie row wedges the deploy drain forever (deploy-on-merge stalls on
+// "waiting for pipeline idle" with nothing actually running).
+func LiveAgentStatusSQL() string { return liveAgentStatusSQL }
+
 // staleClaimBoundSQL is how old a 'claimed' task must be — with no live
 // task-scoped agent row — before ReapStaleClaims releases it back to
 // 'ready'. The bound is what keeps the reaper away from fresh claims:
