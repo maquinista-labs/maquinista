@@ -282,7 +282,7 @@ func TestJournalErrorScan(t *testing.T) {
 		{"Oct 03 18:00:00 box maquinista[1]: FATAL: database unreachable", true},
 		{"Oct 03 18:00:00 box maquinista[1]: ERROR: relay send failed", true},
 		{"Oct 03 18:00:00 box maquinista[1]: orchestrator started", false},
-		{"Oct 03 18:00:00 box maquinista[1]: dashboard listening on 127.0.0.1:8900", false},
+		{"Oct 03 18:00:00 box maquinista[1]: orchestrator listening on gateway", false},
 		{"Oct 03 18:00:00 box systemd[1]: Started maquinista.", false},
 	}
 	for _, c := range cases {
@@ -300,8 +300,7 @@ func TestDeployPlanListsAllSteps(t *testing.T) {
 	for _, want := range []string{
 		"/box/code/maquinista",
 		"git pull --rebase origin main",
-		"make dashboard-check",
-		"SKIP_DASHBOARD=1 make build-go",
+		"make build-go",
 		deployStagingName,
 		"migrate",
 		"systemctl stop maquinista",

@@ -14,7 +14,7 @@ import (
 )
 
 // Per plans/active/detached-processes.md, the top-level `status`
-// command now reports the orchestrator + dashboard daemon state.
+// command now reports the orchestrator daemon state.
 // The previous task-table command moved under `maquinista tasks
 // status` (see tasksStatusCmd below).
 
@@ -25,7 +25,7 @@ var (
 
 var statusCmd = &cobra.Command{
 	Use:   "status",
-	Short: "Show orchestrator + dashboard daemon status",
+	Short: "Show orchestrator daemon status",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		rows := collectDaemonStatus()
 		fmt.Fprint(cmd.OutOrStdout(), formatDaemonStatusTable(rows))
@@ -59,8 +59,8 @@ type daemonStatusRow struct {
 }
 
 func collectDaemonStatus() []daemonStatusRow {
-	rows := make([]daemonStatusRow, 0, 2)
-	for _, spec := range []daemonize.Spec{orchestratorSpec(), dashboardSpec()} {
+	rows := make([]daemonStatusRow, 0, 1)
+	for _, spec := range []daemonize.Spec{orchestratorSpec()} {
 		pid, alive, _ := daemonize.Status(spec)
 		rows = append(rows, daemonStatusRow{
 			Name:  spec.Name,

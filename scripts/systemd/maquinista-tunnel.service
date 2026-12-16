@@ -1,13 +1,15 @@
 [Unit]
-Description=Cloudflare named tunnel for the maquinista dashboard (outbound-only public HTTPS)
-Documentation=file:///home/barceloneta/code/maquinista/arch/dashboard.md
-Wants=network-online.target maquinista-dashboard.service
-After=network-online.target maquinista-dashboard.service
+Description=Cloudflare named tunnel for the maquinista UI edge (outbound-only public HTTPS)
+Documentation=file:///home/barceloneta/code/maquinista/arch/router.md
+Wants=network-online.target
+After=network-online.target
 
 [Service]
 Type=simple
 # The token is read from TUNNEL_TOKEN in this root-owned EnvironmentFile.
 # Never put it in the repository .env or on the ExecStart command line.
+# Since MAQ-89 the published hostname targets the brisakube ingress; there is
+# no local 127.0.0.1:8900 dashboard to proxy anymore.
 EnvironmentFile=/etc/maquinista/cloudflared.env
 ExecStart=/usr/local/bin/cloudflared tunnel --no-autoupdate --edge-ip-version auto run
 Restart=always

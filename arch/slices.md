@@ -20,35 +20,26 @@ Physical relocation of `internal/` into a `maquinista-agent/` directory was
 rejected in ADR-0019 (option C): ~90 tmux call sites plus pipeline churn
 mid-R-series. Revisit only after the ADR-0016 R-series lands.
 
-## Dashboard migration seam
+## Dashboard slice delivery (MAQ-89 complete)
 
-Until MAQ-89 decommissions the embedded serve path, the root binary keeps
-serving the dashboard exactly as before:
+The embedded serve path is gone. The agent binary no longer builds, embeds,
+extracts, or serves the UI:
 
-```
-maquinista-ui/src  --npm build-->  maquinista-ui/.next/standalone
-        │                                    │
-        │                          make packages the tarball
-        │                                    ▼
-        └──── build output source ──▶ internal/dashboard/standalone.tgz
-                                             │ //go:embed
-                                             ▼
-                                   maquinista-agent binary
-```
+- `internal/dashboard` (embed/supervisor/tarball) and `internal/tunnel` were
+  deleted.
+- `maquinista dashboard start|stop|status|logs` was removed; top-level
+  `start`/`stop`/`status`/`logs` cover the orchestrator only.
+- `SKIP_DASHBOARD`, `make dashboard-check`, and `make dashboard-repack` no
+  longer exist; `make build` links only the agent.
+- The UI builds from `maquinista-ui/` (Dockerfile + `deploy/`) and runs as a
+  stateless Deployment on brisakube. Its `/api/*` handlers and Server
+  Components talk only to `maquinista-router`; the router forwards to the
+  gateway with `dashboard:read` / `dashboard:act`.
+- Telegram `/dashboard` opens the configured public URL
+  (`MAQUINISTA_DASHBOARD_URL`); it no longer starts a server or tunnel.
 
-`internal/dashboard/embed.go` still embeds `standalone.tgz`; `make build`
-builds the UI slice and refreshes that tarball before linking the agent
-binary when the tracked source fingerprint differs from the tarball's
-`SOURCE.sha` stamp. `SKIP_DASHBOARD=1 make build` keeps using the committed
-tarball but refuses when it is stale (`make dashboard-check`). Binary
-behavior and the `dashboard start` extraction path are unchanged.
-
-The embedded `src/app/api/*` route handlers are now a catch-all proxy to
-`maquinista-router`; Server Components fetch through the router as well. MAQ-87
-has landed the complete gateway dashboard surface (every route mirrored;
-`dashboard:read` / `dashboard:act`), so neither the UI nor the router holds a
-DSN or a database client. MAQ-88 removes the DSN from the UI deployment;
-MAQ-89 decommissions the embedded serve path.
+Neither the UI nor the router holds a DSN or a database client. Postgres
+remains reachable only from the engine (gateway + orchestrator).
 
 ## Gates
 
@@ -56,8 +47,7 @@ MAQ-89 decommissions the embedded serve path.
 |---|---|
 | Agent (unchanged) | `make test` / `make vet` |
 | UI lint | `make ui-lint` |
-| UI build | `make ui-build` (or `make build` for the packaged artifact) |
-| UI bundle freshness | `make dashboard-check` (content hash vs `SOURCE.sha`) |
+| UI build | `make ui-build` |
 | Router | `make router-test` |
 
 `make ci` runs all three in sequence for a local pre-push check. The pipeline

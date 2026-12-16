@@ -104,3 +104,17 @@ Both existing patterns are preserved:
   side.
 
 No UI process connects to Postgres, and no UI pod runs on the engine host.
+
+## Engine-side link after MAQ-89
+
+The agent no longer serves this Deployment. On the orchestrator host, set only
+the public link used by Telegram `/dashboard`:
+
+```dotenv
+MAQUINISTA_DASHBOARD_URL=https://maquinista.<box-ip-with-dashes>.sslip.io
+```
+
+Remove the retired local-serve vars (`MAQUINISTA_DASHBOARD_LISTEN`,
+`MAQUINISTA_DASHBOARD_AUTO_TUNNEL`, `MAQUINISTA_DASHBOARD_NODE_BIN`, and the
+local auth/theme overrides). `DATABASE_URL` stays on the engine host for the
+orchestrator/gateway and must never appear in this Deployment.

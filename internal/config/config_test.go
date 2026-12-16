@@ -13,6 +13,8 @@ func clearEnv() {
 		"MONITOR_POLL_INTERVAL", "DATABASE_URL", "USER_REPOS",
 		"MAQUINISTA_DASHBOARD_LISTEN", "MAQUINISTA_DASHBOARD_AUTH",
 		"MAQUINISTA_DASHBOARD_THEME", "MAQUINISTA_DASHBOARD_NODE_BIN",
+		"MAQUINISTA_DASHBOARD_AUTO_TUNNEL", "MAQUINISTA_DASHBOARD_URL",
+		"MAQUINISTA_UI_URL", "MAQUINISTA_DASHBOARD_PUBLIC_URL",
 		"MAQUINISTA_MAX_AGENTS_PER_USER",
 		"MAQUINISTA_TELEGRAM_POLLING",
 	} {
@@ -474,91 +476,60 @@ func TestLoad_FromEnvFile(t *testing.T) {
 
 // --- dashboard config ------------------------------------------------------
 
-func TestLoadDashboard_Defaults(t *testing.T) {
+func TestLoadDashboard_PublicURLDefaultEmpty(t *testing.T) {
 	clearEnv()
 	cfg := loadDashboardConfig()
-	if cfg.Listen != "127.0.0.1:8900" {
-		t.Errorf("Listen = %q, want 127.0.0.1:8900", cfg.Listen)
-	}
-	if cfg.AuthMode != "password" {
-		t.Errorf("AuthMode = %q, want password (secure default)", cfg.AuthMode)
-	}
-	if cfg.ThemeDefault != "system" {
-		t.Errorf("ThemeDefault = %q, want system", cfg.ThemeDefault)
-	}
-	if cfg.NodeBin != "node" {
-		t.Errorf("NodeBin = %q, want node", cfg.NodeBin)
+	if cfg.PublicURL != "" {
+		t.Errorf("PublicURL = %q, want empty when unset", cfg.PublicURL)
 	}
 }
 
-func TestLoadDashboard_Overrides(t *testing.T) {
+func TestLoadDashboard_PublicURL(t *testing.T) {
+	clearEnv()
+	os.Setenv("MAQUINISTA_DASHBOARD_URL", "https://maquinista.example.test/")
+	cfg := loadDashboardConfig()
+	if cfg.PublicURL != "https://maquinista.example.test" {
+		t.Errorf("PublicURL = %q, want trailing slash trimmed", cfg.PublicURL)
+	}
+}
+
+func TestLoadDashboard_PublicURLAliases(t *testing.T) {
+	for _, env := range []string{"MAQUINISTA_UI_URL", "MAQUINISTA_DASHBOARD_PUBLIC_URL"} {
+		clearEnv()
+		os.Setenv(env, "https://ui.example.test")
+		cfg := loadDashboardConfig()
+		if cfg.PublicURL != "https://ui.example.test" {
+			t.Errorf("%s -> PublicURL = %q", env, cfg.PublicURL)
+		}
+	}
+}
+
+func TestLoadDashboard_LegacyServeVarsIgnored(t *testing.T) {
 	clearEnv()
 	os.Setenv("MAQUINISTA_DASHBOARD_LISTEN", "0.0.0.0:9000")
-	os.Setenv("MAQUINISTA_DASHBOARD_AUTH", "password")
+	os.Setenv("MAQUINISTA_DASHBOARD_AUTH", "none")
 	os.Setenv("MAQUINISTA_DASHBOARD_THEME", "dark")
 	os.Setenv("MAQUINISTA_DASHBOARD_NODE_BIN", "/opt/node/bin/node")
+	os.Setenv("MAQUINISTA_DASHBOARD_AUTO_TUNNEL", "1")
 	cfg := loadDashboardConfig()
-	if cfg.Listen != "0.0.0.0:9000" {
-		t.Errorf("Listen = %q", cfg.Listen)
-	}
-	if cfg.AuthMode != "password" {
-		t.Errorf("AuthMode = %q", cfg.AuthMode)
-	}
-	if cfg.ThemeDefault != "dark" {
-		t.Errorf("ThemeDefault = %q", cfg.ThemeDefault)
-	}
-	if cfg.NodeBin != "/opt/node/bin/node" {
-		t.Errorf("NodeBin = %q", cfg.NodeBin)
+	if cfg.PublicURL != "" {
+		t.Errorf("PublicURL = %q; legacy serve vars must not populate it", cfg.PublicURL)
 	}
 }
 
-func TestLoadDashboard_UnknownAuthFallsBackToPassword(t *testing.T) {
-	clearEnv()
-	os.Setenv("MAQUINISTA_DASHBOARD_AUTH", "biometric")
-	cfg := loadDashboardConfig()
-	if cfg.AuthMode != "password" {
-		t.Errorf("AuthMode for unknown value = %q, want password (secure fallback)", cfg.AuthMode)
-	}
-}
-
-func TestLoadDashboard_UnknownThemeFallsBackToSystem(t *testing.T) {
-	clearEnv()
-	os.Setenv("MAQUINISTA_DASHBOARD_THEME", "neon")
-	cfg := loadDashboardConfig()
-	if cfg.ThemeDefault != "system" {
-		t.Errorf("ThemeDefault for unknown value = %q, want system", cfg.ThemeDefault)
-	}
-}
-
-func TestLoadDashboard_CaseInsensitive(t *testing.T) {
-	clearEnv()
-	os.Setenv("MAQUINISTA_DASHBOARD_AUTH", "TELEGRAM")
-	os.Setenv("MAQUINISTA_DASHBOARD_THEME", "LIGHT")
-	cfg := loadDashboardConfig()
-	if cfg.AuthMode != "telegram" {
-		t.Errorf("AuthMode lowercased = %q", cfg.AuthMode)
-	}
-	if cfg.ThemeDefault != "light" {
-		t.Errorf("ThemeDefault lowercased = %q", cfg.ThemeDefault)
-	}
-}
-
-func TestLoad_PopulatesDashboard(t *testing.T) {
+func TestLoad_PopulatesDashboardURL(t *testing.T) {
 	clearEnv()
 	tmpDir := t.TempDir()
 	os.Setenv("TELEGRAM_BOT_TOKEN", "tok")
 	os.Setenv("ALLOWED_USERS", "1")
 	os.Setenv("MAQUINISTA_DIR", tmpDir)
-	os.Setenv("MAQUINISTA_DASHBOARD_LISTEN", "127.0.0.1:0")
+	os.Setenv("MAQUINISTA_DASHBOARD_URL", "https://maquinista.example.test")
 
 	cfg, err := Load()
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if cfg.Dashboard.Listen != "127.0.0.1:0" {
-		t.Errorf("cfg.Dashboard.Listen = %q", cfg.Dashboard.Listen)
-	}
-	if cfg.Dashboard.NodeBin != "node" {
-		t.Errorf("cfg.Dashboard.NodeBin = %q", cfg.Dashboard.NodeBin)
+	if cfg.Dashboard.PublicURL != "https://maquinista.example.test" {
+		t.Errorf("cfg.Dashboard.PublicURL = %q", cfg.Dashboard.PublicURL)
 	}
 }

@@ -5,8 +5,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Build & Test
 
 ```bash
-make build          # Go binary + Next.js dashboard (incremental)
-make build-go       # Go binary only (skips Next.js — use for quick iteration)
+make build          # Agent Go binary (the UI is a separate slice)
+make build-go       # Alias for the Go-only build
 make test           # go test ./...
 make vet            # go vet ./...
 make up / make down # Start/stop PostgreSQL via Docker Compose
@@ -18,10 +18,12 @@ go test ./internal/relay/... -run TestProcessOne -v
 make dashboard-web-dev    # HMR dev server
 make dashboard-web-test   # Vitest unit tests
 make dashboard-e2e        # Playwright end-to-end (requires make dashboard-e2e-install first)
-make dashboard-test       # Go-side dashboard tests (supervisor, config, CLI)
 ```
 
-`SKIP_DASHBOARD=1 make build` skips the Next.js pipeline and uses the committed `standalone.tgz` tarball, but refuses when the tarball's `SOURCE.sha` stamp does not match the tracked UI sources. Run `make dashboard-check` to verify; repack stale bundles with Node 22 via `make dashboard-repack`.
+The agent binary no longer embeds or serves the UI (MAQ-89). `maquinista-ui`
+is built and deployed independently on brisakube; `make build` links only the
+agent. The `/dashboard` Telegram command opens `MAQUINISTA_DASHBOARD_URL`
+and no longer starts a local server/tunnel.
 
 ## State machine first (no manual case coverage)
 
@@ -53,10 +55,10 @@ Every PR opened in this repo (pipeline agent or human) MUST obey two rules:
 make up               # start Postgres
 make build
 ./maquinista migrate  # apply schema
-./maquinista start    # start full stack
+./maquinista start    # start the orchestrator daemon
 ```
 
-`./maquinista start` detaches both the orchestrator (Telegram bot) and the dashboard (`http://127.0.0.1:8900`). Stop with `./maquinista stop`. On subsequent runs only `./maquinista start` is needed.
+`./maquinista start` detaches the orchestrator daemon (Telegram bot + monitor + delivery workers). The dashboard is the standalone `maquinista-ui` slice on brisakube; open it with the Telegram `/dashboard` command or its public URL. Stop with `./maquinista stop`. On subsequent runs only `./maquinista start` is needed.
 
 ## Architecture
 
@@ -64,10 +66,10 @@ make build
 
 ### Big picture
 
-Maquinista runs three coordinated daemon processes against a single PostgreSQL instance:
+Maquinista runs the orchestrator daemon (and optionally the engine loop) against a single PostgreSQL instance. The UI is a separate stateless slice:
 
 - **Orchestrator** (`maquinista orchestrator start`) — Telegram bot + monitor + mailbox + relay + dispatcher + sidecar manager + scheduler
-- **Dashboard** (`maquinista dashboard start`) — embedded Next.js app, served by a Go supervisor
+- **Dashboard** (`maquinista-ui` on brisakube) — standalone Next.js app; no local process, no DB credential
 - **Orchestrator engine** (optional `--orchestrate` flag) — autonomous task loop
 
 All persistent state lives in Postgres. Daemons communicate via `pg_notify` channels with a 10 s poll fallback. No shared in-memory state between processes.
@@ -94,7 +96,7 @@ User (Telegram or dashboard)
                                                                     (👤 sender: text)
 ```
 
-Dashboard reads `agent_outbox` directly (no relay needed). Telegram reads via `channel_deliveries` → dispatcher.
+Dashboard reads `agent_outbox` through `maquinista-ui` → router → gateway (no relay needed). Telegram reads via `channel_deliveries` → dispatcher.
 
 `inbox_echoes` mirrors non-Telegram user messages (dashboard, future Slack/Discord) back to the agent's Telegram topic. Adding a new external channel means: a new leg in `inboxecho.fanout.go` + a new dispatcher — no structural changes.
 

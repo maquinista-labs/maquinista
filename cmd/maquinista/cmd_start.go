@@ -48,9 +48,9 @@ import (
 
 // Per plans/active/detached-processes.md, the orchestrator daemon
 // lives under `maquinista orchestrator start` (see
-// cmd_orchestrator.go). Top-level `start` (post-D.4) bootstraps the
-// full stack: orchestrator + dashboard, both detached. Operators
-// who want one half only use the per-component subcommands.
+// cmd_orchestrator.go). Top-level `start` boots the orchestrator
+// detached. The dashboard is no longer a local daemon: since MAQ-89
+// the UI runs as the stateless maquinista-ui slice on brisakube.
 
 var (
 	// start --runner flag (default runner for all agents)
@@ -67,7 +67,7 @@ var (
 
 var startCmd = &cobra.Command{
 	Use:   "start",
-	Short: "Start the full stack: orchestrator + dashboard (detached)",
+	Short: "Start the orchestrator daemon (detached)",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		return runTopLevelStart(cmd.Context())
 	},
@@ -82,61 +82,19 @@ func init() {
 	startCmd.Flags().IntVar(&startOrchMaxAgents, "orchestrate-max-agents", 3, "max agents for orchestrator engine")
 	startCmd.Flags().StringVar(&startOrchRunner, "orchestrate-runner", "claude", "runner for orchestrator engine")
 	startCmd.Flags().BoolVar(&startOrchWorktrees, "orchestrate-worktrees", false, "use worktrees for orchestrator engine agents")
-	startCmd.Flags().StringVar(&dashboardStartListen, "dashboard-listen", "", "host:port for the dashboard (overrides MAQUINISTA_DASHBOARD_LISTEN)")
-	startCmd.Flags().StringVar(&dashboardStartNoEmbed, "dashboard-no-embed", "", "path to a pre-built Next.js .next/standalone directory")
-	startCmd.Flags().StringVar(&dashboardStartEmbedDir, "dashboard-embed-dir", "", "override the dashboard extraction directory")
 }
 
-// runTopLevelStart boots both daemons (orchestrator first so the
-// dashboard's first render has something to show). If the dashboard
-// fails to start the orchestrator is torn back down — we never
-// leave a half-started stack for the operator to chase. Both
-// daemons detach; the function returns once the banners have been
-// printed.
+// runTopLevelStart boots the orchestrator daemon detached. The UI is
+// deployed independently on brisakube (MAQ-88/MAQ-89); operators open it
+// with the Telegram /dashboard command or MAQUINISTA_DASHBOARD_URL.
 func runTopLevelStart(ctx context.Context) error {
-	// Force detach — top-level start's contract is "return the
-	// shell." If an operator needs in-process, they use
-	// `orchestrator start --foreground` / `dashboard start --foreground`
-	// directly.
+	// Force detach — top-level start's contract is "return the shell".
+	// `orchestrator start --foreground` is the in-process equivalent.
 	orchestratorStartForeground = false
-	dashboardStartForeground = false
 
 	if err := runOrchestratorStart(ctx); err != nil {
 		return fmt.Errorf("orchestrator: %w", err)
 	}
-	if err := runDashboardStart(ctx); err != nil {
-		// Rollback: the orchestrator is already running; stop it
-		// before returning so the operator's tree is the same as
-		// before they typed the command.
-		if stopErr := runOrchestratorStop(); stopErr != nil {
-			log.Printf("rollback: orchestrator stop failed: %v", stopErr)
-		}
-		return fmt.Errorf("dashboard: %w", err)
-	}
-
-	// If auto-tunnel is enabled, wait for the orchestrator daemon to start
-	// cloudflared and write the public URL to the state file, then print it
-	// so the operator sees it in the same terminal as the start banners.
-	autoTunnelEnv := os.Getenv("MAQUINISTA_DASHBOARD_AUTO_TUNNEL")
-	autoTunnel := autoTunnelEnv != "0" && autoTunnelEnv != "false" && autoTunnelEnv != "no"
-	if autoTunnel {
-		urlFile := filepath.Join(resolveDashboardDir(), "tunnel.url")
-		_ = os.Remove(urlFile) // clear any stale URL from a previous run
-		fmt.Print("dashboard tunnel: starting…")
-		deadline := time.Now().Add(25 * time.Second)
-		for time.Now().Before(deadline) {
-			if data, err := os.ReadFile(urlFile); err == nil {
-				fmt.Printf("\rdashboard tunnel: %s\n", strings.TrimSpace(string(data)))
-				break
-			}
-			fmt.Print(".")
-			time.Sleep(500 * time.Millisecond)
-		}
-		if _, err := os.Stat(urlFile); os.IsNotExist(err) {
-			fmt.Println("\rdashboard tunnel: timed out — check orchestrator logs")
-		}
-	}
-
 	return nil
 }
 
@@ -590,24 +548,6 @@ func runOrchestratorSupervised(ctx context.Context) error {
 				}
 			}
 		}
-	}
-
-	// Auto-start a persistent cloudflared tunnel if configured. We defer by
-	// a few seconds so the dashboard has time to bind its port before
-	// cloudflared attempts to proxy traffic.
-	if cfg.Dashboard.AutoTunnel {
-		go func() {
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(1 * time.Second):
-			}
-			if url, tunnelErr := b.StartPersistentTunnel(ctx); tunnelErr != nil {
-				log.Printf("auto-tunnel: %v", tunnelErr)
-			} else {
-				log.Printf("auto-tunnel: %s", url)
-			}
-		}()
 	}
 
 	// Ticket bridge (ADR-0005/0006): ticket-system issues labeled "pipeline"

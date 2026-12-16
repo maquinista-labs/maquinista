@@ -22,7 +22,7 @@ sections are stubs waiting to be filled in once the plan lands.
 | [pipeline.md](pipeline.md) | Ticket-system↔task bridge: intake claim loop, queue-class labels (`pipeline` / `heal` / `operator`), sync board mirror (provider-neutral, ADR-0006) |
 | [gateway.md](gateway.md) | External-client HTTP gateway (mqn_ tokens, scopes, audit), mcp-maquinista shim (ADR-0015) |
 | [sidecar.md](sidecar.md) | Per-agent supervisor design, current transitional state, migration path |
-| [dashboard.md](dashboard.md) | Next.js + Go architecture, embedding, API routes, tunnel, auth |
+| [dashboard.md](dashboard.md) | Stateless UI slice on brisakube, router/gateway data path, API routes, SSE, operator view |
 | [database.md](database.md) | Postgres as single source of truth, migrations, NOTIFY channels, key tables |
 | [outbox.md](outbox.md) | Durable obligations: outbox family (agent_outbox/channel_deliveries/task_outbox), drainer pattern, MAQ-320 ghost-card fix |
 | [deploy.md](deploy.md) | `maquinista deploy` verb: preflight guards, `--wait-idle` drain, post-merge systemd path trigger, freshness alarm, §9 binary swap |
@@ -36,6 +36,6 @@ tunnel. Decisions: [ADR-0019](../ADRs/0019-monorepo-vertical-slices.md),
 [ADR-0020](../ADRs/0020-edge-delivery-topology.md). M0 scaffolding
 (MAQ-85) is landed: the slice directories exist and
 [slices.md](slices.md) records the mapping. The router edge (MAQ-86) is
-now documented in [router.md](router.md); [dashboard.md](dashboard.md)
-still describes the embedded runtime until MAQ-89, and its tunnel section
-records the MAQ-84 named tunnel.
+documented in [router.md](router.md); [dashboard.md](dashboard.md) records
+the post-MAQ-89 standalone UI delivery and the decommissioned embedded serve
+path.

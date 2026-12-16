@@ -66,25 +66,18 @@ exits 0 — nothing is pulled, built, or restarted.
 Execution order:
 
 1. `git pull --rebase origin main`
-2. **`make dashboard-check`** — the embedded dashboard is whatever
-   `internal/dashboard/standalone.tgz` is committed. Compare its
-   `SOURCE.sha` stamp with the tracked UI source fingerprint; refuse a
-   stale bundle (`MAQ_DEPLOY_ALLOW_STALE_DASHBOARD=1` is the explicit
-   override). Renames with identical bytes do not trip it for content-only
-   files; `src/app/` and `public/` paths are hashed because they determine
-   routes and served URLs.
-3. `SKIP_DASHBOARD=1 make build-go BINARY=.maquinista.deploy-next` —
-   staged so the running binary is never touched before the swap (§9).
-   PATH is augmented with `/usr/local/go/bin` (go is not on the
-   non-interactive ssh PATH).
-4. Staged binary `migrate` — migrations only ever ADD files, so running
+2. `make build-go BINARY=.maquinista.deploy-next` — staged so the running
+   binary is never touched before the swap (§9). The UI is not part of this
+   build (it deploys from brisakube). PATH is augmented with
+   `/usr/local/go/bin` (go is not on the non-interactive ssh PATH).
+3. Staged binary `migrate` — migrations only ever ADD files, so running
    the new binary against the live DB pre-restart is idempotent.
-5. Binary swap, runbook §9 order: `sudo -n systemctl stop` → poll
+4. Binary swap, runbook §9 order: `sudo -n systemctl stop` → poll
    `pgrep -f 'maquinista orchestrator start'` until clear (60 s cap) →
    `cp` staging over `maquinista` (rename, 0755) → `sudo -n systemctl
    start`. On stop/wait/cp failure the unit is restarted on the old
    binary best-effort before erroring.
-6. **Health check gates the exit code** (exit 0 only on green): unit
+5. **Health check gates the exit code** (exit 0 only on green): unit
    must be active (15 s grace), stay active through a 30 s window
    measured from the restart, and `journalctl -u maquinista --since
    @<restart-epoch>` must contain no `panic|fatal|ERROR` lines (same
