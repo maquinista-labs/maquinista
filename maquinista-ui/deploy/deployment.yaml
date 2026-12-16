@@ -27,6 +27,10 @@ spec:
         app.kubernetes.io/name: maquinista-ui
         app.kubernetes.io/part-of: maquinista
     spec:
+      # The UI image is stateless and carries no secret, but the
+      # packages still live private in the maquinista-labs GHCR org.
+      imagePullSecrets:
+        - name: ghcr-secret
       containers:
         - name: ui
           image: ghcr.io/maquinista-labs/maquinista-ui:latest

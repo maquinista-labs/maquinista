@@ -28,6 +28,10 @@ spec:
         app.kubernetes.io/name: maquinista-router
         app.kubernetes.io/part-of: maquinista
     spec:
+      # Same private-package situation as the UI slice: no new
+      # credential, brisaapps already holds the read-capable pull secret.
+      imagePullSecrets:
+        - name: ghcr-secret
       containers:
         - name: router
           image: ghcr.io/maquinista-labs/maquinista-router:latest
