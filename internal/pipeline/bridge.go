@@ -347,13 +347,13 @@ func claimIssue(ctx context.Context, pool *pgxpool.Pool, iss Issue, teamID, proj
 // loud unknown-slug/config refusal; this helper only surfaces the explicit
 // `none` opt-out as a claim observation.
 //
-// The merge gate is worktree-authoritative (gateProfileForWorktree). Until
-// R-03 provisions worktrees from the label's registry entry, this base can
-// hand a labeled ticket a deployment-repo worktree: recording "gate none"
-// then would be a per-task fact the merge gate immediately contradicts. So a
-// `none` label is observed only when the actual worktree belongs to the same
-// repo; a mismatch is logged loudly and the gate follows the worktree (R-03
-// makes the two agree by construction).
+// The merge gate is worktree-authoritative (gateProfileForWorktree). Since
+// R-03 provisions the worktree from this same registry entry, the two agree
+// by construction on a normal claim. A hand-provisioned/pre-ADR worktree can
+// still belong to a different repo: recording "gate none" then would be a
+// per-task fact the merge gate immediately contradicts. So a `none` label is
+// observed only when the actual worktree belongs to the same repo; a mismatch
+// is logged loudly and the gate follows the worktree.
 func claimGateProfile(iss Issue, worktree *string) (slug, profile string) {
 	slug, _ = iss.RepoSlug()
 	if slug == "" {
@@ -376,7 +376,7 @@ func claimGateProfile(iss Issue, worktree *string) (slug, profile string) {
 		case err != nil:
 			log.Printf("pipeline: claim %s: repo %q declares gate profile %s, but worktree %s is not resolvable (%v) — recording the label-declared skip; the merge gate follows the actual worktree", iss.Key, slug, GateProfileNone, *worktree, err)
 		case !sameRepoRoot(root, e.Path):
-			log.Printf("pipeline: claim %s: repo %q declares gate profile %s, but worktree %s belongs to %s — not recording a gate-skip observation; the merge gate follows the actual worktree (R-03 aligns provisioning)", iss.Key, slug, GateProfileNone, *worktree, root)
+			log.Printf("pipeline: claim %s: repo %q declares gate profile %s, but worktree %s belongs to %s — not recording a gate-skip observation; the merge gate follows the actual worktree (R-03 provisions from this registry entry)", iss.Key, slug, GateProfileNone, *worktree, root)
 			return slug, GateProfileGo
 		}
 	}

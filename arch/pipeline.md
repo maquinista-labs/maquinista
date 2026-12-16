@@ -66,7 +66,11 @@ provider implementation (`linear.go` for Linear).
   global off-switch). Validation is eager and typed (`ReposConfigError`
   for bad JSON/gate/path; `UnknownRepoError` for a label with no entry) —
   never guessed around. Unset env = zero-config: `ResolveOrDefault("")` → the
-  deployment repo (`WorktreeRepo`), identical to pre-ADR behavior.
+  deployment repo (`WorktreeRepo`), identical to pre-ADR behavior. The
+  ticket-authoring recipe (label convention, registry authoring, per-repo
+  `MAQUINISTA.md`, run-log placement) is
+  [docs/operator-cards.md](../docs/operator-cards.md), the in-repo source
+  for the maquinista-ops skill.
 - **Per-task sibling worktree provisioning (MAQ-13, ADR-0016 R-03):**
   before claiming, the bridge resolves the ticket's repo and provisions the
   issue's worktree (`EnsureIssueWorktreeFrom`, `internal/pipeline/worktree.go`)
@@ -1250,10 +1254,13 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
   observation, so the opt-out is a visible per-task fact; the verdict pin
   above still records `commit_sha`, it just has no leg to consume it).
   Claim-time resolution reads the ticket label while the gate itself is
-  worktree-authoritative; until R-03 provisions worktrees from the label's
-  registry entry, a label/worktree mismatch is logged and records no skip
-  observation (R-03 makes the two agree by construction). An undeclared
-  non-Go worktree keeps the interim vacuous pass, now with a loud log.
+  worktree-authoritative (`gateProfileForWorktree` →
+  `RepoRegistry.EntryForRepoRoot`). Since R-03 provisions the worktree from
+  that same registry entry, the two agree by construction; a
+  hand-provisioned/pre-ADR worktree whose repo differs from the label is
+  logged and records no skip observation — the gate follows the ACTUAL
+  worktree, never the label. An undeclared non-Go worktree (no registry
+  entry, no `go.mod`) keeps the interim vacuous pass, now with a loud log.
   Both legs materialize the pinned SHA (see the verdict pin above) — the
   exact tree a squash-merge takes, rebase included — in a detached
   worktree of a throwaway `--shared` clone under `os.TempDir()`
@@ -1483,11 +1490,14 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
 The closure-ritual run-log is Postgres state, not a PR (ADR-0016 decision
 7 — the industry pattern: CI keeps logs system-side and posts links).
 Table `task_run_logs` (migration `045`, add-only): one row per task —
-`task_id` UNIQUE FK, `repo_slug` (owner/repo off the task worktree's
-origin remote; "" = deployment default until the R-02 registry lands),
-`pr_url` (the deliverable PR), `branch`, `verdict` (the review timeline,
-e.g. "2 review rounds: request_changes → approve"), `body` (the generated
-markdown document), `created_at`.
+`task_id` UNIQUE FK, `repo_slug` (owner/repo parsed from the task
+worktree's `origin` remote, so it names the repo the deliverable PR lives in;
+"" when the worktree/remote is unreadable or a local path — the generated
+body renders "deployment default (slug unresolved)"; the registry is not
+consulted because the worktree is authoritative), `pr_url` (the deliverable
+PR), `branch`, `verdict` (the review timeline, e.g. "2 review rounds:
+request_changes → approve"), `body` (the generated markdown document),
+`created_at`.
 
 - **Capture rides the guarded done-transition, exactly-once (EX-06
   law).** In `internal/pipeline/runlog.go`, `completeDoneWithRunLog`
