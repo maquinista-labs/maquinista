@@ -8,6 +8,7 @@
 //
 // Usage:
 //   node scripts/visual-report.mjs [--sha <sha>] [--pr <number>] [--dry-run]
+//                                  [--no-publish]
 //
 // Env: PR_NUMBER, E2E_VISUAL_SHA, GITHUB_REPOSITORY, E2E_VISUAL_BRANCH.
 // Run from maquinista-ui (the make target does this for you).
@@ -29,6 +30,14 @@ function arg(name, fallback = "") {
 
 function hasFlag(name) {
   return process.argv.includes(`--${name}`);
+}
+
+function run(cmd, args, opts = {}) {
+  return execFileSync(cmd, args, {
+    cwd: opts.cwd ?? REPO_ROOT,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
 }
 
 function sh(cmd, args, opts = {}) {
@@ -91,13 +100,18 @@ function image(alt, url) {
   return url ? `![${alt}](${url})` : `_${alt} (artifact not published)_`;
 }
 
-function evidenceBody(manifest, sha) {
+function evidenceBody(manifest, sha, published) {
   const repo = repoSlug();
   const branch = branchName();
   const rows = manifest.routes ?? [];
   const changed = rows.filter((r) => r.status === "changed" || r.status === "new");
   const videos = manifest.videos ?? [];
   const header = Buffer.from(JSON.stringify(manifest), "utf8").toString("base64url");
+
+  // A raw.githubusercontent URL only renders when the artifact is reachable
+  // on the PR branch. Report the explicit status instead of emitting broken
+  // images when the caller disabled publishing (or git refused it).
+  const url = (relPath) => (published ? rawURL(repo, branch, relPath) : "");
 
   const lines = [];
   lines.push("## Evidence");
@@ -130,12 +144,12 @@ function evidenceBody(manifest, sha) {
       if (row.status === "changed") {
         lines.push("Before (committed baseline):");
         lines.push("");
-        lines.push(image(`${row.project} ${row.route} before`, rawURL(repo, branch, row.baseline)));
+        lines.push(image(`${row.project} ${row.route} before`, url(row.baseline)));
         lines.push("");
       }
       lines.push("After (this run):");
       lines.push("");
-      lines.push(image(`${row.project} ${row.route} after`, rawURL(repo, branch, row.screenshot)));
+      lines.push(image(`${row.project} ${row.route} after`, url(row.screenshot)));
       lines.push("");
       lines.push("</details>");
     }
@@ -146,8 +160,8 @@ function evidenceBody(manifest, sha) {
     lines.push("### Recorded flows");
     lines.push("");
     for (const v of videos) {
-      const url = rawURL(repo, branch, v.path);
-      lines.push(`- **${v.project} / ${v.name}** — ${url ? `[webm](${url})` : `\`${v.path}\``}`);
+      const link = url(v.path);
+      lines.push(`- **${v.project} / ${v.name}** — ${link ? `[webm](${link})` : `\`${v.path}\``}`);
     }
   }
 
@@ -178,10 +192,51 @@ function resolvePR() {
   return sh("gh", ["pr", "view", "--json", "number", "--jq", ".number"]);
 }
 
+/**
+ * publishArtifacts commits the evidence files the body actually links to, so
+ * the raw URLs render in GitHub. Only changed/new screenshots, their diffs and
+ * recorded flows are included — the committed baselines are already in git.
+ * A --no-publish run (or a repository without a push seam) still writes the
+ * same manifest marker, but the body shows the artifact paths instead of
+ * pretending an unpublished image exists.
+ */
+function publishArtifacts(manifest) {
+  if (hasFlag("no-publish")) return false;
+  const files = new Set();
+  for (const row of manifest.routes ?? []) {
+    if (row.status !== "changed" && row.status !== "new") continue;
+    if (row.screenshot) files.add(row.screenshot);
+    if (row.diff) files.add(row.diff);
+  }
+  for (const video of manifest.videos ?? []) {
+    if (video.path) files.add(video.path);
+  }
+  const paths = [...files].filter((p) => p && !p.startsWith(".."));
+  if (!paths.length) return false;
+
+  try {
+    const branch = branchName();
+    if (!branch || branch === "HEAD" || branch === "main") return false;
+    run("git", ["add", "--force", "--", ...paths]);
+    const staged = run("git", ["diff", "--cached", "--name-only", "--", ...paths]).trim();
+    if (!staged) return true; // already published by an earlier report pass
+    run("git", ["commit", "-m", `chore(visual): publish evidence for ${manifest.sha}`, "--", ...paths]);
+    run("git", ["push", "origin", `HEAD:${branch}`]);
+    console.log(`published ${paths.length} visual artifact(s) on ${branch}`);
+    return true;
+  } catch (err) {
+    console.error(
+      `[visual-report] could not publish artifacts (${err instanceof Error ? err.message.split("\n")[0] : String(err)}); body will show paths only`,
+    );
+    return false;
+  }
+}
+
 function main() {
   const sha = arg("sha", latestSHA());
   const manifest = loadManifest(sha);
-  const evidence = evidenceBody(manifest, sha);
+  const published = hasFlag("dry-run") ? false : publishArtifacts(manifest);
+  const evidence = evidenceBody(manifest, sha, published);
   const pr = hasFlag("dry-run") ? "" : resolvePR();
   const current = pr
     ? sh("gh", ["pr", "view", pr, "--json", "body", "--jq", ".body"])

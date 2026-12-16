@@ -1940,8 +1940,11 @@ route/viewport with `ratio` + `status`, plus optional flow videos). Only the
 explicit `make e2e-visual-update` target writes baselines; a normal run never
 updates them.
 
-`make e2e-visual-report` appends/replaces the PR body's `## Evidence` section
-and embeds the manifest as a base64 `<!-- visual-manifest:... -->` marker.
+`make e2e-visual-report` appends/replaces the PR body's `## Evidence` section,
+embeds the manifest as a base64 `<!-- visual-manifest:... -->` marker, and
+commits the changed/new screenshots, diffs and flow videos it links to on the
+PR branch (raw URLs render inline; `--no-publish` keeps the body inspectable
+without moving the branch).
 The reviewer prompt names this marker as required input for UI diffs. Before
 the Go quality legs, `ProcessMergeGH` checks whether the pinned branch touched
 `maquinista-ui/**` and, if so, parses the PR body: a missing/malformed marker

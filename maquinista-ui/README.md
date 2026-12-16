@@ -117,16 +117,22 @@ visual-manifest.json
 `ratio`, `status` = `pass|changed|new`) plus the video list. A route above the
 **0.10%** pixel threshold fails with a message naming
 `project | route | pixels | diff-path`. `make e2e-visual-report` embeds the
-manifest in the PR body as `<!-- visual-manifest:<base64> -->`; the pipeline
-reviewer/merge gate requires that marker for any PR touching
-`maquinista-ui/**`, and a `changed`/`new` route must be fixed or explicitly
-baselined in the same PR before it can merge.
+manifest in the PR body as `<!-- visual-manifest:<base64> -->` and commits the
+changed/new screenshots, diffs and flow videos under `.artifacts/<sha>/` to the
+PR branch so the raw links render inline; `NO_PUBLISH=1 make e2e-visual-report`
+(or `node scripts/visual-report.mjs --dry-run`) inspects the body without moving
+the branch. The pipeline reviewer/merge gate requires that marker for any PR
+touching `maquinista-ui/**`, and a `changed`/`new` route must be fixed or
+explicitly baselined in the same PR before it can merge.
 
 Runtime: `make e2e-visual` is bounded at **6 minutes** cold on `barceloneta`
 (including the disposable Postgres fixture and Next standalone build). Measure
 it locally with `time make e2e-visual`; the number above is the ceiling the
 gate is reviewed against, not a per-machine promise.
 
-The comparator's discrimination sensor is a Vitest case
-(`tests/unit/visual.test.ts`): moving a block by **2 px** must yield a non-zero
-diff above the threshold, while the identical image yields exactly `0`.
+The comparator's discrimination sensor lives in the visual spec itself
+(`visual evidence — discrimination sensor`): it drives the real `/agents`
+tree, shifts the KPI strip by **2 px**, asserts the pixel diff exceeds the
+threshold, then removes the shift and asserts the capture is back to exactly
+`0` pixels. The Vitest case (`tests/unit/visual.test.ts`) additionally exercises
+the PNG codec and comparator in isolation.

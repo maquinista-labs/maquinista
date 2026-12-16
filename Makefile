@@ -104,7 +104,8 @@ clean:
 	rm -f $(BINARY)
 	rm -rf $(DASHBOARD_WEB_DIR)/.next $(DASHBOARD_NODE_MODULES) \
 	       $(DASHBOARD_WEB_DIR)/playwright-report \
-	       $(DASHBOARD_WEB_DIR)/test-results
+	       $(DASHBOARD_WEB_DIR)/test-results \
+	       $(DASHBOARD_WEB_DIR)/tests/e2e/.artifacts
 
 # --- UI targets ------------------------------------------------------------
 
@@ -142,7 +143,8 @@ e2e-visual-update: $(DASHBOARD_NODE_MODULES)
 # more than one; GH auth is the ambient `gh` identity.
 e2e-visual-report: $(DASHBOARD_NODE_MODULES)
 	cd $(DASHBOARD_WEB_DIR) && node scripts/visual-report.mjs \
-		$(if $(SHA),--sha $(SHA),) $(if $(PR),--pr $(PR),)
+		$(if $(SHA),--sha $(SHA),) $(if $(PR),--pr $(PR),) \
+		$(if $(NO_PUBLISH),--no-publish,)
 
 # Install Playwright's browser binaries + OS libs (requires sudo).
 dashboard-e2e-install:

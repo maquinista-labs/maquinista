@@ -20,7 +20,10 @@ import {
 import {
   FROZEN_NOW,
   VISUAL_ROUTES,
+  VISUAL_THRESHOLD_RATIO,
   captureRoute,
+  decodePNG,
+  diffPNGs,
   hideRuntimeChrome,
   prepareVisualPage,
   runDir,
@@ -250,6 +253,51 @@ test.describe("visual evidence — every dashboard route", () => {
       }
     });
   }
+});
+
+// Discrimination sensor (house tlc rule): the comparator must catch the bug
+// it claims to catch. This drives the real /agents tree, shifts a rendered
+// component by 2 px, and proves the pixel diff exceeds the merge threshold;
+// removing the shift returns the capture to exactly zero changed pixels.
+test.describe("visual evidence — discrimination sensor", () => {
+  test("2 px layout shift is detected and reverts to green", async ({
+    page,
+  }) => {
+    test.skip(
+      process.env.E2E_VISUAL !== "1",
+      "run via `make e2e-visual` (E2E_VISUAL=1)",
+    );
+    dbRequired();
+    const route = VISUAL_ROUTES.find((r) => r.key === "agents");
+    if (!route) throw new Error("missing /agents visual route");
+    await seedRouteFixture(route);
+    await prepareVisualPage(page);
+    await page.goto(route.path);
+    await waitForRoute(page, route);
+    await hideRuntimeChrome(page, route);
+
+    const shoot = () =>
+      page.screenshot({ fullPage: true, animations: "disabled", caret: "hide" });
+
+    // Same page, two captures: determinism is part of the sensor, not an
+    // assumption. A non-zero baseline here means the fixture is not stable.
+    const before = await shoot();
+    const again = await shoot();
+    expect(diffPNGs(decodePNG(before), decodePNG(again)).ratio).toBe(0);
+
+    const style = await page.addStyleTag({
+      content: `[data-testid="kpi-strip"] { transform: translateY(2px) !important; }`,
+    });
+    await page.waitForTimeout(100);
+    const shifted = await shoot();
+    const moved = diffPNGs(decodePNG(before), decodePNG(shifted));
+    expect(moved.ratio).toBeGreaterThan(VISUAL_THRESHOLD_RATIO);
+
+    await style.evaluate((el) => el.remove());
+    await page.waitForTimeout(100);
+    const reverted = await shoot();
+    expect(diffPNGs(decodePNG(before), decodePNG(reverted)).ratio).toBe(0);
+  });
 });
 
 // Four short operator journeys. Video is opt-in so the default visual gate
