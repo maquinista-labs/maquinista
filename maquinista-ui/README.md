@@ -10,6 +10,19 @@ Server Components and the browser both use the router HTTP API
 (`MAQUINISTA_ROUTER_URL` on the server side; the browser uses the same-origin
 `/api/*` routed by ingress, or the catch-all proxy for local runs).
 
+## Design plan (UI v2)
+
+The written plan and offline mockup board live in `docs/design/`:
+
+- [`docs/design/dashboard-ui-v2.md`](../docs/design/dashboard-ui-v2.md) — route and component
+  inventory, Brisar vs Muse/Grok comparison matrix, three options with one-way doors, and
+  the decisions required before implementation.
+- [`docs/design/dashboard-ui-v2-mockup.html`](../docs/design/dashboard-ui-v2-mockup.html) —
+  single self-contained board with labeled A/B/C variants for the primary screens; open it
+  locally, no network required.
+
+Design final before code: this card changes no `src/**` files.
+
 ## Build / test
 
 ```bash
