@@ -334,6 +334,13 @@ async function globalSetup() {
     pg = await startPostgres();
   } catch (err) {
     console.error("[playwright setup] Postgres fixture unavailable:", err);
+    if (process.env.E2E_VISUAL === "1") {
+      // The visual target is a merge gate: a run without its fixture must
+      // fail, never skip every route and exit 0 with no manifest.
+      throw new Error(
+        "visual evidence requires the disposable Postgres fixture; refusing to run a gate with no database",
+      );
+    }
     console.error(
       "[playwright setup] specs that rely on the DB will be skipped",
     );

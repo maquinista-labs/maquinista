@@ -1015,6 +1015,11 @@ func reviewPromptBody(taskID string, round int, criteria, humanComments string) 
 			"read the spec under .specs/ if present, run the validators the spec names, and judge the change on its merits. "+
 			"PR hygiene (title case, `## What?`/`## Why?` body, [MAQ-n] reference) was pre-linted and repaired by the pipeline before this round — "+
 			"do not spend findings or a verdict on PR shape. "+
+			"VISUAL EVIDENCE (MAQ-376): if the diff touches `maquinista-ui/**`, the PR body MUST carry an `## Evidence` section with a "+
+			"`<!-- visual-manifest:... -->` marker from `make e2e-visual-report`. Read that manifest as required input: "+
+			"a route with status `changed` or `new` above the 0.10%% pixel budget is a blocking finding unless the same PR "+
+			"explicitly refreshes that baseline (the PNG diff is reviewable like code). Missing or stale evidence is request_changes; "+
+			"never approve a UI change you cannot see rendered. "+
 			"TERMINAL ACTION — the round ends ONLY on verdict delivery. The pipeline parses nothing but the final `VERDICT:` line of your reply "+
 			"(that line is what becomes the round's verdict comment on the PR); your findings prose is invisible to the state machine. "+
 			"A complete findings write-up whose reply never ends with the verdict line does NOT finish the round: "+

@@ -1928,3 +1928,42 @@ recovery is operator work (`tasks set-pr`) or a merge-leg re-arm.
 - worker spawn wiring: **shipped (EX-07)** — see "Task scheduler" above;
   task-scheduler in `orchestrator start`, ensureTaskWorker → SpawnFresh
 
+
+### Visual evidence gate (MAQ-376)
+
+The UI slice (`maquinista-ui/**`) has a second gate: a PR touching it must
+carry reviewable visual evidence. `make e2e-visual` captures the seven
+dashboard routes in both Playwright projects, compares them to the committed
+baselines under `maquinista-ui/tests/e2e/__screenshots__/`, and writes
+`maquinista-ui/tests/e2e/.artifacts/<sha>/visual-manifest.json` (one row per
+route/viewport with `ratio` + `status`, the `ui_tree` source digest the run
+proves, plus optional flow videos). The `ui_tree` digest covers the
+`maquinista-ui` source tree with `.artifacts/` and `__screenshots__/` excluded,
+so later evidence publishes cannot invalidate the manifest that produced them.
+Only the explicit `make e2e-visual-update` target writes
+baselines; a normal run never updates them. The producer verifies the full
+7-route × 2-project matrix after Playwright and fails on a missing fixture
+rather than skipping routes to a false green. The initial baseline PNGs are
+bootstrapped by an explicit update run and committed for review; until that
+bootstrap exists, `e2e-visual` stays out of `make ci` so a clean checkout
+without baselines cannot fail spuriously.
+
+`make e2e-visual-report` appends/replaces the PR body's `## Evidence` section,
+embeds the manifest as a base64 `<!-- visual-manifest:... -->` marker, and
+commits the changed/new screenshots, diffs, flow videos and referenced
+baselines it links to on the PR branch (raw URLs render inline; `--no-publish`
+keeps the body inspectable without moving the branch). The report refuses an
+older artifact run for HEAD so pre-commit evidence cannot be published after a
+later UI change.
+The reviewer prompt names this marker as required input for UI diffs. Before
+the Go quality legs, `ProcessMergeGH` checks whether the pinned branch touched
+`maquinista-ui/**` and, if so, parses the PR body: a missing/malformed marker,
+a marker outside `## Evidence` or more than one marker, an incomplete route
+matrix, a `ui_tree` different from the gated `maquinista-ui` source tree
+(evidence paths excluded), or any route
+above the 0.10% pixel budget is a `visual` gate failure. Like the other gate legs it routes below the retry cap
+back through `changes_requested` (fresh fixer) and parks `pending_approval`
+at the cap; a baseline refresh committed in the same PR is the explicit
+reviewable resolution. The check rides the optional `PRView` seam, so a
+GhRunner without it (local/test stub) skips visual evidence rather than
+inventing a verdict.

@@ -40,6 +40,77 @@ func TestRepoRoot(t *testing.T) {
 	}
 }
 
+func TestTreeHashExcludingIgnoresPublishedEvidence(t *testing.T) {
+	dir := initTestRepo(t)
+	write := func(rel, content string) {
+		t.Helper()
+		p := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commit := func(msg string) {
+		t.Helper()
+		run(t, dir, "git", "add", ".")
+		run(t, dir, "git", "commit", "-m", msg)
+	}
+	excludes := []string{
+		"maquinista-ui/tests/e2e/.artifacts",
+		"maquinista-ui/tests/e2e/__screenshots__",
+	}
+
+	write("maquinista-ui/src/app.ts", "export const version = 1;\n")
+	write("maquinista-ui/tests/e2e/__screenshots__/chromium/root.png", "old baseline")
+	commit("ui source")
+	sourceTree, err := TreeHashExcluding(dir, "HEAD", "maquinista-ui", excludes)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Publishing evidence (a refreshed baseline, screenshots, diffs and videos)
+	// must not move the binding the manifest was captured against.
+	write("maquinista-ui/tests/e2e/__screenshots__/chromium/root.png", "new baseline")
+	write("maquinista-ui/tests/e2e/.artifacts/abc/screens/chromium/root.png", "shot")
+	write("maquinista-ui/tests/e2e/.artifacts/abc/diff/chromium/root.png", "diff")
+	write("maquinista-ui/tests/e2e/.artifacts/abc/videos/chromium/flow.webm", "video")
+	commit("publish evidence")
+	publishedTree, err := TreeHashExcluding(dir, "HEAD", "maquinista-ui", excludes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if publishedTree != sourceTree {
+		t.Fatalf("evidence publish moved the source tree: %s -> %s", sourceTree, publishedTree)
+	}
+
+	// A real UI change still invalidates the old manifest.
+	write("maquinista-ui/src/app.ts", "export const version = 2;\n")
+	commit("ui change")
+	changedTree, err := TreeHashExcluding(dir, "HEAD", "maquinista-ui", excludes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changedTree == sourceTree {
+		t.Fatal("UI change did not move the source tree digest")
+	}
+}
+
+func TestTreeListingDigestMatchesManifestProducer(t *testing.T) {
+	listing := "100644 blob aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\tmaquinista-ui/src/app.ts\n" +
+		"100644 blob bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\tmaquinista-ui/tests/e2e/__screenshots__/chromium/root.png\n" +
+		"100644 blob cccccccccccccccccccccccccccccccccccccccc\tmaquinista-ui/tests/e2e/.artifacts/abc/screens/root.png\n"
+	want := "458235abf71e52af34c3c4d9c0197bf4ed9834d3f0639911827313d27b73b48b"
+	got := treeListingDigest(listing, []string{
+		"maquinista-ui/tests/e2e/.artifacts",
+		"maquinista-ui/tests/e2e/__screenshots__",
+	})
+	if got != want {
+		t.Fatalf("treeListingDigest = %s, want %s (must match visual-tree.mjs)", got, want)
+	}
+}
+
 func TestCurrentBranch(t *testing.T) {
 	dir := initTestRepo(t)
 	branch, err := CurrentBranch(dir)

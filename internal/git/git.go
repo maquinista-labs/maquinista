@@ -1,6 +1,7 @@
 package git
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os/exec"
@@ -257,6 +258,62 @@ func MergeBase(dir, a, b string) (string, error) {
 		return "", fmt.Errorf("git merge-base %s %s in %s: %w", a, b, dir, err)
 	}
 	return strings.TrimSpace(string(out)), nil
+}
+
+// TreeHash returns the tree object hash for path at ref (git rev-parse
+// ref:path). The merge gate uses it to bind evidence to the exact contents of
+// a directory without pinning the commit that contains it.
+func TreeHash(dir, ref, path string) (string, error) {
+	cmd := exec.Command("git", "-C", dir, "rev-parse", ref+":"+path)
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("git rev-parse %s:%s in %s: %w", ref, path, dir, err)
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+// TreeHashExcluding hashes a deterministic git ls-tree listing for path at
+// ref, skipping entries under any excluded path prefix. Unlike a raw tree
+// object it is stable across commits that only add/replace evidence files, so
+// a manifest can be captured before the report publishes its artifacts and
+// still match the gated tree afterwards. The digest is SHA-256 over the
+// retained "<mode> <type> <object>\t<path>\n" lines; the maquinista-ui
+// scripts/visual-tree.mjs helper computes the same value.
+func TreeHashExcluding(dir, ref, path string, excludes []string) (string, error) {
+	cmd := exec.Command("git", "-C", dir, "ls-tree", "-r", "--full-tree", ref, "--", path)
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("git ls-tree %s:%s in %s: %w", ref, path, dir, err)
+	}
+	return treeListingDigest(string(out), excludes), nil
+}
+
+func treeListingDigest(listing string, excludes []string) string {
+	h := sha256.New()
+	for _, raw := range strings.Split(listing, "\n") {
+		line := strings.TrimSuffix(raw, "\r")
+		if line == "" {
+			continue
+		}
+		file := ""
+		if i := strings.IndexByte(line, '\t'); i >= 0 {
+			file = line[i+1:]
+		}
+		skip := false
+		for _, prefix := range excludes {
+			prefix = strings.TrimSuffix(prefix, "/")
+			if prefix != "" && (file == prefix || strings.HasPrefix(file, prefix+"/")) {
+				skip = true
+				break
+			}
+		}
+		if skip {
+			continue
+		}
+		h.Write([]byte(line))
+		h.Write([]byte("\n"))
+	}
+	return fmt.Sprintf("%x", h.Sum(nil))
 }
 
 // DiffNameOnly lists the files changed between two commits (git diff
