@@ -32,7 +32,7 @@ const (
 )
 
 var (
-	visualManifestMarkerRe = regexp.MustCompile(`<!--\s*visual-manifest:([A-Za-z0-9_-]+)\s*-->`)
+	visualManifestMarkerRe = regexp.MustCompile(`<!--\s*visual-manifest:(\S*)\s*-->`)
 	visualUIChangePrefix   = "maquinista-ui/"
 )
 
