@@ -34,8 +34,15 @@ import {
   type VisualRoute,
 } from "./support/visual";
 
-const dbRequired = () =>
-  test.skip(!pgUrlFromState(), "Postgres fixture unavailable; skipping");
+const dbRequired = () => {
+  if (!pgUrlFromState()) {
+    // E2E_VISUAL=1 is a gate. Skipping here would make every route green with
+    // no manifest, so a missing fixture is a hard failure, not a skip.
+    throw new Error(
+      "visual evidence requires the Postgres fixture; global setup did not provide one",
+    );
+  }
+};
 
 async function insertVisualOutbox(
   agentId: string,

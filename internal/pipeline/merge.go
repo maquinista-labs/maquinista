@@ -863,7 +863,11 @@ func finishMergeGH(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfig, fan
 	if touchesUI, err := branchTouchesVisualUI(wt, gatedSHA, "origin/"+base); err != nil {
 		return failMerge(ctx, pool, fan, entry.ID, taskID, fmt.Sprintf("visual evidence check: %v", err))
 	} else if touchesUI {
-		ok, step, cmd, out, err := visualEvidenceGate(ctx, cfg.Gh, pr)
+		gatedTree, err := visualUITree(wt, gatedSHA)
+		if err != nil {
+			return failMerge(ctx, pool, fan, entry.ID, taskID, fmt.Sprintf("visual evidence check: %v", err))
+		}
+		ok, step, cmd, out, err := visualEvidenceGate(ctx, cfg.Gh, pr, gatedTree)
 		if err != nil {
 			return failMerge(ctx, pool, fan, entry.ID, taskID, fmt.Sprintf("%s gate could not run: %v", step, err))
 		}

@@ -98,10 +98,14 @@ make e2e-visual-report   # append/replace the PR body's ## Evidence block
 E2E_VIDEO=1 make e2e-visual   # also record the four key flows (webm)
 ```
 
-Committed baselines live at
+Baselines live at
 `maquinista-ui/tests/e2e/__screenshots__/<project>/<route>.png`. A normal run
 **never** writes them; only `make e2e-visual-update` does. The baseline change
-is then part of the PR diff and is reviewable like code.
+is then part of the PR diff and is reviewable like code. The initial 14 PNGs
+are bootstrapped once by an explicit update run on a host with Docker and the
+Playwright browsers. Until that reviewed baseline set is committed,
+`e2e-visual` is intentionally **not** part of `make ci`: a clean checkout has
+no baselines and must not report a false green.
 
 Each run writes plain files under
 `maquinista-ui/tests/e2e/.artifacts/<sha>/`:
@@ -114,16 +118,22 @@ visual-manifest.json
 ```
 
 `visual-manifest.json` has one row per route (`project`, `route`, `sha`,
-`ratio`, `status` = `pass|changed|new`) plus the video list. A route above the
-**0.10%** pixel threshold fails with a message naming
-`project | route | pixels | diff-path`. `make e2e-visual-report` embeds the
-manifest in the PR body as `<!-- visual-manifest:<base64> -->` and commits the
-changed/new screenshots, diffs and flow videos under `.artifacts/<sha>/` to the
-PR branch so the raw links render inline; `NO_PUBLISH=1 make e2e-visual-report`
-(or `node scripts/visual-report.mjs --dry-run`) inspects the body without moving
-the branch. The pipeline reviewer/merge gate requires that marker for any PR
-touching `maquinista-ui/**`, and a `changed`/`new` route must be fixed or
-explicitly baselined in the same PR before it can merge.
+`ui_tree`, `ratio`, `status` = `pass|changed|new`) plus the video list. A route
+above the **0.10%** pixel threshold fails with a message naming
+`project | route | pixels | diff-path`; at or below it is treated as
+anti-aliasing jitter regardless of the status label. `make e2e-visual` then
+runs `scripts/visual-verify.mjs`, which refuses a partial matrix (the full
+7 routes × 2 projects is required) or a manifest whose `ui_tree` does not match
+the committed `maquinista-ui` tree. `make e2e-visual-report` embeds the manifest
+in the PR body as `<!-- visual-manifest:<base64> -->` and commits the
+changed/new screenshots, diffs, flow videos and referenced baselines under
+`.artifacts/<sha>/` to the PR branch so the raw links render inline;
+`NO_PUBLISH=1 make e2e-visual-report` (or `node scripts/visual-report.mjs
+--dry-run`) inspects the body without moving the branch. The pipeline
+reviewer/merge gate requires that marker for any PR touching
+`maquinista-ui/**`, binds its `ui_tree` to the gated tree, and rejects any
+route above the pixel budget until it is fixed or explicitly baselined in the
+same PR.
 
 Runtime: `make e2e-visual` is bounded at **6 minutes** cold on `barceloneta`
 (including the disposable Postgres fixture and Next standalone build). Measure

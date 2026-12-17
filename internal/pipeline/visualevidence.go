@@ -32,14 +32,24 @@ const (
 )
 
 var (
-	visualManifestMarkerRe = regexp.MustCompile(`<!--\s*visual-manifest:(\S*)\s*-->`)
-	visualUIChangePrefix   = "maquinista-ui/"
+	visualManifestMarkerRe  = regexp.MustCompile(`<!--\s*visual-manifest:(\S*)\s*-->`)
+	visualEvidenceHeadingRe = regexp.MustCompile(`(?m)^##[ \t]+Evidence[ \t]*$`)
+	visualAnyHeadingRe      = regexp.MustCompile(`(?m)^##[ \t]+`)
+	visualUIChangePrefix    = "maquinista-ui/"
+)
+
+// The evidence contract is a fixed matrix, not merely "some rows": every
+// dashboard route in every configured Playwright project. These are the same
+// seven labels as VISUAL_ROUTES in maquinista-ui/tests/e2e/support/visual.ts.
+var (
+	visualExpectedProjects = []string{"chromium-desktop", "mobile-safari"}
+	visualExpectedRoutes   = []string{"/", "/jobs", "/operator", "/agents", "/agents/[id]", "/inbox", "/auth"}
 )
 
 // VisualManifestRoute is one route/viewport row in the manifest.
 type VisualManifestRoute struct {
-	Project string  `json:"project"`
-	Route   string  `json:"route"`
+	Project  string  `json:"project"`
+	Route    string  `json:"route"`
 	Path     string  `json:"path"`
 	SHA      string  `json:"sha"`
 	Ratio    float64 `json:"ratio"`
@@ -62,6 +72,7 @@ type VisualManifestVideo struct {
 type VisualManifest struct {
 	Schema         string                `json:"schema"`
 	SHA            string                `json:"sha"`
+	UITree         string                `json:"ui_tree"`
 	ThresholdRatio float64               `json:"threshold_ratio"`
 	Routes         []VisualManifestRoute `json:"routes"`
 	Videos         []VisualManifestVideo `json:"videos"`
@@ -72,10 +83,18 @@ type VisualManifest struct {
 // missing-evidence failure). A malformed marker is an error, not a silent
 // pass — corrupt evidence must never become an approve.
 func ParseVisualManifest(body string) (manifest *VisualManifest, found bool, err error) {
-	m := visualManifestMarkerRe.FindStringSubmatch(body)
-	if m == nil {
+	locs := visualManifestMarkerRe.FindAllStringIndex(body, -1)
+	if len(locs) == 0 {
 		return nil, false, nil
 	}
+	if len(locs) > 1 {
+		return nil, true, fmt.Errorf("visual manifest: %d markers in PR body, want exactly one", len(locs))
+	}
+	sectionStart, sectionEnd, ok := visualEvidenceSection(body)
+	if !ok || locs[0][0] < sectionStart || locs[0][1] > sectionEnd {
+		return nil, true, fmt.Errorf("visual manifest marker must appear inside the `## Evidence` section")
+	}
+	m := visualManifestMarkerRe.FindStringSubmatch(body[locs[0][0]:locs[0][1]])
 	raw, err := base64.RawURLEncoding.DecodeString(m[1])
 	if err != nil {
 		return nil, true, fmt.Errorf("visual manifest: base64: %w", err)
@@ -85,6 +104,23 @@ func ParseVisualManifest(body string) (manifest *VisualManifest, found bool, err
 		return nil, true, fmt.Errorf("visual manifest: json: %w", err)
 	}
 	return &parsed, true, nil
+}
+
+// visualEvidenceSection returns the byte range of the `## Evidence` section
+// body: after its heading and before the next level-2 heading.
+func visualEvidenceSection(body string) (start, end int, ok bool) {
+	head := visualEvidenceHeadingRe.FindStringIndex(body)
+	if head == nil {
+		return 0, 0, false
+	}
+	start = head[1]
+	rest := body[start:]
+	if next := visualAnyHeadingRe.FindStringIndex(rest); next != nil {
+		end = start + next[0]
+	} else {
+		end = len(body)
+	}
+	return start, end, true
 }
 
 // VisualEvidenceTouchesUI reports whether the branch changed the UI slice.
@@ -107,8 +143,18 @@ func CheckVisualManifest(manifest *VisualManifest) error {
 	if manifest.Schema != visualManifestSchema {
 		return fmt.Errorf("visual manifest schema %q, want %q", manifest.Schema, visualManifestSchema)
 	}
-	if len(manifest.Routes) == 0 {
-		return fmt.Errorf("visual manifest carries no route rows")
+	if strings.TrimSpace(manifest.SHA) == "" {
+		return fmt.Errorf("visual manifest carries no source SHA")
+	}
+	if strings.TrimSpace(manifest.UITree) == "" {
+		return fmt.Errorf("visual manifest carries no maquinista-ui tree hash")
+	}
+	expectedRows := len(visualExpectedProjects) * len(visualExpectedRoutes)
+	if len(manifest.Routes) != expectedRows {
+		return fmt.Errorf(
+			"visual manifest has %d route rows, want the full %d × %d = %d matrix",
+			len(manifest.Routes), len(visualExpectedRoutes), len(visualExpectedProjects), expectedRows,
+		)
 	}
 	// The threshold is the repo's fixed pixel budget, never a value the
 	// manifest can raise for itself. A manifest that wants a different budget
@@ -120,19 +166,45 @@ func CheckVisualManifest(manifest *VisualManifest) error {
 			manifest.ThresholdRatio, visualThresholdRatio,
 		)
 	}
+	projects := make(map[string]bool, len(visualExpectedProjects))
+	for _, p := range visualExpectedProjects {
+		projects[p] = true
+	}
+	routes := make(map[string]bool, len(visualExpectedRoutes))
+	for _, r := range visualExpectedRoutes {
+		routes[r] = true
+	}
 	threshold := visualThresholdRatio
+	seen := make(map[string]bool, expectedRows)
 	for _, r := range manifest.Routes {
-		if strings.TrimSpace(r.Project) == "" || strings.TrimSpace(r.Route) == "" {
+		project := strings.TrimSpace(r.Project)
+		route := strings.TrimSpace(r.Route)
+		if project == "" || route == "" {
 			return fmt.Errorf("visual manifest route row has no project/route: %+v", r)
 		}
+		if !projects[project] {
+			return fmt.Errorf("visual manifest has unexpected project %q", project)
+		}
+		if !routes[route] {
+			return fmt.Errorf("visual manifest has unexpected route %q", route)
+		}
+		key := project + "|" + route
+		if seen[key] {
+			return fmt.Errorf("visual manifest repeats route %s | %s", project, route)
+		}
+		seen[key] = true
 		status := strings.ToLower(strings.TrimSpace(r.Status))
 		if status != "pass" && status != "changed" && status != "new" {
-			return fmt.Errorf("route %s | %s has unknown status %q", r.Project, r.Route, r.Status)
+			return fmt.Errorf("route %s | %s has unknown status %q", project, route, r.Status)
 		}
-		if status != "pass" || r.Ratio > threshold {
+		// The pixel budget is the single rule: a row above 0.10% blocks,
+		// whatever status label the manifest chose for itself. `new` rows
+		// carry ratio 1, so a missing baseline also blocks. A changed/new
+		// row at or below the threshold is accepted anti-aliasing jitter.
+		if r.Ratio > threshold {
 			return fmt.Errorf(
-				"%s | %s | %d px changed | %.2f%% > %.2f%% | diff: %s",
-				r.Project, r.Route, r.Pixels, r.Ratio*100, threshold*100, r.Diff,
+				"%s | %s | %s | %d px changed | %.2f%% > %.2f%% | diff: %s",
+				project, route, status, r.Pixels, r.Ratio*100, threshold*100, r.Diff,
 			)
 		}
 	}
@@ -148,7 +220,7 @@ type prViewer interface {
 // visualEvidenceGate reads the PR body and validates the embedded manifest.
 // ok=false carries the exact route/project/diff payload in output. err is
 // infrastructure trouble (gh read failure), never a branch verdict.
-func visualEvidenceGate(ctx context.Context, g GhRunner, pr int) (ok bool, step, cmd, output string, err error) {
+func visualEvidenceGate(ctx context.Context, g GhRunner, pr int, gatedTree string) (ok bool, step, cmd, output string, err error) {
 	if g == nil {
 		return true, "", "", "", nil
 	}
@@ -173,7 +245,24 @@ func visualEvidenceGate(ctx context.Context, g GhRunner, pr int) (ok bool, step,
 	if err := CheckVisualManifest(manifest); err != nil {
 		return false, visualGateStep, "visual-manifest.json", err.Error(), nil
 	}
+	if manifest.UITree != gatedTree {
+		return false, visualGateStep, "visual-manifest.json", fmt.Sprintf(
+			"visual manifest ui_tree %s does not match the gated maquinista-ui tree %s — rerun `make e2e-visual` after the final UI commit",
+			manifest.UITree, gatedTree,
+		), nil
+	}
 	return true, "", "", "", nil
+}
+
+// visualUITree resolves the tree object for maquinista-ui at ref. Binding to
+// the UI tree (rather than the commit SHA) survives a rebase while still
+// rejecting screenshots captured before the final UI change.
+func visualUITree(worktree, ref string) (string, error) {
+	tree, err := gitrepo.TreeHash(worktree, ref, "maquinista-ui")
+	if err != nil {
+		return "", fmt.Errorf("visual gate: resolve maquinista-ui tree at %s: %w", ref, err)
+	}
+	return tree, nil
 }
 
 // branchTouchesVisualUI diffs the branch's own commits against the base. A

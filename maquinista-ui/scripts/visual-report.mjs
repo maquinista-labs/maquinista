@@ -14,7 +14,7 @@
 // Run from maquinista-ui (the make target does this for you).
 
 import { execFileSync } from "node:child_process";
-import { readFileSync, readdirSync, statSync, writeFileSync, rmSync } from "node:fs";
+import { readFileSync, statSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -60,29 +60,47 @@ function manifestExists(sha) {
 function latestSHA() {
   const fromEnv = process.env.E2E_VISUAL_SHA;
   if (fromEnv) return fromEnv;
-  // Prefer the run for HEAD, but do not assume it exists: a manifest can be
-  // generated before its branch is committed (or for a SHA the pipeline later
-  // rebases). Fall back to the newest artifact directory in that case.
-  try {
-    const head = sh("git", ["rev-parse", "HEAD"]);
-    if (manifestExists(head)) return head;
-  } catch {
-    // not a git workspace; the artifact directory is the only source
+  // Evidence is for the final committed tree. Never fall back to an older
+  // artifact directory: that is exactly how a pre-commit run could otherwise
+  // publish a passing marker after the last UI change.
+  const head = sh("git", ["rev-parse", "HEAD"]);
+  if (!manifestExists(head)) {
+    throw new Error(
+      `no visual artifact run for HEAD ${head}; run \`make e2e-visual\` after the final commit or pass --sha explicitly`,
+    );
   }
-  const dirs = readdirSync(ARTIFACTS, { withFileTypes: true })
-    .filter((d) => d.isDirectory() && manifestExists(d.name))
-    .map((d) => ({
-      name: d.name,
-      at: statSync(path.join(ARTIFACTS, d.name)).mtimeMs,
-    }))
-    .sort((a, b) => b.at - a.at);
-  if (!dirs.length) throw new Error("no visual artifact run found");
-  return dirs[0].name;
+  return head;
+}
+
+function currentUITree(sha) {
+  return sh("git", ["rev-parse", `${sha}:maquinista-ui`]);
+}
+
+function checkTreeBinding(manifest, sha) {
+  if (!manifest.ui_tree) {
+    throw new Error(
+      `visual manifest for ${sha} has no ui_tree; rerun \`make e2e-visual\``,
+    );
+  }
+  const tree = currentUITree(sha);
+  if (manifest.ui_tree !== tree) {
+    throw new Error(
+      `visual manifest ui_tree ${manifest.ui_tree} does not match ${sha}:maquinista-ui ${tree}; rerun after the final UI commit`,
+    );
+  }
 }
 
 function loadManifest(sha) {
   const file = path.join(ARTIFACTS, sha, "visual-manifest.json");
   return JSON.parse(readFileSync(file, "utf8"));
+}
+
+function isFile(relPath) {
+  try {
+    return statSync(path.join(REPO_ROOT, relPath)).isFile();
+  } catch {
+    return false;
+  }
 }
 
 function repoSlug() {
@@ -181,7 +199,7 @@ function evidenceBody(manifest, sha, published) {
   lines.push("");
   lines.push(
     "_Reviewer rule: a PR touching `maquinista-ui/**` needs this section; a " +
-      "`changed` route above 0.10% must be fixed or explicitly baselined in the same PR._",
+      "`changed`/`new` route above 0.10% must be fixed or explicitly baselined in the same PR._",
   );
   return lines.join("\n");
 }
@@ -207,16 +225,18 @@ function resolvePR() {
 
 /**
  * publishArtifacts commits the evidence files the body actually links to, so
- * the raw URLs render in GitHub. Only changed/new screenshots, their diffs and
- * recorded flows are included — the committed baselines are already in git.
- * A --no-publish run (or a repository without a push seam) still writes the
- * same manifest marker, but the body shows the artifact paths instead of
- * pretending an unpublished image exists.
+ * the raw URLs render in GitHub. Changed/new screenshots and diffs, recorded
+ * flows, and every referenced baseline are included: a baseline-refresh run
+ * must publish the refreshed PNGs, not only a passing marker pointing at files
+ * that never entered the PR. A --no-publish run (or a repository without a
+ * push seam) still writes the same manifest marker, but the body shows the
+ * artifact paths instead of pretending an unpublished image exists.
  */
 function publishArtifacts(manifest) {
   if (hasFlag("no-publish")) return false;
   const files = new Set();
   for (const row of manifest.routes ?? []) {
+    if (row.baseline && isFile(row.baseline)) files.add(row.baseline);
     if (row.status !== "changed" && row.status !== "new") continue;
     if (row.screenshot) files.add(row.screenshot);
     if (row.diff) files.add(row.diff);
@@ -248,6 +268,7 @@ function publishArtifacts(manifest) {
 function main() {
   const sha = arg("sha", latestSHA());
   const manifest = loadManifest(sha);
+  checkTreeBinding(manifest, sha);
   const published = hasFlag("dry-run") ? false : publishArtifacts(manifest);
   const evidence = evidenceBody(manifest, sha, published);
   const pr = hasFlag("dry-run") ? "" : resolvePR();

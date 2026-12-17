@@ -259,6 +259,18 @@ func MergeBase(dir, a, b string) (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
+// TreeHash returns the tree object hash for path at ref (git rev-parse
+// ref:path). The merge gate uses it to bind evidence to the exact contents of
+// a directory without pinning the commit that contains it.
+func TreeHash(dir, ref, path string) (string, error) {
+	cmd := exec.Command("git", "-C", dir, "rev-parse", ref+":"+path)
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("git rev-parse %s:%s in %s: %w", ref, path, dir, err)
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
 // DiffNameOnly lists the files changed between two commits (git diff
 // --name-only), one path per line, repo-root relative.
 func DiffNameOnly(dir, from, to string) ([]string, error) {

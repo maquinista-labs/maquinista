@@ -98,7 +98,12 @@ ui-test: dashboard-web-test
 # Aggregate slice gate. The pipeline harness / CI runner invokes the same
 # per-slice targets independently; the agent gate itself stays `make test` +
 # `make vet` and is not weakened by this alias.
-ci: test vet router-test ui-lint ui-build ui-test e2e-visual
+#
+# e2e-visual is deliberately not wired in yet: the committed baseline set is
+# bootstrapped by an explicit `make e2e-visual-update` on a host with Docker +
+# browsers, reviewed and committed in its own PR. Until that bootstrap exists,
+# adding the target here would make a clean checkout red for lack of baselines.
+ci: test vet router-test ui-lint ui-build ui-test
 
 clean:
 	rm -f $(BINARY)
@@ -136,11 +141,13 @@ dashboard-e2e: $(DASHBOARD_NODE_MODULES)
 # e2e-visual-update target sets it to 1.
 e2e-visual: $(DASHBOARD_NODE_MODULES)
 	cd $(DASHBOARD_WEB_DIR) && E2E_VISUAL=1 E2E_VISUAL_UPDATE=0 npx playwright test tests/e2e/visual.spec.ts
+	cd $(DASHBOARD_WEB_DIR) && node scripts/visual-verify.mjs
 
 # Explicit baseline refresh. Run this by hand after reviewing the diff, then
 # commit the PNGs with the same PR. Never part of `ci` or `e2e-visual`.
 e2e-visual-update: $(DASHBOARD_NODE_MODULES)
 	cd $(DASHBOARD_WEB_DIR) && E2E_VISUAL=1 E2E_VISUAL_UPDATE=1 npx playwright test tests/e2e/visual.spec.ts
+	cd $(DASHBOARD_WEB_DIR) && node scripts/visual-verify.mjs
 
 # Append/replace the PR body's `## Evidence` block from the latest (or SHA=
 # supplied) manifest. PR=<number> selects a PR when the current branch has

@@ -107,6 +107,10 @@ export type VisualManifestVideo = {
 export type VisualManifest = {
   schema: typeof VISUAL_SCHEMA;
   sha: string;
+  // The committed maquinista-ui tree the screenshots prove. Binding to the
+  // tree (not the commit) keeps evidence valid across a rebase while still
+  // rejecting captures taken before the final UI change.
+  ui_tree: string;
   generated_at: string;
   threshold_ratio: number;
   routes: VisualManifestRoute[];
@@ -144,6 +148,17 @@ function currentSHA(): string {
   }
 }
 
+function currentUITree(): string {
+  try {
+    return execFileSync("git", ["rev-parse", "HEAD:maquinista-ui"], {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+    }).trim();
+  } catch {
+    return "workspace";
+  }
+}
+
 export function visualSHA(): string {
   return currentSHA();
 }
@@ -157,7 +172,10 @@ export function projectSlug(project: string): string {
 }
 
 export function routeSlug(route: string): string {
-  const slug = route.replace(/^\/+/, "").replace(/[^a-zA-Z0-9]+/g, "-");
+  const slug = route
+    .replace(/^\/+/, "")
+    .replace(/[^a-zA-Z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
   return slug === "" ? "root" : slug;
 }
 
@@ -510,13 +528,17 @@ export async function readManifest(
   const file = path.join(runDir(sha), "visual-manifest.json");
   try {
     const parsed = JSON.parse(await readFile(file, "utf8")) as VisualManifest;
-    if (parsed.schema === VISUAL_SCHEMA) return parsed;
+    if (parsed.schema === VISUAL_SCHEMA) {
+      if (!parsed.ui_tree) parsed.ui_tree = currentUITree();
+      return parsed;
+    }
   } catch {
     // first writer in this run
   }
   return {
     schema: VISUAL_SCHEMA,
     sha,
+    ui_tree: currentUITree(),
     generated_at: new Date().toISOString(),
     threshold_ratio: VISUAL_THRESHOLD_RATIO,
     routes: [],
