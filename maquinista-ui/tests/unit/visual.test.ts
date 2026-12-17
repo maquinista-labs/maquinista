@@ -8,6 +8,10 @@ import {
   encodePNG,
   routeSlug,
 } from "../e2e/support/visual";
+import {
+  VISUAL_TREE_EXCLUDES,
+  visualTreeDigest,
+} from "../../scripts/visual-tree.mjs";
 
 function solid(width: number, height: number, rgba: [number, number, number, number]) {
   const buf = Buffer.alloc(width * height * 4);
@@ -73,5 +77,20 @@ describe("visual regression comparator", () => {
     expect(routeSlug("/")).toBe("root");
     expect(routeSlug("/agents/[id]")).toBe("agents-id");
     expect(routeSlug("/jobs")).toBe("jobs");
+  });
+
+  it("binds evidence to the UI source tree, not published artifacts", () => {
+    const listing =
+      "100644 blob aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\tmaquinista-ui/src/app.ts\n" +
+      "100644 blob bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\tmaquinista-ui/tests/e2e/__screenshots__/chromium/root.png\n" +
+      "100644 blob cccccccccccccccccccccccccccccccccccccccc\tmaquinista-ui/tests/e2e/.artifacts/abc/screens/root.png\n";
+    // Must equal treeListingDigest in internal/git (the merge gate).
+    expect(visualTreeDigest(listing)).toBe(
+      "458235abf71e52af34c3c4d9c0197bf4ed9834d3f0639911827313d27b73b48b",
+    );
+    expect(VISUAL_TREE_EXCLUDES).toEqual([
+      "maquinista-ui/tests/e2e/.artifacts",
+      "maquinista-ui/tests/e2e/__screenshots__",
+    ]);
   });
 });

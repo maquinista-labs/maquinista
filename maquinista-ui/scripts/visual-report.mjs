@@ -18,6 +18,8 @@ import { readFileSync, statSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
+import { visualUITreeDigest } from "./visual-tree.mjs";
+
 const WEB_DIR = path.resolve(import.meta.dirname, "..");
 const REPO_ROOT = path.resolve(WEB_DIR, "..");
 const ARTIFACTS = path.join(WEB_DIR, "tests", "e2e", ".artifacts");
@@ -73,7 +75,9 @@ function latestSHA() {
 }
 
 function currentUITree(sha) {
-  return sh("git", ["rev-parse", `${sha}:maquinista-ui`]);
+  // The digest excludes .artifacts and __screenshots__ so publishing the
+  // evidence below cannot move the tree the manifest was captured against.
+  return visualUITreeDigest(REPO_ROOT, sha);
 }
 
 function checkTreeBinding(manifest, sha) {
@@ -85,7 +89,7 @@ function checkTreeBinding(manifest, sha) {
   const tree = currentUITree(sha);
   if (manifest.ui_tree !== tree) {
     throw new Error(
-      `visual manifest ui_tree ${manifest.ui_tree} does not match ${sha}:maquinista-ui ${tree}; rerun after the final UI commit`,
+      `visual manifest ui_tree ${manifest.ui_tree} does not match the ${sha} maquinista-ui source tree ${tree}; rerun after the final UI commit`,
     );
   }
 }

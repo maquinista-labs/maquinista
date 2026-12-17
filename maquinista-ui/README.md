@@ -118,20 +118,24 @@ visual-manifest.json
 ```
 
 `visual-manifest.json` has one row per route (`project`, `route`, `sha`,
-`ui_tree`, `ratio`, `status` = `pass|changed|new`) plus the video list. A route
+`ui_tree`, `ratio`, `status` = `pass|changed|new`) plus the video list. The
+`ui_tree` is a digest of the committed `maquinista-ui` source listing with
+`tests/e2e/.artifacts/` and `tests/e2e/__screenshots__/` excluded, so the
+report can publish screenshots, videos and a baseline refresh without moving
+the binding it embeds. A route
 above the **0.10%** pixel threshold fails with a message naming
 `project | route | pixels | diff-path`; at or below it is treated as
 anti-aliasing jitter regardless of the status label. `make e2e-visual` then
 runs `scripts/visual-verify.mjs`, which refuses a partial matrix (the full
 7 routes × 2 projects is required) or a manifest whose `ui_tree` does not match
-the committed `maquinista-ui` tree. `make e2e-visual-report` embeds the manifest
+the committed `maquinista-ui` source tree. `make e2e-visual-report` embeds the manifest
 in the PR body as `<!-- visual-manifest:<base64> -->` and commits the
 changed/new screenshots, diffs, flow videos and referenced baselines under
 `.artifacts/<sha>/` to the PR branch so the raw links render inline;
 `NO_PUBLISH=1 make e2e-visual-report` (or `node scripts/visual-report.mjs
 --dry-run`) inspects the body without moving the branch. The pipeline
 reviewer/merge gate requires that marker for any PR touching
-`maquinista-ui/**`, binds its `ui_tree` to the gated tree, and rejects any
+`maquinista-ui/**`, binds its `ui_tree` to the gated source tree, and rejects any
 route above the pixel budget until it is fixed or explicitly baselined in the
 same PR.
 

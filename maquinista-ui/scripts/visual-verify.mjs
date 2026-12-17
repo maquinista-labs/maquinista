@@ -12,6 +12,8 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 
+import { visualUITreeDigest } from "./visual-tree.mjs";
+
 const WEB_DIR = path.resolve(import.meta.dirname, "..");
 const REPO_ROOT = path.resolve(WEB_DIR, "..");
 const ARTIFACTS = path.join(WEB_DIR, "tests", "e2e", ".artifacts");
@@ -62,10 +64,10 @@ function main() {
   if (!manifest.sha || !manifest.ui_tree) {
     fail("manifest is missing its source SHA or maquinista-ui tree hash");
   }
-  const headTree = git(["rev-parse", "HEAD:maquinista-ui"]);
+  const headTree = visualUITreeDigest(REPO_ROOT, ref);
   if (manifest.ui_tree !== headTree) {
     fail(
-      `manifest ui_tree ${manifest.ui_tree} does not match HEAD:maquinista-ui ${headTree} — rerun after the final UI commit`,
+      `manifest ui_tree ${manifest.ui_tree} does not match the committed maquinista-ui source tree ${headTree} — rerun after the final UI commit`,
     );
   }
 

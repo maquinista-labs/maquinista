@@ -27,6 +27,8 @@ import { constants } from "node:fs";
 import path from "node:path";
 import { deflateSync, inflateSync } from "node:zlib";
 
+import { visualUITreeDigest } from "../../../scripts/visual-tree.mjs";
+
 import type { Locator, Page, TestInfo } from "@playwright/test";
 
 export const VISUAL_SCHEMA = "maquinista.visual/v1";
@@ -107,9 +109,11 @@ export type VisualManifestVideo = {
 export type VisualManifest = {
   schema: typeof VISUAL_SCHEMA;
   sha: string;
-  // The committed maquinista-ui tree the screenshots prove. Binding to the
-  // tree (not the commit) keeps evidence valid across a rebase while still
-  // rejecting captures taken before the final UI change.
+  // The committed maquinista-ui source tree the screenshots prove. Evidence
+  // paths (.artifacts/, baseline PNGs) are excluded so publishing them after
+  // capture does not move the binding. Binding to the tree (not the commit)
+  // keeps evidence valid across a rebase while still rejecting captures taken
+  // before the final UI change.
   ui_tree: string;
   generated_at: string;
   threshold_ratio: number;
@@ -148,12 +152,11 @@ function currentSHA(): string {
   }
 }
 
-function currentUITree(): string {
+function currentUITree(ref = "HEAD"): string {
   try {
-    return execFileSync("git", ["rev-parse", "HEAD:maquinista-ui"], {
-      cwd: REPO_ROOT,
-      encoding: "utf8",
-    }).trim();
+    // Excludes .artifacts/ and __screenshots__, so a later evidence publish
+    // cannot invalidate a manifest captured from the same UI source.
+    return visualUITreeDigest(REPO_ROOT, ref);
   } catch {
     return "workspace";
   }

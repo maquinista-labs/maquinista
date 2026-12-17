@@ -18,6 +18,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"math"
 	"regexp"
 	"strings"
 
@@ -36,6 +37,14 @@ var (
 	visualEvidenceHeadingRe = regexp.MustCompile(`(?m)^##[ \t]+Evidence[ \t]*$`)
 	visualAnyHeadingRe      = regexp.MustCompile(`(?m)^##[ \t]+`)
 	visualUIChangePrefix    = "maquinista-ui/"
+
+	// Evidence files are committed by the report after capture. Excluding them
+	// from the tree binding keeps a published manifest bound to the UI source
+	// it actually proves instead of invalidating itself on every publish.
+	visualEvidenceTreeExcludes = []string{
+		"maquinista-ui/tests/e2e/.artifacts",
+		"maquinista-ui/tests/e2e/__screenshots__",
+	}
 )
 
 // The evidence contract is a fixed matrix, not merely "some rows": every
@@ -201,6 +210,17 @@ func CheckVisualManifest(manifest *VisualManifest) error {
 		// whatever status label the manifest chose for itself. `new` rows
 		// carry ratio 1, so a missing baseline also blocks. A changed/new
 		// row at or below the threshold is accepted anti-aliasing jitter.
+		// Corrupt evidence must not pass, so a negative, non-finite or
+		// over-100% ratio is rejected before the budget comparison.
+		if math.IsNaN(r.Ratio) || math.IsInf(r.Ratio, 0) || r.Ratio < 0 || r.Ratio > 1 {
+			return fmt.Errorf(
+				"%s | %s has an invalid pixel ratio %v (want a finite value in [0,1])",
+				project, route, r.Ratio,
+			)
+		}
+		if r.Pixels < 0 {
+			return fmt.Errorf("%s | %s has negative changed-pixel count %d", project, route, r.Pixels)
+		}
 		if r.Ratio > threshold {
 			return fmt.Errorf(
 				"%s | %s | %s | %d px changed | %.2f%% > %.2f%% | diff: %s",
@@ -247,20 +267,22 @@ func visualEvidenceGate(ctx context.Context, g GhRunner, pr int, gatedTree strin
 	}
 	if manifest.UITree != gatedTree {
 		return false, visualGateStep, "visual-manifest.json", fmt.Sprintf(
-			"visual manifest ui_tree %s does not match the gated maquinista-ui tree %s — rerun `make e2e-visual` after the final UI commit",
+			"visual manifest ui_tree %s does not match the gated maquinista-ui source tree %s — rerun `make e2e-visual` after the final UI commit",
 			manifest.UITree, gatedTree,
 		), nil
 	}
 	return true, "", "", "", nil
 }
 
-// visualUITree resolves the tree object for maquinista-ui at ref. Binding to
-// the UI tree (rather than the commit SHA) survives a rebase while still
+// visualUITree resolves the retained source tree for maquinista-ui at ref.
+// Evidence paths are excluded so the report can publish screenshots, diffs,
+// videos and baseline refreshes without moving the tree the manifest proved.
+// Binding to a tree (rather than the commit SHA) survives a rebase while still
 // rejecting screenshots captured before the final UI change.
 func visualUITree(worktree, ref string) (string, error) {
-	tree, err := gitrepo.TreeHash(worktree, ref, "maquinista-ui")
+	tree, err := gitrepo.TreeHashExcluding(worktree, ref, "maquinista-ui", visualEvidenceTreeExcludes)
 	if err != nil {
-		return "", fmt.Errorf("visual gate: resolve maquinista-ui tree at %s: %w", ref, err)
+		return "", fmt.Errorf("visual gate: resolve maquinista-ui source tree at %s: %w", ref, err)
 	}
 	return tree, nil
 }

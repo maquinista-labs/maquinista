@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"math"
 	"strings"
 	"testing"
 )
@@ -112,6 +113,30 @@ func TestCheckVisualManifest_PassAboveThresholdStillBlocks(t *testing.T) {
 	m.Routes[0].Ratio = 0.002 // a bad manifest must not be able to lie about status
 	if err := CheckVisualManifest(&m); err == nil {
 		t.Fatal("pass status above threshold was accepted")
+	}
+}
+
+func TestCheckVisualManifest_RejectsCorruptRatios(t *testing.T) {
+	cases := []struct {
+		name   string
+		ratio  float64
+		pixels int
+	}{
+		{"negative ratio", -0.01, 10},
+		{"ratio above 100%", 1.01, 10},
+		{"not-a-number ratio", math.NaN(), 10},
+		{"infinite ratio", math.Inf(1), 10},
+		{"negative pixel count", 0, -1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := baseVisualManifest()
+			m.Routes[0].Ratio = tc.ratio
+			m.Routes[0].Pixels = tc.pixels
+			if err := CheckVisualManifest(&m); err == nil {
+				t.Fatalf("corrupt ratio %v / pixels %d was accepted", tc.ratio, tc.pixels)
+			}
+		})
 	}
 }
 
