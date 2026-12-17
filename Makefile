@@ -121,7 +121,7 @@ dashboard-web-test: $(DASHBOARD_NODE_MODULES)
 # drives real user journeys. Requires Playwright browser binaries; install
 # once with `make dashboard-e2e-install` (sudo).
 dashboard-e2e: $(DASHBOARD_NODE_MODULES)
-	cd $(DASHBOARD_WEB_DIR) && npx playwright test
+	cd $(DASHBOARD_WEB_DIR) && E2E_VISUAL=0 E2E_VISUAL_UPDATE=0 npx playwright test
 
 # Visual evidence gate (MAQ-376): capture every dashboard route in both
 # Playwright projects, compare against the committed baselines under
@@ -130,8 +130,12 @@ dashboard-e2e: $(DASHBOARD_NODE_MODULES)
 # threshold exits non-zero. This target NEVER writes a baseline.
 #
 # Flow videos are opt-in: `E2E_VIDEO=1 make e2e-visual`.
+#
+# E2E_VISUAL_UPDATE is pinned to 0 so an ambient value from a developer shell
+# can never turn this gate into a baseline refresh. Only the explicit
+# e2e-visual-update target sets it to 1.
 e2e-visual: $(DASHBOARD_NODE_MODULES)
-	cd $(DASHBOARD_WEB_DIR) && E2E_VISUAL=1 npx playwright test tests/e2e/visual.spec.ts
+	cd $(DASHBOARD_WEB_DIR) && E2E_VISUAL=1 E2E_VISUAL_UPDATE=0 npx playwright test tests/e2e/visual.spec.ts
 
 # Explicit baseline refresh. Run this by hand after reviewing the diff, then
 # commit the PNGs with the same PR. Never part of `ci` or `e2e-visual`.
