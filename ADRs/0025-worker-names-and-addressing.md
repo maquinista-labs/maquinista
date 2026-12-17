@@ -70,8 +70,10 @@ Consequences that are part of the decision:
 For a token at tier 1 (human routing) or in the relay (`[@alias: text]`):
 
 1. **Exact `agents.id`** match wins first, preserving every existing address.
-2. **Alias** and **handle** are resolved next; the two namespaces are
-   mutually exclusive at write time (D3), so there is never a precedence guess.
+2. **Alias** (a row with `resolves = TRUE`) and **handle** are resolved next;
+   the two namespaces are mutually exclusive at write time (D3), so there is
+   never a precedence guess. Non-resolving alias rows are audit only and never
+   participate in delivery.
 3. If the token resolves to an alias `(task, role)`:
    - **Live same-role leg exists** → enqueue an `agent_inbox` row on that
      `agents.id` immediately, exactly like today's mention delivery.
@@ -99,21 +101,66 @@ the sender-visible outcome explicit: delivered, expired, or rejected.
 
 `worker_aliases.alias` uses the existing handle contract
 (`^[a-z0-9_-]{2,32}$`, lowercased, `t-` forbidden). The alias namespace and
-`agents.handle` are one **address namespace**: a write in either direction must
-fail if the other table already owns the token case-insensitively. This is
-enforced by a DB-level guard (trigger or equivalent transactional check), not
-only by application code, so a later `/agent_rename` cannot silently hijack a
-worker name or vice versa.
+`agents.handle` are one **address namespace**, and `agents.id` is part of the
+same collision domain because D2 gives exact ids precedence: a write must fail
+if `agents.id`, `agents.handle`, or a **resolving** `worker_aliases` row
+already owns the token case-insensitively. This is enforced by a DB-level
+guard (trigger or equivalent transactional check) on every write to
+`agents.id`, `agents.handle`, and `worker_aliases.alias`, not only by
+application code, so a later `/agent_rename` cannot silently hijack a worker
+name or vice versa, and a deterministic alias can never be permanently
+unreachable behind an exact-id match. Non-resolving audit alias rows (below)
+keep the historical token but do not reserve the namespace; they are not
+addresses.
 
-Pipeline aliases are minted deterministically as `<role>-<issue-key>` when the
-issue key exists (e.g. `reviewer-maq376`), otherwise `<role>-<task-id>`.
-If a human handle already owns the candidate, the alias is minted with a
-deterministic numeric suffix (`-2`, `-3`, ...) and the collision is logged; a
-pre-existing human handle is never renamed or shadowed. If the board re-enters
-an issue and creates a fresh `tasks` row, the issue-key aliases are
-**transferred to the new task in the re-claim transaction**; the old task keeps
-an audit row that no longer resolves, so `@reviewer-maq376` follows the live
-card rather than a dead historical task.
+Pipeline aliases are minted deterministically. Let `role` be the lowercase
+pipeline role (the longest, `implementor`, is 11 chars) and let
+`task8 = first 8 hex characters of the task UUID with hyphens removed`
+(`uuid.NewString()` in `bridge.go`; `48ed8592-c251-...` → `48ed8592`). The base
+is:
+
+- `<role>-<normalized-issue-key>` when the task has an issue key and that
+  candidate fits in 32 characters. Normalization lowercases, maps every char
+  outside `[a-z0-9_-]` to `-`, collapses repeats, and trims `-`; `reviewer` +
+  `MAQ-376` → `reviewer-maq376`.
+- `<role>-<task8>` otherwise (key missing, normalizes to empty, or its
+  normalized form would overflow the budget), so a keyless task mints a
+  compact, valid token such as `reviewer-48ed8592` (17 chars) or
+  `implementor-48ed8592` (20 chars). The rule **never truncates the candidate
+  blindly**.
+
+Collisions are resolved with a deterministic numeric suffix: the first free
+candidate is `base`, then `base-2`, `base-3`, ... . A candidate is free only if
+no `agents.id`, `agents.handle`, or resolving `worker_aliases.alias` owns it
+case-insensitively (the same check covers a `task8` shared by two tasks). The
+suffix must fit the 32-char budget; with the longest role and an 8-char task
+token the candidate has 12 characters left, which the `-<n>` suffix (separator
+included) may use. The separator consumes one, so the numeric part can be up
+to 11 digits (up to 10^11-1 suffixes). If the suffix space is ever exhausted,
+minting fails loudly — it does not truncate, hash, or fall back to a
+non-deterministic form. A pre-existing human handle or agent id is never
+renamed or shadowed; the collision is logged.
+
+Re-entry (the board re-claims an issue and `claimIssue` creates a fresh
+`tasks` row in the same transaction) performs exactly these row operations for
+every alias currently bound to the old task, primary and secondary alike:
+
+1. Mark each old row `resolves = FALSE` (and bump `updated_at`). The old task
+   keeps the full audit trail: token, role, primary/secondary marker, binding
+   history.
+2. Insert a new row with the **same** alias text, `task_id = <new task>`, the
+   same role and primary/secondary marker, and `resolves = TRUE`. The partial
+   unique index makes `<alias>` the live address of at most one task.
+3. Move `worker_messages` still in state `pending` for the old task/role to the
+   new task (same alias and content) so they drain into the new task's next
+   same-role leg. Rows already `delivered`, `expired`, or `rejected` stay
+   attached to the old task as history.
+
+Both alias rows therefore exist: the old task keeps a non-resolving audit row,
+and the new task owns the resolving row. `@reviewer-maq376` follows the live
+card. If step 2 cannot insert (which the guard should make impossible), the
+whole claim transaction aborts loudly rather than silently creating a third
+interpretation.
 
 ### D4 — Names are pre-relay aliases; the persisted envelope carries canonical ids only
 
@@ -143,8 +190,11 @@ Names are auto-minted on the first spawn of a role. The repo owner/operator may
 rename the primary alias with a worker-name command; the replaced alias is kept
 as a secondary alias pointing at the same `(task, role)` so old mentions do not
 break. Alias mutation is restricted to the owner/operator surface; the pipeline
-mints only the deterministic default. Aliases are never deleted while the task
-exists; terminal tasks leave read-only aliases for audit.
+mints only the deterministic default. Aliases are never deleted while the
+task exists; terminal tasks leave their resolving aliases read-only (no rename
+or rebind) so a late mention receives the typed terminal error rather than an
+unknown-token answer. On issue re-entry the old task's rows become
+non-resolving audit rows per D3.
 
 ### D6 — Retire the leg, keep the name; never rewrite a role's history
 
@@ -152,7 +202,10 @@ When a leg retires (post-turn sweep, watchdog, freeze, spawn failure), the
 alias binding is cleared but the alias row and its state survive. That is the
 entire point of separating identity from attempt. A later same-role spawn
 rebinds it. A task deletion cascades its aliases; a terminal task keeps them
-read-only. This makes the answer to "what happens when the name points to a dead
+read-only. Re-entry of the same issue never moves a row: it flips the old
+task's rows to `resolves = FALSE` and inserts resolving copies on the new task
+(D3), so the name keeps following the live card while both tasks retain
+history. This makes the answer to "what happens when the name points to a dead
 leg?" a designed state, not an error case discovered in production.
 
 ## Options considered
@@ -266,9 +319,11 @@ Once merged to `main`, the following are expensive to reverse:
    errar: acordar perna por mensagem viola o state machine e o cap; erro
    imediato transforma qualquer round em andamento numa falha visível ao
    usuário; fila sem TTL vira lixo silencioso.
-3. **Namespace e colisão: namespace único compartilhado com `agents.handle`,
-   `t-` reservado, alias automático `<role>-<issue-key>` com sufixo
-   determinístico e transferência no re-entry do card.** Recomendação:
+3. **Namespace e colisão: namespace único compartilhado com `agents.handle` e
+   `agents.id`, `t-` reservado, alias automático `<role>-<issue-key>` (ou
+   `<role>-<task8>` sem chave) com sufixo determinístico e transferência no
+   re-entry do card via `resolves = FALSE` na task antiga + linha resolvente na
+   nova.** Recomendação:
    **exatamente isso**. Custo de errar: precedência ambígua permite que um
    `/agent_rename` posterior sequestre um nome de worker, ou que um alias
    histórico aponte para a task errada depois de um re-entry.
@@ -294,13 +349,16 @@ Once merged to `main`, the following are expensive to reverse:
 
 The feature is done only when all of these are true:
 
-1. **Migration.** `worker_aliases` stores `alias` (case-insensitive unique,
-   `t-` forbidden), `task_id` (FK), `role` (constrained to the pipeline role
-   set), primary/secondary marker, and audit timestamps. `worker_messages`
-   stores sender, content, alias/task/role, delivery state, attempts, and
-   expiry. The DB guard enforces case-insensitive cross-namespace uniqueness
-   against `agents.handle` in both directions. Migration is additive and
-   re-runnable per house rules.
+1. **Migration.** `worker_aliases` stores `alias` (lowercased, `t-` forbidden,
+   2–32 chars), `task_id` (FK), `role` (constrained to the pipeline role set),
+   primary/secondary marker, a `resolves` flag, and audit timestamps. A partial
+   unique index enforces case-insensitive uniqueness of `alias` **among rows
+   with `resolves = TRUE`**; non-resolving audit rows may share the text.
+   `worker_messages` stores sender, content, alias/task/role, delivery state,
+   attempts, and expiry. The DB guard enforces case-insensitive
+   cross-namespace uniqueness across `agents.id`, `agents.handle`, and
+   resolving `worker_aliases.alias` in every write direction (new alias, new
+   handle, minted id). Migration is additive and re-runnable per house rules.
 2. **Tier 1 resolution.** A single resolver is used by Telegram routing and by
    the relay: exact `agents.id` first, then a token that is either an alias or
    a handle with no ambiguity. `[@alias: text]` is accepted by
@@ -327,10 +385,15 @@ The feature is done only when all of these are true:
    unchanged. A name appears only in the authored token; `agent_inbox.agent_id`
    and outbox lineage store canonical ids; relaying an alias delivers inner
    text only.
-8. **Collision/re-entry tests.** A human handle cannot be created over an alias
-   (and vice versa); an auto-mint collision suffixes without shadowing; an
-   issue re-entry transfers issue-key aliases to the new task while the old
-   task keeps a non-resolving audit row.
+8. **Collision/re-entry tests.** A human handle cannot be created over a
+   resolving alias or an existing `agents.id` (and an alias/id cannot shadow a
+   handle); an auto-mint collision suffixes deterministically without
+   shadowing, and a keyless alias is always a valid `^[a-z0-9_-]{2,32}$` token
+   (`<role>-<task8>`); an issue re-entry marks every old-task alias
+   `resolves = FALSE`, inserts a resolving copy on the new task with the same
+   token, role, and primary marker, and moves only `pending`
+   `worker_messages` — the old task keeps non-resolving audit rows that the
+   resolver ignores.
 9. **Observability.** Every resolution records alias, task, role, disposition
    (live id / queued / expired / rejected), and a query exists for auditing
    pending and expired worker messages. Queue bounds and TTL are enforced and
