@@ -32,3 +32,4 @@ Status lifecycle: Proposed → Accepted → Deprecated/Superseded.
 | [0022](0022-sandbox-disk-lifecycle.md) | Bounded sandbox VM lifetime, client-configurable gate workspace root, per-round disk diet | Accepted (2026-12-10) |
 | [0023](0023-backlog-promotion-in-engine.md) | Backlog promotion inside the engine — capacity-triggered admission behind `MAQUINISTA_PROMOTE`, idle-fill for p3, starvation counters | Proposed |
 | [0024](0024-post-merge-deploy.md) | Post-merge deploy via systemd path unit + hourly binary-freshness alarm; retires the external deploy-sync cron | Accepted (2026-12-14) |
+| [0025](0025-worker-names-and-addressing.md) | Worker names and cross-conversation addressing — durable `(task, role)` aliases over ephemeral pipeline legs | Proposed |
