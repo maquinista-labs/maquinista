@@ -1017,7 +1017,7 @@ func reviewPromptBody(taskID string, round int, criteria, humanComments string) 
 			"do not spend findings or a verdict on PR shape. "+
 			"VISUAL EVIDENCE (MAQ-376): if the diff touches `maquinista-ui/**`, the PR body MUST carry an `## Evidence` section with a "+
 			"`<!-- visual-manifest:... -->` marker from `make e2e-visual-report`. Read that manifest as required input: "+
-			"a route with status `changed` or `new` above the 0.10% pixel budget is a blocking finding unless the same PR "+
+			"a route with status `changed` or `new` above the 0.10%% pixel budget is a blocking finding unless the same PR "+
 			"explicitly refreshes that baseline (the PNG diff is reviewable like code). Missing or stale evidence is request_changes; "+
 			"never approve a UI change you cannot see rendered. "+
 			"TERMINAL ACTION — the round ends ONLY on verdict delivery. The pipeline parses nothing but the final `VERDICT:` line of your reply "+
