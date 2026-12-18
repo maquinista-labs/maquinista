@@ -67,7 +67,12 @@ It is deliberately separate from the Telegram routing map:
   callers must not re-derive ownership from bindings.
 - Every owner binding insert/update syncs the canonical edge through the
   `membership_agent_owner` trigger, and the column defaults to the `owner`
-  user so pre-membership and system agents never dangle.
+  user so pre-membership and system agents never dangle. Ownership is
+  deliberately **sticky**: deleting an owner binding or demoting it to
+  observer does not clear or reassign `agents.owner_user_id` — the edge is
+  the historical/cost-attribution owner, while the binding table remains the
+  live Telegram routing map. Explicit reassignment needs a membership
+  operation, not an unbind side effect.
 - `users` also links dashboard identities (`dashboard:<username>` →
   `operator_credentials`). See `arch/dashboard.md` for auth modes.
 

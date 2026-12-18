@@ -2,6 +2,9 @@ package gateway
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +18,11 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/a2a"
 )
 
+const (
+	identityHeaderName          = "X-Maquinista-Identity"
+	identitySignatureHeaderName = "X-Maquinista-Identity-Signature"
+)
+
 // Config bundles the server knobs.
 type Config struct {
 	// Addr is the listen address ("host:port"). Default ":8901" —
@@ -25,6 +33,10 @@ type Config struct {
 	MaxBody int64
 	// Now overrides the clock (tests).
 	Now func() time.Time
+	// IdentitySecret is the shared HMAC key the router uses to sign the
+	// verified operator identity. An unsigned identity header is advisory at
+	// best and is never written to the audit log.
+	IdentitySecret string
 }
 
 // DefaultConfig returns production defaults.
@@ -237,9 +249,10 @@ func (s *Server) audit(r *http.Request, client *Client, action, errText string, 
 	subject["status"] = status
 	subject["path"] = r.URL.Path
 	subject["method"] = r.Method
-	// The router sets this only from a verified dashboard session (MAQ-383).
-	// External clients never carry it; absent means the machine identity.
-	if identity := strings.TrimSpace(r.Header.Get("X-Maquinista-Identity")); identity != "" {
+	// The router signs the verified dashboard identity with a dedicated
+	// shared secret (MAQ-383). Without a valid HMAC the header is just a
+	// caller-supplied claim and is deliberately ignored.
+	if identity := s.verifiedIdentity(r); identity != "" {
 		subject["identity"] = identity
 	}
 	var clientID *string
@@ -266,6 +279,27 @@ func marshalSubject(v map[string]any) []byte {
 		return []byte("{}")
 	}
 	return b
+}
+
+// verifiedIdentity returns the router-attested identity only when the value
+// carries a valid HMAC-SHA256 signature made with the shared identity secret.
+// A direct gateway caller holding an mqn_ token cannot forge an operator
+// identity without also holding that separate secret.
+func (s *Server) verifiedIdentity(r *http.Request) string {
+	identity := strings.TrimSpace(r.Header.Get(identityHeaderName))
+	if identity == "" || s.cfg.IdentitySecret == "" {
+		return ""
+	}
+	sig, err := hex.DecodeString(strings.TrimSpace(r.Header.Get(identitySignatureHeaderName)))
+	if err != nil || len(sig) == 0 {
+		return ""
+	}
+	mac := hmac.New(sha256.New, []byte(s.cfg.IdentitySecret))
+	_, _ = mac.Write([]byte(identity))
+	if !hmac.Equal(sig, mac.Sum(nil)) {
+		return ""
+	}
+	return identity
 }
 
 // clientIP takes the last-hop address (X-Forwarded-For first value when

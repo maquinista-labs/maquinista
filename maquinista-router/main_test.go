@@ -25,6 +25,7 @@ func testConfig(upstream string) *Config {
 		AuthMode:            "none",
 		Operators:           map[string]Operator{},
 		SessionSecret:       "test-session-secret",
+		IdentitySecret:      "test-identity-secret",
 		SessionTTL:          time.Hour,
 		CookieSecure:        false,
 		APILimitPerMinute:   600,
@@ -373,9 +374,10 @@ func TestIdentityModeForwardsVerifiedIdentity(t *testing.T) {
 		"operator": {Username: "operator", Salt: salt, Hash: hash, Iter: 1000},
 	}
 
-	var gotIdentity string
+	var gotIdentity, gotSignature string
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotIdentity = r.Header.Get(identityHeaderName)
+		gotSignature = r.Header.Get(identitySignatureHeaderName)
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer upstream.Close()
@@ -414,6 +416,9 @@ func TestIdentityModeForwardsVerifiedIdentity(t *testing.T) {
 	if gotIdentity != "operator" {
 		t.Errorf("upstream identity = %q; want verified operator", gotIdentity)
 	}
+	if want := signIdentity(cfg.IdentitySecret, "operator"); gotSignature != want {
+		t.Errorf("upstream identity signature = %q; want %q", gotSignature, want)
+	}
 
 	// In none mode the browser cannot inject an identity either.
 	cfg.AuthMode = "none"
@@ -421,12 +426,39 @@ func TestIdentityModeForwardsVerifiedIdentity(t *testing.T) {
 	handler = newHandler(cfg)
 	req = httptest.NewRequest(http.MethodGet, "/api/agents", nil)
 	req.Header.Set(identityHeaderName, "spoofed")
+	req.Header.Set(identitySignatureHeaderName, "spoofed-signature")
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("none-mode status = %d; want 200", rec.Code)
 	}
-	if gotIdentity != "" {
-		t.Errorf("none-mode upstream identity = %q; want none", gotIdentity)
+	if gotIdentity != "" || gotSignature != "" {
+		t.Errorf("none-mode upstream identity = %q/%q; want none", gotIdentity, gotSignature)
+	}
+
+	// Password mode without an identity secret still authenticates, but the
+	// router forwards no identity claim for the gateway to trust.
+	cfg.AuthMode = "password"
+	cfg.IdentitySecret = ""
+	cfg.Operators = map[string]Operator{
+		"operator": {Username: "operator", Salt: salt, Hash: hash, Iter: 1000},
+	}
+	handler = newHandler(cfg)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/auth/login",
+		strings.NewReader(`{"username":"operator","password":"correct horse battery staple"}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("login without identity secret = %d; want 200", rec.Code)
+	}
+	cookies = rec.Result().Cookies()
+	req = httptest.NewRequest(http.MethodGet, "/api/agents", nil)
+	req.Header.Set("Cookie", cookies[0].Name+"="+cookies[0].Value)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("password proxied status = %d; want 200", rec.Code)
+	}
+	if gotIdentity != "" || gotSignature != "" {
+		t.Errorf("unsigned identity = %q/%q; want none", gotIdentity, gotSignature)
 	}
 }

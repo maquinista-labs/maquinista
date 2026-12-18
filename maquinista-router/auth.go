@@ -28,6 +28,17 @@ const sessionTokenPrefix = "v1"
 // from the browser: ServeHTTP strips any incoming value before auth.
 const identityHeaderName = "X-Maquinista-Identity"
 
+// identitySignatureHeaderName carries the HMAC-SHA256 of the identity header,
+// keyed by the router/gateway shared identity secret. The gateway refuses to
+// audit an unsigned identity claim.
+const identitySignatureHeaderName = "X-Maquinista-Identity-Signature"
+
+func signIdentity(secret, identity string) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac.Write([]byte(identity))
+	return hexEncode(mac.Sum(nil))
+}
+
 func hexEncode(b []byte) string { return hex.EncodeToString(b) }
 
 func hexDecode(s string) ([]byte, error) {

@@ -92,12 +92,19 @@ FROM (
 WHERE a.id = b.agent_id;
 
 COMMENT ON COLUMN agents.owner_user_id IS
-  'MAQ-383 membership: canonical agent→owner edge (users.id). Topic bindings remain the Telegram (user,thread)→agent map.';
+  'MAQ-383 membership: canonical agent→owner edge (users.id). Ownership is sticky across owner-binding deletion/demotion (cost attribution); topic bindings remain the current Telegram (user,thread)→agent map.';
 
 -- New owner bindings keep the canonical edge fresh for every existing write
 -- path (tier-3 spawn, picker, topic provisioner, legacy state.go). The
--- trigger only touches owner bindings; observer bindings never confer
+-- trigger only promotes owner bindings; observer bindings never confer
 -- ownership.
+--
+-- Lifecycle contract: ownership is deliberately sticky. Deleting an owner
+-- binding, or changing it to observer, does NOT clear agents.owner_user_id.
+-- The canonical edge is the agent's historical/cost-attribution owner; the
+-- binding table remains the live Telegram routing map. Reassigning ownership
+-- requires an explicit future membership operation, not an unbind side
+-- effect.
 CREATE OR REPLACE FUNCTION membership_sync_agent_owner()
 RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN

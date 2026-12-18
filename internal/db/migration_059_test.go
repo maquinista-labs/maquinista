@@ -99,6 +99,40 @@ func TestMigration059_MembershipFoundation(t *testing.T) {
 		t.Errorf("observer binding changed owner to %q", owner)
 	}
 
+	// Ownership is intentionally sticky: demoting or deleting the owner
+	// binding leaves the canonical agent→owner edge intact for cost
+	// attribution. Only an explicit membership operation reassigns it.
+	if _, err := pool.Exec(ctx, `
+		UPDATE topic_agent_bindings SET binding_type='observer'
+		WHERE topic_id=42 AND agent_id='legacy-agent'`); err != nil {
+		t.Fatalf("demote owner binding: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `
+		SELECT owner_user_id FROM agents WHERE id='legacy-agent'`).Scan(&owner); err != nil {
+		t.Fatalf("select owner after demotion: %v", err)
+	}
+	if owner != "12345" {
+		t.Errorf("demoted owner binding changed owner to %q", owner)
+	}
+	if _, err := pool.Exec(ctx, `
+		DELETE FROM topic_agent_bindings WHERE topic_id=42 AND agent_id='legacy-agent'`); err != nil {
+		t.Fatalf("delete owner binding: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `
+		SELECT owner_user_id FROM agents WHERE id='legacy-agent'`).Scan(&owner); err != nil {
+		t.Fatalf("select owner after delete: %v", err)
+	}
+	if owner != "12345" {
+		t.Errorf("deleted owner binding changed owner to %q", owner)
+	}
+	// Restore the owner binding for the re-apply/backfill assertion below.
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO topic_agent_bindings
+			(topic_id, agent_id, binding_type, user_id, thread_id, chat_id)
+		VALUES (42, 'legacy-agent', 'owner', '12345', '42', -42)`); err != nil {
+		t.Fatalf("restore owner binding: %v", err)
+	}
+
 	// Dashboard operators share the membership universe.
 	if _, err := pool.Exec(ctx, `
 		INSERT INTO operator_credentials (username, pbkdf2_hash, salt)

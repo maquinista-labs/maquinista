@@ -84,19 +84,27 @@ func createOperatorCredential(ctx context.Context, pool *pgxpool.Pool, username,
 	id := uuid.New().String()
 	now := time.Now().UTC()
 
-	_, err = pool.Exec(ctx, `
+	// Create the credential and its membership identity atomically. A retry
+	// after a partial write would otherwise hit the username unique
+	// constraint and leave the identity permanently unlinked.
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return "", fmt.Errorf("beginning operator transaction: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	if _, err := tx.Exec(ctx, `
 		INSERT INTO operator_credentials
 			(id, username, pbkdf2_hash, salt, iter, created_at)
 		VALUES ($1, $2, $3, $4, $5, $6)
-	`, id, username, hash, salt, dashUserPbkdf2Iter, now)
-	if err != nil {
+	`, id, username, hash, salt, dashUserPbkdf2Iter, now); err != nil {
 		return "", fmt.Errorf("inserting operator: %w", err)
 	}
 
 	// Dashboard identity is a membership identity: link the operator row into
 	// users so identity-mode requests resolve without a second credential
 	// store.
-	if _, err := pool.Exec(ctx, `
+	if _, err := tx.Exec(ctx, `
 		INSERT INTO users (id, handle, display_name, kind, operator_id)
 		VALUES ('dashboard:' || $1, 'dashboard:' || $1, $1, 'human', $2)
 		ON CONFLICT (id) DO UPDATE SET operator_id = EXCLUDED.operator_id
@@ -104,6 +112,9 @@ func createOperatorCredential(ctx context.Context, pool *pgxpool.Pool, username,
 		return "", fmt.Errorf("linking dashboard identity: %w", err)
 	}
 
+	if err := tx.Commit(ctx); err != nil {
+		return "", fmt.Errorf("committing operator: %w", err)
+	}
 	return id, nil
 }
 

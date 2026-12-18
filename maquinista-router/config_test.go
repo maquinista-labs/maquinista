@@ -14,6 +14,7 @@ func clearRouterEnv(t *testing.T) {
 		"ROUTER_LISTEN", "MAQUINISTA_ROUTER_ADDR",
 		"ROUTER_UPSTREAM_URL", "ROUTER_UPSTREAM_TOKEN",
 		"ROUTER_AUTH_MODE", "ROUTER_SESSION_SECRET",
+		"ROUTER_IDENTITY_SECRET",
 		"ROUTER_COOKIE_SECURE", "ROUTER_TRUSTED_PROXIES",
 		"ROUTER_RATE_LIMIT_PER_MIN", "ROUTER_LOGIN_RATE_LIMIT_PER_MIN",
 		"ROUTER_OPERATORS", "ROUTER_OPERATORS_FILE",
@@ -205,11 +206,19 @@ func TestLoadConfigIdentityRequiresOperatorsFallback(t *testing.T) {
 
 	t.Setenv("ROUTER_OPERATOR_USERNAME", "operator")
 	t.Setenv("ROUTER_OPERATOR_PASSWORD", "pw")
+	if _, err := LoadConfig(); err == nil || !strings.Contains(err.Error(), "ROUTER_IDENTITY_SECRET") {
+		t.Fatalf("error = %v; want identity secret requirement", err)
+	}
+
+	t.Setenv("ROUTER_IDENTITY_SECRET", "shared-identity-secret")
 	cfg, err := LoadConfig()
 	if err != nil {
 		t.Fatalf("LoadConfig identity: %v", err)
 	}
 	if cfg.AuthMode != "identity" || len(cfg.Operators) != 1 {
 		t.Fatalf("identity config = mode=%q operators=%v", cfg.AuthMode, cfg.Operators)
+	}
+	if cfg.IdentitySecret != "shared-identity-secret" {
+		t.Fatalf("IdentitySecret = %q; want shared-identity-secret", cfg.IdentitySecret)
 	}
 }

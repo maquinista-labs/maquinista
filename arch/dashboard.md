@@ -115,8 +115,11 @@ The UI edge is controlled by `MAQUINISTA_DASHBOARD_AUTH`:
 - `password` — operator password + signed cookie (unchanged fallback).
 - `identity` — membership identity mode. The router still verifies the
   signed operator session, then forwards the verified username to the gateway
-  as `X-Maquinista-Identity`; the gateway records it in `gateway_audit.subject`
-  and never trusts a browser-supplied value. Password remains the credential
+  as `X-Maquinista-Identity`, signed with the shared
+  `ROUTER_IDENTITY_SECRET` / `MAQUINISTA_GATEWAY_IDENTITY_SECRET` under
+  `X-Maquinista-Identity-Signature`; the gateway records it in
+  `gateway_audit.subject` only after verifying the HMAC, and never trusts a
+  browser-supplied or unsigned value. Password remains the credential
   fallback until the Telegram/widget session mint is wired.
 - `telegram` — magic-link stub (unchanged).
 

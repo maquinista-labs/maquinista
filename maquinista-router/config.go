@@ -51,6 +51,10 @@ type Config struct {
 	SessionSecret       string
 	SessionTTL          time.Duration
 	CookieSecure        bool
+	// IdentitySecret is shared with the gateway and HMAC-signs the verified
+	// operator identity forwarded upstream. Without it the router forwards no
+	// identity header at all.
+	IdentitySecret      string
 	APILimitPerMinute   int
 	LoginLimitPerMinute int
 	// TrustedProxies are the ingress/load-balancer networks whose
@@ -68,6 +72,7 @@ func LoadConfig() (*Config, error) {
 		UpstreamToken:       strings.TrimSpace(os.Getenv("ROUTER_UPSTREAM_TOKEN")),
 		AuthMode:            strings.ToLower(strings.TrimSpace(os.Getenv("ROUTER_AUTH_MODE"))),
 		SessionSecret:       strings.TrimSpace(os.Getenv("ROUTER_SESSION_SECRET")),
+		IdentitySecret:      strings.TrimSpace(os.Getenv("ROUTER_IDENTITY_SECRET")),
 		SessionTTL:          defaultSessionTTL,
 		CookieSecure:        envBool("ROUTER_COOKIE_SECURE", true),
 		APILimitPerMinute:   envInt("ROUTER_RATE_LIMIT_PER_MIN", defaultAPILimitPerMin),
@@ -121,6 +126,9 @@ func LoadConfig() (*Config, error) {
 			cfg.SessionSecret = secret
 			log.Printf("maquinista-router: WARNING ROUTER_SESSION_SECRET unset; using a per-process random secret (set it for multi-replica deployments)")
 		}
+	}
+	if cfg.AuthMode == "identity" && cfg.IdentitySecret == "" {
+		return nil, fmt.Errorf("ROUTER_AUTH_MODE=identity requires ROUTER_IDENTITY_SECRET (shared with the gateway identity secret)")
 	}
 
 	return cfg, nil
