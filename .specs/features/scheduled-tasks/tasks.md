@@ -115,8 +115,8 @@ yet.
   test with two pool connections).
 - Capacity never reads `ps` or the board; a test mutates the session/live-leg
   fixture and asserts the derived free count.
-- A zero/negative `SANDBOX_MAX_VMS` or zero burst is handled as “no admission”
-  with a visible hold reason, not an unbounded loop.
+- A zero/negative `SANDBOX_MAX_VMS` or zero `MAQUINISTA_PROMOTE_BURST_CAP` is
+  handled as “no admission” with a visible hold reason, not an unbounded loop.
 
 **Proof:** `go test ./internal/pipeline/`; concurrency test with two
 transactions; fixture test for the capacity snapshot; existing ADR-0023 M0
@@ -185,8 +185,12 @@ interface.
      enabled and whose per-schedule/owner caps and daily run cap allow it,
      create one **Backlog** card via `TicketIssueWriter.CreateIssue` with
      `pipeline`, real priority, `repo:<slug>` when set, and the hidden
-     `maquinista-scheduled-run:<run-id>` marker. Link the card to the run,
-     mark `materialized`, and only then allow `computed` budget reservation.
+     `maquinista-scheduled-run:<run-id>` marker. `CreateIssue` receives a
+     caller-supplied `IssueDraft` initial state: ONB-02's `Todo` is the
+     onboarding default, so ST explicitly passes `Backlog` and relies on
+     `promoteBacklog` — not the writer — to move the card to Todo. Link the
+     card to the run, mark `materialized`, and only then allow `computed`
+     budget reservation.
   2. `promoteBacklog`: promote run cards and human Backlog cards through the
      existing M0 capacity decision. Mark the run `admitted` when its card moves
      to Todo. Do not create tasks here.
@@ -284,7 +288,7 @@ transcript files.
     reconciliation at terminal;
   - per-run wall-clock budget enforced via the existing task freeze/park
     machinery using `metadata.scheduled_deadline` (no transcript archaeology);
-  - automatic disable after 10 consecutive `failed`/`parked` runs, one
+  - automatic disable on the 10th consecutive `failed`/`parked` run, one
     notification, `auto_disabled_at` stamped; manual re-enable resets the
     streak.
 - Suppression/hold reasons are recorded (`concurrency_cap`, `owner_cap`,
@@ -297,7 +301,7 @@ transcript files.
 
 - A second run of the same schedule cannot materialize while the first is
   in-flight; a second schedule over the owner cap is suppressed visibly.
-- The 11th consecutive failure disables the schedule; the 10th does not.
+- The 10th consecutive failure disables the schedule; the 9th does not.
   Success resets the streak; auto-off survives restart and does not resume on
   its own.
 - A run exceeding `max_run_minutes` is stopped via the existing park/freeze path
@@ -306,7 +310,7 @@ transcript files.
 - A budget reservation is released/reconciled on success and on every failure
   path; no double-count across retries.
 
-**Proof:** policy table tests (10/11 failures, reset, caps, reservations,
+**Proof:** policy table tests (9/10 failures, reset, caps, reservations,
 deadline), DB atomicity tests, restart test for auto-off; a test proving a
 cost-held run never reached a spawned agent.
 

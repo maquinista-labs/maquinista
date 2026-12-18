@@ -220,7 +220,9 @@ promoteBacklog()                // existing M0: Backlog -> Todo, capacity-gated
 - **`materializeScheduledRuns` is a card author, not an admitter.** For each
   `scheduled` run that passes per-schedule and per-owner concurrency caps and
   the daily run cap, it creates one card in **Backlog** through the existing
-  `TicketIssueWriter` capability, with:
+  `TicketIssueWriter` capability. The `IssueDraft` initial state is
+  caller-supplied: ONB-02's `Todo` default is onboarding-specific, so ST passes
+  `Backlog` explicitly. The card carries:
   - title/body rendered from `spec_source`;
   - `pipeline` label and a real priority (`1..4`, never “No priority”);
   - `repo:<slug>` when configured;
@@ -291,10 +293,12 @@ run ledger/heartbeat.
 1. **15-minute floor** per schedule (RT-01), validated against actual next-fire
    gaps, not just the cron string's field width.
 2. **20 enabled schedules per owner** (RT-01), enforced on create/enable.
-3. **Auto-off after 10 consecutive failed/parked runs** (RT-01): disable the
-   schedule, stamp `auto_disabled_at`, record one run `failed`/`parked` reason,
-   and notify the owner once. A manual re-enable resets the streak; a scheduled
-   fire never silently resumes an auto-disabled routine.
+3. **Auto-off after 10 consecutive failed/parked runs** (RT-01): the 10th
+   consecutive failed/parked run disables the schedule, stamps
+   `auto_disabled_at`, records the run's `failed`/`parked` reason, and notifies
+   the owner once; the 9th consecutive failure does not disable it. A manual
+   re-enable resets the streak; a scheduled fire never silently resumes an
+   auto-disabled routine.
 4. **Concurrency:** `max_concurrent` per schedule (default 1) plus an owner-wide
    in-flight cap (`MAQUINISTA_SCHEDULED_MAX_INFLIGHT_PER_OWNER`, default 1 until
    F2 plan quotas). Capacity admission still applies globally through M0.
