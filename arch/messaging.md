@@ -186,6 +186,48 @@ Adding a new channel requires no structural changes:
 
 The `inbox_echoes` table and fanout loop are channel-agnostic by design.
 
+## Web channels substrate (ADR-0012 F-1 / S-1b)
+
+There is now a first-class channel object, but **no message path uses it yet**. Migration
+`059_channels.sql` adds the substrate; S-3a is the first consumer.
+
+```sql
+channels (
+    id          UUID        -- stable destination handle
+    slug        TEXT        -- human URL key, UNIQUE
+    name        TEXT
+    kind        TEXT        -- 'channel' | 'dm' (DM upgrade is F-2/S-3a)
+    description TEXT
+    created_by  TEXT        -- namespaced actor id (no users FK until F-5)
+    archived_at TIMESTAMPTZ
+    created_at, updated_at
+)
+
+channel_members (
+    channel_id  UUID        -- FK → channels, cascade
+    member_kind TEXT        -- 'user' | 'agent' (the F-1/F-5 membership universe)
+    member_id   TEXT        -- agent id today; user id once F-5 lands
+    role        TEXT        -- 'owner' | 'member' (not an F-6 permission grant)
+    joined_at, last_read_at
+    PRIMARY KEY (channel_id, member_kind, member_id)
+)
+```
+
+Messages stay in `agent_inbox` / `agent_outbox`: both gained a nullable `channel_id`
+destination stamp. A channel message is therefore still one inbox/outbox row with a
+channel destination, not a second timeline table. All current writers leave the stamp
+NULL; relay, dispatcher and dashboard reads are unchanged. Backfill is intentionally
+zero rows — Telegram bindings are not rewritten into channels.
+
+When S-3a lands, the dashboard chat surface can:
+
+- write `agent_inbox` with `origin_channel='dashboard'` (or a future `channel`) plus
+  `channel_id`, keeping `origin_*` fields as the actor hint;
+- read `agent_outbox WHERE channel_id = ?` for the channel timeline;
+- resolve mention/membership from `channel_members` without touching Telegram routing.
+
+Telegram topics keep working exactly as before; they are not rows in `channels`.
+
 ## Telegram topic bindings
 
 `topic_agent_bindings` maps agents to Telegram forum topics. The relay

@@ -66,6 +66,20 @@ maquinista-ui (Next.js)          maquinista-router (operator cookie)
 | GET | `/api/sandbox/egress` | Recent `sandbox_egress_audit` rows, optional `?agent_id=` + `?limit=` (MAQ-58) |
 | GET | `/api/operator` | Active human-action cards from the local `operator_queue_state` mirror, oldest first (ADR-0017 OC-3) |
 
+## Web channels (substrate, ADR-0012 F-1 / S-1b)
+
+The dashboard has no channel routes or UI yet. Migration `059_channels.sql` lands the
+object the S-3a chat surface will consume: `channels`, `channel_members`, and a nullable
+`channel_id` destination stamp on `agent_inbox` / `agent_outbox`. Telegram remains the
+live channel surface; the dashboard still reads per-agent timelines directly and the
+relay/dispatcher paths ignore the stamp.
+
+The mapping for S-3a is intentionally direct: a channel URL resolves a `channels` row
+(by `slug`), membership comes from `channel_members` (agents are already members; humans
+join when F-5 supplies real users), and the timeline is the existing inbox/outbox query
+filtered by `channel_id`. No new message table, no gateway route, and no routing change
+is part of this substrate slice.
+
 ## Operator view — "what do I owe the machine" (ADR-0017 OC-3)
 
 `/operator` is a read-only mirror page. The OC-2 watcher syncs Linear's

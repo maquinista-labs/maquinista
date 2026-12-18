@@ -42,9 +42,11 @@ All consumers use `LISTEN` + a poll fallback (10 s) so a missed `NOTIFY`
 | `agent_souls` | Per-agent identity / system prompt fields; optional `vcpus` / `mem_mib` are the per-agent VM shape (0 = backend default, MAQ-292) |
 | `soul_templates` | Reusable soul blueprints (same optional VM sizing hints) |
 | `agent_memory` | Key/value memory blocks appended to soul render |
-| `agent_inbox` | Inbound messages to agents |
-| `agent_outbox` | Outbound responses from agents |
+| `agent_inbox` | Inbound messages to agents. Nullable `channel_id` (migration 059) stamps a web-channel destination; current Telegram/dashboard/A2A writers leave it NULL |
+| `agent_outbox` | Outbound responses from agents. Nullable `channel_id` mirrors the inbox stamp; relay/dispatcher ignore it until S-3a |
 | `channel_deliveries` | Per-channel delivery rows fanned out by relay |
+| `channels` | First-class channel object for the web chat surface (ADR-0012 F-1/S-1b): slug, name, `kind` (`channel`/`dm`), description, optional `archived_at`. Substrate only — Telegram topics keep routing; no rows are backfilled |
+| `channel_members` | Membership universe for `channels` (ADR-0012 F-1/F-5): `(channel_id, member_kind, member_id)` where kind is `user` or `agent`, plus `role` (`owner`/`member`). `member_id` is namespaced TEXT until the F-5 `users` table exists. The primary key makes re-join an upsert |
 | `topic_agent_bindings` | Telegram topic → agent routing |
 | `agent_workspaces` | Per-agent git worktrees / workspace records |
 | `conversations` | Multi-turn conversation threads (A2A + human) |
