@@ -1,5 +1,12 @@
 # F0 Pilot Onboarding Runbook — external users on the existing box
 
+> **Web-app-first update (MAQ-384, 2026-12-18):** this file remains the
+> box-side guard/runbook (P1–P4, per-user repo binding, session cap, ledger,
+> offboarding). The product-facing F0 invite plan — cohort, gating checklist,
+> first-invite runbook and feedback loop for the web app — is
+> [`pilot-f0-invite.md`](pilot-f0-invite.md). Where the two differ, the newer
+> plan governs the invite surface; these safety guards still apply.
+
 > Task: [MAQ-49](https://linear.app/brisaai/issue/MAQ-49/pilot-cohort-rehearsal-2-3-external-users-ship-real-prs-on-the)
 > (ADR-0009 F0). Audience: the operator (Otavio) onboarding 2–3 hand-invited
 > users onto **barceloneta**, the existing box. No sandbox: the trust boundary
