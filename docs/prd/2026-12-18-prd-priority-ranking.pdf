@@ -546,7 +546,7 @@ endobj
 << /Type /Page /Parent 5 0 R /MediaBox [0 0 595.28 841.89] /Resources << /Font << /F1 1 0 R /F2 2 0 R /F3 3 0 R /F4 4 0 R >> >> /Contents 26 0 R >>
 endobj
 28 0 obj
-<< /Length 2162 >>
+<< /Length 2165 >>
 stream
 BT /F2 17 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 767.95 Tm (7. F2 - Metering + billing \(ADR-0009\)) Tj ET
 q 0.13 0.36 0.68 RG 1.2 w 46 759.89 m 92 759.89 l S Q
@@ -562,7 +562,7 @@ BT /F2 9.8 Tf 0.13 0.36 0.68 rg 1 0 0 1 50 625.8539999999999 Tm (-) Tj ET
 BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 612.454 Tm (Checkout and invoicing rails \(currency decided at the F2 pricing ADR\).) Tj ET
 BT /F2 9.8 Tf 0.13 0.36 0.68 rg 1 0 0 1 50 597.554 Tm (-) Tj ET
 BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 584.154 Tm (No token billing anywhere in the meter.) Tj ET
-BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 569.2539999999999 Tm (DoD / falsifier. First $ collected; measured infra cost per active user within 20% of the tier) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 569.2539999999999 Tm (DoD / falsifier. First $ collected; measured infra cost per active user within +/-20% of the tier) Tj ET
 BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 555.2539999999999 Tm (formula. If the cost ledger cannot attribute compute per user/task, stop before public launch and) Tj ET
 BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 541.2539999999999 Tm (keep the pilot hand-billed.) Tj ET
 BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 527.2539999999999 Tm (Depends on. F0 cost ledger; F-5/F1 ownership.) Tj ET
@@ -796,24 +796,24 @@ xref
 0000041231 00000 n 
 0000043499 00000 n 
 0000043663 00000 n 
-0000045877 00000 n 
-0000046041 00000 n 
-0000048000 00000 n 
-0000048164 00000 n 
-0000050550 00000 n 
-0000050714 00000 n 
-0000051970 00000 n 
-0000052134 00000 n 
-0000054877 00000 n 
-0000055041 00000 n 
-0000057389 00000 n 
-0000057553 00000 n 
-0000058379 00000 n 
-0000058543 00000 n 
-0000059960 00000 n 
-0000060124 00000 n 
+0000045880 00000 n 
+0000046044 00000 n 
+0000048003 00000 n 
+0000048167 00000 n 
+0000050553 00000 n 
+0000050717 00000 n 
+0000051973 00000 n 
+0000052137 00000 n 
+0000054880 00000 n 
+0000055044 00000 n 
+0000057392 00000 n 
+0000057556 00000 n 
+0000058382 00000 n 
+0000058546 00000 n 
+0000059963 00000 n 
+0000060127 00000 n 
 trailer
 << /Size 45 /Root 44 0 R >>
 startxref
-60174
+60177
 %%EOF

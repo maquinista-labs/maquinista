@@ -49,6 +49,7 @@ function sanitize(s) {
     .replace(/[\u2248]/g, '~')
     .replace(/[\u00d7]/g, 'x')
     .replace(/[\u00b7]/g, '-')
+    .replace(/[\u00b1]/g, '+/-')
     .replace(/[\u00a7]/g, 'Sec. ')
     .replace(/[\u2605]/g, '*')
     .replace(/[\u2705\u2713]/g, '[x]')
