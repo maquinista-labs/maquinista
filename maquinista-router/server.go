@@ -57,6 +57,14 @@ func newProxy(cfg *Config) *httputil.ReverseProxy {
 		// Browser credentials stop at the edge. The gateway speaks only mqn_.
 		pr.Out.Header.Del("Cookie")
 		pr.Out.Header.Del("Authorization")
+		// Forward the verified operator identity when the router has one. The
+		// incoming header was stripped before auth, so only the signed session
+		// can populate it.
+		if identity := pr.In.Header.Get(identityHeaderName); identity != "" {
+			pr.Out.Header.Set(identityHeaderName, identity)
+		} else {
+			pr.Out.Header.Del(identityHeaderName)
+		}
 		if cfg.UpstreamToken != "" {
 			pr.Out.Header.Set("Authorization", "Bearer "+cfg.UpstreamToken)
 		}
@@ -83,6 +91,10 @@ func newProxy(cfg *Config) *httputil.ReverseProxy {
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// The browser never gets to name an identity: only the router's verified
+	// session may set this header (MAQ-383 dashboard identity mode).
+	r.Header.Del(identityHeaderName)
+
 	switch r.URL.Path {
 	case "/health", "/healthz", "/readyz":
 		s.writeHealth(w, r)
@@ -104,12 +116,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.cfg.AuthMode == "password" {
+	if s.cfg.AuthMode == "password" || s.cfg.AuthMode == "identity" {
 		username, ok := s.sessions.FromRequest(r)
 		if !ok {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthenticated"})
 			return
 		}
+		// The gateway audits this as the request identity. Identity mode is
+		// additive: password remains the credential fallback until the
+		// Telegram/widget session mint is wired.
+		r.Header.Set(identityHeaderName, username)
 		log.Printf("maquinista-router: %s %s user=%q ip=%s", r.Method, r.URL.Path, username, ip)
 	} else {
 		log.Printf("maquinista-router: %s %s ip=%s", r.Method, r.URL.Path, ip)

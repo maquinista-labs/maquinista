@@ -7,6 +7,7 @@ function agent(partial: Partial<AgentListItem> = {}): AgentListItem {
   return {
     id: "m",
     handle: null,
+    owner_user_id: "owner",
     runner: "claude",
     model: null,
     role: "executor",

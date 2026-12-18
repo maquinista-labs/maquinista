@@ -27,16 +27,21 @@ browser --HTTPS--> brisakube ingress (traefik) --> maquinista-router
   `ROUTER_UPSTREAM_URL`, strips browser `Cookie`/`Authorization`, and injects
   its own `Authorization: Bearer mqn_...`. It maps the browser `/api/*`
   surface to the gateway's prefix-free routes (`/api/healthz` → `/healthz`,
-  `/api/stream` → `/stream`). A route needing real logic belongs in the agent
-  core behind a gateway endpoint, never here.
+  `/api/stream` → `/stream`). In `password`/`identity` modes it also strips any
+  browser-supplied `X-Maquinista-Identity` and forwards the verified session
+  username under that header (MAQ-383); the gateway audits it. A route needing
+  real logic belongs in the agent core behind a gateway endpoint, never here.
 - **SSE is ordinary HTTP.** `FlushInterval=-1` and no server `WriteTimeout`:
   the gateway's frames reach the browser as written. The router does not
   buffer, batch, or re-encode events.
 - **Two auth edges.** Browser -> router is the operator password flow (PBKDF2
-  salt/hash/iter compatible with `operator_credentials`); router -> gateway is
-  its `mqn_` token with `dashboard:read` / `dashboard:act` scopes. Both edges
-  log, never message bodies. The access log records method, path and operator;
-  `ModifyResponse` logs the upstream status separately after the response.
+  salt/hash/iter compatible with `operator_credentials`) or, when
+  `ROUTER_AUTH_MODE=identity`, the same signed session gate carrying the
+  membership identity (MAQ-383; password remains the credential fallback until
+  the Telegram session mint lands). Router -> gateway is its `mqn_` token with
+  `dashboard:read` / `dashboard:act` scopes. Both edges log, never message
+  bodies. The access log records method, path and operator; `ModifyResponse`
+  logs the upstream status separately after the response.
 - **Trusted forwarding chain.** Forwarding headers are believed only when the
   direct peer is in `ROUTER_TRUSTED_PROXIES`; the client address is the
   rightmost untrusted hop in `X-Forwarded-For`, never its leftmost value.

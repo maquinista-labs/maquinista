@@ -23,6 +23,11 @@ import (
 const sessionCookieName = "maquinista_dash_session"
 const sessionTokenPrefix = "v1"
 
+// identityHeaderName carries the verified dashboard identity to the gateway.
+// It is minted from the router's own signed session cookie, never trusted
+// from the browser: ServeHTTP strips any incoming value before auth.
+const identityHeaderName = "X-Maquinista-Identity"
+
 func hexEncode(b []byte) string { return hex.EncodeToString(b) }
 
 func hexDecode(s string) ([]byte, error) {

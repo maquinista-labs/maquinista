@@ -35,7 +35,8 @@ All consumers use `LISTEN` + a poll fallback (10 s) so a missed `NOTIFY`
 
 | Table | Purpose |
 |-------|---------|
-| `agents` | One row per agent; status, tmux_window, runner_type, workspace, last_transcript_at (liveness, MAQ-9), last_turn_end_at + turn_end_nudged (ADR-0008 completion contract) |
+| `agents` | One row per agent; status, tmux_window, runner_type, workspace, last_transcript_at (liveness, MAQ-9), last_turn_end_at + turn_end_nudged (ADR-0008 completion contract), owner_user_id (MAQ-383 canonical agent→owner edge) |
+| `users` | Membership identities (MAQ-383): Telegram users, the `owner` fallback, and dashboard operators (`dashboard:<username>` linked to `operator_credentials`). The `membership_agent_owner` trigger keeps `agents.owner_user_id` synced from owner bindings |
 | `agent_turn_costs` | Per-turn token usage from runner usage events (monitor `CaptureTurn`); usd_cents frozen at insert time from `model_rates` |
 | `model_rates` | USD-cents per million tokens per model, versioned by `effective_from`; `v_model_rates_current` exposes the latest row per model |
 | `cost_ledger` | MAQ-47 cost-per-task ledger (ADR-0009 F0): trigger-maintained session×model rollup of `agent_turn_costs` + turn-end events, with `user_id`/`task_id` snapshotted at turn time so totals survive agent deletion (both raw tables cascade-delete with agents). Read via `maquinista ledger --by session\|task\|user`. No billing |
@@ -45,7 +46,7 @@ All consumers use `LISTEN` + a poll fallback (10 s) so a missed `NOTIFY`
 | `agent_inbox` | Inbound messages to agents |
 | `agent_outbox` | Outbound responses from agents |
 | `channel_deliveries` | Per-channel delivery rows fanned out by relay |
-| `topic_agent_bindings` | Telegram topic → agent routing |
+| `topic_agent_bindings` | Telegram (user, thread) → agent routing. Owner bindings also sync `agents.owner_user_id` (MAQ-383); they are no longer the only user→agent link |
 | `agent_workspaces` | Per-agent git worktrees / workspace records |
 | `conversations` | Multi-turn conversation threads (A2A + human) |
 | `tasks` | Orchestrator task graph. `status_since` (migration 051) is the wall clock of the last status change — trigger `tasks_status_since` bumps it only on a real transition (no-op writes to the same value don't); the time-in-state signal the doctor's state-vs-artifact checks (MAQ-321) threshold on. Rows pre-dating the migration start their clock at the migration instant (conservative: stuck tasks wait one grace before carding). `spawn_failures` + `spawn_backoff_until` (migration 055, MAQ-339) are the scheduler's spawn ladder: the claim pass skips a `ready` task until its window closes, and 5 consecutive failures park the task instead of churning. `parked_mergeup_heals` (migration 058, MAQ-364) counts successful explicit approve-head rematerializations of a parked branch — observable per task in `maquinista show` / task JSON |

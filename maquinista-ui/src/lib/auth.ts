@@ -1,9 +1,13 @@
 // Auth primitives for the dashboard. Phase 6 of
 // plans/active/dashboard.md.
 //
-// Three modes controlled by env MAQUINISTA_DASHBOARD_AUTH:
+// Four modes controlled by env MAQUINISTA_DASHBOARD_AUTH:
 //   "none"     — bind to loopback, no auth (default)
 //   "password" — username + PBKDF2-SHA256; cookie session
+//   "identity" — membership identity session (MAQ-383); the router forwards
+//                 the verified username as X-Maquinista-Identity. Password
+//                 remains the credential fallback until the Telegram/widget
+//                 mint is wired.
 //   "telegram" — magic-link via the bot (stub; returns 501 until
 //                 the bot→dashboard wiring lands).
 //
@@ -14,11 +18,11 @@ import { pbkdf2Sync, randomBytes, timingSafeEqual, createHash } from "node:crypt
 
 const DEFAULT_ITER = 600_000;
 
-export type AuthMode = "none" | "password" | "telegram";
+export type AuthMode = "none" | "password" | "identity" | "telegram";
 
 export function authMode(): AuthMode {
   const raw = (process.env.MAQUINISTA_DASHBOARD_AUTH ?? "none").toLowerCase();
-  if (raw === "password" || raw === "telegram") return raw;
+  if (raw === "password" || raw === "identity" || raw === "telegram") return raw;
   return "none";
 }
 

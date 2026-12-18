@@ -82,6 +82,9 @@ func dashTruncate(s string, max int) string {
 type dashAgent struct {
 	ID                 string  `json:"id"`
 	Handle             *string `json:"handle"`
+	// MAQ-383: canonical agent→owner identity; empty on pre-migration rows
+	// (the schema backfills them to "owner").
+	OwnerUserID        string  `json:"owner_user_id"`
 	Runner             string  `json:"runner"`
 	Model              *string `json:"model"`
 	Role               string  `json:"role"`
@@ -108,7 +111,7 @@ func (s *Server) dashListAgents(ctx context.Context) ([]dashAgent, error) {
 			FROM agent_inbox WHERE status IN ('pending','processing')
 			GROUP BY agent_id
 		)
-		SELECT a.id, a.handle, a.runner_type, a.model, a.role, a.status,
+		SELECT a.id, a.handle, a.owner_user_id, a.runner_type, a.model, a.role, a.status,
 		       a.stop_requested, a.tmux_window, a.started_at, a.last_seen,
 		       lo.content, lo.created_at,
 		       COALESCE(ic.unread_count, 0), st.persona
@@ -129,7 +132,7 @@ func (s *Server) dashListAgents(ctx context.Context) ([]dashAgent, error) {
 		var started time.Time
 		var lastSeen, lastOutboxAt *time.Time
 		var content []byte
-		if err := rows.Scan(&a.ID, &a.Handle, &a.Runner, &a.Model, &a.Role,
+		if err := rows.Scan(&a.ID, &a.Handle, &a.OwnerUserID, &a.Runner, &a.Model, &a.Role,
 			&a.Status, &a.StopRequested, &a.TmuxWindow, &started, &lastSeen,
 			&content, &lastOutboxAt, &a.UnreadInboxCount, &a.Persona); err != nil {
 			return nil, err

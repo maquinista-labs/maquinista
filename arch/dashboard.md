@@ -107,6 +107,24 @@ The dashboard treats VM agents as first-class citizens **read-only**:
 No UI process connects to Postgres; the store is read stat-only and
 `sandbox_egress_rules` / `sandbox_egress_audit` are gateway-backed reads.
 
+## Identity and auth modes (MAQ-383)
+
+The UI edge is controlled by `MAQUINISTA_DASHBOARD_AUTH`:
+
+- `none` — loopback/no-auth deployments (unchanged).
+- `password` — operator password + signed cookie (unchanged fallback).
+- `identity` — membership identity mode. The router still verifies the
+  signed operator session, then forwards the verified username to the gateway
+  as `X-Maquinista-Identity`; the gateway records it in `gateway_audit.subject`
+  and never trusts a browser-supplied value. Password remains the credential
+  fallback until the Telegram/widget session mint is wired.
+- `telegram` — magic-link stub (unchanged).
+
+The engine-side `users` table (migration 059) links dashboard operators to
+membership identities (`dashboard:<username>` → `operator_credentials`), so
+enabling identity does not invent a second credential store. With the flag off
+(password/default), behavior is exactly the pre-MAQ-383 path.
+
 ## Public edge
 
 The public path is the brisakube ingress hostname (interim sslip.io, MAQ-91

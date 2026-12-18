@@ -361,3 +361,72 @@ func TestSessionCookieTamperRejected(t *testing.T) {
 		t.Fatal("tampered token verified")
 	}
 }
+
+func TestIdentityModeForwardsVerifiedIdentity(t *testing.T) {
+	salt, hash, err := HashPassword("correct horse battery staple", 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := testConfig("http://127.0.0.1:1")
+	cfg.AuthMode = "identity"
+	cfg.Operators = map[string]Operator{
+		"operator": {Username: "operator", Salt: salt, Hash: hash, Iter: 1000},
+	}
+
+	var gotIdentity string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotIdentity = r.Header.Get(identityHeaderName)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+	cfg.Upstream, _ = url.Parse(upstream.URL)
+	handler := newHandler(cfg)
+
+	// Identity mode is still gated: no session reaches the gateway.
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/agents", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated status = %d; want 401", rec.Code)
+	}
+
+	// The password fallback mints the same signed session.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/auth/login",
+		strings.NewReader(`{"username":"operator","password":"correct horse battery staple"}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("login status = %d; want 200", rec.Code)
+	}
+	cookies := rec.Result().Cookies()
+	if len(cookies) != 1 {
+		t.Fatalf("login cookies = %v", cookies)
+	}
+
+	// A browser-supplied identity is stripped; the verified session identity
+	// is forwarded instead.
+	req := httptest.NewRequest(http.MethodGet, "/api/agents", nil)
+	req.Header.Set("Cookie", cookies[0].Name+"="+cookies[0].Value)
+	req.Header.Set(identityHeaderName, "spoofed")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("proxied status = %d; want 200", rec.Code)
+	}
+	if gotIdentity != "operator" {
+		t.Errorf("upstream identity = %q; want verified operator", gotIdentity)
+	}
+
+	// In none mode the browser cannot inject an identity either.
+	cfg.AuthMode = "none"
+	cfg.Operators = map[string]Operator{}
+	handler = newHandler(cfg)
+	req = httptest.NewRequest(http.MethodGet, "/api/agents", nil)
+	req.Header.Set(identityHeaderName, "spoofed")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("none-mode status = %d; want 200", rec.Code)
+	}
+	if gotIdentity != "" {
+		t.Errorf("none-mode upstream identity = %q; want none", gotIdentity)
+	}
+}

@@ -57,7 +57,9 @@ mcp-maquinista shim ──1:1 tool→endpoint──► internal/gateway  (authn,
   every request — revoke takes effect immediately and fails closed.
 - Secrets doctrine (ADR-0011): audit/resolve/policy the REQUEST, never
   the value. `gateway_audit.subject` carries client, endpoint, ids and
-  status — never message text. The shim keeps `MAQUINISTA_TOKEN` in the
+  status — never message text. Dashboard requests additionally carry the
+  router-verified `identity` (MAQ-383); a browser-supplied header is stripped
+  at the router and cannot spoof it. The shim keeps `MAQUINISTA_TOKEN` in the
   HTTP client only and never prints it.
 
 ## Surface (v1, poll-first)

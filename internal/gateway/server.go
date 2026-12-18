@@ -237,6 +237,11 @@ func (s *Server) audit(r *http.Request, client *Client, action, errText string, 
 	subject["status"] = status
 	subject["path"] = r.URL.Path
 	subject["method"] = r.Method
+	// The router sets this only from a verified dashboard session (MAQ-383).
+	// External clients never carry it; absent means the machine identity.
+	if identity := strings.TrimSpace(r.Header.Get("X-Maquinista-Identity")); identity != "" {
+		subject["identity"] = identity
+	}
 	var clientID *string
 	if client != nil {
 		id := client.ID.String()

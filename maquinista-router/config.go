@@ -77,8 +77,8 @@ func LoadConfig() (*Config, error) {
 	if cfg.AuthMode == "" {
 		cfg.AuthMode = defaultAuthMode
 	}
-	if cfg.AuthMode != "none" && cfg.AuthMode != "password" {
-		return nil, fmt.Errorf("ROUTER_AUTH_MODE=%q (want none or password)", cfg.AuthMode)
+	if cfg.AuthMode != "none" && cfg.AuthMode != "password" && cfg.AuthMode != "identity" {
+		return nil, fmt.Errorf("ROUTER_AUTH_MODE=%q (want none, password or identity)", cfg.AuthMode)
 	}
 
 	rawUpstream := strings.TrimSpace(os.Getenv("ROUTER_UPSTREAM_URL"))
@@ -109,9 +109,9 @@ func LoadConfig() (*Config, error) {
 	}
 	cfg.Operators = ops
 
-	if cfg.AuthMode == "password" {
+	if cfg.AuthMode == "password" || cfg.AuthMode == "identity" {
 		if len(cfg.Operators) == 0 {
-			return nil, fmt.Errorf("ROUTER_AUTH_MODE=password requires ROUTER_OPERATORS (or ROUTER_OPERATOR_USERNAME + ROUTER_OPERATOR_PASSWORD/HASH/SALT)")
+			return nil, fmt.Errorf("ROUTER_AUTH_MODE=%s requires ROUTER_OPERATORS (or ROUTER_OPERATOR_USERNAME + ROUTER_OPERATOR_PASSWORD/HASH/SALT)", cfg.AuthMode)
 		}
 		if cfg.SessionSecret == "" {
 			secret, err := randomHex(32)

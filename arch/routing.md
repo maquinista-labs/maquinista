@@ -39,8 +39,8 @@ conversation history.
 ## Per-user concurrent session cap (tier-3 guard)
 
 Before a tier-3 spawn brings a new pane up, `routing.CheckSessionCap`
-counts the user's live agent rows — agents joined through owner bindings
-(`topic_agent_bindings.binding_type='owner'`) whose status is live
+counts the user's live agent rows through the canonical
+`agents.owner_user_id` edge (MAQ-383) whose status is live
 (`running`/`working`/`idle`/`spawning`). At or above the cap, the spawn is
 rejected with a `*routing.SessionCapError` whose message is surfaced to
 the user verbatim (count, max, `/agent_kill` escape hatch).
@@ -53,8 +53,23 @@ the user verbatim (count, max, `/agent_kill` escape hatch).
   before the cap check anyway.
 - Best-effort by design (cheap runaway brake, not an accounting system):
   two simultaneous spawns in different topics can race past it by one.
-- `agents` has no `user_id` column; owner bindings are the user→agent
-  link until a real multi-user ownership model exists.
+
+## Agent ownership (MAQ-383)
+
+`agents.owner_user_id` is the canonical agent→owner edge into `users`.
+It is deliberately separate from the Telegram routing map:
+
+- `topic_agent_bindings` still answers **(user, thread) → agent** for the
+  tier-2 ladder and topic provisioning.
+- `agents.owner_user_id` answers **agent → owner** for session caps, cost
+  attribution and future per-agent permissions. `routing.ResolveAgentOwner`
+  reads it with one query (`agents` ⟕ `users` ⟕ `operator_credentials`);
+  callers must not re-derive ownership from bindings.
+- Every owner binding insert/update syncs the canonical edge through the
+  `membership_agent_owner` trigger, and the column defaults to the `owner`
+  user so pre-membership and system agents never dangle.
+- `users` also links dashboard identities (`dashboard:<username>` →
+  `operator_credentials`). See `arch/dashboard.md` for auth modes.
 
 ## Per-user repo binding (MAQ-45)
 

@@ -72,8 +72,9 @@ func (b *Bot) handleDashboardUser(msg *tgbotapi.Message) {
 }
 
 // createOperatorCredential inserts a new row into operator_credentials and
-// returns the new operator UUID. Returns an error if the username already
-// exists or the DB write fails.
+// its membership identity in users (MAQ-383), returning the new operator
+// UUID. Returns an error if the username already exists or the DB write
+// fails.
 func createOperatorCredential(ctx context.Context, pool *pgxpool.Pool, username, password string) (string, error) {
 	hash, salt, err := hashDashboardPassword(password)
 	if err != nil {
@@ -90,6 +91,17 @@ func createOperatorCredential(ctx context.Context, pool *pgxpool.Pool, username,
 	`, id, username, hash, salt, dashUserPbkdf2Iter, now)
 	if err != nil {
 		return "", fmt.Errorf("inserting operator: %w", err)
+	}
+
+	// Dashboard identity is a membership identity: link the operator row into
+	// users so identity-mode requests resolve without a second credential
+	// store.
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO users (id, handle, display_name, kind, operator_id)
+		VALUES ('dashboard:' || $1, 'dashboard:' || $1, $1, 'human', $2)
+		ON CONFLICT (id) DO UPDATE SET operator_id = EXCLUDED.operator_id
+	`, username, id); err != nil {
+		return "", fmt.Errorf("linking dashboard identity: %w", err)
 	}
 
 	return id, nil

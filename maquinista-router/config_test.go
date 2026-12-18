@@ -194,3 +194,22 @@ func TestSessionExpiry(t *testing.T) {
 		t.Fatal("session accepted after its TTL")
 	}
 }
+
+func TestLoadConfigIdentityRequiresOperatorsFallback(t *testing.T) {
+	clearRouterEnv(t)
+	t.Setenv("ROUTER_UPSTREAM_URL", "https://gateway.example")
+	t.Setenv("ROUTER_AUTH_MODE", "identity")
+	if _, err := LoadConfig(); err == nil || !strings.Contains(err.Error(), "requires ROUTER_OPERATORS") {
+		t.Fatalf("error = %v; want operators fallback requirement", err)
+	}
+
+	t.Setenv("ROUTER_OPERATOR_USERNAME", "operator")
+	t.Setenv("ROUTER_OPERATOR_PASSWORD", "pw")
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig identity: %v", err)
+	}
+	if cfg.AuthMode != "identity" || len(cfg.Operators) != 1 {
+		t.Fatalf("identity config = mode=%q operators=%v", cfg.AuthMode, cfg.Operators)
+	}
+}
