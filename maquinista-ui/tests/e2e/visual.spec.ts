@@ -65,13 +65,14 @@ async function insertVisualInbox(
   at: Date,
   id: string,
   status = "pending",
+  fromKind = "user",
 ) {
   await withDb((c) =>
     c.query(
       `INSERT INTO agent_inbox
          (id, agent_id, from_kind, origin_channel, content, status, enqueued_at)
-       VALUES ($1, $2, 'user', 'dashboard', $3::jsonb, $4, $5)`,
-      [id, agentId, JSON.stringify({ text }), status, at],
+       VALUES ($1, $2, $3, 'dashboard', $4::jsonb, $5, $6)`,
+      [id, agentId, fromKind, JSON.stringify({ text }), status, at],
     ),
   );
 }
@@ -126,6 +127,17 @@ async function seedAgentsFixture() {
     "And the unread badge on the card.",
     at(-30),
     "00000000-0000-4000-8000-000000000012",
+  );
+  // The MAQ-388 loop-guard trip renders as a centered system notice. Seed the
+  // same from_kind='system' row GuardDelivery writes so /agents/[id] proves
+  // that branch instead of only comparing user/outbox bubbles.
+  await insertVisualInbox(
+    "visual-agent",
+    "A2A loop guard tripped: pair paused after 4 consecutive messages (cap 3).",
+    at(-15),
+    "00000000-0000-4000-8000-000000000013",
+    "processed",
+    "system",
   );
 }
 
