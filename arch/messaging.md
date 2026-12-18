@@ -137,6 +137,25 @@ origin delivery.
 This means the dashboard shows agent responses immediately once the outbox
 row exists, even if the relay and dispatcher are not running.
 
+## A2A loop guard (ADR-0012 F-3 / S-2a)
+
+A2A deliveries from one agent to another (relay mention fanout with
+`origin_channel='a2a'`, sync `AskAgent` with `origin_channel='a2a:sync'`)
+pass through `a2a.GuardDelivery` inside the same transaction as the inbox
+insert. It keeps a per-pair consecutive-message count derived from the pair's
+`agent_inbox` a2a history (no new table): a send or sync reply by the other
+party resets the run. The `N`th consecutive message from the same sender
+(`MAQUINISTA_A2A_LOOP_MAX`, default **12**) is blocked and replaced by a
+visible system event — an `agent_inbox` row with `from_kind='system'`,
+`from_id='a2a-loop-guard'`, `status='processed'`, the pair's
+`conversation_id`, and content `{type:"system", event:"a2a_loop_guard",
+reason:"consecutive_pair_cap", from, to, consecutive, max, text}` — so the
+conversation timeline and agent timeline show the trip instead of silently
+dropping the message, plus a daemon log line. The feature flag
+`MAQUINISTA_A2A_LOOP_GUARD` defaults on and is read per delivery alongside the
+cap (no binary redeploy/rebuild to toggle; `off`/`0`/`false` disables). The
+guard does not touch `MaxSpawnDepth`/`SpawnSubagent` delegation semantics.
+
 ## Inbox echo pipeline (dashboard → Telegram mirror)
 
 When a user sends a message from the dashboard (or any future non-Telegram

@@ -579,6 +579,11 @@ func (s *Server) handleAsk(w http.ResponseWriter, r *http.Request, client *Clien
 			writeError(w, http.StatusNotFound, fmt.Sprintf("unknown agent %q", req.To))
 			return nil
 		}
+		if errors.Is(err, a2a.ErrLoopGuardTripped) {
+			s.audit(r, client, "POST /a2a/ask", "loop_guard_tripped", http.StatusTooManyRequests, subject)
+			writeError(w, http.StatusTooManyRequests, "a2a loop guard tripped: consecutive pair message cap reached")
+			return nil
+		}
 		s.audit(r, client, "POST /a2a/ask", "ask_error", http.StatusInternalServerError, subject)
 		writeError(w, http.StatusInternalServerError, "internal error")
 		return fmt.Errorf("ask: %w", err)
