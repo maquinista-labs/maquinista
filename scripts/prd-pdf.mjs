@@ -322,7 +322,37 @@ function box(doc, x, top, w, h, title, sub, { fill = [0.97, 0.98, 1], stroke = P
   }
 }
 
-function renderDependencyDiagram(doc) {
+function parseFlowchart(lines) {
+  const nodes = new Map();
+  const edges = [];
+  const nodeRe = /([A-Za-z][A-Za-z0-9_]*)\["([^"]*)"\](\s*:::(\w+))?/g;
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line || /^(flowchart|classDef|%%)\b/.test(line)) continue;
+    let m;
+    while ((m = nodeRe.exec(line))) {
+      nodes.set(m[1], { id: m[1], label: m[2], gated: m[4] === 'gated' });
+    }
+    if (!line.includes('-->') && !line.includes('.->')) continue;
+    if (line.includes('-.') && line.includes('.->')) {
+      const [before, after] = line.split(/\s*-\.[^.]*?\s*/);
+      const parts = after ? after.split(/\s*\.->\s*/) : [];
+      const from = (before.match(/^\s*([A-Za-z][A-Za-z0-9_]*)/) || [])[1];
+      const to = (parts[1] && parts[1].match(/^\s*([A-Za-z][A-Za-z0-9_]*)/) || [])[1];
+      const label = (before.match(/"([^"]*)"\s*$/) || [])[1] || '';
+      if (from && to) edges.push({ from, to, dashed: true, label });
+    } else {
+      const [left, right] = line.split('-->');
+      const from = (left.match(/^\s*([A-Za-z][A-Za-z0-9_]*)/) || [])[1];
+      const to = (right && right.match(/^\s*([A-Za-z][A-Za-z0-9_]*)/) || [])[1];
+      if (from && to) edges.push({ from, to, dashed: false });
+    }
+  }
+  return { nodes, edges };
+}
+
+function renderDependencyDiagram(doc, lines) {
+  const { nodes, edges } = parseFlowchart(lines);
   const top = doc.y;
   const h = 285;
   doc.ensure(h);
@@ -334,38 +364,100 @@ function renderDependencyDiagram(doc) {
   const y1 = base + 20;
   const y2 = base + 105;
   const y3 = base + 190;
+  const layout = {
+    F0: [xs[0], y1], F5: [xs[1], y1], F1: [xs[2], y1], ST: [xs[3], y1],
+    F2: [xs[0], y2], F3: [xs[1], y2], F4: [xs[3], y2],
+    F6: [xs[1], y3], F7: [xs[2], y3], F3P: [xs[0], y3],
+  };
+  const subtitles = {
+    F0: 'evidence + cost ledger', F5: 'users + ownership', F1: 'stranger -> first PR',
+    ST: 'unattended microVMs', F4: 'viewer-first + apps', F3: 'per-pair cap 12',
+    F2: 'subscription + compute meter', F3P: 'signup + retention',
+    F6: 'gated: T2 -> ADR -> S-5a', F7: 'gated: T3 license + API',
+  };
 
-  box(doc, xs[0], y1, boxW, boxH, '1  F0 invite pilot', 'evidence + cost ledger');
-  box(doc, xs[1], y1, boxW, boxH, '2  F5 membership', 'users + ownership');
-  box(doc, xs[2], y1, boxW, boxH, '3  F1 onboarding', 'stranger -> first PR');
-  box(doc, xs[3], y1, boxW, boxH, '4  ST scheduled tasks', 'unattended microVMs');
-  arrow(doc, xs[0] + boxW, y1 + boxH / 2, xs[1], y1 + boxH / 2);
-  arrow(doc, xs[1] + boxW, y1 + boxH / 2, xs[2], y1 + boxH / 2);
-  arrow(doc, xs[2] + boxW, y1 + boxH / 2, xs[3], y1 + boxH / 2);
+  for (const node of nodes.values()) {
+    const pos = layout[node.id];
+    if (!pos) continue;
+    box(doc, pos[0], pos[1], boxW, boxH, node.label, subtitles[node.id],
+      node.gated ? { fill: [0.97, 0.97, 0.97], stroke: PALETTE.gate, dashed: true } : {});
+  }
 
-  box(doc, xs[3], y2, boxW, boxH, '5  F4 artifacts', 'viewer-first + apps');
-  arrow(doc, xs[2] + boxW / 2, y1 + boxH, xs[3] + boxW / 2 - 12, y2);
-
-  box(doc, xs[1], y2, boxW, boxH, '6  F3 loop guard', 'per-pair cap 12');
-  arrow(doc, xs[1] + boxW / 2, y1 + boxH, xs[1] + boxW / 2, y2);
-
-  box(doc, xs[1], y3, boxW, boxH, 'F6 permissions', 'gated: T2 -> ADR -> S-5a', { fill: [0.97, 0.97, 0.97], stroke: PALETTE.gate, dashed: true });
-  box(doc, xs[2], y3, boxW, boxH, 'F7 memory seam', 'gated: T3 license + API', { fill: [0.97, 0.97, 0.97], stroke: PALETTE.gate, dashed: true });
-  arrow(doc, xs[1] + boxW / 2, y3, xs[1] + boxW / 2, y2 + boxH, { color: PALETTE.gate, dashed: true });
-  arrow(doc, xs[2] + boxW / 2, y3, xs[2] + boxW / 2, y2 + boxH, { color: PALETTE.gate, dashed: true });
+  for (const edge of edges) {
+    const a = layout[edge.from];
+    const b = layout[edge.to];
+    if (!a || !b) continue;
+    let x1, y1, x2, y2;
+    if (a[1] === b[1]) {
+      const rightward = b[0] > a[0];
+      x1 = rightward ? a[0] + boxW : a[0];
+      x2 = rightward ? b[0] : b[0] + boxW;
+      y1 = y2 = a[1] + boxH / 2;
+    } else if (a[0] === b[0]) {
+      const downward = b[1] > a[1];
+      x1 = x2 = a[0] + boxW / 2;
+      y1 = downward ? a[1] + boxH : a[1];
+      y2 = downward ? b[1] : b[1] + boxH;
+    } else {
+      const downward = b[1] > a[1];
+      x1 = a[0] + boxW / 2;
+      y1 = downward ? a[1] + boxH : a[1];
+      x2 = b[0] + boxW / 2;
+      y2 = downward ? b[1] : b[1] + boxH;
+    }
+    const gated = edge.dashed || nodes.get(edge.from)?.gated || nodes.get(edge.to)?.gated;
+    arrow(doc, x1, y1, x2, y2, gated ? { color: PALETTE.gate, dashed: true } : {});
+  }
 
   doc.y = base + h;
 }
 
-function renderRoadmapDiagram(doc) {
-  doc.ensure(245);
+function parseGanttLines(lines) {
+  const tasks = [];
+  const byId = new Map();
+  let section = '';
+  const iso = s => {
+    const m = s.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    return m ? Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : null;
+  };
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line || /^(gantt|title|dateFormat|axisFormat)\b/.test(line)) continue;
+    const sec = line.match(/^section\s+(.+)$/i);
+    if (sec) {
+      section = sec[1].trim();
+      continue;
+    }
+    const m = line.match(/^(.+?)\s*:\s*([A-Za-z0-9_-]+)\s*,\s*(.+?)\s*,\s*(.+?)\s*$/);
+    if (!m) continue;
+    const startRaw = m[3].trim();
+    let start = null;
+    if (startRaw.startsWith('after ')) {
+      const prev = byId.get(startRaw.slice(6).trim());
+      if (prev) start = prev.end;
+    } else {
+      start = iso(startRaw);
+    }
+    if (!start) continue;
+    const dur = m[4].trim().match(/^(\d+)d$/);
+    if (!dur) continue;
+    const end = start + Number(dur[1]) * 86400000;
+    const task = { id: m[2], label: m[1].trim(), section, start, end };
+    tasks.push(task);
+    byId.set(task.id, task);
+  }
+  return tasks;
+}
+
+function renderRoadmapDiagram(doc, lines) {
+  const tasks = parseGanttLines(lines);
+  doc.ensure(280);
   const top = doc.y;
   const left = MARGIN_X + 72;
   const right = PAGE_W - MARGIN_X - 8;
   const chartW = right - left;
   const start = Date.UTC(2026, 11, 15);
   const end = Date.UTC(2027, 2, 31);
-  const day = 86400000;
   const xFor = d => left + ((d - start) / (end - start)) * chartW;
   const date = s => Date.UTC(...s.split('-').map((v, i) => i === 1 ? Number(v) - 1 : Number(v)));
 
@@ -374,34 +466,26 @@ function renderRoadmapDiagram(doc) {
   const months = [
     ['Dec 2026', '2026-12-01'], ['Jan 2027', '2027-01-01'], ['Feb 2027', '2027-02-01'], ['Mar 2027', '2027-03-01'],
   ];
-  for (const [label, iso] of months) {
-    const x = xFor(date(iso));
-    doc.ops(`q ${rgb(PALETTE.rule)} RG 0.4 w ${x} ${PAGE_H - axisY} m ${x} ${PAGE_H - (axisY + 160)} l S Q`);
+  for (const [label, isoDate] of months) {
+    const x = xFor(date(isoDate));
+    doc.ops(`q ${rgb(PALETTE.rule)} RG 0.4 w ${x} ${PAGE_H - axisY} m ${x} ${PAGE_H - (axisY + 205)} l S Q`);
     doc.y = axisY + 5;
     doc.textLine(label, { font: FONT.regular, size: 6.8, color: PALETTE.muted, x: Math.min(x + 2, right - 38), leading: 8 });
   }
 
-  const bars = [
-    ['F0 invite pilot', '2026-12-19', '2027-01-08', PALETTE.accent],
-    ['F5 membership', '2027-01-08', '2027-01-22', PALETTE.accent],
-    ['F1 onboarding', '2027-01-22', '2027-02-12', PALETTE.accent],
-    ['ST scheduled tasks', '2027-02-12', '2027-02-26', PALETTE.accent2],
-    ['F4 artifacts', '2027-02-26', '2027-03-12', PALETTE.accent2],
-    ['F3 loop guard', '2027-03-12', '2027-03-22', PALETTE.accent2],
-    ['F6 permissions (gated)', '2027-03-01', '2027-03-15', PALETTE.gate],
-    ['F7 memory (gated)', '2027-03-15', '2027-03-28', PALETTE.gate],
-  ];
-
-  bars.forEach(([label, from, to, color], i) => {
+  tasks.forEach((task, i) => {
+    const gated = task.section.toLowerCase().includes('trigger');
+    const color = gated ? PALETTE.gate : (task.section.toLowerCase().includes('product depth') ? PALETTE.accent2 : PALETTE.accent);
+    const label = task.label.replace(/\s+PRD$/, '');
     const y = axisY + 18 + i * 19;
     doc.y = y - 4;
-    doc.textLine(label, { font: FONT.regular, size: 7, color: i >= 6 ? PALETTE.gate : PALETTE.ink, x: MARGIN_X, leading: 9 });
-    const x1 = xFor(date(from));
-    const x2 = xFor(date(to));
-    const dashed = i >= 6 ? '[3 3] 0 d' : '[] 0 d';
+    doc.textLine(label, { font: FONT.regular, size: 7, color: gated ? PALETTE.gate : PALETTE.ink, x: MARGIN_X, leading: 9 });
+    const x1 = xFor(task.start);
+    const x2 = xFor(task.end);
+    const dashed = gated ? '[3 3] 0 d' : '[] 0 d';
     doc.ops(`q ${rgb(color)} rg ${dashed} ${x1} ${PAGE_H - (y + 9)} ${Math.max(4, x2 - x1)} 8 re f Q`);
   });
-  doc.y = top + 210;
+  doc.y = top + 230;
 }
 
 function renderCover(doc) {
@@ -419,19 +503,21 @@ function renderCover(doc) {
   doc.y = 208;
   doc.para && doc.para;
   doc.paragraph(
-    'What to PRD first: F0 invite pilot, F5 membership, F1 onboarding, ST scheduled tasks, F4 artifacts, F3 loop guard. F6 permissions and F7 memory stay trigger-gated.',
+    'What to PRD first: F0 invite pilot, F-5 membership, F1 onboarding, ST scheduled tasks, F-4 artifacts, F-3 loop guard. ADR-0009 then continues with F2 metering and F3 public launch. F-6 permissions and F-7 memory stay trigger-gated.',
     { size: 10.5, leading: 15, maxWidth: CONTENT_W - 20 }
   );
 
   // Ranked ladder on the cover.
   const top = 270;
   const items = [
-    ['1', 'F0 invite pilot', 'evidence + real cost/task'],
-    ['2', 'F5 membership', 'users, ownership, identity'],
-    ['3', 'F1 onboarding', 'stranger -> first PR'],
-    ['4', 'ST scheduled tasks', 'unattended microVM runs'],
-    ['5', 'F4 artifacts', 'viewer-first + data-backed apps'],
-    ['6', 'F3 loop guard', 'per-pair consecutive cap'],
+    ['1', 'F0 invite pilot (ADR-0009)', 'evidence + real cost/task'],
+    ['2', 'F-5 membership (ADR-0012)', 'users, ownership, identity'],
+    ['3', 'F1 onboarding (ADR-0009)', 'stranger -> first PR'],
+    ['4', 'ST scheduled tasks (ADR-0009)', 'unattended microVM runs'],
+    ['5', 'F-4 artifacts (ADR-0012)', 'viewer-first + data-backed apps'],
+    ['6', 'F-3 loop guard (ADR-0012)', 'per-pair consecutive cap'],
+    ['7', 'F2 metering (ADR-0009)', 'subscription + compute meter'],
+    ['8', 'F3 public launch (ADR-0009)', 'signup + retention'],
   ];
   items.forEach(([n, title, sub], i) => {
     const y = top + i * 42;
@@ -446,7 +532,7 @@ function renderCover(doc) {
 
   doc.y = top + items.length * 42 + 16;
   doc.paragraph(
-    'Gated, not ranked: F6 permissions/vault waits for T2 -> grant-schema ADR -> S-5a; F7 memory waits for T3 (Siesta license + stable standalone API).',
+    'Gated, not ranked: F-6 permissions/vault waits for T2 -> grant-schema ADR -> S-5a; F-7 memory waits for T3 (Siesta license + stable standalone API).',
     { size: 8.6, leading: 11.5, color: PALETTE.gate }
   );
 
@@ -573,10 +659,10 @@ function renderDoc(doc, blocks) {
     } else if (block.type === 'fence') {
       if (block.lang === 'mermaid' && block.lines.join('\n').includes('flowchart')) {
         doc.heading('Dependency and gate diagram', 3);
-        renderDependencyDiagram(doc);
+        renderDependencyDiagram(doc, block.lines);
       } else if (block.lang === 'mermaid' && block.lines.join('\n').includes('gantt')) {
         doc.heading('Specification sequence', 3);
-        renderRoadmapDiagram(doc);
+        renderRoadmapDiagram(doc, block.lines);
       } else {
         doc.code(block.lines);
       }
