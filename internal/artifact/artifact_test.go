@@ -37,6 +37,9 @@ func TestStubIsWrittenForBothHostingStates(t *testing.T) {
 	if got := HostedSlug("atlas", "deck"); got != "deck--atlas" {
 		t.Errorf("hosted slug = %q", got)
 	}
+	if got := HostedSlug("artifact", "deck"); got != "deck--artifact" {
+		t.Errorf("literal artifact agent hosted slug = %q", got)
+	}
 	if got := HostedSlug("t-123:thread", "deck"); got != "deck--t-123-thread" {
 		t.Errorf("sanitized hosted slug = %q", got)
 	}

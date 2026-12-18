@@ -285,8 +285,10 @@ func ValidateSlug(slug string) error {
 // still the viewer key, so lossy sanitisation here is acceptable.
 func HostedSlug(agentID, slug string) string {
 	safe := Slugify(agentID)
-	if safe == "artifact" {
-		// Slugify's empty fallback is not meaningful for the workspace half.
+	if safe == "artifact" && strings.TrimSpace(agentID) != "artifact" {
+		// Slugify's empty fallback is not meaningful for the workspace half;
+		// keep a literal "artifact" agent its natural name and disambiguate
+		// punctuation-only/other collapsed ids with a stable short hash.
 		sum := sha256.Sum256([]byte(agentID))
 		safe = hex.EncodeToString(sum[:4])
 	}
