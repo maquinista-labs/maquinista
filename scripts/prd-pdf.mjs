@@ -298,7 +298,7 @@ function arrowPath(doc, points, { color = PALETTE.accent, dashed = false } = {})
   if (points.length < 2) return;
   const pdfPoints = points.map(([x, y]) => [x, PAGE_H - y]);
   const dash = dashed ? '[4 3] 0 d' : '[] 0 d';
-  const path = pdfPoints.map(([x, y], i) => `${i ? 'l' : ''} ${x} ${y}`).join(' ');
+  const path = pdfPoints.map(([x, y], i) => `${i === 0 ? 'm' : 'l'} ${x} ${y}`).join(' ');
   doc.ops(`q ${rgb(color)} RG 1.1 w ${dash} ${path} S Q`);
   const [x1, top1] = pdfPoints[pdfPoints.length - 2];
   const [x2, top2] = pdfPoints[pdfPoints.length - 1];
@@ -342,12 +342,12 @@ function parseFlowchart(lines) {
     }
     if (!line.includes('-->') && !line.includes('.->')) continue;
     if (line.includes('-.') && line.includes('.->')) {
-      const [before, after] = line.split(/\s*-\.[^.]*?\s*/);
-      const parts = after ? after.split(/\s*\.->\s*/) : [];
-      const from = (before.match(/^\s*([A-Za-z][A-Za-z0-9_]*)/) || [])[1];
-      const to = (parts[1] && parts[1].match(/^\s*([A-Za-z][A-Za-z0-9_]*)/) || [])[1];
-      const label = (before.match(/"([^"]*)"\s*$/) || [])[1] || '';
-      if (from && to) edges.push({ from, to, dashed: true, label });
+      const dashedRe = /^\s*([A-Za-z][A-Za-z0-9_]*)(?:\["[^"]*"\])?(?:\s*:::\w+)?\s*-\.\s*(?:"([^"]*)"|([^.]*?))?\s*\.->\s*([A-Za-z][A-Za-z0-9_]*)/;
+      const dm = line.match(dashedRe);
+      if (dm) {
+        const label = dm[2] || (dm[3] || '').trim();
+        edges.push({ from: dm[1], to: dm[4], dashed: true, label });
+      }
     } else {
       const [left, right] = line.split('-->');
       const from = (left.match(/^\s*([A-Za-z][A-Za-z0-9_]*)/) || [])[1];
@@ -466,7 +466,21 @@ function renderDependencyDiagram(doc, lines) {
       points = [[x1, y1], [x2, y2]];
     }
     const gated = edge.dashed || nodes.get(edge.from)?.gated || nodes.get(edge.to)?.gated;
-    arrowPath(doc, points, gated ? { color: PALETTE.gate, dashed: true } : {});
+    const stroke = gated ? PALETTE.gate : PALETTE.accent;
+    arrowPath(doc, points, gated ? { color: stroke, dashed: true } : {});
+    if (edge.label) {
+      const mid = Math.floor((points.length - 1) / 2);
+      const [ax, ay] = points[mid];
+      const [bx, by] = points[mid + 1];
+      const lx = (ax + bx) / 2;
+      const ly = (ay + by) / 2 - 4;
+      const labelSize = 6.2;
+      const label = sanitize(edge.label);
+      const tw = textWidth(label, FONT.regular, labelSize);
+      const tx = Math.max(MARGIN_X, Math.min(PAGE_W - MARGIN_X - tw, lx - tw / 2));
+      doc.ops(`q ${rgb(PALETTE.white)} rg ${tx - 2} ${PAGE_H - (ly + 7)} ${tw + 4} 8.5 re f Q`);
+      doc.ops(`BT /${FONT.regular} ${labelSize} Tf ${rgb(PALETTE.muted)} rg 1 0 0 1 ${tx} ${PAGE_H - (ly + 5)} Tm (${pdfString(label)}) Tj ET`);
+    }
   }
 
   doc.y = base + diagramH;
