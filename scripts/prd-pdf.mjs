@@ -299,7 +299,7 @@ function arrowPath(doc, points, { color = PALETTE.accent, dashed = false } = {})
   if (points.length < 2) return;
   const pdfPoints = points.map(([x, y]) => [x, PAGE_H - y]);
   const dash = dashed ? '[4 3] 0 d' : '[] 0 d';
-  const path = pdfPoints.map(([x, y], i) => `${i === 0 ? 'm' : 'l'} ${x} ${y}`).join(' ');
+  const path = pdfPoints.map(([x, y], i) => `${x} ${y} ${i === 0 ? 'm' : 'l'}`).join(' ');
   doc.ops(`q ${rgb(color)} RG 1.1 w ${dash} ${path} S Q`);
   const [x1, top1] = pdfPoints[pdfPoints.length - 2];
   const [x2, top2] = pdfPoints[pdfPoints.length - 1];
