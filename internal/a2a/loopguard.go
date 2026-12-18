@@ -158,22 +158,28 @@ func GuardDelivery(ctx context.Context, tx pgx.Tx, originChannel, externalMsgID,
 	// A sync AskAgent request produces an inbox row but its reply is an
 	// agent_outbox row (not an inbox row from the other party). Treat
 	// that reply as the other party sending so repeated Q&A resets the
-	// counter instead of tripping after 12 legitimate questions.
+	// counter instead of tripping after 12 legitimate questions. Match
+	// threaded replies (in_reply_to) and, as AskAgent's own pollReply
+	// does, any outbox row from the peer on the same conversation
+	// because some runners emit replies without threading.
 	if consecutive > 0 && !latestSendAt.IsZero() {
 		var replied bool
 		if err := tx.QueryRow(ctx, `
 			SELECT EXISTS(
 				SELECT 1
 				FROM agent_outbox o
-				JOIN agent_inbox i ON i.id = o.in_reply_to
+				LEFT JOIN agent_inbox i ON i.id = o.in_reply_to
 				WHERE o.agent_id = $1
 				  AND o.created_at > $3
-				  AND i.agent_id = $1
-				  AND i.from_id = $2
-				  AND i.from_kind = 'agent'
-				  AND i.origin_channel LIKE 'a2a%'
+				  AND (
+				      (i.agent_id = $1
+				       AND i.from_id = $2
+				       AND i.from_kind = 'agent'
+				       AND i.origin_channel LIKE 'a2a%')
+				      OR o.conversation_id = $4
+				  )
 			)
-		`, to, from, latestSendAt).Scan(&replied); err != nil {
+		`, to, from, latestSendAt, convoID).Scan(&replied); err != nil {
 			return false, fmt.Errorf("a2a loop guard reply check: %w", err)
 		}
 		if replied {

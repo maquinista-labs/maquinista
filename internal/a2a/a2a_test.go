@@ -45,43 +45,36 @@ func simulateBetaReplies(ctx context.Context, t *testing.T, pool *pgxpool.Pool, 
 			case <-tick.C:
 			}
 			rows, err := pool.Query(ctx, `
-				SELECT id, conversation_id FROM agent_inbox
+				SELECT id::text, conversation_id::text FROM agent_inbox
 				WHERE agent_id='beta' AND status='pending'
 			`)
 			if err != nil {
 				return
 			}
-			var pending []struct {
-				ID, ConvoID any
-			}
+			type pendingRow struct{ ID, ConvoID string }
+			var pending []pendingRow
 			for rows.Next() {
-				var e struct{ ID, ConvoID any }
-				_ = rows.Scan(&e.ID, &e.ConvoID)
+				var e pendingRow
+				if err := rows.Scan(&e.ID, &e.ConvoID); err != nil {
+					continue
+				}
 				pending = append(pending, e)
 			}
 			rows.Close()
 			for _, p := range pending {
-				key := asString(p.ID)
-				if seen[key] {
+				if seen[p.ID] {
 					continue
 				}
-				seen[key] = true
+				seen[p.ID] = true
 				out, _ := json.Marshal(map[string]string{"type": "text", "text": answer})
 				_, _ = pool.Exec(ctx, `
 					INSERT INTO agent_outbox
 						(agent_id, conversation_id, in_reply_to, content)
-					VALUES ('beta', $2, $1, $3::jsonb)
+					VALUES ('beta', $2::uuid, $1::uuid, $3::jsonb)
 				`, p.ID, p.ConvoID, out)
 			}
 		}
 	}()
-}
-
-func asString(v any) string {
-	if s, ok := v.(string); ok {
-		return s
-	}
-	return ""
 }
 
 func TestAskAgent_ReturnsReply(t *testing.T) {
@@ -215,5 +208,65 @@ func TestAskAgent_LoopGuardTripsWithoutReply(t *testing.T) {
 	}
 	if systems != 1 {
 		t.Fatalf("system events = %d, want 1", systems)
+	}
+}
+
+func TestAskAgent_UnthreadedReplyResetsLoopCounter(t *testing.T) {
+	t.Setenv(LoopGuardEnv, "on")
+	t.Setenv(LoopMaxEnv, "2")
+	pool := setup(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// Mimic a runner that emits an outbox reply on the same conversation
+	// without setting in_reply_to.
+	go func() {
+		seen := map[string]bool{}
+		tick := time.NewTicker(100 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+			}
+			rows, err := pool.Query(ctx, `
+				SELECT id::text, conversation_id::text FROM agent_inbox
+				WHERE agent_id='beta' AND status='pending'
+			`)
+			if err != nil {
+				return
+			}
+			type pendingRow struct{ id, convo string }
+			var pending []pendingRow
+			for rows.Next() {
+				var id, convo string
+				if err := rows.Scan(&id, &convo); err == nil {
+					pending = append(pending, pendingRow{id, convo})
+				}
+			}
+			rows.Close()
+			for _, p := range pending {
+				if seen[p.id] {
+					continue
+				}
+				seen[p.id] = true
+				out, _ := json.Marshal(map[string]string{"type": "text", "text": "answered"})
+				_, _ = pool.Exec(ctx, `
+					INSERT INTO agent_outbox (agent_id, conversation_id, content)
+					VALUES ('beta', $1::uuid, $2::jsonb)
+				`, p.convo, out)
+			}
+		}
+	}()
+
+	for i := 0; i < 4; i++ {
+		rep, err := AskAgent(ctx, pool, "alpha", "beta", "question", 5*time.Second)
+		if err != nil {
+			t.Fatalf("AskAgent turn %d: %v", i+1, err)
+		}
+		if rep.Text != "answered" {
+			t.Fatalf("turn %d reply = %q, want answered", i+1, rep.Text)
+		}
 	}
 }
