@@ -62,9 +62,20 @@ and made the two remaining PDF contract fixes:
    body citing MAQ-380), and recorded it with the typed verb
    `maquinista tasks set-pr`. The target task moved
    `pending_approval → review` with `pr_url=.../pull/217` and
-   `pr_state=open`; no SQL writes touched task state.
+   `pr_state=open`; no SQL writes touched task state. PR #217's head is
+   `20476d7`, the same commit as the healed worktree, and its file list
+   carries the PRD markdown/PDF, the generator, and both ADRs.
 5. The doctor card's auto-resolution arm is now true (`pr_url` landed and
    the task left `pending_approval`); the next sweep can close row 590.
+
+**Review budget stays spent.** `set-pr` does not reset `review_rounds`, so
+the counter remains 3. The next reviewer spawn is round 4 and, because
+`DefaultMaxReviewRounds` is 3, any `request_changes` on #217 re-parks the
+task immediately (`applyVerdict`: `review_rounds >= maxRounds` →
+`pending_approval`). No sanctioned transition resets the review budget when
+a new PR supersedes the old artifact, and this heal deliberately did not
+hand-edit the counter. #217 gets one more review under the existing cap; a
+further request_changes is a human decision, not another fixer round.
 
 PR #212 is left untouched: it is a pre-task manual partial PR, not the
 branch this task produced, and this heal does not close other people's PRs.

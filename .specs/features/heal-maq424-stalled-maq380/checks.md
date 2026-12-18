@@ -1,4 +1,4 @@
-# Heal MAQ-380 checks
+# Heal MAQ-424 checks
 
 Profile: light
 
@@ -83,17 +83,36 @@ no syntax errors (the pre-heal PDF failed with
 `Too few (0) args to 'm' operator`); the F0 criterion renders as
 `within +/-20%` (the pre-heal PDF dropped `±`); `node --check` passes.
 
-### C6 — PR #217 is open and follows the PR contract
+### C6 — PR #217 is the healed artifact and follows the PR contract
 
 ```
 cd /home/barceloneta/code/maquinista.maq380
-gh pr view 217 --json number,state,title,url,headRefName,baseRefName,mergeable,body
+gh pr view 217 --json number,state,title,url,headRefName,headRefOid,baseRefName,mergeable,body
+test "$(git rev-parse HEAD)" = "$(gh pr view 217 --json headRefOid --jq .headRefOid)"
+gh pr view 217 --json files --jq '.files[].path' | sort | tee /tmp/pr217-files.txt
+for f in \
+  ADRs/0009-grok-bot-coding-product-mvp-and-pricing.md \
+  ADRs/0012-laze-benchmark.md \
+  docs/prd/2026-12-18-prd-priority-ranking.md \
+  docs/prd/2026-12-18-prd-priority-ranking.pdf \
+  scripts/prd-pdf.mjs; do
+  grep -qxF "$f" /tmp/pr217-files.txt || { echo "MISSING $f"; exit 1; }
+done
+echo PR217_ARTIFACT_OK
 ```
 
 Observed: `OPEN | [MAQ-380] Docs: ADR-0009 Rev 5/6 landscape re-run +
 web-app-first pivot + PRD ranking |
 https://github.com/maquinista-labs/maquinista/pull/217 | maq380 -> main |
-MERGEABLE`; the body carries `## What?` and `## Why?` and cites MAQ-380.
+MERGEABLE`; `headRefOid` is `20476d719f440b563663bd3327783785ff3eac8f`, the
+same commit as `git rev-parse HEAD` in the healed worktree; the body carries
+`## What?` and `## Why?` and cites MAQ-380. The PR file list is exactly:
+`ADRs/0009-grok-bot-coding-product-mvp-and-pricing.md`,
+`ADRs/0012-laze-benchmark.md`, `ADRs/README.md`,
+`docs/prd/2026-12-18-prd-priority-ranking.md`,
+`docs/prd/2026-12-18-prd-priority-ranking.pdf`, `docs/prd/README.md`, and
+`scripts/prd-pdf.mjs`; the loop prints `PR217_ARTIFACT_OK`, so the artifact
+claim is pinned to the PR contents, not just the local worktree.
 
 ### C7 — the target task left pending_approval through the typed transition
 
@@ -103,10 +122,22 @@ psql "$PGURL" -c "SELECT status, pr_url, pr_state FROM tasks WHERE id='3f9f7281-
 
 Observed after `maquinista tasks set-pr` (exit 0): `review |
 https://github.com/maquinista-labs/maquinista/pull/217 | open`. The
-review-round counter stayed at 3; the new PR gets a normal dispatch round
-instead of another cap park. The card's premise (`pending_approval` +
-`pr_url` NULL) no longer matches, so the sweep's auto-resolution arm
-applies on its next tick.
+review-round counter stayed at 3 — `set-pr` records the PR and flips the
+status, it does not reset the review budget.
+
+**Round-budget limitation (stated plainly):** with
+`DefaultMaxReviewRounds = 3`, `recordReviewRound` incrementing before the
+review, and `applyVerdict` parking on `changes_requested` when
+`review_rounds >= maxRounds`, the next reviewer spawn for #217 is round 4 and
+**any** `request_changes` verdict immediately re-parks the task in
+`pending_approval`. The machine has no sanctioned transition that resets
+`review_rounds` when a new PR supersedes an old artifact, and this heal did
+not hand-reset the counter (no SQL writes). #217 therefore gets one more
+review round under the existing cap; if it requests changes, a human decides
+the next move rather than assuming the fixer loop still has budget.
+
+The card's premise (`pending_approval` + `pr_url` NULL) no longer matches,
+so the sweep's auto-resolution arm applies on its next tick.
 
 ### C8 — the tree still builds and vets
 
