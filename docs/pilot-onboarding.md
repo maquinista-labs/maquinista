@@ -12,6 +12,12 @@
 > users onto **barceloneta**, the existing box. No sandbox: the trust boundary
 > is the allowlist (known people), not gVisor — isolation is F1 and
 > explicitly parked.
+>
+> **F1 replacement in progress:** the connect-Linear / workspace-bootstrap /
+> first-card flow is specified in
+> [`.specs/features/f1-onboarding/spec.md`](../.specs/features/f1-onboarding/spec.md)
+> (MAQ-385). This runbook remains the F0 operator fallback until the F1 cards
+> land.
 
 ## 0. Prerequisite status board — do not onboard until green
 
