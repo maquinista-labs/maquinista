@@ -65,17 +65,13 @@ async function insertVisualInbox(
   at: Date,
   id: string,
   status = "pending",
-  fromKind = "user",
 ) {
-  // The global /inbox surface excludes the internal kinds (user/agent/system)
-  // and only lists external signals, so the fixture mirrors the caller.
-  const channel = fromKind === "user" ? "dashboard" : "webhook";
   await withDb((c) =>
     c.query(
       `INSERT INTO agent_inbox
          (id, agent_id, from_kind, origin_channel, content, status, enqueued_at)
-       VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7)`,
-      [id, agentId, fromKind, channel, JSON.stringify({ text }), status, at],
+       VALUES ($1, $2, 'user', 'dashboard', $3::jsonb, $4, $5)`,
+      [id, agentId, JSON.stringify({ text }), status, at],
     ),
   );
 }
@@ -146,15 +142,11 @@ async function seedInboxFixture() {
     lastSeen: at(-20),
     status: "working",
   });
-  // External signals only: /inbox is the surface for webhook and scheduled-job
-  // triggers, and the gateway filters out user/agent/system rows.
   await insertVisualInbox(
     "visual-agent",
     "Review the empty-state regression before approve.",
     at(-120),
     "00000000-0000-4000-8000-000000000021",
-    "pending",
-    "webhook",
   );
   await insertVisualInbox(
     "visual-planner",
@@ -162,7 +154,6 @@ async function seedInboxFixture() {
     at(-60),
     "00000000-0000-4000-8000-000000000022",
     "processing",
-    "webhook",
   );
   await insertVisualInbox(
     "visual-agent",
@@ -170,7 +161,6 @@ async function seedInboxFixture() {
     at(-30),
     "00000000-0000-4000-8000-000000000023",
     "processed",
-    "webhook",
   );
 }
 
@@ -319,9 +309,8 @@ test.describe("visual evidence — discrimination sensor", () => {
 
 // Four short operator journeys. Video is opt-in so the default visual gate
 // stays fast; when enabled each flow also lands in the run's manifest.
-// The video posture is pinned once in playwright.config.ts: Playwright forbids
-// test.use({ video }) inside a describe group (it would force a new worker).
 test.describe("visual evidence — recorded flows", () => {
+  test.use({ video: process.env.E2E_VIDEO === "1" ? "on" : "off" });
   test.describe.configure({ mode: "serial" });
 
   test.beforeEach(() => {

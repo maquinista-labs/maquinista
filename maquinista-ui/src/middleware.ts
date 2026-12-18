@@ -5,9 +5,6 @@ import { NextResponse, type NextRequest } from "next/server";
 //   "none"     — pass through (default; loopback-only deployments).
 //   "password" — session cookie required for /api/* and /(dash)/*.
 //                Redirects UI routes to /auth; rejects API with 401.
-//   "identity" — membership identity session (MAQ-383); same cookie gate.
-//                Password stays the credential fallback until the
-//                Telegram/widget session mint is wired.
 //   "telegram" — same gate shape; /auth redirects to /auth/telegram
 //                (stub until bot wiring lands).
 //
@@ -25,7 +22,7 @@ export const config = {
 
 export function middleware(req: NextRequest) {
   const mode = (process.env.MAQUINISTA_DASHBOARD_AUTH ?? "none").toLowerCase();
-  if (mode !== "password" && mode !== "identity" && mode !== "telegram") {
+  if (mode !== "password" && mode !== "telegram") {
     return NextResponse.next();
   }
 

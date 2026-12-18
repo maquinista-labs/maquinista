@@ -7,8 +7,6 @@ export type AgentStatus = "idle" | "working" | "dead" | "archived";
 export type AgentListItem = {
   id: string;
   handle: string | null;
-  /** MAQ-383 canonical agent→owner identity (users.id). */
-  owner_user_id: string;
   runner: string;
   model: string | null;
   role: string;

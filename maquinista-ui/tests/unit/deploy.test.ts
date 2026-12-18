@@ -110,25 +110,3 @@ describe("dashboard middleware auth posture", () => {
     ).toBe("1");
   });
 });
-
-describe("membership identity auth mode (MAQ-383)", () => {
-  it("gates identity mode exactly like password", async () => {
-    vi.stubEnv("MAQUINISTA_DASHBOARD_AUTH", "identity");
-    const page = middleware(new NextRequest("http://ui.test/agents"));
-    expect(page.status).toBe(307);
-    const location = new URL(page.headers.get("location") ?? "");
-    expect(location.pathname).toBe("/auth");
-
-    const api = middleware(new NextRequest("http://ui.test/api/agents"));
-    expect(api.status).toBe(401);
-    await expect(api.json()).resolves.toEqual({ error: "unauthenticated" });
-  });
-
-  it("passes identity mode with a session cookie", () => {
-    vi.stubEnv("MAQUINISTA_DASHBOARD_AUTH", "identity");
-    const withCookie = new NextRequest("http://ui.test/agents", {
-      headers: { cookie: "maquinista_dash_session=token" },
-    });
-    expect(middleware(withCookie).headers.get("x-middleware-next")).toBe("1");
-  });
-});

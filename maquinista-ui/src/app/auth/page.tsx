@@ -32,14 +32,6 @@ export default async function AuthPage({
             <code> MAQUINISTA_DASHBOARD_AUTH=password </code>
             or <code>none</code> until the bot hook lands.
           </div>
-        ) : mode === "identity" ? (
-          <div data-testid="auth-identity-fallback">
-            <p className="mb-3 text-sm text-muted-foreground">
-              Membership identity is enabled. Until the Telegram identity
-              session is minted, sign in with your operator password.
-            </p>
-            <LoginForm next={next ?? "/agents"} initialError={error ?? null} />
-          </div>
         ) : (
           <LoginForm next={next ?? "/agents"} initialError={error ?? null} />
         )}

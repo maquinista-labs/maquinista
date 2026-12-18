@@ -262,35 +262,8 @@ export async function stabilizePage(page: Page): Promise<void> {
       }
     `,
   });
-  // A late-decoding image (or a font swap) resizes the blocks below it and
-  // shifts every pixel under it by a row or two, which the comparator reads as
-  // a real change. Wait for both before the capture, then for the layout to
-  // hold still twice in a row.
   await page.evaluate(async () => {
-    const imgs = Array.from(document.images);
-    await Promise.all(
-      imgs.map((img) =>
-        img.complete
-          ? Promise.resolve()
-          : new Promise<void>((resolve) => {
-              img.addEventListener("load", () => resolve(), { once: true });
-              img.addEventListener("error", () => resolve(), { once: true });
-            }),
-      ),
-    );
-    await Promise.all(imgs.map((img) => img.decode?.().catch(() => {})));
     await document.fonts?.ready;
-  });
-  await page.evaluate(async () => {
-    const height = () => document.documentElement.scrollHeight;
-    let previous = height();
-    for (let i = 0; i < 20; i++) {
-      await new Promise((resolve) => requestAnimationFrame(() => resolve(null)));
-      const current = height();
-      if (current === previous) return;
-      previous = current;
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    }
   });
 }
 
