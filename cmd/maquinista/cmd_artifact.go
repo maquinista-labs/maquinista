@@ -83,12 +83,12 @@ var artifactPublishCmd = &cobra.Command{
 		if artJSON {
 			return json.NewEncoder(os.Stdout).Encode(a)
 		}
-		hosting := "disabled (viewer local-only)"
+		hostingStatus := "disabled (viewer local-only)"
 		if a.HostingEnabled {
-			hosting = "enabled"
+			hostingStatus = "enabled"
 		}
 		fmt.Printf("published %s\nagent     %s\nslug      %s\ntitle     %s\nbytes     %d\nviewer    /api/artifacts/%s/html\nurl stub  %s\nhosting   %s\ncontract  %s\n",
-			a.ID, a.AgentID, a.Slug, a.Title, a.Bytes, a.ID, a.URLStub, hosting, a.Contract)
+			a.ID, a.AgentID, a.Slug, a.Title, a.Bytes, a.ID, a.URLStub, hostingStatus, a.Contract)
 		return nil
 	},
 }
