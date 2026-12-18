@@ -142,7 +142,7 @@ func TestLoopGuardConfigFromEnv_DefaultsAndOverrides(t *testing.T) {
 	t.Setenv(LoopGuardEnv, "")
 	t.Setenv(LoopMaxEnv, "")
 	cfg := LoopGuardConfigFromEnv()
-	if !cfg.Enabled || cfg.Max != DefaultLoopMax || cfg.Max != 12 {
+	if !cfg.Enabled || cfg.Max != 12 {
 		t.Fatalf("defaults = %+v, want enabled max=12", cfg)
 	}
 
