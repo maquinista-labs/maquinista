@@ -6,7 +6,8 @@
      6|- **Amended:** 2026-10-09 — **Rev 3** (the owner, chat): pricing model decided — **BYOK only from day 1** (user's own OpenRouter/z.ai/Claude keys or runner-CLI subscription auth); we charge a **fixed platform subscription (ARR-style) on top of measured infrastructure cost** — never tokens. Predictable for us as we scale, predictable for the user (model spend stays on their own provider plans). Rev 1 pricing ladder marked superseded.
      7|- **Amended:** 2026-10-09 — **Rev 4** (the owner, chat): product is **B2C only** — individual developers, no team/enterprise tiers, ever; concrete **price estimates added** (Free / $9.90 / $24.90) derived from the infra-cost formula, pre-F0 calibration. "ARR-style" reads as MRR under B2C.
      8|- **Amended:** 2026-12-06 — the Rev 2 "dashboard splits out of the maquinista binary into a standalone web app" decision is now **executed**: [ADR-0019](0019-monorepo-vertical-slices.md) (monorepo slices) + [ADR-0020](0020-edge-delivery-topology.md) (public edge). Product direction (B2C only, BYOK, pricing ladder) unchanged
-- **Amended:** 2026-12-18 — **Rev 5** (landscape re-run per the §Re-run procedure): commercial + OSS tables re-verified with per-claim URLs. Deltas: Claude Code in Slack **retired** → Claude Tag (Team/Enterprise only, usage-billed — Anthropic no longer sells chat-native coding to individuals); Cursor absorbed into **Grok Build** (xAI, 30/11); Devin Teams flat $80 (no per-seat); OpenHands Oct ambiguity resolved ($500/mo Teams, $50/seat, 5k-session cap); consumer anchors that were UNVERIFIED now verified (Claude/Amp/Jules/Codex eligibility); OSS table refreshed + **switch** added (hosted multi-user, Telegram-capable, assistant-first) — the gap narrows to "no Telegram-**first** repo→PR product"; Laze public pricing landed (cross-ref [ADR-0012](0012-laze-benchmark.md) 18/12 amendment). Product direction unchanged
+- **Amended:** 2026-12-18 — **Rev 5** (landscape re-run per the §Re-run procedure): commercial + OSS tables re-verified with per-claim URLs. Deltas: Claude Code in Slack **retired** → Claude Tag (Team/Enterprise only, usage-billed — Anthropic no longer sells chat-native coding to individuals); Cursor absorbed into **Grok Build** (xAI, 30/11); Devin Teams flat $80 (no per-seat); OpenHands Oct ambiguity resolved ($500/mo Teams, $50/seat, 5k-session cap); consumer anchors that were UNVERIFIED now verified (Claude/Amp/Jules/Codex eligibility); OSS table refreshed + **switch** added (hosted multi-user, Telegram-capable, assistant-first); Laze public pricing landed (cross-ref [ADR-0012](0012-laze-benchmark.md) 18/12 amendment)
+- **Amended:** 2026-12-18 — **Rev 6** (the owner, chat): positioning pivots **web-app-first** — the Telegram-first wedge is dropped. The product is a **web app delivering Grok-Bot-style functionality focused on software development**: connect **Linear** to create cards, the agent works tasks into PRs through the review gates, and **automated scheduled tasks** run unattended on top of **microVMs**. **Compute is fully opaque to the user** — the client never sees, sizes, or manages the underlying machines. Charging: **monthly subscription and/or usage-metered** (usage = platform compute; tokens still never billed — Rev 3 unchanged). Telegram remains a delivery/notification leg, not the launch surface
      9|- **Deciders:** repo owner
     10|- **Scope:** Product exploration — "what would a Grok-Bot analog for coding look like built on maquinista". Landscape snapshot (market-analysis type, re-runnable), capability have/miss inventory, priority-rated gap backlog, MVP fases, pricing ladders. NOT a build authorization; each fase that touches the repo state machine gets its own MAQ ticket + spec.
     11|- **Type:** 9 (market analysis snapshot) + 8 (product/GTM) hybrid; the landscape tables carry their own re-run procedure.
@@ -15,7 +16,7 @@
     14|
     15|### The product thesis
     16|
-    17|Grok Bot (x.ai, launched Sep 2026) proved the UX: you message a teammate-shaped bot in chat, it goes away, does computer work, and comes back "when your approval is needed" (verified: x.ai/bot, x.ai/news/team-bots, fetched 2026-10-09). The coding analog — **message a bot in your pocket, it opens a session on your repo, ships a PR through review, and asks you only when a gate needs a human** — is exactly what maquinista already does internally for its own repo (ADR-0005, Accepted: 43+ issues shipped through the pipeline; ADR-0008 turn-end contract fully live as of MAQ-43/44, deployed `6afae8c` 2026-10-09).
+    17|Grok Bot (x.ai, launched Sep 2026) proved the UX: you message a teammate-shaped bot, it goes away, does computer work, and comes back "when your approval is needed" (verified: x.ai/bot, x.ai/news/team-bots, fetched 2026-10-09). The coding analog — **chat with an agent in a web app, it opens a session on your repo, ships a PR through review, and asks you only when a gate needs a human** — is exactly what maquinista already does internally for its own repo (ADR-0005, Accepted: 43+ issues shipped through the pipeline; ADR-0008 turn-end contract fully live as of MAQ-43/44, deployed `6afae8c` 2026-10-09).
     18|
     19|The question this ADR answers: what exists in that category, what maquinista has and lacks for a hosted multi-user version, what an MVP looks like, and what to charge.
     20|
@@ -44,9 +45,9 @@
     43|| Devin | ❌ Slack/Teams/Linear | ✅ | ✅ triage→PR, event automations | cloud sandboxes | $20 (Pro) |
     44|| claude-code-telegram (OSS) | ✅ | ❌ single-user self-host | ❌ no PR/review | dir sandboxing + audit log | self-host |
     45|| openclaw / nanoclaw (OSS) | ✅ (20+ channels) | ❌ personal gateway | ❌ assistant-first | pairing approval + container guide | self-host |
-    46|| **The product (this ADR)** | ✅ **wedge** | ✅ | ✅ **already built** | ✅ **gVisor/microVM (Rev 2)** | §Pricing |
+    46|| **The product (this ADR)** | ➖ delivery leg (Rev 6: web-app-first) | ✅ | ✅ **already built** | ✅ **microVM, size invisible to user (Rev 6)** | §Pricing |
     47|
-    48|Read (narrowed 2026-12-18): on Telegram specifically, no commercial player is Telegram-**first** — the only Telegram-capable hosted entry is OSS (**switch**, assistant-first, no pipeline), and every commercial surface is Slack-first. We bring the pipeline + hosted multi-user + gVisor/microVM isolation to the still-empty Telegram-first quadrant.
+    48|Read (re-written Rev 6): no commercial player pairs consumer-simple chat UX with a repo→PR pipeline on any channel. Slack-first dominates; the only Telegram-capable hosted entry is OSS (**switch**, assistant-first, no pipeline); Grok Build owns the web coding-agent UX but has no Linear intake, no review-gated pipeline and no scheduled-task automation. We bring the pipeline + hosted multi-user + opaque microVM compute + Linear-native intake to the still-empty **web-app-first** quadrant.
     49|
     50|**Consumer anchors (re-verified 2026-12-18):** GitHub Copilot Free / Pro $10 (1,000 credits) / Pro+ $39 (3,900) / **Max $100 (10,000 — new tier)** / Business $19/seat / Enterprise $39/seat — docs.github.com/en/copilot/get-started/plans.md. ChatGPT Plus $20/mo (no annual on Plus) — help.openai.com. Claude Pro $20 / Max $100 / Ultra $200; Team $20–25/seat, Premium $100–125/seat — anthropic.com/pricing. **Cursor is no longer independent** (absorbed into Grok Build, 30/11/2026). Amp Hobby $0 / Individual Megawatt $20 / Teams no extra per-member charge — ampcode.com/pricing. Jules bundled only: AI Plus $4.99 / AI Pro $19.99 / Ultra $99.99 / Ultra 20x $199.99 — jules.google + gemini.google/subscriptions. Grok Build Plus $8. Still UNVERIFIED (each with URL, JS-walled or absent after 2 attempts): Devin ACU unit $, Factory plan $, Codex Pro/Business $, Amp higher tiers, Grok Teams/Enterprise $.
     51|
@@ -64,7 +65,7 @@
     62|
     63|All OSS stars fetched via api.github.com 2026-10-09; re-fetched 2026-12-18 (gh api). Entrant flow since Oct: 10+ new Telegram-agent repos, all <250★, all self-host — generative, not consolidating into a product.
     64|
-    65|**The verified gap (narrowed 2026-12-18):** *no hosted, Telegram-first, multi-user product combines GitHub App repo onboarding → mention-triggered agent sessions → in-chat review rounds → gated merge pipeline with per-user identity and audit.* Every commercial player is Slack-first; the hosted Telegram-capable player (Switch Cloud) is assistant-first with no pipeline; every other Telegram player is a self-host single-user bridge. Grok Bot has the UX but is computer-use generalist, not repo-native, and not on Telegram.
+    65|**The verified gap (Rev 6):** *no hosted, web-app-first, multi-user product combines consumer-simple chat UX → Linear/card intake → agent sessions that open PRs through review rounds → gated merge pipeline → scheduled automated tasks — all on opaque microVM compute, with per-user identity and audit.* Every commercial player is Slack-first or IDE-first; the hosted Telegram-capable player (Switch Cloud) is assistant-first with no pipeline; every other Telegram player is a self-host single-user bridge. Grok Bot has the UX but is computer-use generalist, not repo-native.
     66|
     67|### What maquinista already has (live-code evidence, 2026-10-09, `6afae8c`)
     68|
@@ -85,7 +86,7 @@
     83|
     84|**P0 — product-blocking:**
     85|1. **Multi-tenancy** — zero tenant/org concept in migrations (`rg -in 'tenant|organi[sz]ation' internal/db/migrations/` = empty). Need: tenant-scoped tables, per-user workspaces + credentials, per-tenant agent souls. ADR-0003 (substrate scale-out) becomes load-bearing, not optional.
-    86|2. **Self-serve onboarding** — auth is `ALLOWED_USERS`/`ALLOWED_GROUPS` env allowlist (config.go). Need: GitHub App install → repo picker → Telegram identity link. No OAuth anywhere today.
+    86|2. **Self-serve onboarding** — auth is `ALLOWED_USERS`/`ALLOWED_GROUPS` env allowlist (config.go). Need: GitHub App install → repo picker → web account identity (Rev 6: web-app-first; Telegram link optional). No OAuth anywhere today.
     87|3. **Per-user secrets + isolation** — agents run as the box user with broad access; untrusted users need a hard sandbox per session — **tech decided Rev 2: gVisor (runsc) first, microVM scale-out** — plus per-user tokens + audit logging.
     88|4. **Billing/metering** — zero billing code (`rg stripe|billing|invoice internal/ cmd/` = empty). Need usage ledger, quotas, checkout.
     89|
@@ -101,25 +102,25 @@
     99|
    100|## Options considered
    101|
-   102|| | A. Hosted Telegram SaaS on maquinista core | B. OSS self-host distro | C. Slack-first B2B | D. Grok-Bot generalist pivot | E. Status quo (internal tool) |
+   102|| | A. Hosted web-app SaaS on maquinista core | B. OSS self-host distro | C. Slack-first B2B | D. Grok-Bot generalist pivot | E. Status quo (internal tool) |
    103||---|---|---|---|---|---|
    104|| Fits existing code | ✅ pipeline is the product | ✅ | ⚠️ new channel leg | ❌ discards gates/review crown jewels | ✅ |
-   105|| Competition | Empty Telegram-first niche (verified 10-09, narrowed 12-18: Switch Cloud is hosted+assistant-first, no pipeline) | 396k★ openclaw shadow | Devin + Anthropic + OpenAI own it | x.ai with distribution we lack | — |
+   105|| Competition | Empty web-app-first niche (verified 10-09; Rev 6: Switch Cloud hosted+assistant-first no pipeline; Grok Build web UX but no Linear/pipeline/scheduling) | 396k★ openclaw shadow | Devin + Anthropic + OpenAI own it | x.ai with distribution we lack | — |
    106|| Revenue path | Credits/seats from day 1 | Support/hosting, weak | Enterprise ACU war | Consumer sub | none |
    107|| Work to MVP | P0 list (tenancy, onboarding, billing) | Packaging only | Channel + enterprise sales | Ground-up | — |
    108|
    109|**Recommendation: A, with B as the free moat** (self-host single-tenant edition OSS — it feeds the hosted product and matches the openclaw-era distribution reality; hosted multi-tenant core stays closed). C and D rejected: we lose every differentiation we already own.
    110|
-   111|### Product shape (Rev 2 — decided by the owner, 2026-10-09)
-   112|
-   113|1. **Telegram-native wedge** — the comparison and GTM focus stay on Telegram; other channels remain cheap later legs, not the launch story.
-   114|2. **Our own IDE/app** — the existing dashboard splits OUT of the maquinista binary into a standalone web app: repo/session browser, diffs, review verdicts, approvals, cost per task. The Telegram leg and the web app are two faces of the same core (both read `agent_outbox`/Postgres + notify fabric today; a real API seam lands with F1). The embedded dashboard stays as fallback while the split is in flight.
-   115|3. **Execution on gVisor/microVM** — every agent session runs sandboxed: **gVisor (runsc) first** (per-session user, network policy, zero ambient credentials — consistent with mergegate.go's no-ambient-gateEnv rule), **Firecracker-class microVMs as the scale-out path** on the ADR-0003 substrate (gVisor composes with k3s as a RuntimeClass; microVM is the later knob). ADR-0004's amendment made sandbox tech a config knob — Rev 2 picks its first value.
+### Product shape (Rev 6 — owner 2026-12-18; evolves Rev 2, 2026-10-09)
+
+1. **Web-app wedge (Rev 6 — supersedes the Rev 2 Telegram-native wedge)** — the product is a web app with Grok-Bot-style functionality: chat with an agent, it works your repo. The standalone web app split already executed ([ADR-0019](0019-monorepo-vertical-slices.md) / [ADR-0020](0020-edge-delivery-topology.md)); Telegram stays a delivery/notification leg, not the launch story.
+2. **Integrations that make it a dev product** — connect **Linear** to create cards and feed task intake (Linear bridge exists: ADR-0006 provider seam); the agent works tasks → PRs through the review gates; **automated scheduled tasks** (recurring jobs per repo) run unattended on the ADR-0003 substrate.
+3. **Execution on microVMs, fully opaque** — every agent session, interactive or scheduled, runs sandboxed (gVisor (runsc) interim → Firecracker-class microVMs on the ADR-0003 substrate). **The client never sees, sizes, or manages the underlying machines** — the platform picks; no machine-size concept is exposed in the product (Laze hides sizing too — ADR-0012 F-series). ADR-0004's amendment keeps sandbox tech a config knob.
    116|
    117|## MVP (fases; each = MAQ ticket + spec, state-machine-first)
    118|
    119|- **F0 — Invite pilot (weeks, zero new infra).** 5–10 hand-invited users on the existing box: allowlist entries + one repo each, flash-class runner, BYO repo via deploy-key. Proves demand + measures real cost/task + breaks the single-user assumptions in the wild. *DoD: 3 external users ship ≥1 merged PR each; cost-per-task ledger (manual) exists.*
-   120|- **F1 — Tenant seam + onboarding.** Tenant column + scoping (state machine untouched), gVisor sandbox per session (Rev 2 tech; microVM later), GitHub App install + Telegram identity link, per-user audit log, dashboard split into the standalone web app (Rev 2 product shape), **per-user credentials vault — BYOK is a day-1 requirement (Rev 3)**: OpenRouter/z.ai/Claude keys or CLI subscription auth, injected only into the owning user's sandbox. *DoD: a stranger goes from repo URL to first PR without the owner touching the box.*
+   120|- **F1 — Tenant seam + onboarding.** Tenant column + scoping (state machine untouched), sandbox per session (gVisor interim → microVM), GitHub App install + web account identity (Telegram link optional), per-user audit log, the standalone web app as the primary surface (Rev 6), **per-user credentials vault — BYOK is a day-1 requirement (Rev 3)**: OpenRouter/z.ai/Claude keys or CLI subscription auth, injected only into the owning user's sandbox. *DoD: a stranger goes from repo URL to first PR without the owner touching the box.*
    121|- **F2 — Metering + billing.** Fixed platform subscription (Stripe) — **no token billing (Rev 3)**; usage ledger repurposed for infra-cost attribution (session wall-clock, storage, bandwidth) + quotas. *DoD: first $ collected; infra cost per active user measured within ±20% and the tier formula calibrated.*
    122|- **F3 — Public launch.** Pricing ladder live, OTel cost tracing per task (ADR-0007 item), verdict guards + benchmark gate on reviewer quality, second runner tier GA. *DoD: public signup; weekly cohort retention reported.*
    123|
@@ -146,9 +147,14 @@
    144|  - Annual = 10× monthly on paid tiers.
 - **Public comparable (18/12):** Laze Team $20/mo per member with a **1 vCPU / 2 GB / 20 GB machine per member**, "bring your Claude or Codex plan", Laze models billed per token from credits (laze.so/pricing) — the closest public comparable to this ladder's COGS logic. Laze is per-seat team SaaS with bundled-token billing for its models; this ADR's ladder is B2C BYOK — different shape, not undercut. Confirms tier headroom at $24.90.
    145|- **Rule for the F2 pricing ADR:** price moves with measured wall-clock and concurrency, not model class. If a tier goes underwater, cut quota or price concurrency — never bundle tokens.
-   146|- Currency + rails (USD Stripe vs BRL Pix/Stripe-BR) decided at the F2 ADR; BRL figures above are psychological anchor points (~R$5/USD), not FX quotes.
-   147|
-   148|### Superseded Rev 1–2 pricing analysis (bundled-token scenario — kept for the record)
+- Currency + rails (USD Stripe vs BRL Pix/Stripe-BR) decided at the F2 ADR; BRL figures above are psychological anchor points (~R$5/USD), not FX quotes.
+
+### Rev 6 — charging direction (the owner, 2026-12-18): monthly and/or usage
+
+- Charging will likely be **monthly subscription and/or usage-metered**. Usage means **platform compute** — microVM machine-minutes/sessions, wall-clock, storage — never tokens (Rev 3's no-token-billing rule is unchanged; BYOK stays day-1).
+- Opaque compute makes metering simple: the user never sizes machines, so the platform can price the invisible machine by its actual minutes. The Rev 4 ladder (Free / $9.90 / $24.90) remains the monthly-rung draft; a usage-only or hybrid base+overage plan is an open variant for the F2 pricing ADR, calibrated by F0's cost ledger.
+
+### Superseded Rev 1–2 pricing analysis (bundled-token scenario — kept for the record)
    149|
    150|**Cost per task arithmetic** (superseded Rev 3 for pricing; kept as the bundled-models scenario record — assumptions: ~80 agent+review turns, ~30k tokens/turn blended, 3:1 in:out → ~1.8M in + 0.6M out; unit prices from LiteLLM aggregator table fetched 2026-10-09 — cross-check against vendor pages before launch):
    151|
@@ -177,7 +183,7 @@
    174|
    175|1. Target user first: prosumer devs ($20) vs teams ($40–80/seat)? — **partially answered Rev 4**: **B2C only** — individual developers; teams/enterprise excluded permanently. Remaining: persona + market (BR-first vs global), which gates currency/rails
    176|2. Model bundling — **ANSWERED Rev 3**: BYOK only from day 1 (OpenRouter/z.ai/Claude keys or runner-CLI subscription auth); no bundled tokens, ever
-   177|3. MVP channel scope — **ANSWERED Rev 2**: Telegram-native wedge + our own web IDE/app (dashboard split); both legs from F1
+   177|3. MVP channel scope — **ANSWERED Rev 6**: the web app is the launch surface (Grok-Bot-style); Telegram stays a delivery/notification leg; F1 ships the web app + GitHub App onboarding
    178|4. License split (single-tenant OSS vs hosted closed) — **open**
    179|5. Infra timing: barceloneta vs Hetzner substrate — **partially answered**: session isolation = gVisor now / microVM on ADR-0003 substrate; box/scale-out timing still open
    180|6. Pricing shape — **ANSWERED Rev 3**: fixed platform subscription (MRR, B2C) over measured infra cost; no token/credit billing. **Rev 4 adds estimates**: Free / $9.90 / $24.90 (≈ R$49 / R$119) on COGS $2–3.5/user/mo, pre-F0. Exact tiers land in the F2 pricing ADR, calibrated by the F0 cost ledger
