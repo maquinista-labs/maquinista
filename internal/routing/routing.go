@@ -110,6 +110,44 @@ func CheckAgentPolicy(ctx context.Context, pool *pgxpool.Pool, policy RepoPolicy
 	return policy(ctx, userID, root)
 }
 
+// AgentOwner is the canonical agent→owner edge (MAQ-383): one query over
+// agents.owner_user_id + users, no topic-binding re-derivation. UserID is
+// empty when the agent is unknown.
+type AgentOwner struct {
+	AgentID          string
+	UserID           string
+	Handle           string
+	TelegramUserID   *int64
+	OperatorIdentity string
+}
+
+// ResolveAgentOwner returns who owns agentID. The join is the single
+// supported agent→owner lookup; bindings remain the Telegram topic map.
+func ResolveAgentOwner(ctx context.Context, pool *pgxpool.Pool, agentID string) (*AgentOwner, error) {
+	if agentID == "" {
+		return &AgentOwner{}, nil
+	}
+	var owner AgentOwner
+	owner.AgentID = agentID
+	err := pool.QueryRow(ctx, `
+		SELECT a.owner_user_id,
+		       COALESCE(u.handle, ''),
+		       u.telegram_user_id,
+		       COALESCE('dashboard:' || oc.username, '')
+		FROM agents a
+		LEFT JOIN users u ON u.id = a.owner_user_id
+		LEFT JOIN operator_credentials oc ON oc.id = u.operator_id
+		WHERE a.id = $1
+	`, agentID).Scan(&owner.UserID, &owner.Handle, &owner.TelegramUserID, &owner.OperatorIdentity)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return &AgentOwner{}, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("agent owner lookup: %w", err)
+	}
+	return &owner, nil
+}
+
 // ErrRequirePicker means no tier resolved — caller must prompt the user.
 var ErrRequirePicker = errors.New("routing: no tier matched; show picker")
 
@@ -131,21 +169,18 @@ func (e *SessionCapError) Error() string {
 		e.Count, e.Max)
 }
 
-// CountLiveAgentsForUser counts the user's live agent rows: agents with a
-// live status joined through owner bindings (the user→agent link until a
-// real multi-user ownership model exists). excludeAgentID — typically the
-// agent about to be (re)spawned — is left out so reusing or respawning an
-// existing topic agent never counts itself.
+// CountLiveAgentsForUser counts the user's live agent rows through the
+// canonical agents.owner_user_id edge (MAQ-383) — no topic-binding join.
+// excludeAgentID — typically the agent about to be (re)spawned — is left out
+// so reusing or respawning an existing topic agent never counts itself.
 func CountLiveAgentsForUser(ctx context.Context, pool *pgxpool.Pool, userID, excludeAgentID string) (int, error) {
 	count := 0
 	err := pool.QueryRow(ctx, `
-		SELECT COUNT(DISTINCT b.agent_id)
-		FROM topic_agent_bindings b
-		JOIN agents a ON a.id = b.agent_id
-		WHERE b.user_id = $1
-		  AND b.binding_type = 'owner'
-		  AND a.status = ANY($2)
-		  AND a.id <> $3
+		SELECT COUNT(*)
+		FROM agents
+		WHERE owner_user_id = $1
+		  AND status = ANY($2)
+		  AND id <> $3
 	`, userID, LiveStatuses, excludeAgentID).Scan(&count)
 	if err != nil {
 		return 0, fmt.Errorf("count live agents for user: %w", err)

@@ -47,7 +47,7 @@ var gatewayServeCmd = &cobra.Command{
 			log.Println("gateway: shutdown")
 			cancel()
 		}()
-		cfg := gateway.DefaultConfig(gatewayServeAddr)
+		cfg := gatewayConfig(gatewayServeAddr)
 		log.Printf("gateway: listening on %s", cfg.Addr)
 		return gateway.Run(ctx, pool, cfg)
 	},
@@ -171,12 +171,22 @@ func runGatewayInProcess(ctx context.Context, p *pgxpool.Pool, addr string) {
 		return
 	}
 	go func() {
-		cfg := gateway.DefaultConfig(addr)
+		cfg := gatewayConfig(addr)
 		log.Printf("gateway: listening on %s", cfg.Addr)
 		if err := gateway.Run(ctx, p, cfg); err != nil && ctx.Err() == nil {
 			log.Printf("gateway: %v", err)
 		}
 	}()
+}
+
+// gatewayConfig layers the process environment over the defaults. The
+// identity secret is a separate shared key: the router signs the verified
+// operator identity with it, so holding an mqn_ token alone cannot forge an
+// audit identity.
+func gatewayConfig(addr string) gateway.Config {
+	cfg := gateway.DefaultConfig(addr)
+	cfg.IdentitySecret = strings.TrimSpace(os.Getenv("MAQUINISTA_GATEWAY_IDENTITY_SECRET"))
+	return cfg
 }
 
 func init() {
