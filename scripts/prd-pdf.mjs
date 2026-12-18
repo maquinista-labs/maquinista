@@ -309,10 +309,6 @@ function arrowPath(doc, points, { color = PALETTE.accent, dashed = false } = {})
   doc.ops(`q ${rgb(color)} rg ${x2} ${top2} m ${p1[0]} ${p1[1]} l ${p2[0]} ${p2[1]} l f Q`);
 }
 
-function arrow(doc, x1, y1, x2, y2, opts = {}) {
-  arrowPath(doc, [[x1, y1], [x2, y2]], opts);
-}
-
 function box(doc, x, top, w, h, title, sub, { fill = [0.97, 0.98, 1], stroke = PALETTE.accent, dashed = false } = {}) {
   const dash = dashed ? '[4 3] 0 d' : '[] 0 d';
   doc.ops(`q ${rgb(fill)} rg ${rgb(stroke)} RG 1 w ${dash} ${x} ${PAGE_H - top - h} ${w} ${h} re B Q`);
@@ -469,15 +465,32 @@ function renderDependencyDiagram(doc, lines) {
     const stroke = gated ? PALETTE.gate : PALETTE.accent;
     arrowPath(doc, points, gated ? { color: stroke, dashed: true } : {});
     if (edge.label) {
-      const mid = Math.floor((points.length - 1) / 2);
-      const [ax, ay] = points[mid];
-      const [bx, by] = points[mid + 1];
-      const lx = (ax + bx) / 2;
-      const ly = (ay + by) / 2 - 4;
       const labelSize = 6.2;
       const label = sanitize(edge.label);
       const tw = textWidth(label, FONT.regular, labelSize);
-      const tx = Math.max(MARGIN_X, Math.min(PAGE_W - MARGIN_X - tw, lx - tw / 2));
+      const nodes = Object.values(layout);
+      // Try each path segment and pick one whose label background does not
+      // overlap any node box; fall back to the least-overlapping segment.
+      let best = null;
+      for (let i = 0; i < points.length - 1; i++) {
+        const [ax, ay] = points[i];
+        const [bx, by] = points[i + 1];
+        const lx = (ax + bx) / 2;
+        const ly = (ay + by) / 2 - 4;
+        const tx = Math.max(MARGIN_X, Math.min(PAGE_W - MARGIN_X - tw, lx - tw / 2));
+        const rx1 = tx - 2;
+        const ry1 = ly - 1.5;
+        const rx2 = tx + tw + 2;
+        const ry2 = ly + 7;
+        const overlaps = nodes.filter(n =>
+          rx1 < n.x + boxW && rx2 > n.x && ry1 < n.y + n.h && ry2 > n.y
+        ).length;
+        if (!best || overlaps < best.overlaps) {
+          best = { tx, ly, overlaps };
+          if (overlaps === 0) break;
+        }
+      }
+      const { tx, ly } = best;
       doc.ops(`q ${rgb(PALETTE.white)} rg ${tx - 2} ${PAGE_H - (ly + 7)} ${tw + 4} 8.5 re f Q`);
       doc.ops(`BT /${FONT.regular} ${labelSize} Tf ${rgb(PALETTE.muted)} rg 1 0 0 1 ${tx} ${PAGE_H - (ly + 5)} Tm (${pdfString(label)}) Tj ET`);
     }
@@ -525,7 +538,13 @@ function parseGanttLines(lines) {
 
 function renderRoadmapDiagram(doc, lines) {
   const tasks = parseGanttLines(lines);
-  doc.ensure(280);
+  const rowHeight = 19;
+  const barHeight = 8;
+  const axisOffset = 28;
+  const firstRowOffset = 18;
+  const lastRowBottom = axisOffset + firstRowOffset + Math.max(0, tasks.length - 1) * rowHeight + barHeight;
+  const diagramH = lastRowBottom + 14;
+  doc.ensure(diagramH);
   const top = doc.y;
   const left = MARGIN_X + 72;
   const right = PAGE_W - MARGIN_X - 8;
@@ -535,14 +554,14 @@ function renderRoadmapDiagram(doc, lines) {
   const xFor = d => left + ((d - start) / (end - start)) * chartW;
   const date = s => Date.UTC(...s.split('-').map((v, i) => i === 1 ? Number(v) - 1 : Number(v)));
 
-  const axisY = top + 28;
+  const axisY = top + axisOffset;
   doc.ops(`q ${rgb(PALETTE.rule)} RG 0.6 w ${left} ${PAGE_H - axisY} m ${right} ${PAGE_H - axisY} l S Q`);
   const months = [
     ['Dec 2026', '2026-12-01'], ['Jan 2027', '2027-01-01'], ['Feb 2027', '2027-02-01'], ['Mar 2027', '2027-03-01'],
   ];
   for (const [label, isoDate] of months) {
     const x = xFor(date(isoDate));
-    doc.ops(`q ${rgb(PALETTE.rule)} RG 0.4 w ${x} ${PAGE_H - axisY} m ${x} ${PAGE_H - (axisY + 205)} l S Q`);
+    doc.ops(`q ${rgb(PALETTE.rule)} RG 0.4 w ${x} ${PAGE_H - axisY} m ${x} ${PAGE_H - (top + lastRowBottom)} l S Q`);
     doc.y = axisY + 5;
     doc.textLine(label, { font: FONT.regular, size: 6.8, color: PALETTE.muted, x: Math.min(x + 2, right - 38), leading: 8 });
   }
@@ -551,15 +570,15 @@ function renderRoadmapDiagram(doc, lines) {
     const gated = task.section.toLowerCase().includes('trigger');
     const color = gated ? PALETTE.gate : (task.section.toLowerCase().includes('product depth') ? PALETTE.accent2 : PALETTE.accent);
     const label = task.label.replace(/\s+PRD$/, '');
-    const y = axisY + 18 + i * 19;
+    const y = axisY + firstRowOffset + i * rowHeight;
     doc.y = y - 4;
     doc.textLine(label, { font: FONT.regular, size: 7, color: gated ? PALETTE.gate : PALETTE.ink, x: MARGIN_X, leading: 9 });
     const x1 = xFor(task.start);
     const x2 = xFor(task.end);
     const dashed = gated ? '[3 3] 0 d' : '[] 0 d';
-    doc.ops(`q ${rgb(color)} rg ${dashed} ${x1} ${PAGE_H - (y + 9)} ${Math.max(4, x2 - x1)} 8 re f Q`);
+    doc.ops(`q ${rgb(color)} rg ${dashed} ${x1} ${PAGE_H - (y + 9)} ${Math.max(4, x2 - x1)} ${barHeight} re f Q`);
   });
-  doc.y = top + 230;
+  doc.y = top + diagramH;
 }
 
 function renderCover(doc) {
