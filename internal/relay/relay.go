@@ -57,17 +57,18 @@ func ProcessOne(ctx context.Context, pool *pgxpool.Pool, workerID string) (bool,
 		agentID        string
 		conversationID *uuid.UUID
 		inReplyTo      *uuid.UUID
+		channelID      *uuid.UUID
 		content        []byte
 		mentionsJSON   []byte
 	)
 	err = tx.QueryRow(ctx, `
-		SELECT id, agent_id, conversation_id, in_reply_to, content, mentions
+		SELECT id, agent_id, conversation_id, in_reply_to, channel_id, content, mentions
 		FROM agent_outbox
 		WHERE status = 'pending'
 		ORDER BY created_at
 		FOR UPDATE SKIP LOCKED
 		LIMIT 1
-	`).Scan(&id, &agentID, &conversationID, &inReplyTo, &content, &mentionsJSON)
+	`).Scan(&id, &agentID, &conversationID, &inReplyTo, &channelID, &content, &mentionsJSON)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
@@ -85,7 +86,7 @@ func ProcessOne(ctx context.Context, pool *pgxpool.Pool, workerID string) (bool,
 	}
 
 	mentions := mergeMentions(mentionsJSON, content)
-	inserted, err := enqueueMentions(ctx, tx, id, agentID, conversationID, mentions)
+	inserted, err := enqueueMentions(ctx, tx, id, agentID, conversationID, channelID, mentions)
 	if err != nil {
 		return false, fmt.Errorf("enqueue mentions: %w", err)
 	}
@@ -200,6 +201,7 @@ func enqueueMentions(
 	outboxID uuid.UUID,
 	fromAgent string,
 	conversationID *uuid.UUID,
+	channelID *uuid.UUID,
 	mentions []Mention,
 ) (int, error) {
 	inserted := 0
@@ -231,10 +233,10 @@ func enqueueMentions(
 		tag, err := tx.Exec(ctx, `
 			INSERT INTO agent_inbox
 				(agent_id, conversation_id, from_kind, from_id,
-				 origin_channel, external_msg_id, content)
-			VALUES ($1, $2, 'agent', $3, 'a2a', $4, $5::jsonb)
+				 origin_channel, external_msg_id, content, channel_id)
+			VALUES ($1, $2, 'agent', $3, 'a2a', $4, $5::jsonb, $6)
 			ON CONFLICT (origin_channel, external_msg_id) DO NOTHING
-		`, canonical, convoID, fromAgent, externalMsgID, content)
+		`, canonical, convoID, fromAgent, externalMsgID, content, channelID)
 		if err != nil {
 			return inserted, fmt.Errorf("insert mention for %s: %w", canonical, err)
 		}

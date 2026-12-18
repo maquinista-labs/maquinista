@@ -33,12 +33,14 @@ function toolEmoji(name: string): string {
   return TOOL_EMOJI[name.toLowerCase()] ?? "🔮";
 }
 
-// Props: either agentId (timeline view) or conversationId (single thread).
+// Props: agentId (DM/timeline view), conversationId (single thread), or
+// channelId (web channel chat — same inbox/outbox rows filtered by channel).
 // liveAgentId enables inline tool-call display via SSE — pass the agent's id
-// in both cases so the live feed is always wired up.
+// when the view is scoped to one agent.
 type Props =
-  | { agentId: string; conversationId?: undefined; liveAgentId?: string }
-  | { conversationId: string; agentId?: undefined; liveAgentId?: string };
+  | { agentId: string; conversationId?: undefined; channelId?: undefined; liveAgentId?: string }
+  | { conversationId: string; agentId?: undefined; channelId?: undefined; liveAgentId?: string }
+  | { channelId: string; agentId?: undefined; conversationId?: undefined; liveAgentId?: string };
 
 const mdComponents = {
   p: ({ children }: { children?: React.ReactNode }) => (
@@ -113,14 +115,19 @@ export function ConversationView(props: Props) {
   const agentId = "agentId" in props ? props.agentId : undefined;
   const conversationId =
     "conversationId" in props ? props.conversationId : undefined;
+  const channelId = "channelId" in props ? props.channelId : undefined;
   const liveAgentId = props.liveAgentId ?? agentId;
 
-  const queryKey = agentId
-    ? (["conversation", "agent", agentId] as const)
-    : (["conversation", conversationId] as const);
-  const queryPath = agentId
-    ? `/api/agents/${encodeURIComponent(agentId)}/timeline`
-    : `/api/conversations/${encodeURIComponent(conversationId!)}`;
+  const queryKey = channelId
+    ? (["conversation", "channel", channelId] as const)
+    : agentId
+      ? (["conversation", "agent", agentId] as const)
+      : (["conversation", conversationId] as const);
+  const queryPath = channelId
+    ? `/api/channels/${encodeURIComponent(channelId)}/timeline`
+    : agentId
+      ? `/api/agents/${encodeURIComponent(agentId)}/timeline`
+      : `/api/conversations/${encodeURIComponent(conversationId!)}`;
 
   const q = useQuery<{ items: ConversationItem[] }, Error>({
     queryKey,
@@ -213,6 +220,7 @@ export function ConversationView(props: Props) {
       data-testid="conv-view"
       data-agent-id={agentId ?? ""}
       data-conversation-id={conversationId ?? ""}
+      data-channel-id={channelId ?? ""}
       className="flex flex-col gap-2 py-3"
     >
       <AnimatePresence>
@@ -246,12 +254,23 @@ export function ConversationView(props: Props) {
               <motion.div
                 key={`db-outbox-${it.id}`}
                 data-testid={`conv-bubble-${it.id}`}
-                className="flex w-full justify-start"
+                className="flex w-full flex-col items-start justify-start"
                 initial={{ opacity: 0, y: 12, scale: 0.96 }}
                 animate={{ opacity: 1, y: 0, scale: 1 }}
                 exit={{ opacity: 0, scale: 0.95, y: -4 }}
                 transition={{ type: "spring", stiffness: 380, damping: 30, delay: Math.min(index * 0.04, 0.3) }}
               >
+                <div
+                  data-testid="app-attribution"
+                  className="mb-1 flex items-center gap-1.5 pl-1 text-[11px] text-muted-foreground"
+                >
+                  <span className="font-medium text-foreground">
+                    {it.agent_handle || it.agent_id}
+                  </span>
+                  <span className="inline-flex h-4 items-center rounded-full border border-border px-1.5 text-[9px] font-semibold uppercase tracking-wide">
+                    APP
+                  </span>
+                </div>
                 <div className="max-w-[80%] rounded-2xl px-3 py-2 text-sm bg-muted/50 text-foreground border border-border/60">
                   <ReactMarkdown components={mdComponents} remarkPlugins={[remarkGfm]}>
                     {it.excerpt ?? "*empty*"}

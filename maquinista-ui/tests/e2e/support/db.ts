@@ -59,6 +59,7 @@ export async function cleanTables(): Promise<void> {
     await c.query("TRUNCATE TABLE agent_turn_costs CASCADE");
     await c.query("TRUNCATE TABLE agent_outbox CASCADE");
     await c.query("TRUNCATE TABLE agent_inbox CASCADE");
+    await c.query("TRUNCATE TABLE channels CASCADE");
     await c.query("TRUNCATE TABLE scheduled_jobs CASCADE");
     await c.query("TRUNCATE TABLE webhook_handlers CASCADE");
     await c.query("TRUNCATE TABLE operator_queue_state");

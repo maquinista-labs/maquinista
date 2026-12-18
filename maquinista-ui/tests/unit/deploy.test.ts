@@ -18,7 +18,7 @@ describe("stateless deployment manifests", () => {
   it("carries ROUTER_URL and no database credential or secret reference", () => {
     const deployment = read("deploy/deployment.yaml");
     expect(deployment).toMatch(
-      /name: ROUTER_URL\s+value: http:\/\/maquinista-router\.default\.svc\.cluster\.local/,
+      /name: ROUTER_URL\s+value: http:\/\/maquinista-router\.brisaapps\.svc\.cluster\.local/,
     );
     expect(deployment).toMatch(/name: MAQUINISTA_DASHBOARD_AUTH\s+value: password/);
     expect(deployment).not.toMatch(
