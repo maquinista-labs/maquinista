@@ -336,3 +336,27 @@ Laze mapping: this is the "Machines" page parity — and ours is the stronger ha
 silicon, real isolation, egress receipts). Filed as
 [MAQ-58](https://linear.app/brisaai/issue/MAQ-58) (Todo + pipeline). The receipt surface
 completes ADR-0011's receipts doctrine for the execution substrate itself.
+
+## S-1a receipt — 18/12/2026: artifact falsifier PASS (viewer-first, hosting opt-in)
+
+MAQ-382 implemented the falsifier slice:
+
+- **Publish contract `artifact/v1`** — `maquinista artifact publish <file>` defaults
+  the agent to `$AGENT_ID`, verifies the agent row exists, caps the bundle at 8 MiB,
+  stores it inline (`artifacts`, migration 059) and writes `url_stub`/`hosted_slug`.
+  `(agent_id, slug)` is the stable update key; the artifact UUID survives agent row
+  deletion (durable URL differentiator).
+- **Viewer** — the dashboard agent detail gains an Artifacts panel: list on the left,
+  bundle in a sandboxed right-side iframe (`sandbox="allow-scripts"`, no
+  `allow-same-origin`). The gateway serves `GET /artifacts/{id}/html` with
+  `Content-Security-Policy: sandbox allow-scripts; default-src 'none'; connect-src 'none'; …`
+  — an opaque origin plus no network destinations, verified in Go and UI tests.
+- **Hosting seam** — `GET /hosted/{hosted_slug}` exists only when
+  `MAQUINISTA_ARTIFACT_HOSTING` is explicitly enabled; disabled is 404 while the viewer
+  still works. `MAQUINISTA_ARTIFACT_PUBLIC_BASE` sets the share URL prefix and publish
+  mirrors the bundle + `.url` stub for a Cloudflare adapter.
+
+**Verdict:** (a) agent HTML is safely sandboxable for the viewer surface (display and
+inline scripts only; no host-origin reads); (b) the publish contract is stable enough
+for this lane. Hosting therefore stays available but off by default. Details and
+evidence: `plans/maq382-artifact-falsifier.md` and `arch/artifacts.md`.

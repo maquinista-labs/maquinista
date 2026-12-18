@@ -146,6 +146,52 @@ export async function insertOutbox(
   return id;
 }
 
+/**
+ * insertArtifact writes one published bundle (artifact/v1, migration 059).
+ * The script attempts a host-origin fetch and records whether CSP blocked it;
+ * the e2e spec reads that attribute from inside the sandboxed iframe.
+ */
+export async function insertArtifact(params: {
+  agentId: string;
+  slug: string;
+  title?: string;
+  html?: string;
+}): Promise<string> {
+  const {
+    agentId,
+    slug,
+    title = "Twin Lab",
+    html = `<!doctype html><html><body>
+<h1>Twin Lab</h1>
+<script>
+  (async () => {
+    let blocked = false;
+    try {
+      await fetch("http://127.0.0.1:3100/healthz");
+    } catch (_) {
+      blocked = true;
+    }
+    document.body.dataset.hostOrigin = blocked ? "blocked" : "allowed";
+  })();
+</script>
+</body></html>`,
+  } = params;
+  const hosted = `${slug}--${agentId}`;
+  let id = "";
+  await withDb(async (c) => {
+    const r = await c.query(
+      `INSERT INTO artifacts
+         (agent_id, slug, hosted_slug, title, bundle, sha256, bytes, url_stub)
+       VALUES ($1,$2,$3,$4,$5,'e2e',length($5),$6)
+       ON CONFLICT (agent_id, slug) DO UPDATE SET bundle=EXCLUDED.bundle
+       RETURNING id`,
+      [agentId, slug, hosted, title, html, `/hosted/${hosted}`],
+    );
+    id = r.rows[0].id;
+  });
+  return id;
+}
+
 /** insertInbox writes one agent_inbox row in pending state. */
 export async function insertInbox(
   agentId: string,

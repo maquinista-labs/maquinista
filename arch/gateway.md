@@ -97,6 +97,7 @@ All routes are thin SELECT/UPDATE wrappers; `dashboard:read` for GETs and
 | GET | `/conversations/{id}` | conversation items (also returns the events envelope) |
 | GET | `/kpis` | fleet KPI strip |
 | GET | `/operator` | operator queue mirror (ADR-0017 OC-3) |
+| GET | `/agents/{id}/artifacts`, `/artifacts/{id}[/html]` | artifact store + inline sandboxed bundle (ADR-0012 S-1a) |
 | GET/POST | `/jobs` | list / create scheduled job |
 | PATCH/DELETE | `/jobs/{id}` | update / delete |
 | PATCH | `/jobs/{id}/toggle`, `GET /jobs/{id}/executions` | job controls / history |
@@ -154,6 +155,13 @@ unchanged (ADR-0015 Option B shape (b)) — the shim retires, not the tools.
   until the P4 signed-push receiver lands (ADR-0015 §webhooks: v1 is
   poll, at-least-once push + idempotency keys arrive with the channels).
 
+## Artifact hosting seam
+
+`GET /hosted/{hosted_slug}` is the only unauthenticated data route and only
+exists when `MAQUINISTA_ARTIFACT_HOSTING` is explicitly enabled. When off the
+route is 404; the authenticated `GET /artifacts/{id}/html` viewer keeps
+working. See [artifacts.md](artifacts.md).
+
 ## Non-goals
 
 No business logic; no task management; no per-conversation ACLs (scope
@@ -167,7 +175,7 @@ push receiver (P4); no dashboard changes.
 | `internal/gateway/server.go` | Router, Bearer auth middleware, scope re-check, audit writer |
 | `internal/gateway/token.go` | Token mint/hash/verify, client CRUD for the CLI |
 | `internal/gateway/handlers.go` | /inbox, /conversations/{id}[/events], /stream SSE, /a2a/ask, /webhooks |
-| `internal/gateway/dashboard*.go` | dashboard read/act surface (MAQ-87): agents, inbox/outbox/timeline, actions, workspaces, jobs, KPIs, VM/sandbox |
+| `internal/gateway/dashboard*.go` | dashboard read/act surface (MAQ-87): agents, inbox/outbox/timeline, actions, workspaces, jobs, KPIs, VM/sandbox, artifacts (S-1a) |
 | `cmd/maquinista/cmd_gateway.go` | `gateway serve` + `gateway token` verbs, in-daemon wiring |
 | `cmd/mcp-maquinista/main.go` | Stdio MCP binary (env config) |
 | `internal/mcpshim/mcp.go` | JSON-RPC layer + tool→endpoint mapping (testable core) |

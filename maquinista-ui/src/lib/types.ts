@@ -284,3 +284,21 @@ export type SystemHealth = {
   node_version: string;
   platform: string;
 };
+
+// --- artifacts (MAQ-382 / ADR-0012 S-1a) ---------------------------------
+// Wire shape of `artifact/v1` from internal/artifact and the gateway.
+export type Artifact = {
+  id: string;
+  agent_id: string;
+  slug: string;
+  hosted_slug: string;
+  title: string;
+  sha256: string;
+  bytes: number;
+  /** Forecast/real hosted URL written at publish time, even when hosting is off. */
+  url_stub: string;
+  hosting_enabled: boolean;
+  contract: string;
+  created_at: string;
+  updated_at: string;
+};

@@ -169,6 +169,9 @@ maquinista attach         Attach to tmux session
 maquinista search <q>     Full-text search across task context
 maquinista prompt auto    Generate auto-mode prompt
 maquinista prompt single  Generate single-task prompt
+maquinista artifact publish <file>  Publish a self-contained HTML artifact
+maquinista artifact list             List this agent's published artifacts
+maquinista artifact show <id>        Show one artifact (artifact/v1 JSON)
 ```
 
 ### Agent Scripts
