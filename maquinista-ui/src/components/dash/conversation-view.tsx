@@ -219,24 +219,6 @@ export function ConversationView(props: Props) {
         {timeline.map((entry, index) => {
           if (entry.kind === "db") {
             const it = entry.item;
-            if (it.kind === "inbox" && it.from_kind === "system") {
-              // System event (e.g. A2A loop guard trip) — centered notice.
-              return (
-                <motion.div
-                  key={`db-inbox-${it.id}`}
-                  data-testid={`conv-bubble-${it.id}`}
-                  className="flex w-full justify-center"
-                  initial={{ opacity: 0, y: 6 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  exit={{ opacity: 0 }}
-                  transition={{ type: "spring", stiffness: 380, damping: 30, delay: Math.min(index * 0.04, 0.3) }}
-                >
-                  <div className="max-w-[80%] rounded-full px-3 py-1 text-xs bg-muted/40 text-muted-foreground border border-border/50 text-center">
-                    {it.excerpt ?? "system event"}
-                  </div>
-                </motion.div>
-              );
-            }
             if (it.kind === "inbox") {
               // User message — compact, right-aligned, no bubble chrome
               return (
