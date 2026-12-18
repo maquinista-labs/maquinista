@@ -319,6 +319,40 @@ func TestGateFlowThroughRouter(t *testing.T) {
 	}
 }
 
+func TestHostedArtifactsProxyBypassesOperatorAuth(t *testing.T) {
+	var gotPath, gotAuth string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Security-Policy", "sandbox allow-scripts")
+		_, _ = w.Write([]byte("<h1>hosted</h1>"))
+	}))
+	defer upstream.Close()
+
+	cfg := testConfig(upstream.URL)
+	cfg.AuthMode = "password"
+	cfg.Operators = map[string]Operator{
+		"operator": {Username: "operator", Password: "pw"},
+	}
+	handler := newHandler(cfg)
+
+	req := httptest.NewRequest(http.MethodGet, "/hosted/twin-lab--atlas", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("hosted status = %d; want 200 without operator cookie", rec.Code)
+	}
+	if gotPath != "/hosted/twin-lab--atlas" {
+		t.Errorf("upstream path = %q; want /hosted/twin-lab--atlas", gotPath)
+	}
+	if gotAuth != "Bearer mqn_test_token" {
+		t.Errorf("upstream Authorization = %q; want router token", gotAuth)
+	}
+	if !strings.Contains(rec.Body.String(), "hosted") {
+		t.Errorf("body = %q; want hosted bundle", rec.Body.String())
+	}
+}
+
 func TestRateLimit(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)

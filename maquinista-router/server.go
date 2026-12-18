@@ -104,6 +104,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Public artifact hosting seam (MAQ-382 / ADR-0012 S-1a). The gateway
+	// owns the opt-in switch and returns 404 when hosting is disabled; this
+	// path must not require an operator session or shared artifact URLs would
+	// not be shareable. The browser's /api surface stays behind operator auth.
+	if r.URL.Path == "/hosted" || strings.HasPrefix(r.URL.Path, "/hosted/") {
+		log.Printf("maquinista-router: %s %s hosted-artifact ip=%s", r.Method, r.URL.Path, ip)
+		s.proxy.ServeHTTP(w, r)
+		return
+	}
+
 	if s.cfg.AuthMode == "password" {
 		username, ok := s.sessions.FromRequest(r)
 		if !ok {

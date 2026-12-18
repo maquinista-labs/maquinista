@@ -39,10 +39,12 @@ function stripHopByHop(headers: Headers): Headers {
 export async function proxyToRouter(
   req: NextRequest,
   path: string[] = [],
+  prefix = "/api",
 ): Promise<Response> {
   const rest = path.map(encodeURIComponent).join("/");
+  const basePrefix = `/${prefix.replace(/^\/+|\/+$/g, "")}`;
   const target = new URL(
-    `${routerBaseUrl()}/api/${rest}${req.nextUrl.search}`,
+    `${routerBaseUrl()}${basePrefix}/${rest}${req.nextUrl.search}`,
   );
 
   const headers = stripHopByHop(req.headers);

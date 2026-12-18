@@ -54,8 +54,11 @@ else is off. When off, `GET /hosted/{hosted_slug}` is a 404 and the viewer is
 the product. When on, that unauthenticated route serves the same bundle with
 the same CSP, proving the URL stub resolves. `MAQUINISTA_ARTIFACT_PUBLIC_BASE`
 sets the stub prefix (e.g. `https://artifacts.example.com`); empty uses the
-local `/hosted` path. A real Cloudflare Pages/Workers adapter can consume the
-mirror directory; it is not part of the falsifier.
+local `/hosted` path. On the public edge `/hosted/*` is routed to the gateway
+without an operator session (the router bypasses cookie auth for that prefix;
+the Next UI slice proxies it for local/e2e runs). A real Cloudflare
+Pages/Workers adapter can consume the mirror directory; it is not part of the
+falsifier.
 
 ## Falsifier verdict (S-1a)
 
