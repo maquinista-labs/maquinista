@@ -294,16 +294,23 @@ function detectWeights(header) {
   return Array.from({ length: h.length }, () => 1);
 }
 
-function arrow(doc, x1, y1, x2, y2, { color = PALETTE.accent, dashed = false } = {}) {
-  const top1 = PAGE_H - y1;
-  const top2 = PAGE_H - y2;
+function arrowPath(doc, points, { color = PALETTE.accent, dashed = false } = {}) {
+  if (points.length < 2) return;
+  const pdfPoints = points.map(([x, y]) => [x, PAGE_H - y]);
   const dash = dashed ? '[4 3] 0 d' : '[] 0 d';
-  doc.ops(`q ${rgb(color)} RG 1.1 w ${dash} ${x1} ${top1} m ${x2} ${top2} l S Q`);
+  const path = pdfPoints.map(([x, y], i) => `${i ? 'l' : ''} ${x} ${y}`).join(' ');
+  doc.ops(`q ${rgb(color)} RG 1.1 w ${dash} ${path} S Q`);
+  const [x1, top1] = pdfPoints[pdfPoints.length - 2];
+  const [x2, top2] = pdfPoints[pdfPoints.length - 1];
   const ang = Math.atan2(top2 - top1, x2 - x1);
   const a = 5;
   const p1 = [x2 - a * Math.cos(ang - 0.45), top2 - a * Math.sin(ang - 0.45)];
   const p2 = [x2 - a * Math.cos(ang + 0.45), top2 - a * Math.sin(ang + 0.45)];
   doc.ops(`q ${rgb(color)} rg ${x2} ${top2} m ${p1[0]} ${p1[1]} l ${p2[0]} ${p2[1]} l f Q`);
+}
+
+function arrow(doc, x1, y1, x2, y2, opts = {}) {
+  arrowPath(doc, [[x1, y1], [x2, y2]], opts);
 }
 
 function box(doc, x, top, w, h, title, sub, { fill = [0.97, 0.98, 1], stroke = PALETTE.accent, dashed = false } = {}) {
@@ -353,21 +360,13 @@ function parseFlowchart(lines) {
 
 function renderDependencyDiagram(doc, lines) {
   const { nodes, edges } = parseFlowchart(lines);
-  const top = doc.y;
-  const h = 285;
-  doc.ensure(h);
-  const base = doc.y;
   const boxW = 92;
-  const boxH = 42;
   const gap = 18;
   const xs = [MARGIN_X + 20, MARGIN_X + 20 + (boxW + gap), MARGIN_X + 20 + 2 * (boxW + gap), MARGIN_X + 20 + 3 * (boxW + gap)];
-  const y1 = base + 20;
-  const y2 = base + 105;
-  const y3 = base + 190;
-  const layout = {
-    F0: [xs[0], y1], F5: [xs[1], y1], F1: [xs[2], y1], ST: [xs[3], y1],
-    F2: [xs[0], y2], F3: [xs[1], y2], F4: [xs[3], y2],
-    F6: [xs[1], y3], F7: [xs[2], y3], F3P: [xs[0], y3],
+  const grid = {
+    F0: [0, 0], F5: [1, 0], F1: [2, 0], ST: [3, 0],
+    F2: [0, 1], F3: [1, 1], F4: [3, 1],
+    F6: [1, 2], F7: [2, 2], F3P: [0, 2],
   };
   const subtitles = {
     F0: 'evidence + cost ledger', F5: 'users + ownership', F1: 'stranger -> first PR',
@@ -375,11 +374,51 @@ function renderDependencyDiagram(doc, lines) {
     F2: 'subscription + compute meter', F3P: 'signup + retention',
     F6: 'gated: T2 -> ADR -> S-5a', F7: 'gated: T3 license + API',
   };
+  const titleSize = 8.3;
+  const titleLeading = 10;
+  const subSize = 6.8;
+  const subLeading = 8.2;
+  const padTop = 11;
+  const padBottom = 8;
+
+  // Size every box from its wrapped title and subtitle instead of assuming a
+  // fixed height; the ADR-qualified labels can wrap to three title lines.
+  const metrics = new Map();
+  for (const node of nodes.values()) {
+    if (!grid[node.id]) continue;
+    const titleLines = wrapText(node.label, boxW - 12, FONT.bold, titleSize);
+    const subLines = subtitles[node.id]
+      ? wrapText(subtitles[node.id], boxW - 12, FONT.regular, subSize).slice(0, 3)
+      : [];
+    metrics.set(node.id, {
+      titleLines,
+      subLines,
+      h: padTop + titleLines.length * titleLeading + subLines.length * subLeading + padBottom,
+    });
+  }
+
+  const rowHeights = [0, 0, 0];
+  for (const [id, [, row]] of Object.entries(grid)) {
+    if (metrics.has(id)) rowHeights[row] = Math.max(rowHeights[row], metrics.get(id).h);
+  }
+  const rowGap = 24;
+  const rowOffsets = [20, 0, 0];
+  rowOffsets[1] = rowOffsets[0] + rowHeights[0] + rowGap;
+  rowOffsets[2] = rowOffsets[1] + rowHeights[1] + rowGap;
+  const diagramH = rowOffsets[2] + rowHeights[2] + 18;
+
+  doc.ensure(diagramH);
+  const base = doc.y;
+  const layout = {};
+  for (const [id, [col, row]] of Object.entries(grid)) {
+    if (!metrics.has(id)) continue;
+    layout[id] = { x: xs[col], y: base + rowOffsets[row], h: metrics.get(id).h, col, row, id };
+  }
 
   for (const node of nodes.values()) {
     const pos = layout[node.id];
     if (!pos) continue;
-    box(doc, pos[0], pos[1], boxW, boxH, node.label, subtitles[node.id],
+    box(doc, pos.x, pos.y, boxW, pos.h, node.label, subtitles[node.id],
       node.gated ? { fill: [0.97, 0.97, 0.97], stroke: PALETTE.gate, dashed: true } : {});
   }
 
@@ -387,29 +426,50 @@ function renderDependencyDiagram(doc, lines) {
     const a = layout[edge.from];
     const b = layout[edge.to];
     if (!a || !b) continue;
-    let x1, y1, x2, y2;
-    if (a[1] === b[1]) {
-      const rightward = b[0] > a[0];
-      x1 = rightward ? a[0] + boxW : a[0];
-      x2 = rightward ? b[0] : b[0] + boxW;
-      y1 = y2 = a[1] + boxH / 2;
-    } else if (a[0] === b[0]) {
-      const downward = b[1] > a[1];
-      x1 = x2 = a[0] + boxW / 2;
-      y1 = downward ? a[1] + boxH : a[1];
-      y2 = downward ? b[1] : b[1] + boxH;
+    let points;
+    if (a.row === b.row) {
+      const rightward = b.x > a.x;
+      const x1 = rightward ? a.x + boxW : a.x;
+      const x2 = rightward ? b.x : b.x + boxW;
+      const y = a.y + a.h / 2;
+      points = [[x1, y], [x2, y]];
+    } else if (a.col === b.col) {
+      const downward = b.y > a.y;
+      const x = a.x + boxW / 2;
+      const y1 = downward ? a.y + a.h : a.y;
+      const y2 = downward ? b.y : b.y + b.h;
+      // Route around any node that sits between the two ends of a vertical
+      // edge. In particular F-6 -> F-5 must not cut through F-3's box.
+      const lo = Math.min(a.y, b.y);
+      const hi = Math.max(a.y + a.h, b.y + b.h);
+      const obstacles = Object.values(layout).filter(o =>
+        o !== a && o !== b && o.col === a.col && o.y > lo && o.y + o.h < hi
+      );
+      if (obstacles.length) {
+        const minTop = Math.min(...obstacles.map(o => o.y));
+        const maxBottom = Math.max(...obstacles.map(o => o.y + o.h));
+        const sideX = a.x - 8 >= MARGIN_X + 2 ? a.x - 8 : a.x + boxW + 8;
+        if (downward) {
+          points = [[x, y1], [x, minTop - 8], [sideX, minTop - 8], [sideX, maxBottom + 8], [x, maxBottom + 8], [x, y2]];
+        } else {
+          points = [[x, y1], [x, maxBottom + 8], [sideX, maxBottom + 8], [sideX, minTop - 8], [x, minTop - 8], [x, y2]];
+        }
+      } else {
+        points = [[x, y1], [x, y2]];
+      }
     } else {
-      const downward = b[1] > a[1];
-      x1 = a[0] + boxW / 2;
-      y1 = downward ? a[1] + boxH : a[1];
-      x2 = b[0] + boxW / 2;
-      y2 = downward ? b[1] : b[1] + boxH;
+      const downward = b.y > a.y;
+      const x1 = a.x + boxW / 2;
+      const y1 = downward ? a.y + a.h : a.y;
+      const x2 = b.x + boxW / 2;
+      const y2 = downward ? b.y : b.y + b.h;
+      points = [[x1, y1], [x2, y2]];
     }
     const gated = edge.dashed || nodes.get(edge.from)?.gated || nodes.get(edge.to)?.gated;
-    arrow(doc, x1, y1, x2, y2, gated ? { color: PALETTE.gate, dashed: true } : {});
+    arrowPath(doc, points, gated ? { color: PALETTE.gate, dashed: true } : {});
   }
 
-  doc.y = base + h;
+  doc.y = base + diagramH;
 }
 
 function parseGanttLines(lines) {
