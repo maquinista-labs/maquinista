@@ -33,3 +33,4 @@ Status lifecycle: Proposed → Accepted → Deprecated/Superseded.
 | [0023](0023-backlog-promotion-in-engine.md) | Backlog promotion inside the engine — capacity-triggered admission behind `MAQUINISTA_PROMOTE`, idle-fill for p3, starvation counters | Proposed |
 | [0024](0024-post-merge-deploy.md) | Post-merge deploy via systemd path unit + hourly binary-freshness alarm; retires the external deploy-sync cron | Accepted (2026-12-14) |
 | [0025](0025-worker-names-and-addressing.md) | Worker names and cross-conversation addressing — durable `(task, role)` aliases over ephemeral pipeline legs | Proposed |
+| [0026](0026-scheduled-tasks.md) | Scheduled tasks — engine-owned cadence, M0 admission reuse (single board admission writer), unattended microVM runs, RT-01 guard rails | Proposed |
