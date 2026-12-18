@@ -50,6 +50,26 @@ func (s *Server) routeDashboard(w http.ResponseWriter, r *http.Request, client *
 	case method == http.MethodGet && path == "/operator":
 		read(s.handleDashOperator)
 		return true
+
+	// ── artifacts (MAQ-382 / ADR-0012 S-1a) ──────────────────────
+	case strings.HasPrefix(path, "/artifacts/"):
+		id, sub, ok := subroute(path, "/artifacts/")
+		if !ok {
+			return false
+		}
+		switch {
+		case method == http.MethodGet && sub == "":
+			read(func(w http.ResponseWriter, r *http.Request, c *Client) error {
+				return s.handleDashArtifactGet(w, r, c, id)
+			})
+		case method == http.MethodGet && sub == "html":
+			read(func(w http.ResponseWriter, r *http.Request, c *Client) error {
+				return s.handleDashArtifactHTML(w, r, c, id)
+			})
+		default:
+			return false
+		}
+		return true
 	case method == http.MethodGet && path == "/inbox":
 		read(s.handleDashGlobalInbox)
 		return true
@@ -198,6 +218,10 @@ func (s *Server) routeDashboard(w http.ResponseWriter, r *http.Request, client *
 			default:
 				return false
 			}
+		case method == http.MethodGet && sub == "artifacts":
+			read(func(w http.ResponseWriter, r *http.Request, c *Client) error {
+				return s.handleDashAgentArtifacts(w, r, c, id)
+			})
 		case method == http.MethodGet && sub == "sandbox":
 			read(func(w http.ResponseWriter, r *http.Request, c *Client) error {
 				return s.handleDashAgentSandbox(w, r, c, id)

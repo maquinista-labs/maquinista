@@ -2,8 +2,8 @@
 #
 # The hostname is the interim sslip.io name and doubles as a TLS SAN. Replace
 # the IP with brisakube's public IPv4; MAQ-91 flips only the hostname to
-# maquinista.brisadigital.com. The router owns /api + probes so MAQ-88's UI
-# ingress can own "/" on the same host.
+# maquinista.brisadigital.com. The router owns /api, /hosted (public artifact
+# seam) + probes so MAQ-88's UI ingress can own "/" on the same host.
 #
 # TLS: the annotation assumes cert-manager's letsencrypt-prod ClusterIssuer is
 # installed on brisakube (the brisar pattern). If the cluster issues the
@@ -31,6 +31,13 @@ spec:
       http:
         paths:
           - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: maquinista-router
+                port:
+                  name: http
+          - path: /hosted
             pathType: Prefix
             backend:
               service:

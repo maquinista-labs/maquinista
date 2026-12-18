@@ -26,6 +26,7 @@ sections are stubs waiting to be filled in once the plan lands.
 | [database.md](database.md) | Postgres as single source of truth, migrations, NOTIFY channels, key tables |
 | [outbox.md](outbox.md) | Durable obligations: outbox family (agent_outbox/channel_deliveries/task_outbox), drainer pattern, MAQ-320 ghost-card fix |
 | [deploy.md](deploy.md) | `maquinista deploy` verb: preflight guards, `--wait-idle` drain, post-merge systemd path trigger, freshness alarm, §9 binary swap |
+| [artifacts.md](artifacts.md) | Agent-published HTML bundles (`artifact/v1`): viewer-first sandboxed panel, publish contract, disabled-by-default hosting seam (ADR-0012 S-1a) |
 
 **Target architecture (2026-12-06):** the owner-approved deck
 (`plans/reference/target-architecture-deck.html`) restructures delivery into

@@ -63,6 +63,9 @@ export async function cleanTables(): Promise<void> {
     await c.query("TRUNCATE TABLE webhook_handlers CASCADE");
     await c.query("TRUNCATE TABLE operator_queue_state");
     await c.query("TRUNCATE TABLE agent_settings CASCADE");
+    // artifacts.agent_id has no FK (durable bundle outlives agents) so the
+    // agent cascade does not cover this table; truncate it explicitly.
+    await c.query("TRUNCATE TABLE artifacts");
     await c.query("TRUNCATE TABLE agents CASCADE");
     // sandbox_egress_audit has NO FK on agents (migration 043 — the
     // security log outlives agent rows), so agents CASCADE does not
@@ -140,6 +143,61 @@ export async function insertOutbox(
        VALUES ($1, $2)
        RETURNING id`,
       [agentId, JSON.stringify({ text })],
+    );
+    id = r.rows[0].id;
+  });
+  return id;
+}
+
+/**
+ * insertArtifact writes one published bundle (artifact/v1, migration 059).
+ * The script attempts a host-origin fetch and records whether CSP blocked it;
+ * the e2e spec reads that attribute from inside the sandboxed iframe.
+ */
+export async function insertArtifact(params: {
+  agentId: string;
+  slug: string;
+  title?: string;
+  html?: string;
+}): Promise<string> {
+  const {
+    agentId,
+    slug,
+    title = "Twin Lab",
+    html = `<!doctype html><html><body>
+<h1>Twin Lab</h1>
+<script>
+  (async () => {
+    let blocked = false;
+    let cspViolation = "";
+    document.addEventListener("securitypolicyviolation", (e) => {
+      if (!cspViolation) {
+        cspViolation = e.effectiveDirective || e.violatedDirective || "";
+      }
+    });
+    try {
+      await fetch(new URL("/healthz", location.href).href);
+    } catch (_) {
+      blocked = true;
+    }
+    // The violation event is dispatched asynchronously after the rejection.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    document.body.dataset.hostOrigin =
+      blocked && cspViolation === "connect-src" ? "blocked" : "not-blocked";
+  })();
+</script>
+</body></html>`,
+  } = params;
+  const hosted = `${slug}--${agentId}`;
+  let id = "";
+  await withDb(async (c) => {
+    const r = await c.query(
+      `INSERT INTO artifacts
+         (agent_id, slug, hosted_slug, title, bundle, sha256, bytes, url_stub)
+       VALUES ($1,$2,$3,$4,$5,'e2e',length($5),$6)
+       ON CONFLICT (agent_id, slug) DO UPDATE SET bundle=EXCLUDED.bundle
+       RETURNING id`,
+      [agentId, slug, hosted, title, html, `/hosted/${hosted}`],
     );
     id = r.rows[0].id;
   });
