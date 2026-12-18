@@ -169,12 +169,21 @@ export async function insertArtifact(params: {
 <script>
   (async () => {
     let blocked = false;
+    let cspViolation = "";
+    document.addEventListener("securitypolicyviolation", (e) => {
+      if (!cspViolation) {
+        cspViolation = e.effectiveDirective || e.violatedDirective || "";
+      }
+    });
     try {
-      await fetch("http://127.0.0.1:3100/healthz");
+      await fetch(new URL("/healthz", location.href).href);
     } catch (_) {
       blocked = true;
     }
-    document.body.dataset.hostOrigin = blocked ? "blocked" : "allowed";
+    // The violation event is dispatched asynchronously after the rejection.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    document.body.dataset.hostOrigin =
+      blocked && cspViolation === "connect-src" ? "blocked" : "not-blocked";
   })();
 </script>
 </body></html>`,

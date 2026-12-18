@@ -19,9 +19,12 @@ shareable URL stub.
   `allow-same-origin`) and `referrerPolicy="no-referrer"`.
 - Inline scripts/styles keep an interactive app usable; network destinations
   are all denied, so `fetch(location.origin)`/host-origin storage reads fail
-  closed. `internal/artifact/artifact_test.go` pins the CSP contents and
+  closed. `internal/artifact/artifact_test.go` pins the CSP contents,
   `maquinista-ui/src/components/dash/artifact-panel.test.tsx` pins the iframe
-  attribute (no same-origin).
+  attribute (no same-origin), and `maquinista-ui/tests/e2e/artifacts.spec.ts`
+  exercises the served bundle in the real browser and asserts the in-frame
+  host-origin fetch is blocked (`data-host-origin="blocked"`), not merely that
+  a header string is present.
 - Hosting is not required for this proof: the viewer is viewer-first.
 
 **Caveat:** this sandbox is for display/interaction, not for secrets. An
