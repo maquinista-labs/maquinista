@@ -44,18 +44,28 @@ number; 059 at the time of writing), `internal/db/*_test.go` migration tests.
 **Scope**
 
 - Add the ADR-0026 §2 fields to `scheduled_jobs` in place:
-  `kind` (`direct|task`, default `direct`), `owner_id`, `repo_slug`, `scope`
-  (`task` accepted in v1), `spec_source JSONB`, `budget JSONB`,
+  `kind` (`direct|task`, default `direct`), `owner_id`, `priority`
+  (`SMALLINT NOT NULL DEFAULT 2 CHECK (priority IN (1,2))`), `repo_slug`,
+  `scope` (`task` accepted in v1), `spec_source JSONB`, `budget JSONB`,
   `max_concurrent`, `missed_run_policy`, `consecutive_failures`,
   `auto_disabled_at`, `version`.
-- Replace `chk_job_has_target` with a kind-aware constraint: `direct` keeps
-  the current `agent_id`/`soul_template_id` requirement; `task` requires
-  `owner_id` + `spec_source`, and may leave the legacy targets NULL.
+- Reconcile legacy `scheduled_jobs` constraints in the same migration:
+  - drop `NOT NULL` from `prompt` so `kind='task'` rows use `spec_source`;
+  - replace `chk_job_has_target` with a kind-aware constraint: `direct` keeps
+    `agent_id`/`soul_template_id` and `prompt IS NOT NULL`; `task` requires
+    `owner_id` + `spec_source` and requires `agent_id`/`soul_template_id` to
+    be NULL;
+  - drop the global `UNIQUE (name)` constraint and replace it with partial
+    unique indexes `UNIQUE (name) WHERE kind='direct'` and
+    `UNIQUE (owner_id, name) WHERE kind='task'`;
+  - keep `cron_expr` and `next_run_at` `NOT NULL` for both kinds (v1 is
+    cron-only).
 - Extend `job_executions` additively with the run fields:
   `scheduled_for`, `trigger`, `schedule_version`, `status`, `card_id`,
   `card_key`, `card_url`, `task_id` (FK `tasks(id) ON DELETE SET NULL`),
-  `pr_url`, `verdict`, `summary`, `artifacts JSONB`, `error`,
-  `wall_clock_ms`, `budget_ms`, `admitted_at`.
+  `pr_url`, `verdict`, `summary`, `artifacts JSONB`,
+  `hold_reason`, `held_since`, `error`, `wall_clock_ms`, `budget_ms`,
+  `admitted_at`.
 - Add a unique index on `(job_id, scheduled_for, trigger)` where
   `scheduled_for IS NOT NULL`; add indexes for run history
   `(job_id, scheduled_for DESC)` and run status. Legacy rows keep
@@ -67,16 +77,22 @@ number; 059 at the time of writing), `internal/db/*_test.go` migration tests.
 - Migration applies on a clean DB and on a DB with legacy `scheduled_jobs` /
   `job_executions` rows; legacy rows remain readable and selectable by the
   current dashboard queries until ST-07 switches them.
-- A `kind='task'` row with no `owner_id` or no `spec_source` is refused by the
-  DB constraint; a `kind='direct'` row with neither legacy target is refused.
+- A `kind='task'` row with no `owner_id` or no `spec_source`, or with a
+  legacy target set, is refused by the DB constraint; a `kind='direct'` row
+  with neither legacy target or no `prompt` is refused.
+- Task rows insert with `prompt IS NULL` and per-owner duplicate `name`s are
+  allowed, while duplicate names among `direct` rows remain refused and two
+  task rows with the same `(owner_id, name)` conflict.
 - Duplicate `(job_id, scheduled_for, trigger)` insert is a no-op/conflict, not
   a second run.
 - Deleting a job cascades its run rows; deleting a task nulls `task_id` without
   deleting run history.
 
 **Proof:** migration up/rollback test following the existing `dbtest.PgContainer`
-pattern; constraint matrix test (direct/task, missing fields); unique-index
-duplicate test; legacy-fixture compatibility query.
+pattern; constraint matrix test (direct/task, missing fields, task with legacy
+target, missing prompt on direct); name-uniqueness matrix (direct global, task
+per-owner) and task-with-null-prompt insert; unique-index duplicate test;
+legacy-fixture compatibility query.
 
 ---
 
@@ -97,7 +113,8 @@ yet.
     board read);
   - inflight subtraction and the configured burst cap
     (`MAQUINISTA_PROMOTE_BURST_CAP`);
-  - `Admit(n)` plus a `HoldReason` (`no_capacity`, `cost_cap`, …).
+  - `Admit(n)` plus a typed `HoldReason` (`no_capacity`, `cost_cap`, …);
+    ST-04/ST-06 persist it per run as `hold_reason`/`held_since`.
 - Run `materialize`/`promote` candidates under one Postgres advisory lock
   (`pg_try_advisory_lock`) so multiple bridge replicas cannot admit in
   parallel. The lock is held only across the candidate snapshot + decision, not
@@ -135,32 +152,42 @@ tests (if they landed separately) remain green.
 
 - Keep the 30-second transactional due loop and `robfig/cron` timezone/DST
   semantics. For `kind='task'`:
-  - insert exactly one run row at the claimed `next_run_at` with
-    `trigger='cron'`, `status='scheduled'`, `schedule_version`, and the
-    deterministic `(job_id, scheduled_for, trigger)` key;
-  - implement `missed_run_policy=coalesce|skip`: record the missed window once
-    and create at most one `catch_up` run under `coalesce`; never replay all;
-  - apply the RT-01 floor at create/update (actual next two fire gaps ≥15 min)
-    and the 20-enabled-per-owner cap; reject invalid rows with explicit errors;
-  - advance `next_run_at` and commit atomically with the run insert.
+  - normal fire (`N=1` elapsed fire): insert exactly one run row
+    `trigger='cron'`, `status='scheduled'`, `scheduled_for=claimed next_run_at`,
+    `schedule_version`, keyed by `(job_id, scheduled_for, trigger)`;
+  - missed window (`N>1` elapsed fires, latest `L`): insert exactly one row
+    with `artifacts={missed_count:N, missed_from:claimed next_run_at,
+    missed_through:L}`; under `coalesce` that row is `trigger='catch_up'`,
+    `status='scheduled'`, `scheduled_for=L`; under `skip` it is
+    `trigger='cron'`, `status='missed'`, `scheduled_for=L` (no catch-up);
+  - never emit both a `missed` row and a catch-up row for the same window;
+  - apply the RT-01 floor at create/update (actual next two fire gaps ≥15 min),
+    the 20-enabled-per-owner cap, and `priority ∈ {1,2}` validation; reject
+    invalid rows with explicit errors;
+  - advance `next_run_at` to the first fire after `now` and commit atomically
+    with the run insert.
 - For `kind='task'`, never call `SpawnFunc`, enqueue `agent_inbox`, create a
   card/task, or touch the board. Remove/guard the direct path for task rows.
 - Keep the legacy `kind='direct'` path byte-for-byte for internal jobs.
 - Add validation helpers shared by the gateway (ST-07) so the API cannot create
   an invalid schedule.
-- `run-now` becomes a manual run insert (`trigger='manual'`) subject to the same
-  guard rails; it no longer rewrites `next_run_at` into the past.
+- `run-now` becomes a manual run insert (`trigger='manual'`,
+  `status='scheduled'`, `scheduled_for=request time`) subject to the same guard
+  rails; it no longer rewrites `next_run_at` into the past.
 
 **Acceptance**
 
 - A due task job produces exactly one run row and no agent/inbox/task/card row;
   a duplicate scheduler pass is idempotent.
-- Daemon restart with N missed fires produces one missed ledger entry and at
-  most one catch-up under `coalesce`; `skip` produces none.
+- Daemon restart with N>1 missed fires produces exactly one ledger row under
+  `coalesce` (`trigger='catch_up'`, `status='scheduled'`,
+  `scheduled_for=L`, `artifacts.missed_count=N`) and exactly one row under
+  `skip` (`trigger='cron'`, `status='missed'`, `scheduled_for=L`), with no
+  catch-up under `skip` and no extra `missed` row.
 - A 5-minute cron expression is rejected; a 15-minute one is accepted; DST and
   timezone behavior matches the existing scheduler tests.
-- 20 enabled task schedules per owner accepted; the 21st refused. Manual
-  run-now does not alter `next_run_at`.
+- 20 enabled task schedules per owner accepted; the 21st refused; p3/p4
+  priorities refused. Manual run-now does not alter `next_run_at`.
 - Legacy direct-job tests (inbox injection, soul-template spawn) remain green.
 
 **Proof:** scheduler DB tests (normal fire, duplicate pass, restart/coalesce,
@@ -180,20 +207,30 @@ interface.
 
 **Scope**
 
+- Materialization requires both `MAQUINISTA_SCHEDULED_TASKS=on` and
+  `MAQUINISTA_PROMOTE=on`. If ST is on while promotion is off, log the
+  configuration error once and create no run cards (shadow due rows may still
+  be written); never author cards that cannot be promoted.
 - In the same bridge tick, under the ST-02 lock, after `claimReady`:
   1. `materializeScheduledRuns`: for each `scheduled` run whose schedule is
      enabled and whose per-schedule/owner caps and daily run cap allow it,
      create one **Backlog** card via `TicketIssueWriter.CreateIssue` with
-     `pipeline`, real priority, `repo:<slug>` when set, and the hidden
-     `maquinista-scheduled-run:<run-id>` marker. `CreateIssue` receives a
-     caller-supplied `IssueDraft` initial state: ONB-02's `Todo` is the
-     onboarding default, so ST explicitly passes `Backlog` and relies on
-     `promoteBacklog` — not the writer — to move the card to Todo. Link the
-     card to the run, mark `materialized`, and only then allow `computed`
-     budget reservation.
+     `pipeline`, the schedule's `priority` (`1` or `2`), `repo:<slug>` when
+     set, and the hidden `maquinista-scheduled-run:<run-id>` marker.
+     `CreateIssue` receives a caller-supplied `IssueDraft` initial state:
+     ONB-02's `Todo` is the onboarding default, so ST explicitly passes
+     `Backlog` and relies on `promoteBacklog` — not the writer — to move the
+     card to Todo. Link the card to the run, mark `materialized`, and only then
+     allow `computed` budget reservation. If a guard refuses before
+     materialization, mark the run `suppressed` with `hold_reason`
+     (`concurrency_cap`/`owner_cap`/`run_cap`).
   2. `promoteBacklog`: promote run cards and human Backlog cards through the
      existing M0 capacity decision. Mark the run `admitted` when its card moves
-     to Todo. Do not create tasks here.
+     to Todo (clearing `hold_reason`/`held_since`). If capacity or the owner
+     daily compute ceiling holds a run, keep it `materialized` and stamp
+     `hold_reason` (`no_capacity`/`cost_cap`) plus `held_since` on the run
+     ledger; the UI reads those per-run columns, not just the heartbeat. Do not
+     create tasks here.
 - Failure handling: provider error/ambiguous create retries with backoff,
   records `materialization_failed`; an unresolved marker reconciles before a
   retry; never fall back to `dispatchJobSpawn`. A missing provider capability
@@ -217,8 +254,12 @@ interface.
   and burst limits as a human card.
 - Provider create failure surfaces as `materialization_failed` and retries; a
   deployment without `TicketIssueWriter` never runs ST.
-- The card carries the repo label, marker and schedule version; task metadata
-  links back to the run.
+- With ST on and `MAQUINISTA_PROMOTE` off, no run card is authored and one
+  configuration-error log is emitted.
+- A held run stays `materialized` with persisted `hold_reason`/`held_since`;
+  admission clears both; a `run_cap` refusal is `suppressed` with its reason.
+- The card carries priority `1`/`2`, repo label, marker and schedule version;
+  task metadata links back to the run.
 
 **Proof:** DB + fake-provider tests (materialize, duplicate marker, ambiguous
 create/reconcile, no capability, full capacity); bridge integration test
@@ -244,8 +285,10 @@ proving the task is created by `claimIssue`, not ST; grep proving no
   PR URL, verdict/task_context records. Do **not** parse transcripts or infer
   failure from silence.
 - Copy `pr_url`, `verdict`, `summary`, `artifacts` (card/task/PR/run-log links)
-  and `wall_clock_ms` into the run. Terminal success is task `done`; a parked
-  task is `parked`; failed/spawn-churn/budget kills are `failed`.
+  and `wall_clock_ms` into the run. Preserve `hold_reason`/`held_since` while
+  a `materialized` run is held in Backlog and clear them on `admitted`;
+  terminal success is task `done`; a parked task is `parked`;
+  failed/spawn-churn/budget kills are `failed`.
 - Feed terminal results into `consecutive_failures` and auto-off (ST-06 owns
   the policy/counter transaction, expose the hook).
 - Keep legacy `job_executions` rows untouched; the reconciler only operates on
@@ -281,18 +324,26 @@ transcript files.
 **Scope**
 
 - Enforce and test the ADR-0026 §6 limits:
-  - 15-minute floor and 20 enabled per owner (create/enable paths);
+  - 15-minute floor, 20 enabled per owner, and `priority ∈ {1,2}`
+    (create/enable paths);
   - per-schedule `max_concurrent` (default 1) and owner-wide in-flight cap
     (`MAQUINISTA_SCHEDULED_MAX_INFLIGHT_PER_OWNER`, default 1 until F2);
-  - daily run cap and compute-minute cap with reservation at admission and
+  - per-schedule daily run/compute caps from `budget`, plus per-owner daily
+    ceilings `MAQUINISTA_SCHEDULED_OWNER_MAX_RUNS_PER_DAY` (default 100) and
+    `MAQUINISTA_SCHEDULED_OWNER_MAX_COMPUTE_MINUTES_PER_DAY` (default 600,
+    replaced by F2 plan quotas; never derived from schedule budgets). Owner
+    caps aggregate across all of an owner's schedules and a run must satisfy
+    both schedule and owner caps, with reservation at admission and
     reconciliation at terminal;
   - per-run wall-clock budget enforced via the existing task freeze/park
     machinery using `metadata.scheduled_deadline` (no transcript archaeology);
   - automatic disable on the 10th consecutive `failed`/`parked` run, one
     notification, `auto_disabled_at` stamped; manual re-enable resets the
     streak.
-- Suppression/hold reasons are recorded (`concurrency_cap`, `owner_cap`,
-  `run_cap`, `cost_cap`, `budget_exceeded`); admissions held by daily cost are
+- Suppression/hold reasons are recorded on the run ledger
+  (`hold_reason`/`held_since`: `concurrency_cap`, `owner_cap`, `run_cap`,
+  `no_capacity`, `cost_cap`) and terminal budget kills as
+  `failed`/`budget_exceeded` in `error`; admissions held by daily cost are
   not counted as failures.
 - Platform ceilings clamp schedule budgets; invalid/negative values rejected.
 - Use guarded transitions/atomic increments; no hand-edited counters.
@@ -305,8 +356,11 @@ transcript files.
   Success resets the streak; auto-off survives restart and does not resume on
   its own.
 - A run exceeding `max_run_minutes` is stopped via the existing park/freeze path
-  and recorded `failed`/`budget_exceeded`; daily `cost_cap` holds the card in
-  Backlog and does not burn the streak.
+  and recorded `failed`/`budget_exceeded`; daily `cost_cap` leaves the run
+  `materialized` in Backlog with `hold_reason=cost_cap` and `held_since`, does
+  not burn the streak, and clears both fields on `admitted`.
+- Owner daily caps count the aggregate across two different schedules of the
+  same owner, and per-schedule caps still apply independently.
 - A budget reservation is released/reconciled on success and on every failure
   path; no double-count across retries.
 
@@ -330,7 +384,8 @@ pages, hooks, types, Vitest/Playwright.
   - list/create/update/enable/disable task schedules (validation from ST-03);
   - `POST run-now` inserting a manual run, not a `next_run_at` hack;
   - run history per schedule and run detail (status, links, verdict, failure
-    summary, next/last run, auto-off/hold reason);
+    summary, next/last run, auto-off reason, per-run `hold_reason` and
+    `held_since`);
   - owner scoping when an authenticated owner exists (F-5); until then the
     deployment owner only.
 - Web app: schedule list + detail/run history in the existing authenticated
@@ -346,8 +401,10 @@ pages, hooks, types, Vitest/Playwright.
 - Create → due → materialized → running → succeeded links are all visible
   without a DB query or transcript; a failed/parked/auto-off run shows the
   structured reason and remediation (“re-enable” for auto-off).
-- Invalid floor/cap/spec/budget combinations are rejected with stable errors and
-  actionable copy; run-now does not shift `next_run_at`.
+- Invalid floor/cap/spec/budget/priority combinations are rejected with stable
+  errors and actionable copy; run-now does not shift `next_run_at`.
+- A cost/capacity-held run renders the persisted `hold_reason`/`held_since`
+  from the run detail even when the heartbeat is stale.
 - Legacy direct jobs remain visible and unchanged.
 - Unauthorized/cross-owner access is refused and audited like existing
   dashboard routes.

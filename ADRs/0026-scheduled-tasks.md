@@ -118,21 +118,40 @@ Extend `scheduled_jobs` in place; do not create a second schedule table.
 |---|---|
 | `kind` | `direct` (legacy internal job) \| `task` (product ST). Default `direct` for existing rows. |
 | `owner_id` | Owning user/tenant from F-5. Before F-5 the deployment singleton is `deployment`. Required for `kind='task'`. |
-| `name`, `cron_expr`, `timezone`, `enabled`, `next_run_at`, `last_run_at` | Existing schedule fields; timezone-aware cron semantics unchanged. |
+| `name`, `cron_expr`, `timezone`, `enabled`, `next_run_at`, `last_run_at` | Existing schedule fields; timezone-aware cron semantics unchanged. `cron_expr` and `next_run_at` remain required for both kinds (v1 is cron-only). |
+| `priority` | Issue priority for run cards: `1` \| `2`, default `2`. ADR-0023 M0 Layer 1 admits only `{1,2}`, so v1 rejects p3/p4 at create/update; every materialized run card is immediately eligible for the normal capacity pass (no idle-fill or reserved-slot dependency, and the §3 latency bound holds). |
 | `repo_slug` | `MAQUINISTA_REPOS` entry (ADR-0016). Empty = deployment default repo. The run card carries `repo:<slug>` when non-default. |
 | `scope` | Workspace scope. **v1 accepts only `task`** (per-run isolated worktree). `shared`/`agent` are rejected at create/update until their cross-run contamination rules are specified. |
 | `spec_source` | JSONB describing where the run brief comes from. v1 ships `{"kind":"inline","prompt":"…","context":"…"}`. Reserved future kinds: `repo_file` (path+ref) and `issue` (copy from an existing card). Unknown kinds are rejected, never guessed. |
-| `budget` | JSONB operational cap: `max_run_minutes`, `max_runs_per_day`, `max_compute_minutes_per_day`. Platform ceilings clamp user values. |
+| `budget` | JSONB per-schedule operational caps: `max_run_minutes`, `max_runs_per_day`, `max_compute_minutes_per_day`. Schedule caps can only tighten, never raise, the owner daily ceilings below; platform ceilings clamp user values. |
 | `max_concurrent` | Per-schedule in-flight cap. Default 1; hard platform ceiling. Counts runs in `scheduled`, `materialized`, `admitted` and `running`. |
 | `missed_run_policy` | `coalesce` (default) \| `skip`. See §3. |
 | `consecutive_failures` | Count of terminal failed/parked runs since the last success. |
 | `auto_disabled_at` | Set when RT-01 auto-off fires; clears on an explicit manual re-enable, which also resets the streak. |
 | `version` | Monotonic schedule revision. A run records the version it was created from. |
 
-The existing `chk_job_has_target` constraint is replaced with a kind-aware
-constraint: a `direct` row still needs `agent_id` or `soul_template_id`; a
-`task` row needs `owner_id` + `spec_source` and must not rely on either legacy
-target.
+Owner-level daily ceilings are deployment config, not derived from schedule
+budgets: `MAQUINISTA_SCHEDULED_OWNER_MAX_RUNS_PER_DAY` (default `100`) and
+`MAQUINISTA_SCHEDULED_OWNER_MAX_COMPUTE_MINUTES_PER_DAY` (default `600`).
+They apply to the aggregate across all schedules owned by the owner and are
+replaced by F2 plan-quota fields when those land. A run must satisfy both its
+schedule's caps and the owner aggregate; schedule budgets never sum or max into
+the owner ceiling.
+
+Migration must reconcile the legacy `scheduled_jobs` constraints in place:
+
+- The existing `chk_job_has_target` constraint is replaced with a kind-aware
+  constraint: a `direct` row still needs `agent_id` or `soul_template_id` and
+  `prompt IS NOT NULL`; a `task` row needs `owner_id` + `spec_source`, and must
+  leave `agent_id` and `soul_template_id` NULL.
+- `prompt` is currently `NOT NULL`; drop `NOT NULL` so `kind='task'` rows use
+  `spec_source` instead, while the kind-aware check keeps it required for
+  `kind='direct'`.
+- `name` is currently globally `UNIQUE`; drop that constraint and replace it
+  with two partial unique indexes: `UNIQUE (name) WHERE kind='direct'`
+  (preserves legacy operator names) and `UNIQUE (owner_id, name) WHERE
+  kind='task'` (per-owner names; `owner_id` is required for task rows).
+- `cron_expr` stays `NOT NULL` for both kinds.
 
 The run ledger is the existing `job_executions` table, grown additively so old
 rows stay valid. Product code calls these rows **runs**:
@@ -148,6 +167,7 @@ rows stay valid. Product code calls these rows **runs**:
 | `task_id` | The normal pipeline task created when the bridge claims the run card. |
 | `pr_url`, `verdict`, `summary` | Result projection from the existing task/pipeline records. |
 | `artifacts` | JSONB links/metadata for the web app (card, task, PR, run log); no transcript parsing. |
+| `hold_reason`, `held_since` | Per-run hold/refusal state: why the run is waiting or was refused (`no_capacity`, `cost_cap`, `concurrency_cap`, `owner_cap`, `run_cap`), and when the current hold began. `held_since` is NULL for non-held rows; both clear on `admitted`. |
 | `error`, `wall_clock_ms`, `budget_ms` | Failure reason, actual compute, reserved budget. |
 | `admitted_at` | When M0 admitted the run card (Backlog → Todo). |
 
@@ -163,22 +183,33 @@ One due loop owns wall-clock time. `scheduler.Run` keeps its 30-second poll and
 transactional claim, but for `kind='task'` it **only** does this:
 
 1. Claim a due row with `FOR UPDATE SKIP LOCKED`.
-2. Compute the next fire with `robfig/cron` in the row's timezone, honoring DST.
-3. Insert exactly one run row with `scheduled_for = the claimed next_run_at`,
-   a deterministic idempotency key, and the applicable status:
-   - normal fire → `scheduled`;
-   - missed beyond policy → `missed`;
-   - policy/guard refusal → `suppressed` with a reason.
-4. Advance `next_run_at` and commit in the same transaction.
+2. With `robfig/cron` in the row's timezone (honoring DST), compute `N` = the
+   number of scheduled fire times in `[claimed next_run_at, now]`, `L` = the
+   latest such fire, and the next fire strictly after `now`.
+3. Insert **exactly one** run row for the claimed window, keyed by
+   `(job_id, scheduled_for, trigger)`:
+   - `N = 1` (normal fire): `trigger='cron'`, `status='scheduled'`,
+     `scheduled_for = claimed next_run_at`.
+   - `N > 1` (missed window — daemon down/behind across several fires):
+     `artifacts` records `missed_count=N`, `missed_from = claimed next_run_at`,
+     `missed_through = L`.
+     - `coalesce` (default): one row `trigger='catch_up'`, `status='scheduled'`,
+       `scheduled_for = L`. That single catch-up row represents the whole
+       missed window; there is no separate `missed` row.
+     - `skip`: one row `trigger='cron'`, `status='missed'`, `scheduled_for = L`;
+       no catch-up row is created.
+   - policy/guard refusal evaluated by the due loop (e.g. disabled/auto-off):
+     one row with the applicable trigger and `status='suppressed'`,
+     `scheduled_for = L` (or the claimed `next_run_at` when `N=1`), and
+     `hold_reason` set.
+4. Advance `next_run_at` to the first fire strictly after `now` and commit in
+   the same transaction as the run insert.
 5. **Never** create a card, task, agent, inbox row, or sandbox in this path.
 
-If the daemon was down across several fire times, the default policy is
-**coalesce**: the ledger records the missed window once (the latest missed
-fire, with a missed count in `artifacts`) and materializes **at most one**
-catch-up run, marked `trigger='catch_up'`. `skip` records the missed window and
-does not create a catch-up. There is no unbounded replay. This preserves the
-current scheduler's implicit “missed fires collapse to a single catch-up”
-behavior while making it an explicit, observable policy.
+Coalesce and skip both insert exactly one ledger row per missed window — never
+an extra `missed` row alongside a catch-up — and neither replays earlier
+firings. A manual `run-now` is separate: one row with `trigger='manual'`,
+`status='scheduled'`, and `scheduled_for = request time`.
 
 Effective cadence is subject to the RT-01 floor: a schedule whose next two
 fires are closer than **15 minutes** is rejected at create/update. Manual
@@ -190,7 +221,7 @@ Cadence summary:
 | Job | Today | After |
 |---|---|---|
 | Due detection | 30 s scheduler poll | unchanged (30 s, transactional) |
-| Missed fires | implicit collapse to one catch-up | explicit `coalesce`/`skip`, one run ledger row, never replay-all |
+| Missed fires | implicit collapse to one catch-up | explicit `coalesce`/`skip`, exactly one run ledger row (`catch_up`/`scheduled` or `cron`/`missed`), never replay-all |
 | Admission | direct spawn (legacy) or none | M0 pass on the bridge tick, capacity-aware |
 | Board claim | not involved for ST | existing bridge claim of the run card |
 | Execution | direct fresh agent | existing task scheduler → implementor → review/merge |
@@ -218,13 +249,18 @@ promoteBacklog()                // existing M0: Backlog -> Todo, capacity-gated
 ```
 
 - **`materializeScheduledRuns` is a card author, not an admitter.** For each
-  `scheduled` run that passes per-schedule and per-owner concurrency caps and
-  the daily run cap, it creates one card in **Backlog** through the existing
-  `TicketIssueWriter` capability. The `IssueDraft` initial state is
+  `scheduled` run that passes per-schedule and per-owner concurrency caps, the
+  schedule's daily run cap, and the owner aggregate daily run ceiling
+  (`MAQUINISTA_SCHEDULED_OWNER_MAX_RUNS_PER_DAY`, default `100`), it creates one
+  card in **Backlog** through the existing `TicketIssueWriter` capability. A
+  run refused by these pre-materialization guards is marked `suppressed` with
+  the matching `hold_reason` (`concurrency_cap`, `owner_cap`, `run_cap`) and
+  `held_since` NULL. The `IssueDraft` initial state is
   caller-supplied: ONB-02's `Todo` default is onboarding-specific, so ST passes
   `Backlog` explicitly. The card carries:
   - title/body rendered from `spec_source`;
-  - `pipeline` label and a real priority (`1..4`, never “No priority”);
+  - `pipeline` label and the schedule's `priority` (`1` or `2`, default `2`,
+    never “No priority”), so the card is eligible for M0 Layer 1 admission;
   - `repo:<slug>` when configured;
   - the hidden run marker for idempotency;
   - the run's budget fields carried into the body/metadata.
@@ -242,21 +278,33 @@ promoteBacklog()                // existing M0: Backlog -> Todo, capacity-gated
   `running` when that task is claimed/dispatched.
 - **ST cannot bypass a full engine.** There is no “scheduled” priority flag,
   reserved slot, or direct `EnsureAgent` call. If capacity is full, the run
-  card waits in Backlog and the heartbeat records the hold reason; the schedule
-  is not failed for lack of capacity.
+  card waits in Backlog with `status='materialized'`, `hold_reason='no_capacity'`,
+  and `held_since` stamped on the run ledger (the heartbeat aggregates the
+  same fact); the schedule is not failed for lack of capacity.
 
 `MAQUINISTA_PROMOTE` continues to control the backlog lane, while
-`MAQUINISTA_SCHEDULED_TASKS` controls ST. Enabling ST starts/uses the same
-admission pass; it does not enable a separate promoter. If the admission
-primitive is unavailable (ADR-0023 not deployed), ST refuses to materialize and
-logs once.
+`MAQUINISTA_SCHEDULED_TASKS` controls ST. **ST materialization requires both
+flags on.** With `MAQUINISTA_PROMOTE` off, `promoteBacklog` never runs, so an
+ST-authored Backlog card could never be admitted; when
+`MAQUINISTA_SCHEDULED_TASKS=on` and `MAQUINISTA_PROMOTE` is off/unset, the
+bridge logs the configuration error once and keeps ST materialization disabled
+(no run cards are authored). Due detection may still write shadow run rows for
+observability, but they do not materialize. Enabling ST never enables a
+separate promoter. If the admission primitive is unavailable (ADR-0023 not
+deployed), ST refuses to materialize and logs once.
 
 Cost admission is part of the same pass: before promoting a run card,
-`promoteBacklog` reserves `budget.max_run_minutes` against the owner's daily
-compute ceiling. If the reservation would exceed the ceiling, the run stays in
-Backlog with `hold_reason=cost_cap` (not a failure, not a retry storm); it can
-promote on the next day/window. The reservation is reconciled to actual wall
-clock when the run terminates.
+`promoteBacklog` checks the schedule's daily compute cap from
+`budget.max_compute_minutes_per_day` and reserves `budget.max_run_minutes`
+against the owner aggregate daily compute ceiling
+(`MAQUINISTA_SCHEDULED_OWNER_MAX_COMPUTE_MINUTES_PER_DAY`, default `600`).
+Both caps apply; neither is derived from the other. If either reservation would
+exceed its ceiling, the run stays in Backlog with `status='materialized'`,
+`hold_reason='cost_cap'`, and
+`held_since` stamped (not a failure, not a retry storm); it can promote on the
+next day/window. The hold columns are persisted per run and cleared when the
+run becomes `admitted`; the reservation is reconciled to actual wall clock when
+the run terminates.
 
 ### 5. Execution and result lifecycle
 
@@ -268,16 +316,21 @@ Run status projection is deterministic and idempotent:
 
 | Run status | Source of truth |
 |---|---|
-| `scheduled` | Scheduler inserted a normal fire. |
-| `materialized` | M0 pass created the Backlog card. |
-| `admitted` | M0 promotion moved the card to Todo. |
+| `scheduled` | Scheduler inserted a normal fire or catch-up run candidate. |
+| `materialized` | M0 pass created the Backlog card; also the status while a run is held in Backlog (`hold_reason` = `no_capacity` \| `cost_cap`, `held_since` set). |
+| `admitted` | M0 promotion moved the card to Todo; clears `hold_reason`/`held_since`. |
 | `running` | Bridge task `claimed` / implementor dispatched. |
 | `succeeded` | Task reached `done` (the existing pipeline's terminal success). |
 | `parked` | Task is `pending_approval` / needs-human. |
 | `failed` | Task `failed`, spawn churn cap, invalid worktree, or budget exceeded. |
-| `suppressed` | Guard refused a fire/run (`concurrency_cap`, `run_cap`, `cost_cap`, `owner_cap`). |
-| `missed` | Fire was outside the catch-up policy window. |
+| `suppressed` | Guard refused a fire/run before materialization (`concurrency_cap`, `owner_cap`, `run_cap`); reason recorded in `hold_reason`, `held_since` NULL. |
+| `missed` | Missed-window row under `skip`; no catch-up is created. |
 | `materialization_failed` | Provider/card-write failure; retried with backoff, never a direct spawn. |
+
+“Held” is not a separate status: a run held for capacity or cost stays
+`materialized` with `hold_reason` and `held_since` persisted on the run ledger,
+and promotion to `admitted` clears both. Run detail/history surfaces these
+columns directly; the UI never has to infer a hold from the heartbeat.
 
 Result artifacts come from existing records, not transcript archaeology:
 `ticket_issue_map` (card mapping), `tasks` status, PR URL, reviewer/fixer
@@ -302,12 +355,19 @@ run ledger/heartbeat.
 4. **Concurrency:** `max_concurrent` per schedule (default 1) plus an owner-wide
    in-flight cap (`MAQUINISTA_SCHEDULED_MAX_INFLIGHT_PER_OWNER`, default 1 until
    F2 plan quotas). Capacity admission still applies globally through M0.
-5. **Cost/compute cap:** per-run `max_run_minutes` and per-owner daily
-   `max_runs_per_day` / `max_compute_minutes_per_day`, clamped by platform
-   ceilings. A run over its wall-clock budget is stopped through the existing
-   task freeze/park path (no transcript parsing) and recorded as
-   `failed`/`budget_exceeded`. Admission holds, not failures, are used when the
-   daily cap is reached.
+5. **Cost/compute cap:** per-run `max_run_minutes`; per-schedule daily caps
+   from `budget.max_runs_per_day` / `budget.max_compute_minutes_per_day`; and
+   per-owner daily ceilings from
+   `MAQUINISTA_SCHEDULED_OWNER_MAX_RUNS_PER_DAY` (default `100`) and
+   `MAQUINISTA_SCHEDULED_OWNER_MAX_COMPUTE_MINUTES_PER_DAY` (default `600`),
+   replaced by F2 plan fields when they land — never derived from schedule
+   budgets. Owner ceilings aggregate across all of an owner's schedules; a run
+   must satisfy both schedule and owner caps, and platform ceilings clamp
+   schedule values. A run over its wall-clock budget is stopped through the
+   existing task freeze/park path (no transcript parsing) and recorded as
+   `failed`/`budget_exceeded`. Admission holds (`materialized` with
+   `hold_reason=cost_cap`), not failures, are used when the daily cap is
+   reached.
 6. **Missed-run policy** as §3: coalesce by default, skip optionally, never
    replay-all.
 7. **No second writer:** guard-rail counters and run state never mutate board
@@ -318,8 +378,9 @@ run ledger/heartbeat.
 - **Web app:** extend the existing jobs surface (gateway
   `dashboard_jobs.go` family) into a schedule list and a run-history detail
   view: status, schedule version, card/task/PR links, verdict, failure summary,
-  next run, last run, auto-off reason. Minimal create/edit/enable/disable and
-  run-now are in scope; cron-expression builder polish is not.
+  next run, last run, auto-off reason, and per-run `hold_reason`/`held_since`.
+  Minimal create/edit/enable/disable and run-now are in scope; cron-expression
+  builder polish is not.
 - **Telegram:** milestone and failure notifications only, through the existing
   outbox/relay/dispatcher path. No configuration or token handling.
 - **CLI/operator paths:** the existing `maquinista job-schedule` family remains
