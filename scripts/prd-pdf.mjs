@@ -1,0 +1,641 @@
+#!/usr/bin/env node
+// Renders docs/prd/2026-12-18-prd-priority-ranking.md to a dependency-free PDF.
+// The PDF is intentionally generated with base-14 fonts and vector diagrams so
+// it can be rebuilt on any box with Node and no browser/LaTeX/PDF toolchain.
+//
+// Usage: node scripts/prd-pdf.mjs [input.md] [output.pdf]
+
+import fs from 'node:fs';
+import path from 'node:path';
+
+const here = path.dirname(new URL(import.meta.url).pathname);
+const root = path.resolve(here, '..');
+const input = process.argv[2] || path.join(root, 'docs/prd/2026-12-18-prd-priority-ranking.md');
+const output = process.argv[3] || path.join(root, 'docs/prd/2026-12-18-prd-priority-ranking.pdf');
+
+const PAGE_W = 595.28;
+const PAGE_H = 841.89;
+const MARGIN_X = 46;
+const MARGIN_TOP = 48;
+const MARGIN_BOTTOM = 44;
+const CONTENT_W = PAGE_W - 2 * MARGIN_X;
+
+const FONT = { regular: 'F1', bold: 'F2', italic: 'F3', mono: 'F4' };
+const FONT_NUM = { F1: 1, F2: 2, F3: 3, F4: 4 };
+const FONT_FACTOR = { F1: 0.51, F2: 0.56, F3: 0.5, F4: 0.6 };
+
+const PALETTE = {
+  ink: [0.12, 0.13, 0.15],
+  muted: [0.38, 0.4, 0.44],
+  rule: [0.78, 0.8, 0.84],
+  soft: [0.95, 0.96, 0.98],
+  accent: [0.13, 0.36, 0.68],
+  accent2: [0.74, 0.35, 0.12],
+  gate: [0.55, 0.55, 0.58],
+  white: [1, 1, 1],
+};
+
+function sanitize(s) {
+  return String(s)
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[\u201c\u201d]/g, '"')
+    .replace(/[\u2013\u2014]/g, '-')
+    .replace(/\u2026/g, '...')
+    .replace(/[\u2192\u21d2]/g, '->')
+    .replace(/[\u2190\u21d0]/g, '<-')
+    .replace(/[\u2264]/g, '<=')
+    .replace(/[\u2265]/g, '>=')
+    .replace(/[\u2248]/g, '~')
+    .replace(/[\u00d7]/g, 'x')
+    .replace(/[\u00b7]/g, '-')
+    .replace(/[\u00a7]/g, 'Sec. ')
+    .replace(/[\u2605]/g, '*')
+    .replace(/[\u2705\u2713]/g, '[x]')
+    .replace(/[\u274c\u2717]/g, '[ ]')
+    .replace(/[\u00a0]/g, ' ')
+    .replace(/[^\x20-\x7e\n]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function pdfString(s) {
+  return sanitize(s).replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)');
+}
+
+function cleanInline(s) {
+  return sanitize(
+    String(s)
+      .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+      .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+      .replace(/\*\*([^*]+)\*\*/g, '$1')
+      .replace(/__([^_]+)__/g, '$1')
+      .replace(/\*([^*]+)\*/g, '$1')
+      .replace(/`([^`]+)`/g, '$1')
+      .replace(/<[^>]+>/g, '')
+  );
+}
+
+function textWidth(text, font, size) {
+  const clean = sanitize(text);
+  return clean.length * size * (FONT_FACTOR[font] || 0.51);
+}
+
+function wrapText(text, maxWidth, font, size) {
+  const words = sanitize(text).split(' ').filter(Boolean);
+  const lines = [];
+  let line = '';
+  for (let word of words) {
+    // Break pathological long tokens (URLs, code) so they cannot overflow.
+    if (textWidth(word, font, size) > maxWidth) {
+      if (line) {
+        lines.push(line);
+        line = '';
+      }
+      let chunk = '';
+      for (const ch of word) {
+        if (textWidth(chunk + ch, font, size) > maxWidth && chunk) {
+          lines.push(chunk);
+          chunk = ch;
+        } else {
+          chunk += ch;
+        }
+      }
+      line = chunk;
+      continue;
+    }
+    const candidate = line ? `${line} ${word}` : word;
+    if (textWidth(candidate, font, size) <= maxWidth || !line) {
+      line = candidate;
+    } else {
+      lines.push(line);
+      line = word;
+    }
+  }
+  if (line) lines.push(line);
+  return lines.length ? lines : [''];
+}
+
+function rgb(color) {
+  return `${color[0]} ${color[1]} ${color[2]}`;
+}
+
+class Doc {
+  constructor() {
+    this.pages = [];
+    this.page = 0;
+    this.y = MARGIN_TOP;
+    this.newPage();
+  }
+
+  newPage() {
+    this.pages.push([]);
+    this.page = this.pages.length;
+    this.y = MARGIN_TOP;
+    return this;
+  }
+
+  ops(s) {
+    this.pages[this.page - 1].push(s);
+  }
+
+  ensure(height) {
+    if (this.y + height > PAGE_H - MARGIN_BOTTOM - 14) this.newPage();
+  }
+
+  spacer(h) {
+    this.y += h;
+  }
+
+  rule(color = PALETTE.rule, width = 0.6, indent = 0) {
+    this.ensure(12);
+    this.ops(`q ${rgb(color)} RG ${width} w ${MARGIN_X + indent} ${PAGE_H - this.y} m ${PAGE_W - MARGIN_X} ${PAGE_H - this.y} l S Q`);
+    this.y += 8;
+  }
+
+  textLine(text, { font = FONT.regular, size = 10, color = PALETTE.ink, x = MARGIN_X, leading = 13 } = {}) {
+    this.ops(
+      `BT /${font} ${size} Tf ${rgb(color)} rg 1 0 0 1 ${x} ${PAGE_H - (this.y + size * 0.82)} Tm (${pdfString(text)}) Tj ET`
+    );
+    this.y += leading;
+  }
+
+  paragraph(text, { font = FONT.regular, size = 10, color = PALETTE.ink, leading = 14, indent = 0, maxWidth = CONTENT_W } = {}) {
+    const lines = wrapText(cleanInline(text), maxWidth, font, size);
+    for (const line of lines) {
+      this.ensure(leading);
+      this.textLine(line, { font, size, color, x: MARGIN_X + indent, leading });
+    }
+  }
+
+  heading(text, level) {
+    const clean = cleanInline(text);
+    const conf = level === 2
+      ? { size: 17, leading: 21, before: 12, after: 8, rule: true }
+      : level === 3
+        ? { size: 12.5, leading: 16, before: 9, after: 4, rule: false }
+        : { size: 10.8, leading: 14, before: 6, after: 2, rule: false };
+    const wrapped = wrapText(clean, CONTENT_W, FONT.bold, conf.size);
+    this.ensure(conf.before + wrapped.length * conf.leading + conf.after + (conf.rule ? 8 : 0));
+    this.y += conf.before;
+    for (const line of wrapped) {
+      this.textLine(line, { font: FONT.bold, size: conf.size, color: PALETTE.ink, leading: conf.leading });
+    }
+    if (conf.rule) {
+      this.ops(`q ${rgb(PALETTE.accent)} RG 1.2 w ${MARGIN_X} ${PAGE_H - (this.y + 1)} m ${MARGIN_X + 46} ${PAGE_H - (this.y + 1)} l S Q`);
+      this.y += 7;
+    }
+    this.y += conf.after;
+  }
+
+  bullet(text, level = 0, orderedLabel = '') {
+    const indent = 14 + level * 16;
+    const marker = orderedLabel ? `${orderedLabel} ` : (level ? '-' : '-');
+    const size = 9.8;
+    const leading = 13.4;
+    const lines = wrapText(cleanInline(text), CONTENT_W - indent - 12, FONT.regular, size);
+    for (let i = 0; i < lines.length; i++) {
+      this.ensure(leading);
+      if (i === 0) {
+        this.textLine(marker, { font: FONT.bold, size, color: PALETTE.accent, x: MARGIN_X + indent - 10, leading });
+      }
+      this.textLine(lines[i], { font: FONT.regular, size, color: PALETTE.ink, x: MARGIN_X + indent, leading });
+    }
+    this.y += 1.5;
+  }
+
+  code(lines) {
+    const size = 8;
+    const leading = 10.5;
+    const padding = 7;
+    const wrapped = [];
+    for (const raw of lines) {
+      const pieces = wrapText(raw || ' ', CONTENT_W - padding * 2, FONT.mono, size);
+      wrapped.push(...pieces);
+    }
+    const boxH = wrapped.length * leading + padding * 2;
+    this.ensure(boxH + 6);
+    const top = this.y;
+    this.ops(`q ${rgb(PALETTE.soft)} rg ${MARGIN_X} ${PAGE_H - top - boxH} ${CONTENT_W} ${boxH} re f Q`);
+    this.y += padding;
+    for (const line of wrapped) {
+      this.textLine(line, { font: FONT.mono, size, color: [0.2, 0.24, 0.3], x: MARGIN_X + padding, leading });
+    }
+    this.y += padding + 4;
+  }
+
+  table(rows) {
+    if (!rows.length) return;
+    const cols = Math.max(...rows.map(r => r.length));
+    const padded = rows.map(r => Array.from({ length: cols }, (_, i) => cleanInline(r[i] || '')));
+    const header = padded[0];
+    const body = padded.slice(1);
+    const weights = detectWeights(header);
+    const totalWeight = weights.reduce((a, b) => a + b, 0);
+    const widths = weights.map(w => (CONTENT_W * w) / totalWeight);
+    const size = 7.2;
+    const leading = 9.1;
+    const padX = 4;
+    const padY = 4;
+
+    const layoutRow = (cells, bold) => {
+      const wrapped = cells.map((cell, i) => wrapText(cell, widths[i] - padX * 2, bold ? FONT.bold : FONT.regular, size));
+      const lines = Math.max(...wrapped.map(w => w.length));
+      return { wrapped, height: lines * leading + padY * 2 };
+    };
+
+    const headerLayout = layoutRow(header, true);
+    const drawHeader = () => {
+      this.ensure(headerLayout.height + 4);
+      const top = this.y;
+      this.ops(`q ${rgb(PALETTE.soft)} rg ${MARGIN_X} ${PAGE_H - top - headerLayout.height} ${CONTENT_W} ${headerLayout.height} re f Q`);
+      let x = MARGIN_X;
+      for (let i = 0; i < cols; i++) {
+        this.y = top + padY;
+        for (const line of headerLayout.wrapped[i]) {
+          this.textLine(line, { font: FONT.bold, size, color: PALETTE.ink, x: x + padX, leading });
+        }
+        x += widths[i];
+      }
+      this.ops(`q ${rgb(PALETTE.rule)} RG 0.5 w ${MARGIN_X} ${PAGE_H - (top + headerLayout.height)} m ${MARGIN_X + CONTENT_W} ${PAGE_H - (top + headerLayout.height)} l S Q`);
+      this.y = top + headerLayout.height;
+    };
+
+    drawHeader();
+    for (const row of body) {
+      const layout = layoutRow(row, false);
+      if (this.y + layout.height > PAGE_H - MARGIN_BOTTOM - 14) {
+        this.newPage();
+        drawHeader();
+      }
+      const top = this.y;
+      let x = MARGIN_X;
+      for (let i = 0; i < cols; i++) {
+        this.y = top + padY;
+        for (const line of layout.wrapped[i]) {
+          this.textLine(line, { font: FONT.regular, size, color: PALETTE.ink, x: x + padX, leading });
+        }
+        x += widths[i];
+      }
+      this.y = top + layout.height;
+      this.ops(`q ${rgb(PALETTE.rule)} RG 0.35 w ${MARGIN_X} ${PAGE_H - this.y} m ${MARGIN_X + CONTENT_W} ${PAGE_H - this.y} l S Q`);
+    }
+    this.y += 7;
+  }
+}
+
+function detectWeights(header) {
+  const h = header.map(x => x.toLowerCase());
+  if (h.some(x => x.includes('rank')) && h.some(x => x.includes('prd'))) return [0.06, 0.17, 0.15, 0.38, 0.24];
+  if (h.some(x => x.includes('trigger')) && h.some(x => x.includes('status'))) return [0.22, 0.14, 0.40, 0.24];
+  if (h.some(x => x.includes('anchor'))) return [0.30, 0.70];
+  if (h.length === 2) return [0.42, 0.58];
+  if (h.length === 3) return [0.25, 0.25, 0.50];
+  return Array.from({ length: h.length }, () => 1);
+}
+
+function arrow(doc, x1, y1, x2, y2, { color = PALETTE.accent, dashed = false } = {}) {
+  const top1 = PAGE_H - y1;
+  const top2 = PAGE_H - y2;
+  const dash = dashed ? '[4 3] 0 d' : '[] 0 d';
+  doc.ops(`q ${rgb(color)} RG 1.1 w ${dash} ${x1} ${top1} m ${x2} ${top2} l S Q`);
+  const ang = Math.atan2(top2 - top1, x2 - x1);
+  const a = 5;
+  const p1 = [x2 - a * Math.cos(ang - 0.45), top2 - a * Math.sin(ang - 0.45)];
+  const p2 = [x2 - a * Math.cos(ang + 0.45), top2 - a * Math.sin(ang + 0.45)];
+  doc.ops(`q ${rgb(color)} rg ${x2} ${top2} m ${p1[0]} ${p1[1]} l ${p2[0]} ${p2[1]} l f Q`);
+}
+
+function box(doc, x, top, w, h, title, sub, { fill = [0.97, 0.98, 1], stroke = PALETTE.accent, dashed = false } = {}) {
+  const dash = dashed ? '[4 3] 0 d' : '[] 0 d';
+  doc.ops(`q ${rgb(fill)} rg ${rgb(stroke)} RG 1 w ${dash} ${x} ${PAGE_H - top - h} ${w} ${h} re B Q`);
+  doc.y = top + 11;
+  const titleLines = wrapText(title, w - 12, FONT.bold, 8.3);
+  for (const line of titleLines) {
+    doc.textLine(line, { font: FONT.bold, size: 8.3, color: PALETTE.ink, x: x + 6, leading: 10 });
+  }
+  if (sub) {
+    const subLines = wrapText(sub, w - 12, FONT.regular, 6.8);
+    for (const line of subLines.slice(0, 3)) {
+      doc.textLine(line, { font: FONT.regular, size: 6.8, color: PALETTE.muted, x: x + 6, leading: 8.2 });
+    }
+  }
+}
+
+function renderDependencyDiagram(doc) {
+  const top = doc.y;
+  const h = 285;
+  doc.ensure(h);
+  const base = doc.y;
+  const boxW = 92;
+  const boxH = 42;
+  const gap = 18;
+  const xs = [MARGIN_X + 20, MARGIN_X + 20 + (boxW + gap), MARGIN_X + 20 + 2 * (boxW + gap), MARGIN_X + 20 + 3 * (boxW + gap)];
+  const y1 = base + 20;
+  const y2 = base + 105;
+  const y3 = base + 190;
+
+  box(doc, xs[0], y1, boxW, boxH, '1  F0 invite pilot', 'evidence + cost ledger');
+  box(doc, xs[1], y1, boxW, boxH, '2  F5 membership', 'users + ownership');
+  box(doc, xs[2], y1, boxW, boxH, '3  F1 onboarding', 'stranger -> first PR');
+  box(doc, xs[3], y1, boxW, boxH, '4  ST scheduled tasks', 'unattended microVMs');
+  arrow(doc, xs[0] + boxW, y1 + boxH / 2, xs[1], y1 + boxH / 2);
+  arrow(doc, xs[1] + boxW, y1 + boxH / 2, xs[2], y1 + boxH / 2);
+  arrow(doc, xs[2] + boxW, y1 + boxH / 2, xs[3], y1 + boxH / 2);
+
+  box(doc, xs[3], y2, boxW, boxH, '5  F4 artifacts', 'viewer-first + apps');
+  arrow(doc, xs[2] + boxW / 2, y1 + boxH, xs[3] + boxW / 2 - 12, y2);
+
+  box(doc, xs[1], y2, boxW, boxH, '6  F3 loop guard', 'per-pair cap 12');
+  arrow(doc, xs[1] + boxW / 2, y1 + boxH, xs[1] + boxW / 2, y2);
+
+  box(doc, xs[1], y3, boxW, boxH, 'F6 permissions', 'gated: T2 -> ADR -> S-5a', { fill: [0.97, 0.97, 0.97], stroke: PALETTE.gate, dashed: true });
+  box(doc, xs[2], y3, boxW, boxH, 'F7 memory seam', 'gated: T3 license + API', { fill: [0.97, 0.97, 0.97], stroke: PALETTE.gate, dashed: true });
+  arrow(doc, xs[1] + boxW / 2, y3, xs[1] + boxW / 2, y2 + boxH, { color: PALETTE.gate, dashed: true });
+  arrow(doc, xs[2] + boxW / 2, y3, xs[2] + boxW / 2, y2 + boxH, { color: PALETTE.gate, dashed: true });
+
+  doc.y = base + h;
+}
+
+function renderRoadmapDiagram(doc) {
+  doc.ensure(245);
+  const top = doc.y;
+  const left = MARGIN_X + 72;
+  const right = PAGE_W - MARGIN_X - 8;
+  const chartW = right - left;
+  const start = Date.UTC(2026, 11, 15);
+  const end = Date.UTC(2027, 2, 31);
+  const day = 86400000;
+  const xFor = d => left + ((d - start) / (end - start)) * chartW;
+  const date = s => Date.UTC(...s.split('-').map((v, i) => i === 1 ? Number(v) - 1 : Number(v)));
+
+  const axisY = top + 28;
+  doc.ops(`q ${rgb(PALETTE.rule)} RG 0.6 w ${left} ${PAGE_H - axisY} m ${right} ${PAGE_H - axisY} l S Q`);
+  const months = [
+    ['Dec 2026', '2026-12-01'], ['Jan 2027', '2027-01-01'], ['Feb 2027', '2027-02-01'], ['Mar 2027', '2027-03-01'],
+  ];
+  for (const [label, iso] of months) {
+    const x = xFor(date(iso));
+    doc.ops(`q ${rgb(PALETTE.rule)} RG 0.4 w ${x} ${PAGE_H - axisY} m ${x} ${PAGE_H - (axisY + 160)} l S Q`);
+    doc.y = axisY + 5;
+    doc.textLine(label, { font: FONT.regular, size: 6.8, color: PALETTE.muted, x: Math.min(x + 2, right - 38), leading: 8 });
+  }
+
+  const bars = [
+    ['F0 invite pilot', '2026-12-19', '2027-01-08', PALETTE.accent],
+    ['F5 membership', '2027-01-08', '2027-01-22', PALETTE.accent],
+    ['F1 onboarding', '2027-01-22', '2027-02-12', PALETTE.accent],
+    ['ST scheduled tasks', '2027-02-12', '2027-02-26', PALETTE.accent2],
+    ['F4 artifacts', '2027-02-26', '2027-03-12', PALETTE.accent2],
+    ['F3 loop guard', '2027-03-12', '2027-03-22', PALETTE.accent2],
+    ['F6 permissions (gated)', '2027-03-01', '2027-03-15', PALETTE.gate],
+    ['F7 memory (gated)', '2027-03-15', '2027-03-28', PALETTE.gate],
+  ];
+
+  bars.forEach(([label, from, to, color], i) => {
+    const y = axisY + 18 + i * 19;
+    doc.y = y - 4;
+    doc.textLine(label, { font: FONT.regular, size: 7, color: i >= 6 ? PALETTE.gate : PALETTE.ink, x: MARGIN_X, leading: 9 });
+    const x1 = xFor(date(from));
+    const x2 = xFor(date(to));
+    const dashed = i >= 6 ? '[3 3] 0 d' : '[] 0 d';
+    doc.ops(`q ${rgb(color)} rg ${dashed} ${x1} ${PAGE_H - (y + 9)} ${Math.max(4, x2 - x1)} 8 re f Q`);
+  });
+  doc.y = top + 210;
+}
+
+function renderCover(doc) {
+  doc.y = 80;
+  doc.ops(`q ${rgb(PALETTE.accent)} rg ${MARGIN_X} ${PAGE_H - 88} 8 8 re f Q`);
+  doc.y = 100;
+  doc.textLine('PRODUCT REQUIREMENTS', { font: FONT.bold, size: 9, color: PALETTE.accent, leading: 12 });
+  doc.y = 112;
+  doc.textLine('PRD Priority Ranking', { font: FONT.bold, size: 30, color: PALETTE.ink, leading: 36 });
+  doc.y = 150;
+  doc.textLine('Web-app-first product', { font: FONT.regular, size: 16, color: PALETTE.muted, leading: 21 });
+  doc.y = 184;
+  doc.textLine('2026-12-18  |  Decision  |  repo owner', { font: FONT.regular, size: 9.5, color: PALETTE.muted, leading: 13 });
+
+  doc.y = 208;
+  doc.para && doc.para;
+  doc.paragraph(
+    'What to PRD first: F0 invite pilot, F5 membership, F1 onboarding, ST scheduled tasks, F4 artifacts, F3 loop guard. F6 permissions and F7 memory stay trigger-gated.',
+    { size: 10.5, leading: 15, maxWidth: CONTENT_W - 20 }
+  );
+
+  // Ranked ladder on the cover.
+  const top = 270;
+  const items = [
+    ['1', 'F0 invite pilot', 'evidence + real cost/task'],
+    ['2', 'F5 membership', 'users, ownership, identity'],
+    ['3', 'F1 onboarding', 'stranger -> first PR'],
+    ['4', 'ST scheduled tasks', 'unattended microVM runs'],
+    ['5', 'F4 artifacts', 'viewer-first + data-backed apps'],
+    ['6', 'F3 loop guard', 'per-pair consecutive cap'],
+  ];
+  items.forEach(([n, title, sub], i) => {
+    const y = top + i * 42;
+    doc.ops(`q ${rgb(i < 4 ? [0.93, 0.96, 1] : [0.98, 0.96, 0.92])} rg ${MARGIN_X} ${PAGE_H - y - 32} ${CONTENT_W} 32 re f Q`);
+    doc.ops(`q ${rgb(PALETTE.accent)} rg ${MARGIN_X} ${PAGE_H - y - 32} 5 32 re f Q`);
+    doc.y = y + 8;
+    doc.textLine(n, { font: FONT.bold, size: 14, color: PALETTE.accent, x: MARGIN_X + 14, leading: 16 });
+    doc.textLine(title, { font: FONT.bold, size: 10.5, color: PALETTE.ink, x: MARGIN_X + 38, leading: 13 });
+    doc.y = y + 22;
+    doc.textLine(sub, { font: FONT.regular, size: 8, color: PALETTE.muted, x: MARGIN_X + 38, leading: 10 });
+  });
+
+  doc.y = top + items.length * 42 + 16;
+  doc.paragraph(
+    'Gated, not ranked: F6 permissions/vault waits for T2 -> grant-schema ADR -> S-5a; F7 memory waits for T3 (Siesta license + stable standalone API).',
+    { size: 8.6, leading: 11.5, color: PALETTE.gate }
+  );
+
+  doc.y = PAGE_H - 92;
+  doc.ops(`q ${rgb(PALETTE.rule)} RG 0.5 w ${MARGIN_X} ${PAGE_H - doc.y} m ${PAGE_W - MARGIN_X} ${PAGE_H - doc.y} l S Q`);
+  doc.y += 8;
+  doc.textLine('Companion source: docs/prd/2026-12-18-prd-priority-ranking.md', { font: FONT.regular, size: 7.5, color: PALETTE.muted, leading: 9 });
+  doc.textLine('Sources: ADR-0009 Rev 6, ADR-0012 trigger check, ADR-0011 RT-01.', { font: FONT.regular, size: 7.5, color: PALETTE.muted, leading: 9 });
+}
+
+function parseMarkdownBody(markdown) {
+  const lines = markdown.replace(/\r\n/g, '\n').split('\n');
+  const firstH2 = lines.findIndex(l => /^##\s+/.test(l));
+  const body = firstH2 >= 0 ? lines.slice(firstH2) : lines;
+  const blocks = [];
+  let i = 0;
+  while (i < body.length) {
+    const line = body[i];
+    if (/^\s*$/.test(line)) {
+      i++;
+      continue;
+    }
+    const fence = line.match(/^```(\w*)/);
+    if (fence) {
+      const lang = fence[1] || '';
+      const code = [];
+      i++;
+      while (i < body.length && !/^```/.test(body[i])) code.push(body[i++]);
+      i++;
+      blocks.push({ type: 'fence', lang, lines: code });
+      continue;
+    }
+    if (/^###\s+/.test(line)) {
+      blocks.push({ type: 'heading', level: 3, text: line.replace(/^###\s+/, '') });
+      i++;
+      continue;
+    }
+    if (/^##\s+/.test(line)) {
+      blocks.push({ type: 'heading', level: 2, text: line.replace(/^##\s+/, '') });
+      i++;
+      continue;
+    }
+    if (/^#\s+/.test(line)) {
+      blocks.push({ type: 'heading', level: 2, text: line.replace(/^#\s+/, '') });
+      i++;
+      continue;
+    }
+    if (/^\|/.test(line)) {
+      const rows = [];
+      while (i < body.length && /^\|/.test(body[i])) {
+        const raw = body[i].trim().replace(/^\|/, '').replace(/\|$/, '');
+        const cells = raw.split('|').map(c => c.trim());
+        const isSep = cells.every(c => /^:?-{2,}:?$/.test(c));
+        if (!isSep) rows.push(cells);
+        i++;
+      }
+      blocks.push({ type: 'table', rows });
+      continue;
+    }
+    if (/^\s*[-*]\s+/.test(line)) {
+      const match = line.match(/^(\s*)[-*]\s+(.*)$/);
+      const level = Math.min(2, Math.floor(match[1].length / 2));
+      let text = match[2];
+      i++;
+      while (i < body.length && /^\s{2,}\S/.test(body[i]) && !/^\s*[-*]\s+/.test(body[i]) && !/^\s*\d+\.\s+/.test(body[i]) && !/^\|/.test(body[i])) {
+        text += ' ' + body[i].trim();
+        i++;
+      }
+      blocks.push({ type: 'bullet', level, text });
+      continue;
+    }
+    const ordered = line.match(/^\s*(\d+)\.\s+(.*)$/);
+    if (ordered) {
+      let text = ordered[2];
+      i++;
+      while (i < body.length && /^\s{2,}\S/.test(body[i]) && !/^\s*[-*]\s+/.test(body[i]) && !/^\s*\d+\.\s+/.test(body[i]) && !/^\|/.test(body[i])) {
+        text += ' ' + body[i].trim();
+        i++;
+      }
+      blocks.push({ type: 'bullet', level: 0, orderedLabel: `${ordered[1]}.`, text });
+      continue;
+    }
+    if (/^---+$/.test(line.trim())) {
+      blocks.push({ type: 'rule' });
+      i++;
+      continue;
+    }
+    if (/^>\s+/.test(line.trim())) {
+      blocks.push({ type: 'paragraph', text: line.replace(/^>\s+/, ''), quote: true });
+      i++;
+      continue;
+    }
+    let text = line.trim();
+    i++;
+    while (i < body.length && !/^\s*$/.test(body[i]) && !/^#/.test(body[i]) && !/^```/.test(body[i]) && !/^\|/.test(body[i]) && !/^\s*[-*]\s+/.test(body[i]) && !/^\s*\d+\.\s+/.test(body[i]) && !/^---+$/.test(body[i].trim()) && !/^>\s+/.test(body[i].trim())) {
+      text += ' ' + body[i].trim();
+      i++;
+    }
+    blocks.push({ type: 'paragraph', text });
+  }
+  return blocks;
+}
+
+function renderDoc(doc, blocks) {
+  let firstH2 = true;
+  for (const block of blocks) {
+    if (block.type === 'heading' && block.level === 2) {
+      if (!firstH2) doc.newPage();
+      firstH2 = false;
+      doc.heading(block.text, 2);
+      continue;
+    }
+    if (block.type === 'heading') {
+      doc.heading(block.text, block.level);
+    } else if (block.type === 'paragraph') {
+      doc.paragraph(block.text, { color: block.quote ? PALETTE.muted : PALETTE.ink, size: block.quote ? 9.3 : 9.8 });
+    } else if (block.type === 'bullet') {
+      doc.bullet(block.text, block.level, block.orderedLabel);
+    } else if (block.type === 'rule') {
+      doc.spacer(2);
+      doc.rule();
+    } else if (block.type === 'table') {
+      doc.table(block.rows);
+    } else if (block.type === 'fence') {
+      if (block.lang === 'mermaid' && block.lines.join('\n').includes('flowchart')) {
+        doc.heading('Dependency and gate diagram', 3);
+        renderDependencyDiagram(doc);
+      } else if (block.lang === 'mermaid' && block.lines.join('\n').includes('gantt')) {
+        doc.heading('Specification sequence', 3);
+        renderRoadmapDiagram(doc);
+      } else {
+        doc.code(block.lines);
+      }
+    }
+  }
+}
+
+function serialize(doc) {
+  const objects = [];
+  const add = (body) => {
+    objects.push(body);
+    return objects.length;
+  };
+
+  add('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>'); // 1
+  add('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>'); // 2
+  add('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Oblique /Encoding /WinAnsiEncoding >>'); // 3
+  add('<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>'); // 4
+  const pagesObj = add(''); // 5 placeholder
+
+  const pageRefs = [];
+  doc.pages.forEach((ops, index) => {
+    const footer = [
+      `q ${rgb(PALETTE.rule)} RG 0.35 w ${MARGIN_X} ${PAGE_H - (PAGE_H - MARGIN_BOTTOM + 10)} m ${PAGE_W - MARGIN_X} ${PAGE_H - (PAGE_H - MARGIN_BOTTOM + 10)} l S Q`,
+      `BT /F1 7 Tf ${rgb(PALETTE.muted)} rg 1 0 0 1 ${MARGIN_X} ${PAGE_H - (PAGE_H - MARGIN_BOTTOM + 20)} Tm (${pdfString('PRD Priority Ranking - 2026-12-18')}) Tj ET`,
+      `BT /F1 7 Tf ${rgb(PALETTE.muted)} rg 1 0 0 1 ${PAGE_W - MARGIN_X - 44} ${PAGE_H - (PAGE_H - MARGIN_BOTTOM + 20)} Tm (${pdfString(`Page ${index + 1} / ${doc.pages.length}`)}) Tj ET`,
+    ].join('\n');
+    const stream = `${ops.join('\n')}\n${footer}\n`;
+    const contentObj = add(`<< /Length ${Buffer.byteLength(stream, 'latin1')} >>\nstream\n${stream}endstream`);
+    const pageObj = add(
+      `<< /Type /Page /Parent ${pagesObj} 0 R /MediaBox [0 0 ${PAGE_W} ${PAGE_H}] ` +
+      `/Resources << /Font << /F1 1 0 R /F2 2 0 R /F3 3 0 R /F4 4 0 R >> >> /Contents ${contentObj} 0 R >>`
+    );
+    pageRefs.push(pageObj);
+  });
+
+  objects[pagesObj - 1] = `<< /Type /Pages /Kids [${pageRefs.map(n => `${n} 0 R`).join(' ')}] /Count ${pageRefs.length} >>`;
+  const catalogObj = add(`<< /Type /Catalog /Pages ${pagesObj} 0 R >>`);
+
+  let out = '%PDF-1.4\n%\xe2\xe3\xcf\xd3\n';
+  const offsets = [0];
+  objects.forEach((body, index) => {
+    offsets.push(Buffer.byteLength(out, 'latin1'));
+    out += `${index + 1} 0 obj\n${body}\nendobj\n`;
+  });
+  const xrefOffset = Buffer.byteLength(out, 'latin1');
+  out += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (let i = 1; i <= objects.length; i++) {
+    out += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+  }
+  out += `trailer\n<< /Size ${objects.length + 1} /Root ${catalogObj} 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
+  return Buffer.from(out, 'latin1');
+}
+
+const markdown = fs.readFileSync(input, 'utf8');
+const doc = new Doc();
+renderCover(doc);
+doc.newPage();
+renderDoc(doc, parseMarkdownBody(markdown));
+const pdf = serialize(doc);
+fs.writeFileSync(output, pdf);
+console.log(`wrote ${path.relative(root, output)} (${doc.pages.length} pages, ${pdf.length} bytes)`);

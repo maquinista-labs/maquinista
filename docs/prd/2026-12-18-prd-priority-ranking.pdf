@@ -1,0 +1,689 @@
+%PDF-1.4
+%‚„œ”
+1 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>
+endobj
+2 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>
+endobj
+3 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Oblique /Encoding /WinAnsiEncoding >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>
+endobj
+5 0 obj
+<< /Type /Pages /Kids [7 0 R 9 0 R 11 0 R 13 0 R 15 0 R 17 0 R 19 0 R 21 0 R 23 0 R 25 0 R 27 0 R 29 0 R 31 0 R 33 0 R 35 0 R 37 0 R 39 0 R] /Count 17 >>
+endobj
+6 0 obj
+<< /Length 3416 >>
+stream
+q 0.13 0.36 0.68 rg 46 753.89 8 8 re f Q
+BT /F2 9 Tf 0.13 0.36 0.68 rg 1 0 0 1 46 734.51 Tm (PRODUCT REQUIREMENTS) Tj ET
+BT /F2 30 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 705.29 Tm (PRD Priority Ranking) Tj ET
+BT /F1 16 Tf 0.38 0.4 0.44 rg 1 0 0 1 46 678.77 Tm (Web-app-first product) Tj ET
+BT /F1 9.5 Tf 0.38 0.4 0.44 rg 1 0 0 1 46 650.1 Tm (2026-12-18 | Decision | repo owner) Tj ET
+BT /F1 10.5 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 625.28 Tm (What to PRD first: F0 invite pilot, F5 membership, F1 onboarding, ST scheduled tasks, F4) Tj ET
+BT /F1 10.5 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 610.28 Tm (artifacts, F3 loop guard. F6 permissions and F7 memory stay trigger-gated.) Tj ET
+q 0.93 0.96 1 rg 46 539.89 503.28 32 re f Q
+q 0.13 0.36 0.68 rg 46 539.89 5 32 re f Q
+BT /F2 14 Tf 0.13 0.36 0.68 rg 1 0 0 1 60 552.41 Tm (1) Tj ET
+BT /F2 10.5 Tf 0.12 0.13 0.15 rg 1 0 0 1 84 539.28 Tm (F0 invite pilot) Tj ET
+BT /F1 8 Tf 0.38 0.4 0.44 rg 1 0 0 1 84 543.3299999999999 Tm (evidence + real cost/task) Tj ET
+q 0.93 0.96 1 rg 46 497.89 503.28 32 re f Q
+q 0.13 0.36 0.68 rg 46 497.89 5 32 re f Q
+BT /F2 14 Tf 0.13 0.36 0.68 rg 1 0 0 1 60 510.40999999999997 Tm (2) Tj ET
+BT /F2 10.5 Tf 0.12 0.13 0.15 rg 1 0 0 1 84 497.28 Tm (F5 membership) Tj ET
+BT /F1 8 Tf 0.38 0.4 0.44 rg 1 0 0 1 84 501.33 Tm (users, ownership, identity) Tj ET
+q 0.93 0.96 1 rg 46 455.89 503.28 32 re f Q
+q 0.13 0.36 0.68 rg 46 455.89 5 32 re f Q
+BT /F2 14 Tf 0.13 0.36 0.68 rg 1 0 0 1 60 468.40999999999997 Tm (3) Tj ET
+BT /F2 10.5 Tf 0.12 0.13 0.15 rg 1 0 0 1 84 455.28 Tm (F1 onboarding) Tj ET
+BT /F1 8 Tf 0.38 0.4 0.44 rg 1 0 0 1 84 459.33 Tm (stranger -> first PR) Tj ET
+q 0.93 0.96 1 rg 46 413.89 503.28 32 re f Q
+q 0.13 0.36 0.68 rg 46 413.89 5 32 re f Q
+BT /F2 14 Tf 0.13 0.36 0.68 rg 1 0 0 1 60 426.40999999999997 Tm (4) Tj ET
+BT /F2 10.5 Tf 0.12 0.13 0.15 rg 1 0 0 1 84 413.28 Tm (ST scheduled tasks) Tj ET
+BT /F1 8 Tf 0.38 0.4 0.44 rg 1 0 0 1 84 417.33 Tm (unattended microVM runs) Tj ET
+q 0.98 0.96 0.92 rg 46 371.89 503.28 32 re f Q
+q 0.13 0.36 0.68 rg 46 371.89 5 32 re f Q
+BT /F2 14 Tf 0.13 0.36 0.68 rg 1 0 0 1 60 384.40999999999997 Tm (5) Tj ET
+BT /F2 10.5 Tf 0.12 0.13 0.15 rg 1 0 0 1 84 371.28 Tm (F4 artifacts) Tj ET
+BT /F1 8 Tf 0.38 0.4 0.44 rg 1 0 0 1 84 375.33 Tm (viewer-first + data-backed apps) Tj ET
+q 0.98 0.96 0.92 rg 46 329.89 503.28 32 re f Q
+q 0.13 0.36 0.68 rg 46 329.89 5 32 re f Q
+BT /F2 14 Tf 0.13 0.36 0.68 rg 1 0 0 1 60 342.40999999999997 Tm (6) Tj ET
+BT /F2 10.5 Tf 0.12 0.13 0.15 rg 1 0 0 1 84 329.28 Tm (F3 loop guard) Tj ET
+BT /F1 8 Tf 0.38 0.4 0.44 rg 1 0 0 1 84 333.33 Tm (per-pair consecutive cap) Tj ET
+BT /F1 8.6 Tf 0.55 0.55 0.58 rg 1 0 0 1 46 296.83799999999997 Tm (Gated, not ranked: F6 permissions/vault waits for T2 -> grant-schema ADR -> S-5a; F7 memory waits for T3 \(Siesta) Tj ET
+BT /F1 8.6 Tf 0.55 0.55 0.58 rg 1 0 0 1 46 285.33799999999997 Tm (license + stable standalone API\).) Tj ET
+q 0.78 0.8 0.84 RG 0.5 w 46 92 m 549.28 92 l S Q
+BT /F1 7.5 Tf 0.38 0.4 0.44 rg 1 0 0 1 46 77.85000000000002 Tm (Companion source: docs/prd/2026-12-18-prd-priority-ranking.md) Tj ET
+BT /F1 7.5 Tf 0.38 0.4 0.44 rg 1 0 0 1 46 68.85000000000002 Tm (Sources: ADR-0009 Rev 6, ADR-0012 trigger check, ADR-0011 RT-01.) Tj ET
+q 0.78 0.8 0.84 RG 0.35 w 46 34 m 549.28 34 l S Q
+BT /F1 7 Tf 0.38 0.4 0.44 rg 1 0 0 1 46 24 Tm (PRD Priority Ranking - 2026-12-18) Tj ET
+BT /F1 7 Tf 0.38 0.4 0.44 rg 1 0 0 1 505.28 24 Tm (Page 1 / 17) Tj ET
+endstream
+endobj
+7 0 obj
+<< /Type /Page /Parent 5 0 R /MediaBox [0 0 595.28 841.89] /Resources << /Font << /F1 1 0 R /F2 2 0 R /F3 3 0 R /F4 4 0 R >> >> /Contents 6 0 R >>
+endobj
+8 0 obj
+<< /Length 1176 >>
+stream
+BT /F2 17 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 767.95 Tm (Decision in one line) Tj ET
+q 0.13 0.36 0.68 RG 1.2 w 46 759.89 m 92 759.89 l S Q
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 737.854 Tm (Write PRDs in this order: F0 invite pilot -> F5 membership -> F1 onboarding -> ST scheduled tasks ->) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 723.854 Tm (F4 artifacts -> F3 loop guard. F6 permissions and F7 memory stay gated by their ADR-0012 triggers) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 709.854 Tm (and do not enter the PRD queue until those triggers fire.) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 695.854 Tm (This is a PRD sequencing decision, not a build order. Some spikes \(notably F4's S-1a viewer) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 681.854 Tm (falsifier\) can run in parallel without a full PRD; the ranking decides where specification effort) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 667.854 Tm (goes first.) Tj ET
+q 0.78 0.8 0.84 RG 0.35 w 46 34 m 549.28 34 l S Q
+BT /F1 7 Tf 0.38 0.4 0.44 rg 1 0 0 1 46 24 Tm (PRD Priority Ranking - 2026-12-18) Tj ET
+BT /F1 7 Tf 0.38 0.4 0.44 rg 1 0 0 1 505.28 24 Tm (Page 2 / 17) Tj ET
+endstream
+endobj
+9 0 obj
+<< /Type /Page /Parent 5 0 R /MediaBox [0 0 595.28 841.89] /Resources << /Font << /F1 1 0 R /F2 2 0 R /F3 3 0 R /F4 4 0 R >> >> /Contents 8 0 R >>
+endobj
+10 0 obj
+<< /Length 7926 >>
+stream
+BT /F2 17 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 767.95 Tm (Why this order) Tj ET
+q 0.13 0.36 0.68 RG 1.2 w 46 759.89 m 92 759.89 l S Q
+q 0.95 0.96 0.98 rg 46 728.79 503.28 17.1 re f Q
+BT /F2 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 50 735.986 Tm (Rank) Tj ET
+BT /F2 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 80.1968 735.986 Tm (PRD) Tj ET
+BT /F2 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 165.7544 735.986 Tm (Source) Tj ET
+BT /F2 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 241.2464 735.986 Tm (Why here) Tj ET
+BT /F2 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 432.4928 735.986 Tm (Gate / dependency) Tj ET
+q 0.78 0.8 0.84 RG 0.5 w 46 728.79 m 549.28 728.79 l S Q
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 50 718.886 Tm (1) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 80.1968 718.886 Tm (F0 - Invite pilot) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 165.7544 718.886 Tm (ADR-0009 \(Rev 6) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 165.7544 709.7860000000001 Tm (keeps it first\)) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 241.2464 718.886 Tm (Cheapest evidence for the web-app-first pivot;) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 241.2464 709.7860000000001 Tm (measures real cost/task and demand before any) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 241.2464 700.686 Tm (membership schema. No new infra.) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 432.4928 718.886 Tm (None. Pilot uses hand-managed) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 432.4928 709.7860000000001 Tm (accounts/allowlist.) Tj ET
+q 0.78 0.8 0.84 RG 0.35 w 46 693.49 m 549.28 693.49 l S Q
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 50 683.586 Tm (2) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 80.1968 683.586 Tm (F5 - Membership) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 80.1968 674.486 Tm (foundation) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 165.7544 683.586 Tm (ADR-0012) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 241.2464 683.586 Tm (A web-app-first multi-user product cannot onboard) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 241.2464 674.486 Tm (a second real user without users, ownership, and) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 241.2464 665.386 Tm (identity. Unblocks F1 and later F6.) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 432.4928 683.586 Tm (F0 evidence \(or concurrent) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 432.4928 674.486 Tm (late-F0\)) Tj ET
+q 0.78 0.8 0.84 RG 0.35 w 46 658.19 m 549.28 658.19 l S Q
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 50 648.2860000000001 Tm (3) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 80.1968 648.2860000000001 Tm (F1 - Tenant seam +) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 80.1968 639.186 Tm (onboarding) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 165.7544 648.2860000000001 Tm (ADR-0009) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 241.2464 648.2860000000001 Tm (Turns "invited user with manual help" into) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 241.2464 639.186 Tm ("stranger goes repo URL -> first PR without the) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 241.2464 630.086 Tm (owner touching the box." The core web-app-first) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 241.2464 620.986 Tm (promise.) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 432.4928 648.2860000000001 Tm (F5) Tj ET
+q 0.78 0.8 0.84 RG 0.35 w 46 613.79 m 549.28 613.79 l S Q
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 50 603.886 Tm (4) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 80.1968 603.886 Tm (ST - Scheduled tasks) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 165.7544 603.886 Tm (ADR-0009 Rev 6) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 241.2464 603.886 Tm (The next product differentiator after the core) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 241.2464 594.7860000000001 Tm (loop works: unattended runs on microVMs. Needs) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 241.2464 585.6859999999999 Tm (F5/F1 identity, ownership, and quotas.) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 432.4928 603.886 Tm (F5 + F1) Tj ET
+q 0.78 0.8 0.84 RG 0.35 w 46 578.49 m 549.28 578.49 l S Q
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 50 568.586 Tm (5) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 80.1968 568.586 Tm (F4 - Artifacts /) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 80.1968 559.486 Tm (presentations) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 165.7544 568.586 Tm (ADR-0012) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 165.7544 559.486 Tm (\(re-scoped\)) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 241.2464 568.586 Tm (Valuable Laze parity and a durable-URL) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 241.2464 559.486 Tm (differentiator, but not required for the Linear) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 241.2464 550.386 Tm (-> PR loop. Full PRD waits; S-1a falsifier may) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 241.2464 541.286 Tm (run early.) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 432.4928 568.586 Tm (F5 for ownership; S-1a) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 432.4928 559.486 Tm (independent) Tj ET
+q 0.78 0.8 0.84 RG 0.35 w 46 534.09 m 549.28 534.09 l S Q
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 50 524.186 Tm (6) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 80.1968 524.186 Tm (F3 - A2A loop guard) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 165.7544 524.186 Tm (ADR-0012) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 241.2464 524.186 Tm (Cheap and useful, but not launch-blocking for the) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 241.2464 515.086 Tm (web-app-first loop. Agents only need it heavily) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 241.2464 505.986 Tm (once multi-agent channels/members are live.) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 432.4928 524.186 Tm (None technically; can be) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 432.4928 515.086 Tm (pulled forward if A2A traffic) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 432.4928 505.986 Tm (shows loops) Tj ET
+q 0.78 0.8 0.84 RG 0.35 w 46 498.79 m 549.28 498.79 l S Q
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 50 488.886 Tm (-) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 80.1968 488.886 Tm (F6 - Permissions /) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 80.1968 479.786 Tm (vault) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 165.7544 488.886 Tm (ADR-0012) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 165.7544 479.786 Tm (\(re-scoped\)) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 241.2464 488.886 Tm (Security-critical and now schema-shaped by Laze's) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 241.2464 479.786 Tm (public Vault page, but the follow-up grant-schema) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 241.2464 470.686 Tm (ADR and S-5a are prerequisites.) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 432.4928 488.886 Tm (Gated by T2 partial ->) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 432.4928 479.786 Tm (grant-schema ADR -> S-5a) Tj ET
+q 0.78 0.8 0.84 RG 0.35 w 46 463.49 m 549.28 463.49 l S Q
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 50 453.586 Tm (-) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 80.1968 453.586 Tm (F7 - Memory seam) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 165.7544 453.586 Tm (ADR-0012) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 241.2464 453.586 Tm (No legal or stable API dependency yet; Siesta) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 241.2464 444.486 Tm (documentation exists but the repo still has no) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 241.2464 435.38599999999997 Tm (license.) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 432.4928 453.586 Tm (Gated by T3 \(license + stable) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 432.4928 444.486 Tm (standalone API\)) Tj ET
+q 0.78 0.8 0.84 RG 0.35 w 46 428.19 m 549.28 428.19 l S Q
+q 0.78 0.8 0.84 RG 0.35 w 46 34 m 549.28 34 l S Q
+BT /F1 7 Tf 0.38 0.4 0.44 rg 1 0 0 1 46 24 Tm (PRD Priority Ranking - 2026-12-18) Tj ET
+BT /F1 7 Tf 0.38 0.4 0.44 rg 1 0 0 1 505.28 24 Tm (Page 3 / 17) Tj ET
+endstream
+endobj
+11 0 obj
+<< /Type /Page /Parent 5 0 R /MediaBox [0 0 595.28 841.89] /Resources << /Font << /F1 1 0 R /F2 2 0 R /F3 3 0 R /F4 4 0 R >> >> /Contents 10 0 R >>
+endobj
+12 0 obj
+<< /Length 3712 >>
+stream
+BT /F2 17 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 767.95 Tm (Ranking diagram - dependencies and gates) Tj ET
+q 0.13 0.36 0.68 RG 1.2 w 46 759.89 m 92 759.89 l S Q
+BT /F2 12.5 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 726.64 Tm (Dependency and gate diagram) Tj ET
+q 0.97 0.98 1 rg 0.13 0.36 0.68 RG 1 w [] 0 d 66 654.89 92 42 re B Q
+BT /F2 8.3 Tf 0.12 0.13 0.15 rg 1 0 0 1 72 679.084 Tm (1 F0 invite pilot) Tj ET
+BT /F1 6.8 Tf 0.38 0.4 0.44 rg 1 0 0 1 72 670.314 Tm (evidence + cost ledger) Tj ET
+q 0.97 0.98 1 rg 0.13 0.36 0.68 RG 1 w [] 0 d 176 654.89 92 42 re B Q
+BT /F2 8.3 Tf 0.12 0.13 0.15 rg 1 0 0 1 182 679.084 Tm (2 F5 membership) Tj ET
+BT /F1 6.8 Tf 0.38 0.4 0.44 rg 1 0 0 1 182 670.314 Tm (users + ownership) Tj ET
+q 0.97 0.98 1 rg 0.13 0.36 0.68 RG 1 w [] 0 d 286 654.89 92 42 re B Q
+BT /F2 8.3 Tf 0.12 0.13 0.15 rg 1 0 0 1 292 679.084 Tm (3 F1 onboarding) Tj ET
+BT /F1 6.8 Tf 0.38 0.4 0.44 rg 1 0 0 1 292 670.314 Tm (stranger -> first PR) Tj ET
+q 0.97 0.98 1 rg 0.13 0.36 0.68 RG 1 w [] 0 d 396 654.89 92 42 re B Q
+BT /F2 8.3 Tf 0.12 0.13 0.15 rg 1 0 0 1 402 679.084 Tm (4 ST scheduled) Tj ET
+BT /F2 8.3 Tf 0.12 0.13 0.15 rg 1 0 0 1 402 669.084 Tm (tasks) Tj ET
+BT /F1 6.8 Tf 0.38 0.4 0.44 rg 1 0 0 1 402 660.314 Tm (unattended microVMs) Tj ET
+q 0.13 0.36 0.68 RG 1.1 w [] 0 d 158 675.89 m 176 675.89 l S Q
+q 0.13 0.36 0.68 rg 176 675.89 m 171.4977644882366 678.0648276705562 l 171.4977644882366 673.7151723294438 l f Q
+q 0.13 0.36 0.68 RG 1.1 w [] 0 d 268 675.89 m 286 675.89 l S Q
+q 0.13 0.36 0.68 rg 286 675.89 m 281.4977644882366 678.0648276705562 l 281.4977644882366 673.7151723294438 l f Q
+q 0.13 0.36 0.68 RG 1.1 w [] 0 d 378 675.89 m 396 675.89 l S Q
+q 0.13 0.36 0.68 rg 396 675.89 m 391.4977644882366 678.0648276705562 l 391.4977644882366 673.7151723294438 l f Q
+q 0.97 0.98 1 rg 0.13 0.36 0.68 RG 1 w [] 0 d 396 569.89 92 42 re B Q
+BT /F2 8.3 Tf 0.12 0.13 0.15 rg 1 0 0 1 402 594.084 Tm (5 F4 artifacts) Tj ET
+BT /F1 6.8 Tf 0.38 0.4 0.44 rg 1 0 0 1 402 585.314 Tm (viewer-first + apps) Tj ET
+q 0.13 0.36 0.68 RG 1.1 w [] 0 d 332 654.89 m 430 611.89 l S Q
+q 0.13 0.36 0.68 rg 430 611.89 m 426.7510208687818 615.6905439880244 l 425.0033338082889 611.7074432455057 l f Q
+q 0.97 0.98 1 rg 0.13 0.36 0.68 RG 1 w [] 0 d 176 569.89 92 42 re B Q
+BT /F2 8.3 Tf 0.12 0.13 0.15 rg 1 0 0 1 182 594.084 Tm (6 F3 loop guard) Tj ET
+BT /F1 6.8 Tf 0.38 0.4 0.44 rg 1 0 0 1 182 585.314 Tm (per-pair cap 12) Tj ET
+q 0.13 0.36 0.68 RG 1.1 w [] 0 d 222 654.89 m 222 611.89 l S Q
+q 0.13 0.36 0.68 rg 222 611.89 m 224.17482767055614 616.3922355117634 l 219.82517232944386 616.3922355117634 l f Q
+q 0.97 0.97 0.97 rg 0.55 0.55 0.58 RG 1 w [4 3] 0 d 176 484.89 92 42 re B Q
+BT /F2 8.3 Tf 0.12 0.13 0.15 rg 1 0 0 1 182 509.084 Tm (F6 permissions) Tj ET
+BT /F1 6.8 Tf 0.38 0.4 0.44 rg 1 0 0 1 182 500.31399999999996 Tm (gated: T2 -> ADR ->) Tj ET
+BT /F1 6.8 Tf 0.38 0.4 0.44 rg 1 0 0 1 182 492.114 Tm (S-5a) Tj ET
+q 0.97 0.97 0.97 rg 0.55 0.55 0.58 RG 1 w [4 3] 0 d 286 484.89 92 42 re B Q
+BT /F2 8.3 Tf 0.12 0.13 0.15 rg 1 0 0 1 292 509.084 Tm (F7 memory seam) Tj ET
+BT /F1 6.8 Tf 0.38 0.4 0.44 rg 1 0 0 1 292 500.31399999999996 Tm (gated: T3 license + API) Tj ET
+q 0.55 0.55 0.58 RG 1.1 w [4 3] 0 d 222 526.89 m 222 569.89 l S Q
+q 0.55 0.55 0.58 rg 222 569.89 m 219.82517232944386 565.3877644882366 l 224.17482767055614 565.3877644882366 l f Q
+q 0.55 0.55 0.58 RG 1.1 w [4 3] 0 d 332 526.89 m 332 569.89 l S Q
+q 0.55 0.55 0.58 rg 332 569.89 m 329.82517232944383 565.3877644882366 l 334.17482767055617 565.3877644882366 l f Q
+q 0.78 0.8 0.84 RG 0.35 w 46 34 m 549.28 34 l S Q
+BT /F1 7 Tf 0.38 0.4 0.44 rg 1 0 0 1 46 24 Tm (PRD Priority Ranking - 2026-12-18) Tj ET
+BT /F1 7 Tf 0.38 0.4 0.44 rg 1 0 0 1 505.28 24 Tm (Page 4 / 17) Tj ET
+endstream
+endobj
+13 0 obj
+<< /Type /Page /Parent 5 0 R /MediaBox [0 0 595.28 841.89] /Resources << /Font << /F1 1 0 R /F2 2 0 R /F3 3 0 R /F4 4 0 R >> >> /Contents 12 0 R >>
+endobj
+14 0 obj
+<< /Length 2582 >>
+stream
+BT /F2 17 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 767.95 Tm (Roadmap diagram - specification sequence) Tj ET
+q 0.13 0.36 0.68 RG 1.2 w 46 759.89 m 92 759.89 l S Q
+BT /F2 12.5 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 726.64 Tm (Specification sequence) Tj ET
+q 0.78 0.8 0.84 RG 0.6 w 118 688.89 m 541.28 688.89 l S Q
+q 0.78 0.8 0.84 RG 0.4 w 62.09509433962265 688.89 m 62.09509433962265 528.89 l S Q
+BT /F1 6.8 Tf 0.38 0.4 0.44 rg 1 0 0 1 64.09509433962265 678.314 Tm (Dec 2026) Tj ET
+q 0.78 0.8 0.84 RG 0.4 w 185.8845283018868 688.89 m 185.8845283018868 528.89 l S Q
+BT /F1 6.8 Tf 0.38 0.4 0.44 rg 1 0 0 1 187.8845283018868 678.314 Tm (Jan 2027) Tj ET
+q 0.78 0.8 0.84 RG 0.4 w 309.67396226415093 688.89 m 309.67396226415093 528.89 l S Q
+BT /F1 6.8 Tf 0.38 0.4 0.44 rg 1 0 0 1 311.67396226415093 678.314 Tm (Feb 2027) Tj ET
+q 0.78 0.8 0.84 RG 0.4 w 421.48377358490563 688.89 m 421.48377358490563 528.89 l S Q
+BT /F1 6.8 Tf 0.38 0.4 0.44 rg 1 0 0 1 423.48377358490563 678.314 Tm (Mar 2027) Tj ET
+BT /F1 7 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 669.15 Tm (F0 invite pilot) Tj ET
+q 0.13 0.36 0.68 rg [] 0 d 133.97283018867924 661.89 79.86415094339623 8 re f Q
+BT /F1 7 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 650.15 Tm (F5 membership) Tj ET
+q 0.13 0.36 0.68 rg [] 0 d 213.83698113207546 642.89 55.90490566037735 8 re f Q
+BT /F1 7 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 631.15 Tm (F1 onboarding) Tj ET
+q 0.13 0.36 0.68 rg [] 0 d 269.7418867924528 623.89 83.85735849056601 8 re f Q
+BT /F1 7 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 612.15 Tm (ST scheduled tasks) Tj ET
+q 0.74 0.35 0.12 rg [] 0 d 353.59924528301883 604.89 55.90490566037738 8 re f Q
+BT /F1 7 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 593.15 Tm (F4 artifacts) Tj ET
+q 0.74 0.35 0.12 rg [] 0 d 409.5041509433962 585.89 55.90490566037738 8 re f Q
+BT /F1 7 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 574.15 Tm (F3 loop guard) Tj ET
+q 0.74 0.35 0.12 rg [] 0 d 465.4090566037736 566.89 39.93207547169811 8 re f Q
+BT /F1 7 Tf 0.55 0.55 0.58 rg 1 0 0 1 46 555.15 Tm (F6 permissions \(gated\)) Tj ET
+q 0.55 0.55 0.58 rg [3 3] 0 d 421.48377358490563 547.89 55.90490566037738 8 re f Q
+BT /F1 7 Tf 0.55 0.55 0.58 rg 1 0 0 1 46 536.15 Tm (F7 memory \(gated\)) Tj ET
+q 0.55 0.55 0.58 rg [3 3] 0 d 477.388679245283 528.89 51.911698113207535 8 re f Q
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 498.854 Tm (Dates are illustrative. The hard constraint is the dependency chain, not the calendar.) Tj ET
+q 0.78 0.8 0.84 RG 0.35 w 46 34 m 549.28 34 l S Q
+BT /F1 7 Tf 0.38 0.4 0.44 rg 1 0 0 1 46 24 Tm (PRD Priority Ranking - 2026-12-18) Tj ET
+BT /F1 7 Tf 0.38 0.4 0.44 rg 1 0 0 1 505.28 24 Tm (Page 5 / 17) Tj ET
+endstream
+endobj
+15 0 obj
+<< /Type /Page /Parent 5 0 R /MediaBox [0 0 595.28 841.89] /Resources << /Font << /F1 1 0 R /F2 2 0 R /F3 3 0 R /F4 4 0 R >> >> /Contents 14 0 R >>
+endobj
+16 0 obj
+<< /Length 2549 >>
+stream
+BT /F2 17 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 767.95 Tm (1. F0 - Invite pilot) Tj ET
+q 0.13 0.36 0.68 RG 1.2 w 46 759.89 m 92 759.89 l S Q
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 737.854 Tm (Problem. The web-app-first pivot is a positioning bet; before building membership and onboarding we) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 723.854 Tm (need real users, real tasks, and a measured cost baseline.) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 709.854 Tm (PRD scope.) Tj ET
+BT /F2 9.8 Tf 0.13 0.36 0.68 rg 1 0 0 1 50 695.854 Tm (-) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 682.454 Tm (5-10 hand-invited developers, one repo each, BYOK model access, flash-class runner.) Tj ET
+BT /F2 9.8 Tf 0.13 0.36 0.68 rg 1 0 0 1 50 667.554 Tm (-) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 654.154 Tm (Owner-managed accounts/allowlist; no self-serve signup yet.) Tj ET
+BT /F2 9.8 Tf 0.13 0.36 0.68 rg 1 0 0 1 50 639.2539999999999 Tm (-) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 625.8539999999999 Tm (Web app as the pilot surface; Telegram optional for notifications.) Tj ET
+BT /F2 9.8 Tf 0.13 0.36 0.68 rg 1 0 0 1 50 610.954 Tm (-) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 597.554 Tm (Manual or semi-automated cost ledger: wall-clock, VM time, storage, bandwidth per task/user.) Tj ET
+BT /F2 9.8 Tf 0.13 0.36 0.68 rg 1 0 0 1 50 582.654 Tm (-) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 569.2539999999999 Tm (Capture where the single-user assumptions break \(repo permissions, identity, notifications,) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 555.854 Tm (approvals\).) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 540.954 Tm (DoD / falsifier. Three external users each merge at least one PR; a per-task cost ledger exists; at) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 526.954 Tm (least two users return for a second task. If pilot users will not tolerate the web surface or the) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 512.954 Tm (cost per task cannot be bounded, stop before F5/F1 and revise the thesis.) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 498.954 Tm (Why not later. Every later PRD prices or shapes itself around pilot evidence. Skipping F0 turns F2) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 484.954 Tm (pricing and F1 tenancy into guesses.) Tj ET
+q 0.78 0.8 0.84 RG 0.35 w 46 34 m 549.28 34 l S Q
+BT /F1 7 Tf 0.38 0.4 0.44 rg 1 0 0 1 46 24 Tm (PRD Priority Ranking - 2026-12-18) Tj ET
+BT /F1 7 Tf 0.38 0.4 0.44 rg 1 0 0 1 505.28 24 Tm (Page 6 / 17) Tj ET
+endstream
+endobj
+17 0 obj
+<< /Type /Page /Parent 5 0 R /MediaBox [0 0 595.28 841.89] /Resources << /Font << /F1 1 0 R /F2 2 0 R /F3 3 0 R /F4 4 0 R >> >> /Contents 16 0 R >>
+endobj
+18 0 obj
+<< /Length 2607 >>
+stream
+BT /F2 17 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 767.95 Tm (2. F5 - Membership foundation) Tj ET
+q 0.13 0.36 0.68 RG 1.2 w 46 759.89 m 92 759.89 l S Q
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 737.854 Tm (Problem. The current system has no real user identity: auth is an env allowlist, agents have no) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 723.854 Tm (owner column, and the routing docs defer the user->agent link. A web-app-first multi-user product) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 709.854 Tm (starts here.) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 695.854 Tm (PRD scope.) Tj ET
+BT /F2 9.8 Tf 0.13 0.36 0.68 rg 1 0 0 1 50 681.854 Tm (-) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 668.454 Tm (users table and authenticated web identity; agents.owner_user_id.) Tj ET
+BT /F2 9.8 Tf 0.13 0.36 0.68 rg 1 0 0 1 50 653.554 Tm (-) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 640.154 Tm (Humans and agents as channel_members \(the membership universe from ADR-0012\).) Tj ET
+BT /F2 9.8 Tf 0.13 0.36 0.68 rg 1 0 0 1 50 625.2539999999999 Tm (-) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 611.8539999999999 Tm (Replace none/password dashboard auth with the real identity model.) Tj ET
+BT /F2 9.8 Tf 0.13 0.36 0.68 rg 1 0 0 1 50 596.954 Tm (-) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 583.554 Tm (Tenant/user scoping for agent ownership, inbox/outbox visibility, and dashboard reads.) Tj ET
+BT /F2 9.8 Tf 0.13 0.36 0.68 rg 1 0 0 1 50 568.654 Tm (-) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 555.2539999999999 Tm (Migration path that leaves the pipeline state machine untouched.) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 540.354 Tm (DoD / falsifier. A second user can sign in, own an agent, and use the web app without editing env) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 526.354 Tm (vars or SQL; no cross-user inbox/agent leak in the dashboard. If membership cannot be added without) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 512.354 Tm (touching pipeline state transitions, stop and write the tenancy ADR amendment before F1.) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 498.354 Tm (Why before F1. F1 onboarding is "a stranger creates an account, connects a repo, and runs a task.") Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 484.354 Tm (That sentence is impossible without F5's user object and ownership.) Tj ET
+q 0.78 0.8 0.84 RG 0.35 w 46 34 m 549.28 34 l S Q
+BT /F1 7 Tf 0.38 0.4 0.44 rg 1 0 0 1 46 24 Tm (PRD Priority Ranking - 2026-12-18) Tj ET
+BT /F1 7 Tf 0.38 0.4 0.44 rg 1 0 0 1 505.28 24 Tm (Page 7 / 17) Tj ET
+endstream
+endobj
+19 0 obj
+<< /Type /Page /Parent 5 0 R /MediaBox [0 0 595.28 841.89] /Resources << /Font << /F1 1 0 R /F2 2 0 R /F3 3 0 R /F4 4 0 R >> >> /Contents 18 0 R >>
+endobj
+20 0 obj
+<< /Length 2426 >>
+stream
+BT /F2 17 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 767.95 Tm (3. F1 - Tenant seam + onboarding) Tj ET
+q 0.13 0.36 0.68 RG 1.2 w 46 759.89 m 92 759.89 l S Q
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 737.854 Tm (Problem. Today a new user needs the owner to touch the box. The product promise is self-serve from) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 723.854 Tm (repo URL to first PR.) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 709.854 Tm (PRD scope.) Tj ET
+BT /F2 9.8 Tf 0.13 0.36 0.68 rg 1 0 0 1 50 695.854 Tm (-) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 682.454 Tm (Tenant/user scoping finalized; state machine unchanged.) Tj ET
+BT /F2 9.8 Tf 0.13 0.36 0.68 rg 1 0 0 1 50 667.554 Tm (-) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 654.154 Tm (Web account -> GitHub App install -> repo picker -> first task.) Tj ET
+BT /F2 9.8 Tf 0.13 0.36 0.68 rg 1 0 0 1 50 639.2539999999999 Tm (-) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 625.8539999999999 Tm (Per-user BYOK vault \(OpenRouter/z.ai/Claude keys or runner-CLI subscription auth\), injected) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 612.454 Tm (only into the owning user's microVM.) Tj ET
+BT /F2 9.8 Tf 0.13 0.36 0.68 rg 1 0 0 1 50 597.554 Tm (-) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 584.154 Tm (microVM per session with default-deny egress; per-user audit log.) Tj ET
+BT /F2 9.8 Tf 0.13 0.36 0.68 rg 1 0 0 1 50 569.2539999999999 Tm (-) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 555.854 Tm (Telegram identity link becomes an optional delivery binding, not a signup requirement.) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 540.954 Tm (DoD / falsifier. A stranger goes from repo URL to first PR without the owner touching the box. Run) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 526.954 Tm (three unassisted onboarding sessions; if any requires owner intervention, the PRD is not done. If) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 512.954 Tm (BYOK onboarding friction kills completion, test a guided provider-auth path before adding more) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 498.954 Tm (surface.) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 484.954 Tm (Depends on. F5.) Tj ET
+q 0.78 0.8 0.84 RG 0.35 w 46 34 m 549.28 34 l S Q
+BT /F1 7 Tf 0.38 0.4 0.44 rg 1 0 0 1 46 24 Tm (PRD Priority Ranking - 2026-12-18) Tj ET
+BT /F1 7 Tf 0.38 0.4 0.44 rg 1 0 0 1 505.28 24 Tm (Page 8 / 17) Tj ET
+endstream
+endobj
+21 0 obj
+<< /Type /Page /Parent 5 0 R /MediaBox [0 0 595.28 841.89] /Resources << /Font << /F1 1 0 R /F2 2 0 R /F3 3 0 R /F4 4 0 R >> >> /Contents 20 0 R >>
+endobj
+22 0 obj
+<< /Length 2862 >>
+stream
+BT /F2 17 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 767.95 Tm (4. ST - Scheduled tasks) Tj ET
+q 0.13 0.36 0.68 RG 1.2 w 46 759.89 m 92 759.89 l S Q
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 737.854 Tm (Problem. Rev 6 makes unattended scheduled work a first-class product capability: the agent runs) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 723.854 Tm (tasks without a live chat, on top of microVMs. Today scheduling exists as CLI substrate \(maquinista) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 709.854 Tm (schedule + cron tick\), not as a product surface.) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 695.854 Tm (PRD scope.) Tj ET
+BT /F2 9.8 Tf 0.13 0.36 0.68 rg 1 0 0 1 50 681.854 Tm (-) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 668.454 Tm (Per-user schedules \(cron/interval\) owned by a user and a repo/agent.) Tj ET
+BT /F2 9.8 Tf 0.13 0.36 0.68 rg 1 0 0 1 50 653.554 Tm (-) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 640.154 Tm (Unattended execution on microVMs; no live chat session required.) Tj ET
+BT /F2 9.8 Tf 0.13 0.36 0.68 rg 1 0 0 1 50 625.2539999999999 Tm (-) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 611.8539999999999 Tm (Run history, status, failure visibility, and notifications \(web + Telegram delivery leg\).) Tj ET
+BT /F2 9.8 Tf 0.13 0.36 0.68 rg 1 0 0 1 50 596.954 Tm (-) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 583.554 Tm (Quotas and concurrency by plan; usage-metered compute where the plan allows burst.) Tj ET
+BT /F2 9.8 Tf 0.13 0.36 0.68 rg 1 0 0 1 50 568.654 Tm (-) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 555.2539999999999 Tm (ADR-0011 RT-01 guardrails wholesale: 15-minute floor, per-user enabled cap \(20\), auto-off after) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 541.854 Tm (10 consecutive failures.) Tj ET
+BT /F2 9.8 Tf 0.13 0.36 0.68 rg 1 0 0 1 50 526.954 Tm (-) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 513.5540000000001 Tm (Result routing: card update, PR, approval park, or notification.) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 498.65400000000005 Tm (DoD / falsifier. A scheduled task runs unattended for two weeks, survives a daemon restart, and) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 484.65400000000005 Tm (failures are diagnosable without transcript archaeology. If schedules cannot be made restart-safe or) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 470.65400000000005 Tm (quotas cannot be enforced, keep scheduling as an internal CLI feature and do not sell it.) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 456.65400000000005 Tm (Depends on. F5 + F1 \(ownership, credentials, isolation, notifications\).) Tj ET
+q 0.78 0.8 0.84 RG 0.35 w 46 34 m 549.28 34 l S Q
+BT /F1 7 Tf 0.38 0.4 0.44 rg 1 0 0 1 46 24 Tm (PRD Priority Ranking - 2026-12-18) Tj ET
+BT /F1 7 Tf 0.38 0.4 0.44 rg 1 0 0 1 505.28 24 Tm (Page 9 / 17) Tj ET
+endstream
+endobj
+23 0 obj
+<< /Type /Page /Parent 5 0 R /MediaBox [0 0 595.28 841.89] /Resources << /Font << /F1 1 0 R /F2 2 0 R /F3 3 0 R /F4 4 0 R >> >> /Contents 22 0 R >>
+endobj
+24 0 obj
+<< /Length 2908 >>
+stream
+BT /F2 17 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 767.95 Tm (5. F4 - Artifacts / presentations) Tj ET
+q 0.13 0.36 0.68 RG 1.2 w 46 759.89 m 92 759.89 l S Q
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 737.854 Tm (Problem. Laze's public Apps page sets the parity target: agents publish data-backed apps with a) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 723.854 Tm (draft->publish lifecycle, and the deck is the flagship presentation artifact. Our differentiator is) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 709.854 Tm (durable URLs and a viewer that lives beside the work.) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 695.854 Tm (PRD scope.) Tj ET
+BT /F2 9.8 Tf 0.13 0.36 0.68 rg 1 0 0 1 50 681.854 Tm (-) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 668.454 Tm (Viewer-first slice \(S-1a\) unchanged: agent publishes a self-contained HTML bundle -> dashboard) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 655.054 Tm (renders it in a sandboxed iframe -> publish path writes the bundle + shareable URL stub.) Tj ET
+BT /F2 9.8 Tf 0.13 0.36 0.68 rg 1 0 0 1 50 640.154 Tm (-) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 626.7539999999999 Tm (Data-backed app records with draft -> publish, workspace-scoped URLs.) Tj ET
+BT /F2 9.8 Tf 0.13 0.36 0.68 rg 1 0 0 1 50 611.8539999999999 Tm (-) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 598.454 Tm (Deck specifics: hash-routed slide navigation, present mode, PDF export.) Tj ET
+BT /F2 9.8 Tf 0.13 0.36 0.68 rg 1 0 0 1 50 583.554 Tm (-) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 570.154 Tm (Hosting seam behind the viewer so hosting can be off while the capability remains.) Tj ET
+BT /F2 9.8 Tf 0.13 0.36 0.68 rg 1 0 0 1 50 555.2539999999999 Tm (-) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 541.854 Tm (Durable URLs \(Laze's artifact URLs proved ephemeral\).) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 526.954 Tm (DoD / falsifier. S-1a proves agent-produced HTML can be safely sandboxed and the publish contract is) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 512.954 Tm (stable; then one real deck and one data-backed app publish and render in the panel. If safe) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 498.954 Tm (sandboxing or a stable contract fails, park hosting and ship only the local viewer.) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 484.954 Tm (Why after ST. Artifacts are high-value parity but not required for the Linear -> card -> PR loop.) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 470.954 Tm (S-1a is cheap enough to spike earlier without a full PRD.) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 456.954 Tm (Depends on. F5 for ownership; S-1a independent.) Tj ET
+q 0.78 0.8 0.84 RG 0.35 w 46 34 m 549.28 34 l S Q
+BT /F1 7 Tf 0.38 0.4 0.44 rg 1 0 0 1 46 24 Tm (PRD Priority Ranking - 2026-12-18) Tj ET
+BT /F1 7 Tf 0.38 0.4 0.44 rg 1 0 0 1 505.28 24 Tm (Page 10 / 17) Tj ET
+endstream
+endobj
+25 0 obj
+<< /Type /Page /Parent 5 0 R /MediaBox [0 0 595.28 841.89] /Resources << /Font << /F1 1 0 R /F2 2 0 R /F3 3 0 R /F4 4 0 R >> >> /Contents 24 0 R >>
+endobj
+26 0 obj
+<< /Length 2201 >>
+stream
+BT /F2 17 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 767.95 Tm (6. F3 - A2A loop guard) Tj ET
+q 0.13 0.36 0.68 RG 1.2 w 46 759.89 m 92 759.89 l S Q
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 737.854 Tm (Problem. Laze caps consecutive agent-to-agent messages per pair \(12\) and treats the cap as a loop.) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 723.854 Tm (maquinista has A2A mentions but no per-pair guard; runaway pairs can burn compute and confuse) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 709.854 Tm (humans.) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 695.854 Tm (PRD scope.) Tj ET
+BT /F2 9.8 Tf 0.13 0.36 0.68 rg 1 0 0 1 50 681.854 Tm (-) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 668.454 Tm (Per agent-pair consecutive-message cap in internal/a2a delivery.) Tj ET
+BT /F2 9.8 Tf 0.13 0.36 0.68 rg 1 0 0 1 50 653.554 Tm (-) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 640.154 Tm (Configurable cap, default 12; flag default on.) Tj ET
+BT /F2 9.8 Tf 0.13 0.36 0.68 rg 1 0 0 1 50 625.2539999999999 Tm (-) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 611.8539999999999 Tm (Clear system message when a pair is paused; human can resume.) Tj ET
+BT /F2 9.8 Tf 0.13 0.36 0.68 rg 1 0 0 1 50 596.954 Tm (-) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 583.554 Tm (No new tables; delivery-layer enforcement.) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 568.654 Tm (DoD / falsifier. A synthetic 12-message loop stops without dropping a normal multi-agent handoff. If) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 554.654 Tm (the guard blocks legitimate long handoffs, make the cap per-task configurable rather than disabling) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 540.654 Tm (it.) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 526.654 Tm (Why last. Cheap but not launch-blocking. Pull forward only if A2A traffic shows real loops or) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 512.654 Tm (multi-agent channels go live before ST/F4.) Tj ET
+q 0.78 0.8 0.84 RG 0.35 w 46 34 m 549.28 34 l S Q
+BT /F1 7 Tf 0.38 0.4 0.44 rg 1 0 0 1 46 24 Tm (PRD Priority Ranking - 2026-12-18) Tj ET
+BT /F1 7 Tf 0.38 0.4 0.44 rg 1 0 0 1 505.28 24 Tm (Page 11 / 17) Tj ET
+endstream
+endobj
+27 0 obj
+<< /Type /Page /Parent 5 0 R /MediaBox [0 0 595.28 841.89] /Resources << /Font << /F1 1 0 R /F2 2 0 R /F3 3 0 R /F4 4 0 R >> >> /Contents 26 0 R >>
+endobj
+28 0 obj
+<< /Length 2332 >>
+stream
+BT /F2 17 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 767.95 Tm (Trigger-gated: F6 - Permissions / vault) Tj ET
+q 0.13 0.36 0.68 RG 1.2 w 46 759.89 m 92 759.89 l S Q
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 737.854 Tm (Do not start the F6 PRD until the ADR-0012 trigger check's T2 moves from partial to a usable grant) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 723.854 Tm (schema target and the follow-up grant-schema ADR is written.) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 709.854 Tm (Re-scoped target \(from the public Vault page\):) Tj ET
+BT /F2 9.8 Tf 0.13 0.36 0.68 rg 1 0 0 1 50 695.854 Tm (-) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 682.454 Tm (Grant rows keyed on agent + connection + requester.) Tj ET
+BT /F2 9.8 Tf 0.13 0.36 0.68 rg 1 0 0 1 50 667.554 Tm (-) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 654.154 Tm (Four access levels \(not a boolean\), with existing auto/always-ask/never semantics mapped onto) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 640.7539999999999 Tm (them.) Tj ET
+BT /F2 9.8 Tf 0.13 0.36 0.68 rg 1 0 0 1 50 625.8539999999999 Tm (-) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 612.454 Tm (Placeholder-proxy-swap: real credentials never enter the sandbox; the egress proxy swaps a) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 599.054 Tm (placeholder at request time.) Tj ET
+BT /F2 9.8 Tf 0.13 0.36 0.68 rg 1 0 0 1 50 584.154 Tm (-) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 570.7539999999999 Tm (Identity-follows-requester: evaluation uses the requesting human's identity, not the agent) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 557.354 Tm (owner's.) Tj ET
+BT /F2 9.8 Tf 0.13 0.36 0.68 rg 1 0 0 1 50 542.454 Tm (-) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 529.0540000000001 Tm (Enforced at routing + a2a + dashboard API; env flags remain fallback during migration.) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 514.154 Tm (Gate: T2 partial -> grant-schema ADR -> S-5a. If the schema is not settled, building permissions is) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 500.15400000000005 Tm (a security liability.) Tj ET
+q 0.78 0.8 0.84 RG 0.35 w 46 34 m 549.28 34 l S Q
+BT /F1 7 Tf 0.38 0.4 0.44 rg 1 0 0 1 46 24 Tm (PRD Priority Ranking - 2026-12-18) Tj ET
+BT /F1 7 Tf 0.38 0.4 0.44 rg 1 0 0 1 505.28 24 Tm (Page 12 / 17) Tj ET
+endstream
+endobj
+29 0 obj
+<< /Type /Page /Parent 5 0 R /MediaBox [0 0 595.28 841.89] /Resources << /Font << /F1 1 0 R /F2 2 0 R /F3 3 0 R /F4 4 0 R >> >> /Contents 28 0 R >>
+endobj
+30 0 obj
+<< /Length 1202 >>
+stream
+BT /F2 17 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 767.95 Tm (Trigger-gated: F7 - Memory seam) Tj ET
+q 0.13 0.36 0.68 RG 1.2 w 46 759.89 m 92 759.89 l S Q
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 737.854 Tm (Do not start the F7 PRD until T3 fires: Siesta publishes a standalone API and a usable license.) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 723.854 Tm (Today the standalone documentation exists but the repo still has no license.) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 709.854 Tm (Post-trigger scope: typed, agent-scoped durable memory records rendered into souls at spawn;) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 695.854 Tm (transcript-derived; engine seam so a Siesta-class backend can slot in without callers changing.) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 681.854 Tm (Until then, keep the seam design and agent_memory KV as-is.) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 667.854 Tm (Gate: T3 only. No legal basis, no vendor dependency.) Tj ET
+q 0.78 0.8 0.84 RG 0.35 w 46 34 m 549.28 34 l S Q
+BT /F1 7 Tf 0.38 0.4 0.44 rg 1 0 0 1 46 24 Tm (PRD Priority Ranking - 2026-12-18) Tj ET
+BT /F1 7 Tf 0.38 0.4 0.44 rg 1 0 0 1 505.28 24 Tm (Page 13 / 17) Tj ET
+endstream
+endobj
+31 0 obj
+<< /Type /Page /Parent 5 0 R /MediaBox [0 0 595.28 841.89] /Resources << /Font << /F1 1 0 R /F2 2 0 R /F3 3 0 R /F4 4 0 R >> >> /Contents 30 0 R >>
+endobj
+32 0 obj
+<< /Length 2687 >>
+stream
+BT /F2 17 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 767.95 Tm (Trigger status at ranking time \(2026-12-18\)) Tj ET
+q 0.13 0.36 0.68 RG 1.2 w 46 759.89 m 92 759.89 l S Q
+q 0.95 0.96 0.98 rg 46 728.79 503.28 17.1 re f Q
+BT /F2 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 50 735.986 Tm (Trigger) Tj ET
+BT /F2 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 160.7216 735.986 Tm (Status) Tj ET
+BT /F2 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 231.1808 735.986 Tm (Consequence for this ranking) Tj ET
+q 0.78 0.8 0.84 RG 0.5 w 46 728.79 m 549.28 728.79 l S Q
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 50 718.886 Tm (T1 - Laze public version /) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 50 709.7860000000001 Tm (pricing / artifact format) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 160.7216 718.886 Tm (Fired) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 231.1808 718.886 Tm (Confirms the web-app-first competitive surface; F4) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 231.1808 709.7860000000001 Tm (stays ranked but is not first) Tj ET
+q 0.78 0.8 0.84 RG 0.35 w 46 702.59 m 549.28 702.59 l S Q
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 50 692.686 Tm (T2 - public Vault/grant) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 50 683.586 Tm (schema \(+ Apps format\)) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 160.7216 692.686 Tm (Partial) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 231.1808 692.686 Tm (F6 re-scoped but still gated; F4 re-scoped,) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 231.1808 683.586 Tm (viewer-first unchanged) Tj ET
+q 0.78 0.8 0.84 RG 0.35 w 46 676.39 m 549.28 676.39 l S Q
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 50 666.486 Tm (T3 - Siesta standalone API) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 160.7216 666.486 Tm (Partial) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 160.7216 657.386 Tm (\(documented, no) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 160.7216 648.2860000000001 Tm (license\)) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 231.1808 666.486 Tm (F7 remains gated) Tj ET
+q 0.78 0.8 0.84 RG 0.35 w 46 641.09 m 549.28 641.09 l S Q
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 50 631.186 Tm (T4 - LangWatch open-sources) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 50 622.086 Tm (Laze) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 160.7216 631.186 Tm (Not fired) Tj ET
+BT /F1 7.2 Tf 0.12 0.13 0.15 rg 1 0 0 1 231.1808 631.186 Tm (No full re-benchmark; keep public-surface re-read) Tj ET
+q 0.78 0.8 0.84 RG 0.35 w 46 614.8900000000001 m 549.28 614.8900000000001 l S Q
+q 0.78 0.8 0.84 RG 0.35 w 46 34 m 549.28 34 l S Q
+BT /F1 7 Tf 0.38 0.4 0.44 rg 1 0 0 1 46 24 Tm (PRD Priority Ranking - 2026-12-18) Tj ET
+BT /F1 7 Tf 0.38 0.4 0.44 rg 1 0 0 1 505.28 24 Tm (Page 14 / 17) Tj ET
+endstream
+endobj
+33 0 obj
+<< /Type /Page /Parent 5 0 R /MediaBox [0 0 595.28 841.89] /Resources << /Font << /F1 1 0 R /F2 2 0 R /F3 3 0 R /F4 4 0 R >> >> /Contents 32 0 R >>
+endobj
+34 0 obj
+<< /Length 2296 >>
+stream
+BT /F2 17 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 767.95 Tm (Guardrails for every PRD in this queue) Tj ET
+q 0.13 0.36 0.68 RG 1.2 w 46 759.89 m 92 759.89 l S Q
+BT /F2 9.8 Tf 0.13 0.36 0.68 rg 1 0 0 1 50 737.854 Tm (1.) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 724.454 Tm (State machine first. Any PRD touching pipeline behavior must propose a state transition, not a) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 711.054 Tm (manual workaround.) Tj ET
+BT /F2 9.8 Tf 0.13 0.36 0.68 rg 1 0 0 1 50 696.154 Tm (2.) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 682.7539999999999 Tm (No ambient config. Automated steps must not inherit developer-shell env; gates stay) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 669.3539999999999 Tm (env-independent.) Tj ET
+BT /F2 9.8 Tf 0.13 0.36 0.68 rg 1 0 0 1 50 654.454 Tm (3.) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 641.054 Tm (One falsifier per PRD. State the assumption that can kill the feature and the cheapest test for) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 627.654 Tm (it before writing the full spec.) Tj ET
+BT /F2 9.8 Tf 0.13 0.36 0.68 rg 1 0 0 1 50 612.7539999999999 Tm (4.) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 599.3539999999999 Tm (Web app owns the loop; Telegram mirrors it. Notifications and quick replies are delivery legs,) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 585.954 Tm (never a hidden second source of truth.) Tj ET
+BT /F2 9.8 Tf 0.13 0.36 0.68 rg 1 0 0 1 50 571.0539999999999 Tm (5.) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 557.654 Tm (Tokens are never billed. Any pricing/metering language prices platform compute only \(ADR-0009) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 544.2539999999999 Tm (Rev 3/6\).) Tj ET
+BT /F2 9.8 Tf 0.13 0.36 0.68 rg 1 0 0 1 50 529.354 Tm (6.) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 515.954 Tm (Opacity is a contract. Customers buy a plan/concurrency allowance, not VM sizes; internal) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 502.55400000000003 Tm (sizing may change without a customer-facing migration.) Tj ET
+q 0.78 0.8 0.84 RG 0.35 w 46 34 m 549.28 34 l S Q
+BT /F1 7 Tf 0.38 0.4 0.44 rg 1 0 0 1 46 24 Tm (PRD Priority Ranking - 2026-12-18) Tj ET
+BT /F1 7 Tf 0.38 0.4 0.44 rg 1 0 0 1 505.28 24 Tm (Page 15 / 17) Tj ET
+endstream
+endobj
+35 0 obj
+<< /Type /Page /Parent 5 0 R /MediaBox [0 0 595.28 841.89] /Resources << /Font << /F1 1 0 R /F2 2 0 R /F3 3 0 R /F4 4 0 R >> >> /Contents 34 0 R >>
+endobj
+36 0 obj
+<< /Length 775 >>
+stream
+BT /F2 17 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 767.95 Tm (PRD checklist) Tj ET
+q 0.13 0.36 0.68 RG 1.2 w 46 759.89 m 92 759.89 l S Q
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 737.854 Tm (Each PRD should carry: problem + user; scope/non-goals; state-machine or data-flow change;) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 723.854 Tm (permissions/security implications; pricing/metering impact; falsifier + DoD; rollout/flag plan;) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 709.854 Tm (telemetry needed to decide success; links to the ADR\(s\) above.) Tj ET
+q 0.78 0.8 0.84 RG 0.35 w 46 34 m 549.28 34 l S Q
+BT /F1 7 Tf 0.38 0.4 0.44 rg 1 0 0 1 46 24 Tm (PRD Priority Ranking - 2026-12-18) Tj ET
+BT /F1 7 Tf 0.38 0.4 0.44 rg 1 0 0 1 505.28 24 Tm (Page 16 / 17) Tj ET
+endstream
+endobj
+37 0 obj
+<< /Type /Page /Parent 5 0 R /MediaBox [0 0 595.28 841.89] /Resources << /Font << /F1 1 0 R /F2 2 0 R /F3 3 0 R /F4 4 0 R >> >> /Contents 36 0 R >>
+endobj
+38 0 obj
+<< /Length 1365 >>
+stream
+BT /F2 17 Tf 0.12 0.13 0.15 rg 1 0 0 1 46 767.95 Tm (References) Tj ET
+q 0.13 0.36 0.68 RG 1.2 w 46 759.89 m 92 759.89 l S Q
+BT /F2 9.8 Tf 0.13 0.36 0.68 rg 1 0 0 1 50 737.854 Tm (-) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 724.454 Tm (ADR-0009 - product landscape, MVP, pricing; Rev 5 re-run and Rev 6 web-app-first pivot) Tj ET
+BT /F2 9.8 Tf 0.13 0.36 0.68 rg 1 0 0 1 50 709.554 Tm (-) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 696.154 Tm (ADR-0012 - Laze benchmark; 2026-12-18 trigger check and F-4/F-6 re-scope) Tj ET
+BT /F2 9.8 Tf 0.13 0.36 0.68 rg 1 0 0 1 50 681.2539999999999 Tm (-) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 667.8539999999999 Tm (ADR-0011 - OpenBot x2 benchmark; RT-01 routines guardrails) Tj ET
+BT /F2 9.8 Tf 0.13 0.36 0.68 rg 1 0 0 1 50 652.954 Tm (-) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 639.554 Tm (ADR-0019 - monorepo vertical slices, ADR-0020 - edge delivery topology) Tj ET
+BT /F2 9.8 Tf 0.13 0.36 0.68 rg 1 0 0 1 50 624.654 Tm (-) Tj ET
+BT /F1 9.8 Tf 0.12 0.13 0.15 rg 1 0 0 1 60 611.2539999999999 Tm (ADR-0005 - Linear/PR iteration pipeline, ADR-0008 - turn-end completion contract) Tj ET
+q 0.78 0.8 0.84 RG 0.35 w 46 34 m 549.28 34 l S Q
+BT /F1 7 Tf 0.38 0.4 0.44 rg 1 0 0 1 46 24 Tm (PRD Priority Ranking - 2026-12-18) Tj ET
+BT /F1 7 Tf 0.38 0.4 0.44 rg 1 0 0 1 505.28 24 Tm (Page 17 / 17) Tj ET
+endstream
+endobj
+39 0 obj
+<< /Type /Page /Parent 5 0 R /MediaBox [0 0 595.28 841.89] /Resources << /Font << /F1 1 0 R /F2 2 0 R /F3 3 0 R /F4 4 0 R >> >> /Contents 38 0 R >>
+endobj
+40 0 obj
+<< /Type /Catalog /Pages 5 0 R >>
+endobj
+xref
+0 41
+0000000000 65535 f 
+0000000015 00000 n 
+0000000112 00000 n 
+0000000214 00000 n 
+0000000319 00000 n 
+0000000414 00000 n 
+0000000583 00000 n 
+0000004050 00000 n 
+0000004212 00000 n 
+0000005439 00000 n 
+0000005601 00000 n 
+0000013579 00000 n 
+0000013743 00000 n 
+0000017507 00000 n 
+0000017671 00000 n 
+0000020305 00000 n 
+0000020469 00000 n 
+0000023070 00000 n 
+0000023234 00000 n 
+0000025893 00000 n 
+0000026057 00000 n 
+0000028535 00000 n 
+0000028699 00000 n 
+0000031613 00000 n 
+0000031777 00000 n 
+0000034737 00000 n 
+0000034901 00000 n 
+0000037154 00000 n 
+0000037318 00000 n 
+0000039702 00000 n 
+0000039866 00000 n 
+0000041120 00000 n 
+0000041284 00000 n 
+0000044023 00000 n 
+0000044187 00000 n 
+0000046535 00000 n 
+0000046699 00000 n 
+0000047525 00000 n 
+0000047689 00000 n 
+0000049106 00000 n 
+0000049270 00000 n 
+trailer
+<< /Size 41 /Root 40 0 R >>
+startxref
+49320
+%%EOF

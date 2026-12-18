@@ -1,6 +1,6 @@
 # ADR-0012: Laze benchmark — keep the maquinista chassis and web UI; evolve the dashboard toward Laze's shape: web channels, agent members with durable context, a permission model, human collaboration, and agent-published artifact apps
 
-- **Status:** Proposed (pending owner approval); amended 2026-12-05 — microVM agents as first-class UI citizens (owner directive; see the amendment at the end of this file)
+- **Status:** Proposed (pending owner approval); amended 2026-12-05 — microVM agents as first-class UI citizens (owner directive); amended 2026-12-18 — revisit-trigger check: T1 fired, T2/T3 partial, T4 not fired; F-4/F-6 re-scoped (see the 2026-12-18 amendment at the end of this file)
 - **Date:** 2026-12-01
 - **Deciders:** repo owner
 - **Scope:** dashboard product surface (ADR-0002/0003 chassis retained), channel and membership model, agent context/memory seam, permissions, multi-user collaboration, artifact/interactive-presentation publishing; positions maquinista against LangWatch's Laze
@@ -187,15 +187,18 @@ dashboard toward Laze's shape along seven missing features, falsifier-first:
   DM surface; sidebar directory of agents with handles/status (the "Agents and DMs" section).
 - **F-3 A2A loop guard** (Laze-parity, cheap): per agent-pair consecutive-message cap in
   `internal/a2a` delivery — Laze's number is 12; make ours configurable, default 12.
-- **F-4 Interactive artifacts / presentations** (the named ask): agent publish command for a
-  self-contained HTML bundle → dashboard right-panel viewer (sandboxed iframe) + a hosting
-  seam for shareable URLs at `<app>--<workspace>.<house-domain>` via Cloudflare
-  (Pages/Workers). The **deck is the flagship artifact type** (live receipt from the talk):
-  slide navigation with hash routing, present mode, PDF export — agent-authored talks that
-  run in the dashboard panel and beside the chat. Laze's own artifact URLs proved
-  ephemeral (the talk deck 404'd `app_not_found` within a day); making ours durable is a
-  deliberate differentiator. Viewer-first: hosting behind the seam so the capability
-  exists even if hosting is off.
+- **F-4 Interactive artifacts / presentations** (the named ask; **re-scoped 2026-12-18** —
+  see trigger-check amendment): agent publish command for a self-contained HTML bundle →
+  dashboard right-panel viewer (sandboxed iframe) + a hosting seam for shareable URLs at
+  `<app>--<workspace>.<house-domain>` via Cloudflare (Pages/Workers). The **deck is the
+  flagship artifact type** (live receipt from the talk): slide navigation with hash routing,
+  present mode, PDF export — agent-authored talks that run in the dashboard panel and
+  beside the chat. Laze's own artifact URLs proved ephemeral (the talk deck 404'd
+  `app_not_found` within a day); making ours durable is a deliberate differentiator.
+  Viewer-first: hosting behind the seam so the capability exists even if hosting is off.
+  **Re-scope:** Laze's public Apps page adds data-backed apps with a draft→publish
+  lifecycle; the viewer-first slice (S-1a) stays unchanged, while the publish contract
+  gains an app record + draft/publish state.
 - **F-5 Membership foundation.** `users` table + `agents.owner_user_id` (finally closing the
   `routing.md` defer), humans and agents as `channel_members`. Multi-user dashboard identity
   replaces none/password auth.
@@ -203,7 +206,10 @@ dashboard toward Laze's shape along seven missing features, falsifier-first:
   replacing `USER_REPOS`/session-cap env as tables; enforced at routing + a2a + dashboard API.
   Laze's Vault receipt sets the target shape: per-secret/per-tool ask policies
   (auto / always-ask / never), usage attribution logged per agent and per key, and grants
-  approved in-chat ("allow once") surfacing as channel messages.
+  approved in-chat ("allow once") surfacing as channel messages. **Re-scoped 2026-12-18 for
+  S-5a:** Laze's public Vault page adds four access levels, placeholder-proxy credential
+  swap, and identity-follows-requester; grant rows key on **agent + connection + requester**,
+  and the egress proxy resolves placeholder credentials per request (see amendment).
 - **F-7 Memory seam.** Agent-scoped durable memory beyond KV blocks: typed memory records
   rendered into souls at spawn (soul-and-identity extension), transcript-derived, with an
   engine seam so a Siesta-class backend can slot in later without callers changing. The
@@ -237,8 +243,10 @@ dashboard toward Laze's shape along seven missing features, falsifier-first:
 - **S-2a (0.5 d):** a2a loop guard behind a flag (default on, cap 12).
 - **S-3a (1–2 d):** channel chat surface + DM upgrade (F-1/F-2 UI).
 - **S-4a (1 d):** users/owner_user_id membership foundation (F-5).
-- **S-5a (1 d):** permissions tables + routing/a2a enforcement points (F-6), env flags
-  kept as fallback during migration.
+- **S-5a (1 d; re-scoped 2026-12-18):** permissions tables + routing/a2a enforcement
+  points (F-6), env flags kept as fallback during migration. Schema follows the re-scope:
+  grant rows keyed on **agent + connection + requester**, four access levels, placeholder
+  credential resolution at the egress proxy, requester identity carried through evaluation.
 - **S-6a (1–2 d):** memory seam design + first typed records (F-7).
 
 Order: S-1a (the falsifier) → S-1b/S-2a (cheap substrate) → S-3a (the visible product move)
@@ -336,3 +344,66 @@ Laze mapping: this is the "Machines" page parity — and ours is the stronger ha
 silicon, real isolation, egress receipts). Filed as
 [MAQ-58](https://linear.app/brisaai/issue/MAQ-58) (Todo + pipeline). The receipt surface
 completes ADR-0011's receipts doctrine for the execution substrate itself.
+
+## Amendment — 2026-12-18: revisit-trigger check (T1 fired; T2/T3 partial; T4 not fired)
+
+Quarterly trigger check executed 2026-12-18 with per-claim URL verification, in the same
+re-run window as ADR-0009 Rev 5. The public Laze surface now exists; the decision to evolve
+the chassis stands, but two feature slices are re-scoped against what is actually public.
+
+| Trigger (original wording) | Status 2026-12-18 | Verified evidence | Action |
+|---|---|---|---|
+| **T1** — Laze ships a public version, pricing page, or documents its artifact-hosting format | **FIRED** | Public pricing: **Free ≤2 people / Team $20 per member / $90 for 10**, **1 vCPU / 2GB / 20GB machine per member**, **BYO Claude/Codex** — laze.so/pricing (fetched 2026-12-18) | Re-read F-1/F-4 against the public surface; pricing confirms Laze is a hosted multi-user product with agent machines, not a self-host tool |
+| **T2** — Laze documents its Vault/grant schema publicly (and the artifact-hosting format) | **PARTIAL** | **Apps page public:** data-backed apps, **draft→publish** lifecycle. **Vault page public:** **four access levels**, **placeholder-proxy-swap**, **identity-follows-requester** — laze.so pages (fetched 2026-12-18) | **F-4 re-scoped** (viewer-first slice unchanged); **F-6 re-scoped for S-5a** (grant schema below) |
+| **T3** — Siesta publishes a standalone API | **PARTIAL** | Siesta standalone is documented, but the repo still carries **no license** (fetched 2026-12-18) | Keep F-7 as a seam; do not vendor or depend on Siesta yet |
+| **T4** — LangWatch open-sources Laze | **NOT FIRED** | No public Laze source repo in the org (fetched 2026-12-18) | No full re-benchmark; keep the public-surface re-read |
+
+### F-4 re-scope (artifacts / presentations)
+
+- The **viewer-first slice (S-1a) is unchanged**: agent publishes a bundle → dashboard renders
+  it in a sandboxed iframe → publish path writes the bundle + shareable-URL stub; if the
+  bundle cannot be safely sandboxed, hosting is parked and only the local viewer ships.
+- The public Apps page adds a second publish shape to design for: a **data-backed app** with
+  an app record and **draft → publish** lifecycle, workspace-scoped URL. The deck remains the
+  flagship artifact type; durable URLs remain the deliberate differentiator vs Laze's
+  ephemeral artifact URLs.
+- S-1a is still the first falsifier. Do not build the app-record lifecycle before S-1a proves
+  safe rendering + a stable publish contract.
+
+### F-6 re-scope for S-5a (permissions / vault)
+
+Laze's public Vault page turns the earlier private-talk receipt into a concrete schema target:
+
+- **Grant rows key on `agent + connection + requester`**, not only agent → repo/tool. A grant
+  answers "may this agent use this connection on behalf of this requester?"
+- **Four access levels** are the public Vault model; the S-5a schema must represent all four
+  (with the existing auto/always-ask/never semantics mapped onto them), not a boolean.
+- **Placeholder-proxy-swap:** credentials never enter the agent sandbox. The egress proxy
+  holds the real secret and swaps a placeholder at request time; grant evaluation happens at
+  the proxy, consistent with the existing fail-closed egress seam.
+- **Identity-follows-requester:** the grant check evaluates the **requesting human's**
+  identity, not the agent owner's. This is the difference between "the agent has a key" and
+  "this person may use the agent's connection right now".
+- S-5a keeps `USER_REPOS`/session-cap env as fallback during migration; the grant tables become
+  the enforcement source at routing + a2a + dashboard API. The follow-up ADR for the grant
+  schema (already required by this ADR) incorporates these fields before implementation.
+
+### T3/T4 notes
+
+- **Siesta:** standalone documentation exists, but without a license there is nothing to
+  vendor; F-7 remains a backend-swappable memory seam. Revisit only if a license and stable
+  standalone API land.
+- **Laze source:** not open; the private-talk screenshots-only spec remains the reference.
+  The public pages now cover pricing, apps, and vault; no further trigger fired.
+
+### Sources (fetched 2026-12-18)
+
+- `laze.so/pricing` — Free ≤2 people; Team $20/member; $90 for 10; 1 vCPU/2GB/20GB machine
+  per member; BYO Claude/Codex.
+- `laze.so` Apps page — data-backed apps; draft→publish.
+- `laze.so` Vault page — four access levels; placeholder-proxy-swap; identity-follows-requester.
+- `github.com/langwatch/siesta` — standalone documentation; no LICENSE file.
+- `github.com/langwatch` org repositories — no public Laze repo.
+
+This check feeds ADR-0009 Rev 5/6 (the Laze/LangWatch lane of the quarterly landscape re-run)
+and the PRD ranking in [`docs/prd/2026-12-18-prd-priority-ranking.md`](../docs/prd/2026-12-18-prd-priority-ranking.md).
