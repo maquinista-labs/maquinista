@@ -58,10 +58,10 @@ func TestVerdict_NotifyPerOutcome(t *testing.T) {
 		bumpRounds    bool
 		wantSubstr    []string
 	}{
-		{"approve", VerdictApprove, false, []string{"✅", "review approved (round 0)", "queued for merge", "reply `approve` here", "comment `approve` on the ticket issue"}},
-		{"request-changes", VerdictRequestChanges, false, []string{"🔁", "the reviewer requested changes (round 0)", "fixer is picking it up", "No action needed"}},
-		{"needs-human", VerdictNeedsHuman, false, []string{"🆘", "parked for you", "reply `approve` or `reject`", "comment the same on the ticket issue"}},
-		{"round-cap", VerdictRequestChanges, true, []string{"🆘", "round cap (3 rounds without an approval)", "parked for you", "reply `approve` or `reject`"}},
+		{"approve", VerdictApprove, false, []string{"✅", "Review approved", "review approved (round 0)", "queued for merge", "reply `approve` here", "comment `approve` on the ticket issue"}},
+		{"request-changes", VerdictRequestChanges, false, []string{"🔁", "Changes requested", "the reviewer requested changes (round 0)", "fixer is picking it up", "No action needed"}},
+		{"needs-human", VerdictNeedsHuman, false, []string{"🆘", "Needs human", "parked for you", "reply `approve` or `reject`", "comment the same on the ticket issue"}},
+		{"round-cap", VerdictRequestChanges, true, []string{"🆘", "Round cap reached", "round cap (3 rounds without an approval)", "parked for you", "reply `approve` or `reject`"}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
