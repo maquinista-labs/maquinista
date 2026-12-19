@@ -91,7 +91,7 @@ func mergeUpAfterConflict(ctx context.Context, pool *pgxpool.Pool, cfg MergeConf
 			db.AddObservation(pool, taskID, "merger",
 				fmt.Sprintf("Auto merge-up healed stale branch %s: origin/%s folded in via %s; re-checked mergeable — proceeding to gates.",
 					entry.Branch, base, method))
-			notifyTaskf(ctx, pool, taskID, "🔀 %s: the branch was stale — an automatic merge-up (%s) folded origin/%s in; merge gates re-run. No action needed.",
+			notifyTaskf(ctx, pool, taskID, "🔀 Branch stale — %s: an automatic merge-up (%s) folded origin/%s in; merge gates re-run. No action needed.",
 				taskTitle(ctx, pool, taskID), method, base)
 			log.Printf("pipeline: merge %s conflict healed by auto merge-up (%s) on branch %s", taskID, method, entry.Branch)
 			return finishMergeGH(ctx, pool, cfg, fan, prov, teamID, entry, info, wt, base, pr)
@@ -411,7 +411,7 @@ func RematerializeParkedBranch(ctx context.Context, pool *pgxpool.Pool, cfg Merg
 			db.AddObservation(pool, taskID, "merger",
 				fmt.Sprintf("Approve-head rematerialized parked branch %s once via %s (origin/%s folded in); heal count %d. Proceeding to ready_to_merge.",
 					branch, method, base, heals))
-			notifyTaskf(ctx, pool, taskID, "🔀 %s: approving the current head — the parked branch %s was stale, so origin/%s was folded in once (%s); moving to Ready to Merge.",
+			notifyTaskf(ctx, pool, taskID, "🔀 Branch stale — %s: approving the current head — the parked branch %s was stale, so origin/%s was folded in once (%s); moving to Ready to Merge.",
 				taskTitle(ctx, pool, taskID), branch, base, method)
 			log.Printf("pipeline: parked rematerialize %s healed branch %s via %s (heal %d) for approve-head", taskID, branch, method, heals)
 			return true, nil

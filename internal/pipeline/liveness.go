@@ -110,7 +110,7 @@ func dispatchLivenessPass(ctx context.Context, pool *pgxpool.Pool, bound time.Du
 	for _, d := range drops {
 		log.Printf("pipeline: dispatch: liveness: %s stuck in %q with no live agent past the %s bound — needs-human note sent", d.taskID, d.status, bound)
 		notifyTaskf(ctx, pool, d.taskID,
-			"🆘 %s: a dispatch was expected but never materialized — the task sits %q with no live agent and no spawn attempt for over %s. The machine should have re-queued or spawned a leg by now; check the orchestrator logs, or requeue the task by hand.",
+			"🆘 Dispatch stalled — %s: a dispatch was expected but never materialized — the task sits %q with no live agent and no spawn attempt for over %s. The machine should have re-queued or spawned a leg by now; check the orchestrator logs, or requeue the task by hand.",
 			TaskTitle(ctx, pool, d.taskID), d.status, DurHuman(bound))
 	}
 	return nil

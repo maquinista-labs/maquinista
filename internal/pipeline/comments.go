@@ -284,7 +284,7 @@ func approveCommentHandler(ctx context.Context, hc CommentContext) error {
 		// The merge flow posts its own result note; this one attributes the
 		// approval to the GitHub commenter. RunMergeOnApprove has already run
 		// the merge synchronously by the time this posts.
-		notifyTaskf(ctx, hc.Pool, hc.TaskID, "👍 %s: approved via PR #%d comment by @%s — merge completed.",
+		notifyTaskf(ctx, hc.Pool, hc.TaskID, "✅ Approved via PR comment — %s: PR #%d by @%s — merge completed.",
 			taskTitle(ctx, hc.Pool, hc.TaskID), hc.PR, hc.Actor)
 		hc.ack(ctx)
 		return nil
@@ -299,10 +299,10 @@ func approveCommentHandler(ctx context.Context, hc CommentContext) error {
 			return err
 		}
 		if out.Ran {
-			notifyTaskf(ctx, hc.Pool, hc.TaskID, "👍 %s: force-approved via PR #%d comment by @%s — merge completed.",
+			notifyTaskf(ctx, hc.Pool, hc.TaskID, "✅ Force-approved via PR comment — %s: PR #%d by @%s — merge completed.",
 				taskTitle(ctx, hc.Pool, hc.TaskID), hc.PR, hc.Actor)
 		} else if out.Forced {
-			notifyTaskf(ctx, hc.Pool, hc.TaskID, "👍 %s: force-approved via PR #%d comment by @%s — changes_requested lifted to ready_to_merge.",
+			notifyTaskf(ctx, hc.Pool, hc.TaskID, "✅ Force-approved via PR comment — %s: PR #%d by @%s — changes_requested lifted to ready_to_merge.",
 				taskTitle(ctx, hc.Pool, hc.TaskID), hc.PR, hc.Actor)
 		}
 		hc.ack(ctx)
@@ -317,10 +317,10 @@ func approveCommentHandler(ctx context.Context, hc CommentContext) error {
 			return fmt.Errorf("pipeline: approve comment: task %s: %w", hc.TaskID, err)
 		}
 		if out.Accepted {
-			notifyTaskf(ctx, hc.Pool, hc.TaskID, "👍 %s: current head accepted via PR #%d comment by @%s — moved to Ready to Merge (no implementor re-dispatch).",
+			notifyTaskf(ctx, hc.Pool, hc.TaskID, "✅ Current head accepted — %s: PR #%d comment by @%s — moved to Ready to Merge (no implementor re-dispatch).",
 				taskTitle(ctx, hc.Pool, hc.TaskID), hc.PR, hc.Actor)
 		} else if out.Reround {
-			notifyTaskf(ctx, hc.Pool, hc.TaskID, "🔁 %s: another round requested via PR #%d comment by @%s — implementor re-dispatched.",
+			notifyTaskf(ctx, hc.Pool, hc.TaskID, "🔁 Another round requested — %s: PR #%d comment by @%s — implementor re-dispatched.",
 				taskTitle(ctx, hc.Pool, hc.TaskID), hc.PR, hc.Actor)
 		}
 		hc.ack(ctx)
@@ -403,7 +403,7 @@ func resolveCommentHandler(ctx context.Context, hc CommentContext) error {
 		return fmt.Errorf("pipeline: resolve comment: record episode %s (merger %s spawned, prompt may be missing): %w",
 			hc.TaskID, agentID, err)
 	}
-	notifyTaskf(ctx, hc.Pool, hc.TaskID, "🔧 %s: resolve session started (PR #%d, branch %s) by @%s — it resolves the rebase and the pending comments; approve re-merges after.",
+	notifyTaskf(ctx, hc.Pool, hc.TaskID, "🔧 Resolve session started — %s: PR #%d, branch %s, by @%s — it resolves the rebase and the pending comments; approve re-merges after.",
 		taskTitle(ctx, hc.Pool, hc.TaskID), hc.PR, branch, hc.Actor)
 	hc.ack(ctx)
 	return nil

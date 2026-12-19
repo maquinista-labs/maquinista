@@ -1039,7 +1039,7 @@ func retireFrozenAgentTx(ctx context.Context, pool *pgxpool.Pool, agentID, taskI
 	// The note (ids, timings) went to the task_context ledger above; the
 	// notification carries only the human sentence (MAQ-37). Links ride
 	// via NotifyTask's decoration.
-	notifyTaskf(ctx, pool, taskID, "🆘 %s: %s", TaskTitle(ctx, pool, taskID), human)
+	notifyTaskf(ctx, pool, taskID, "🆘 %s — %s: %s", retiredAction(agentID), TaskTitle(ctx, pool, taskID), human)
 	return true, nil
 }
 

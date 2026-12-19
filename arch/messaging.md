@@ -278,6 +278,11 @@ reply → PR comment"). Task-scoping is also the rendering seam (MAQ-37):
 and the PR URL when one exists, and notes are written for the human —
 `[MAQ-n] <title>` headlines, worker roles instead of internal agent ids,
 plain-language status sentences (`arch/pipeline.md`, "Telegram plumbing").
+Every card opens with its emoji **and** a readable action name — e.g.
+`🆘 Fixer silent — retired and re-armed — [MAQ-n] …` or
+`🔄 Re-armed — [MAQ-n] …` — so the icon is a visual cue, not the only
+signal (MAQ-428). Ticket/PR link lines keep their explicit `Ticket:` / `PR:`
+labels.
 
 ## in_reply_to is a routing hint, not required
 

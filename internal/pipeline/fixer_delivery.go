@@ -125,11 +125,11 @@ func redispatchEmptyFix(ctx context.Context, pool *pgxpool.Pool, taskID string, 
 
 	if landed == "ready" {
 		NotifyTaskf(ctx, pool, taskID,
-			"🔁 %s: fix round had no delivered artifact (%v) — sent back to implementation for a fresh attempt. No action needed.",
+			"🔁 Redispatch — %s: fix round had no delivered artifact (%v) — sent back to implementation for a fresh attempt. No action needed.",
 			TaskTitle(ctx, pool, taskID), cause)
 	} else {
 		NotifyTaskf(ctx, pool, taskID,
-			"🆘 %s: fix rounds keep receiving an empty branch (%v) — the machine gave up and is waiting for you.",
+			"🆘 Needs human — %s: fix rounds keep receiving an empty branch (%v) — the machine gave up and is waiting for you.",
 			TaskTitle(ctx, pool, taskID), cause)
 	}
 	return true, nil

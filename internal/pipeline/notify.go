@@ -190,7 +190,7 @@ func decorateTaskNote(ctx context.Context, pool *pgxpool.Pool, taskID, text stri
 	var b strings.Builder
 	b.WriteString(strings.TrimRight(text, "\n"))
 	if ticketURL != nil && *ticketURL != "" {
-		b.WriteString("\n🎫 Issue: " + *ticketURL)
+		b.WriteString("\n🎫 Ticket: " + *ticketURL)
 	}
 	if prURL != nil && *prURL != "" {
 		b.WriteString("\n🔗 PR: " + *prURL)
@@ -284,6 +284,24 @@ func RoleHuman(role, agentID string) string {
 	return "the " + role
 }
 
+// retiredAction names a retire card's action by role (MAQ-428): the emoji
+// is a cue, not the whole message. A reader should learn what happened from
+// the text even when two roles share the same 🆘.
+func retiredAction(agentID string) string {
+	switch agentRole(agentID) {
+	case "fixer":
+		return "Fixer silent — retired and re-armed"
+	case "reviewer":
+		return "Reviewer silent — retired and re-armed"
+	case "implementor":
+		return "Implementor silent — retired; work requeued"
+	case "merger":
+		return "Merge agent silent — parked"
+	default:
+		return "Agent silent — retired"
+	}
+}
+
 // notifyVerdict turns an applied review verdict into the Pipeline-topic
 // summary: approve is the merge proposal, request_changes notes the fixer
 // round, needs_human / round-cap are the questions. A task with a PR gets
@@ -308,7 +326,7 @@ func notifyVerdict(ctx context.Context, pool *pgxpool.Pool, fan parkFanout, task
 	switch {
 	case landed == "pending_approval":
 		notifyTaskf(ctx, pool, taskID,
-			"🆘 %s: review hit its round cap (%d rounds without an approval) — parked for you. Decide: reply `approve` or `reject` here, comment the same on the ticket issue, or run `maquinista approve %s` / `maquinista reject %s`.",
+			"🆘 Round cap reached — %s: review hit its round cap (%d rounds without an approval) — parked for you. Decide: reply `approve` or `reject` here, comment the same on the ticket issue, or run `maquinista approve %s` / `maquinista reject %s`.",
 			label, maxRounds, short, short)
 		// MAQ-34: the park also comments the PR + ticket issue (exactly once
 		// per park episode); the summary is the site's wording — the
@@ -316,15 +334,15 @@ func notifyVerdict(ctx context.Context, pool *pgxpool.Pool, fan parkFanout, task
 		fan.notify(ctx, pool, taskID, fmt.Sprintf("Review hit its round cap (%d rounds without an approval) — parked needs-human.", maxRounds))
 	case verdict == VerdictApprove:
 		notifyTaskf(ctx, pool, taskID,
-			"✅ %s: review approved (round %d) — queued for merge. To merge now: reply `approve` here, or comment `approve` on the ticket issue (link below).",
+			"✅ Review approved — %s: review approved (round %d) — queued for merge. To merge now: reply `approve` here, or comment `approve` on the ticket issue (link below).",
 			label, round)
 	case verdict == VerdictRequestChanges:
 		notifyTaskf(ctx, pool, taskID,
-			"🔁 %s: the reviewer requested changes (round %d) — a fixer is picking it up. No action needed.",
+			"🔁 Changes requested — %s: the reviewer requested changes (round %d) — a fixer is picking it up. No action needed.",
 			label, round)
 	default: // needs_human
 		notifyTaskf(ctx, pool, taskID,
-			"🆘 %s: the reviewer escalated — needs your call. Reply `approve` (merge as-is) or `reject` here, or comment the same on the ticket issue (link below).",
+			"🆘 Needs human — %s: the reviewer escalated — needs your call. Reply `approve` (merge as-is) or `reject` here, or comment the same on the ticket issue (link below).",
 			label)
 		// MAQ-34: the PR + ticket issue learn about the escalation too.
 		fan.notify(ctx, pool, taskID, "Reviewer escalated — human decision needed.")

@@ -184,7 +184,7 @@ func approvePending(ctx context.Context, pool *pgxpool.Pool, mCfg MergeConfig, p
 			msg += " " + note
 		}
 		db.AddObservation(pool, taskID, "merger", msg)
-		notifyTaskf(ctx, pool, taskID, "🔁 %s: another round requested by %s — the implementor is re-dispatched on the same worktree/PR.",
+		notifyTaskf(ctx, pool, taskID, "🔁 Another round requested — %s: requested by %s — the implementor is re-dispatched on the same worktree/PR.",
 			taskTitle(ctx, pool, taskID), actor)
 		out.Reround = true
 		return out, nil
@@ -225,7 +225,7 @@ func approvePending(ctx context.Context, pool *pgxpool.Pool, mCfg MergeConfig, p
 		msg += ". " + note
 	}
 	db.AddObservation(pool, taskID, "merger", msg)
-	notifyTaskf(ctx, pool, taskID, "👍 %s: current head accepted by %s — the card moved to Ready to Merge (no implementor re-dispatch).",
+	notifyTaskf(ctx, pool, taskID, "✅ Current head accepted — %s: accepted by %s — the card moved to Ready to Merge (no implementor re-dispatch).",
 		taskTitle(ctx, pool, taskID), actor)
 	out.Accepted = true
 	return out, nil
@@ -335,7 +335,7 @@ func forceChangesRequestedToReady(ctx context.Context, pool *pgxpool.Pool, mCfg 
 	for _, f := range fixers {
 		killReviewerPane(mCfg.SessionName, f.session, f.window, mCfg.KillWindow)
 	}
-	notifyTaskf(ctx, pool, taskID, "👍 %s: force-approved from changes_requested — bypassing the fixer loop by operator request.", taskTitle(ctx, pool, taskID))
+	notifyTaskf(ctx, pool, taskID, "✅ Force-approved — %s: lifted from changes_requested — bypassing the fixer loop by operator request.", taskTitle(ctx, pool, taskID))
 	return true, nil
 }
 

@@ -560,7 +560,7 @@ func recordDispatchFailure(ctx context.Context, pool *pgxpool.Pool, taskID, agen
 
 	label := TaskTitle(ctx, pool, taskID)
 	notifyTaskf(ctx, pool, taskID,
-		"🆘 %s: reviewer dispatch failed %d times in a row — parked for a human instead of looping. The task is still in review shape; fix the spawn failure shown in the journal and requeue it (flip it back to review), or approve/reject it as appropriate.",
+		"🆘 Reviewer dispatch failed — %s: failed %d times in a row — parked for a human instead of looping. The task is still in review shape; fix the spawn failure shown in the journal and requeue it (flip it back to review), or approve/reject it as appropriate.",
 		label, failures)
 	fan.notify(ctx, pool, taskID, fmt.Sprintf("Reviewer dispatch failed %d times in a row — parked needs-human.", failures))
 	return true, nil
@@ -641,7 +641,7 @@ func retireStuckWorker(ctx context.Context, pool *pgxpool.Pool, taskID string, i
 	}
 	// MAQ-37: prose, not the internal id — the retired row is identified as
 	// the implementor (role), never as `implementor-<uuid>[-rN]`.
-	notifyTaskf(ctx, pool, taskID, "🆘 %s: %s ended its turn without announcing completion (silent for ~%s) — retired it; review proceeds. If the PR looks complete, no action needed.",
+	notifyTaskf(ctx, pool, taskID, "🆘 Agent silent — %s: %s ended its turn without announcing completion (silent for ~%s) — retired it; review proceeds. If the PR looks complete, no action needed.",
 		taskTitle(ctx, pool, taskID), roleHuman(agentID), DurHuman(idleAfter))
 	return true, true, nil
 }
@@ -865,7 +865,7 @@ func recordReviewRound(ctx context.Context, pool *pgxpool.Pool, g GhRunner, agen
 	// filter is the guard), so the journey stays visible in the topic
 	// without re-firing on later ticks. Task-stamped (MAQ-37): the note is
 	// task-scoped, so it rides the issue/PR links + reply-to-task key.
-	notifyTaskf(ctx, pool, taskID, "👀 %s: code review round %d starting.",
+	notifyTaskf(ctx, pool, taskID, "👀 Review starting — %s: code review round %d starting.",
 		TaskTitle(ctx, pool, taskID), round)
 
 	content, err := json.Marshal(map[string]any{
@@ -926,7 +926,7 @@ func dispatchReviewerRound(ctx context.Context, pool *pgxpool.Pool, g GhRunner, 
 			return round, err
 		}
 		notifyTaskf(ctx, pool, taskID,
-			"👀 %s: code review round %d re-dispatched — the previous leg hung before the model responded; no new round burned.",
+			"👀 Review re-dispatched — %s: code review round %d — the previous leg hung before the model responded; no new round burned.",
 			TaskTitle(ctx, pool, taskID), round)
 		log.Printf("pipeline: dispatch: re-issued reviewer %s for task %s round %d (first-token-stall respawn — review_rounds untouched)", agentID, taskID, round)
 		return round, nil
@@ -1635,7 +1635,7 @@ func recordFixEpisode(ctx context.Context, pool *pgxpool.Pool, agentID, taskID s
 	// what fixerCandidatesSQL keys on — so the round-started one-liner
 	// fires exactly once per fixer episode. Task-stamped (MAQ-37): links
 	// + reply-to-task key ride with the note.
-	notifyTaskf(ctx, pool, taskID, "🔧 %s: fixer round %d started — resolving the reviewer's findings.",
+	notifyTaskf(ctx, pool, taskID, "🔧 Fixer started — %s: fixer round %d started — resolving the reviewer's findings.",
 		TaskTitle(ctx, pool, taskID), round)
 	tx, err := pool.Begin(ctx)
 	if err != nil {

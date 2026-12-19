@@ -1123,7 +1123,7 @@ func parkGateFailure(ctx context.Context, pool *pgxpool.Pool, fan parkFanout, ta
 	if landed == "pending_approval" {
 		next = fmt.Sprintf("Parked for you after %d gate failures. Fix and re-push, then approve to retry the merge (reply `approve` here, comment `approve` on the ticket issue, or run `maquinista approve %s`).", failed, shortTaskID(taskID))
 	}
-	notifyTaskf(ctx, pool, taskID, "🆘 %s: the %s gate failed on branch %s — `%s` %s. %s:\n%s\n%s",
+	notifyTaskf(ctx, pool, taskID, "🆘 Gate failed — %s: the %s gate failed on branch %s — `%s` %s. %s:\n%s\n%s",
 		taskTitle(ctx, pool, taskID), step, entry.Branch, gateCmd, cause, outLabel, output, next)
 	if landed == "pending_approval" {
 		// MAQ-34: the runaway park fans out to the PR + ticket issue

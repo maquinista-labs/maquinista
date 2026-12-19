@@ -129,7 +129,7 @@ func FireNudge(ctx context.Context, pool *pgxpool.Pool, agentID, taskID, role st
 		completion = "the `VERDICT:` line"
 	}
 	log.Printf("pipeline: nudge: %s %s on %s — turn ended without %s; one-shot nudge sent", role, agentID, taskID, completion)
-	notifyTaskf(ctx, pool, taskID, "⏰ %s: %s %s's turn ended without %s — one-shot completion nudge sent (ADR-0008). Silence past the freeze bound still retires the round.",
+	notifyTaskf(ctx, pool, taskID, "⏰ Completion nudge — %s: %s %s's turn ended without %s — one-shot completion nudge sent (ADR-0008). Silence past the freeze bound still retires the round.",
 		taskTitle(ctx, pool, taskID), role, agentID, completion)
 	return true, nil
 }

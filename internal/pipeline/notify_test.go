@@ -355,7 +355,7 @@ func TestNotifyRendering_HumanReadablePins(t *testing.T) {
 	// headline from TaskTitle, sentence from the human field, links ride
 	// with NotifyTask's decoration.
 	human := fmt.Sprintf("the implementor (round 4) hung 3 times (each ~%s with no activity) — the machine gave up and is waiting for you.", DurHuman(30*time.Minute))
-	NotifyTaskf(ctx, pool, taskID, "🆘 %s: %s", TaskTitle(ctx, pool, taskID), human)
+	NotifyTaskf(ctx, pool, taskID, "🆘 %s — %s: %s", retiredAction(agentID), TaskTitle(ctx, pool, taskID), human)
 
 	texts := pipelineNotifyTextsPool(t, pool)
 	if len(texts) != 1 {
@@ -364,7 +364,7 @@ func TestNotifyRendering_HumanReadablePins(t *testing.T) {
 	text := texts[0]
 
 	// AC1: the headline carries [MAQ-n] + title, never the raw uuid.
-	if !strings.HasPrefix(text, "🆘 [MAQ-34] Human-review parks must also comment on the ticket: ") {
+	if !strings.HasPrefix(text, "🆘 Implementor silent — retired; work requeued — [MAQ-34] Human-review parks must also comment on the ticket: ") {
 		t.Errorf("headline = %q, want a \"[MAQ-34] <title>\" prefix", text)
 	}
 	for _, want := range []string{"the implementor (round 4) hung 3 times", "~30m", "waiting for you"} {
@@ -380,7 +380,7 @@ func TestNotifyRendering_HumanReadablePins(t *testing.T) {
 		}
 	}
 	// AC2: links always — Linear issue + PR, one line each.
-	for _, want := range []string{"🎫 Issue: " + issueURL, "🔗 PR: " + prURL} {
+	for _, want := range []string{"🎫 Ticket: " + issueURL, "🔗 PR: " + prURL} {
 		if !strings.Contains(text, want) {
 			t.Errorf("note %q missing link line %q", text, want)
 		}

@@ -191,7 +191,7 @@ func runGuestOpenPRIntent(ctx context.Context, pool *pgxpool.Pool, g GhRunner, c
 	}
 	if fired {
 		NotifyTaskf(ctx, pool, intent.TaskID,
-			"📤 %s: guest agent opened PR (vsock completion channel) — task completes when its done envelope lands.\n🔗 PR: %s",
+			"📤 PR opened — %s: guest agent opened it (vsock completion channel) — task completes when its done envelope lands.\n🔗 PR: %s",
 			TaskTitle(ctx, pool, intent.TaskID), prURL)
 	}
 	return db.CompleteOutboxIntent(ctx, pool, intent.ID, intent.TaskID)
@@ -361,7 +361,7 @@ func recordPRURL(ctx context.Context, pool *pgxpool.Pool, taskID, url string) er
 	if err != nil {
 		return fmt.Errorf("record PR url for %s: %w", taskID, err)
 	}
-	NotifyTaskf(ctx, pool, taskID, "🔗 %s: PR linked → ready_to_merge kept (no review downgrade).\n🔗 PR: %s",
+	NotifyTaskf(ctx, pool, taskID, "🔗 PR linked — %s: ready_to_merge kept (no review downgrade).\n🔗 PR: %s",
 		TaskTitle(ctx, pool, taskID), url)
 	return nil
 }
@@ -516,11 +516,11 @@ func redispatchUndelivered(ctx context.Context, pool *pgxpool.Pool, intent db.Ou
 
 	if landed == "ready" {
 		NotifyTaskf(ctx, pool, intent.TaskID,
-			"🔁 %s: approval had no delivered artifact (%v) — sent back to implementation for a fresh attempt. No action needed.",
+			"🔁 Redispatch — %s: approval had no delivered artifact (%v) — sent back to implementation for a fresh attempt. No action needed.",
 			TaskTitle(ctx, pool, intent.TaskID), cause)
 	} else {
 		NotifyTaskf(ctx, pool, intent.TaskID,
-			"🆘 %s: approved work repeatedly carried no delivered artifact (%v) — the machine gave up and is waiting for you.",
+			"🆘 Needs human — %s: approved work repeatedly carried no delivered artifact (%v) — the machine gave up and is waiting for you.",
 			TaskTitle(ctx, pool, intent.TaskID), cause)
 	}
 	return nil
