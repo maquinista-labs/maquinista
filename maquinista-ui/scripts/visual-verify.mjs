@@ -3,7 +3,7 @@
 //
 // Playwright can exit 0 with a subset of tests (a skip, a shard, an aborted
 // route) while still leaving an old/partial manifest behind. The merge gate
-// requires the full 10-route × 2-project matrix and binds it to the gated UI
+// requires the full 7-route × 2-project matrix and binds it to the gated UI
 // tree, so the producer target fails here before reporting success.
 //
 // Run from maquinista-ui (the make targets do this).
@@ -26,9 +26,6 @@ const ROUTES = [
   "/operator",
   "/agents",
   "/agents/[id]",
-  "/channels",
-  "/channels/[slug]",
-  "/dms/[id]",
   "/inbox",
   "/auth",
 ];

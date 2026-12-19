@@ -85,7 +85,11 @@ the single `operator` identity with real users). Messages remain the existing
 `agent_inbox` / `agent_outbox` rows filtered by `channel_id` — no parallel
 message table. The channel timeline selects the latest N rows per direction
 and orders them oldest-first for rendering, so a busy room never freezes on
-its first 200 messages.
+its first 200 messages. A channel post fans out to one inbox row per member
+agent; the gateway returns a `message_id` (the `channel:` fan-out key) and
+collapses those rows so one operator post renders one bubble. Inbox rows keep
+`from_kind`/`from_id`, so an A2A message stamped into the channel is
+attributed to its sending agent instead of looking like an operator post.
 
 Web sends write `agent_inbox` with `origin_channel='dashboard'` and the channel
 stamp; agent replies inherit `channel_id` from `in_reply_to` via

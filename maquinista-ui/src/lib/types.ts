@@ -175,6 +175,8 @@ export type ConversationItem = {
   /** "inbox" | "outbox" — direction. */
   kind: "inbox" | "outbox";
   id: string;
+  /** Logical message behind a fan-out; channel posts share this across agents. */
+  message_id?: string;
   agent_id: string;
   agent_handle?: string | null;
   agent_role?: string | null;

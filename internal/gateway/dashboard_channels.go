@@ -559,6 +559,9 @@ func (s *Server) handleDashChannelTimeline(w http.ResponseWriter, r *http.Reques
 			SELECT 'inbox' AS kind, i.id, i.agent_id,
 			       a.handle AS agent_handle, a.role AS agent_role,
 			       i.from_kind, i.from_id, i.origin_channel,
+			       CASE WHEN i.external_msg_id LIKE 'channel:%'
+			            THEN regexp_replace(i.external_msg_id, ':[^:]+$', '')
+			            ELSE i.id::text END AS message_id,
 			       i.content, i.status, i.enqueued_at AS at
 			FROM agent_inbox i
 			LEFT JOIN agents a ON a.id = i.agent_id
@@ -572,6 +575,7 @@ func (s *Server) handleDashChannelTimeline(w http.ResponseWriter, r *http.Reques
 			       a.handle AS agent_handle, a.role AS agent_role,
 			       NULL::text AS from_kind, NULL::text AS from_id,
 			       NULL::text AS origin_channel,
+			       o.id::text AS message_id,
 			       o.content, o.status, o.created_at AS at
 			FROM agent_outbox o
 			LEFT JOIN agents a ON a.id = o.agent_id
@@ -587,15 +591,25 @@ func (s *Server) handleDashChannelTimeline(w http.ResponseWriter, r *http.Reques
 	}
 	defer rows.Close()
 	items := []dashConversationItem{}
+	// One operator post fans out to one inbox row per member agent. Collapse
+	// those rows by their logical message_id so the channel renders a single
+	// bubble; an A2A row has its own message_id and is never merged here.
+	seenMessage := map[string]bool{}
 	for rows.Next() {
 		var x dashConversationItem
 		var content []byte
 		var at time.Time
 		if err := rows.Scan(&x.Kind, &x.ID, &x.AgentID, &x.AgentHandle,
 			&x.AgentRole, &x.FromKind, &x.FromID, &x.OriginChannel,
-			&content, &x.Status, &at); err != nil {
+			&x.MessageID, &content, &x.Status, &at); err != nil {
 			writeNoStore(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return err
+		}
+		if x.Kind == "inbox" && x.MessageID != "" {
+			if seenMessage[x.MessageID] {
+				continue
+			}
+			seenMessage[x.MessageID] = true
 		}
 		x.Excerpt = dashExcerpt(content, 20000)
 		x.At = iso(at)

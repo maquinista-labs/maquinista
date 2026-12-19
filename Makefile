@@ -99,11 +99,10 @@ ui-test: dashboard-web-test
 # per-slice targets independently; the agent gate itself stays `make test` +
 # `make vet` and is not weakened by this alias.
 #
-# e2e-visual is deliberately not wired in yet: the baseline set is bootstrapped
-# by an explicit `make e2e-visual-update` on a host with Docker + browsers,
-# reviewed and committed with the UI route PR that needs it. Enabling the gate
-# for every UI PR is a separate rollout decision, not a side effect of a
-# baseline refresh.
+# e2e-visual is deliberately not wired in yet: the committed baseline set is
+# bootstrapped by an explicit `make e2e-visual-update` on a host with Docker +
+# browsers, reviewed and committed in its own PR. Until that bootstrap exists,
+# adding the target here would make a clean checkout red for lack of baselines.
 ci: test vet router-test ui-lint ui-build ui-test
 
 clean:

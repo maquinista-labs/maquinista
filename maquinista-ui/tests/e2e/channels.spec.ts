@@ -85,6 +85,66 @@ test.describe("web channels and agent DMs (ADR-0012 F-1/F-2)", () => {
     await expect(attribution).toContainText("APP");
   });
 
+  test("one post renders once for a two-agent channel; A2A keeps sender attribution", async ({
+    page,
+  }) => {
+    await insertAgent({ id: "alice", handle: "alice" });
+    await insertAgent({ id: "bob", handle: "bob" });
+
+    await page.goto("/channels");
+    await page.getByTestId("channel-create-trigger").click();
+    await page.getByTestId("channel-name-input").fill("Two Agents");
+    // Channel creation selects every agent by default; pin the expectation
+    // so this test really covers a 2+ member fan-out.
+    await expect(page.getByTestId("channel-agent-alice")).toBeChecked();
+    await expect(page.getByTestId("channel-agent-bob")).toBeChecked();
+    await page.getByTestId("channel-create-submit").click();
+    await expect(page).toHaveURL(/\/channels\/two-agents$/);
+
+    await page.getByTestId("channel-composer-input").fill("single broadcast");
+    await page.getByTestId("channel-composer-send").click();
+    await expect(page.getByTestId("conv-view")).toContainText(
+      "single broadcast",
+    );
+    // One logical operator message, not one bubble per member agent.
+    await expect(page.getByTestId("conv-user-message")).toHaveCount(1);
+
+    const channelID = await withDb(async (c) => {
+      const r = await c.query(
+        `SELECT id::text FROM channels WHERE slug = 'two-agents'`,
+      );
+      const inbox = await c.query(
+        `SELECT COUNT(*)::int AS n FROM agent_inbox
+         WHERE channel_id = $1 AND content->>'text' = 'single broadcast'`,
+        [r.rows[0].id],
+      );
+      if (inbox.rows[0].n !== 2) {
+        throw new Error(`fan-out rows = ${inbox.rows[0].n}; want 2`);
+      }
+      return r.rows[0].id as string;
+    });
+
+    // An A2A row stamped into the channel is from alice, not the operator.
+    await withDb((c) =>
+      c.query(
+        `INSERT INTO agent_inbox
+           (agent_id, from_kind, from_id, origin_channel, external_msg_id,
+            content, status, channel_id)
+         VALUES ('bob', 'agent', 'alice', 'a2a', 'a2a-note:bob',
+                 $1::jsonb, 'pending', $2)`,
+        [JSON.stringify({ text: "a2a note" }), channelID],
+      ),
+    );
+    await expect(page.getByTestId("conv-agent-message")).toContainText(
+      "a2a note",
+      { timeout: 10_000 },
+    );
+    const inbound = page.getByTestId("inbox-attribution").last();
+    await expect(inbound).toContainText("alice");
+    await expect(inbound).toContainText("AGENT");
+    await expect(page.getByTestId("conv-user-message")).toHaveCount(1);
+  });
+
   test("join a channel, add an agent member, and message from the web app", async ({
     page,
   }) => {

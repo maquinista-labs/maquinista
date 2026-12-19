@@ -318,6 +318,11 @@ func (s *Server) handleDashAgentOutboxList(w http.ResponseWriter, r *http.Reques
 type dashConversationItem struct {
 	Kind          string  `json:"kind"`
 	ID            string  `json:"id"`
+	// MessageID is the logical message behind a fan-out. Channel posts write
+	// one inbox row per member agent, all sharing external_msg_id
+	// "channel:<message>:<agent>"; the timeline strips the agent suffix and
+	// collapses those rows so one operator post renders once.
+	MessageID     string  `json:"message_id,omitempty"`
 	AgentID       string  `json:"agent_id"`
 	AgentHandle   *string `json:"agent_handle,omitempty"`
 	AgentRole     *string `json:"agent_role,omitempty"`

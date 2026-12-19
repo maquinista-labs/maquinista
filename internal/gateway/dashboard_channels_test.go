@@ -127,18 +127,29 @@ func TestDashboardChannels_CreateJoinMessageAndReply(t *testing.T) {
 		t.Fatalf("reply channel_id = %v; want %s", replyChannel, channelID)
 	}
 
-	// Channel timeline merges inbox + outbox with agent attribution.
+	// Channel timeline merges inbox + outbox with agent attribution. The one
+	// operator post fans out to atlas+beta inbox rows but must render once.
 	resp, body = doJSON(t, http.MethodGet, srv.URL+"/api/channels/general-chat/timeline", token, nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET timeline = %d (%v); want 200", resp.StatusCode, body)
 	}
 	items, _ := body["items"].([]any)
-	if len(items) < 3 {
-		t.Fatalf("timeline items = %v; want inbox(2)+outbox(1)", items)
+	if len(items) != 2 {
+		t.Fatalf("timeline items = %v; want deduped inbox(1)+outbox(1)", items)
 	}
+	operatorPosts := 0
 	foundReply := false
 	for _, raw := range items {
 		it, _ := raw.(map[string]any)
+		if it["kind"] == "inbox" && it["excerpt"] == "hello channel" {
+			operatorPosts++
+			if it["from_kind"] != "user" || it["from_id"] != "operator" {
+				t.Fatalf("inbox attribution = %v/%v; want user/operator", it["from_kind"], it["from_id"])
+			}
+			if it["message_id"] == nil || it["message_id"] == "" {
+				t.Fatalf("fan-out inbox row has no message_id: %v", it)
+			}
+		}
 		if it["kind"] == "outbox" && it["excerpt"] == "hi from atlas" {
 			foundReply = true
 			if it["agent_handle"] != "atlas" {
@@ -146,8 +157,41 @@ func TestDashboardChannels_CreateJoinMessageAndReply(t *testing.T) {
 			}
 		}
 	}
+	if operatorPosts != 1 {
+		t.Fatalf("operator message rendered %d times; want 1 across both agents: %v", operatorPosts, items)
+	}
 	if !foundReply {
 		t.Fatalf("timeline missing agent reply: %v", items)
+	}
+
+	// An A2A row stamped into the channel is attributed to the sending agent,
+	// not rendered as if the operator wrote it.
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO agent_inbox
+			(agent_id, from_kind, from_id, origin_channel, external_msg_id,
+			 content, status, channel_id)
+		VALUES ('atlas', 'agent', 'beta', 'a2a', 'a2a-msg:atlas',
+		        '{"type":"text","text":"a2a hello"}'::jsonb, 'pending', $1)
+	`, channelID); err != nil {
+		t.Fatalf("seed a2a inbox: %v", err)
+	}
+	resp, body = doJSON(t, http.MethodGet, srv.URL+"/api/channels/general-chat/timeline", token, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET timeline after a2a = %d (%v); want 200", resp.StatusCode, body)
+	}
+	items, _ = body["items"].([]any)
+	foundA2A := false
+	for _, raw := range items {
+		it, _ := raw.(map[string]any)
+		if it["excerpt"] == "a2a hello" {
+			foundA2A = true
+			if it["from_kind"] != "agent" || it["from_id"] != "beta" {
+				t.Fatalf("a2a attribution = %v/%v; want agent/beta", it["from_kind"], it["from_id"])
+			}
+		}
+	}
+	if !foundA2A {
+		t.Fatalf("timeline missing a2a row: %v", items)
 	}
 }
 

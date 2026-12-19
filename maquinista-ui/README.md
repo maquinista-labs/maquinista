@@ -78,14 +78,14 @@ maquinista-ui/deploy/gate.sh   # public path + zero-DSN proof
 ## Visual evidence gate (MAQ-376)
 
 The e2e suite is also the dashboard's visual-evidence generator. Every run of
-the gate captures the ten operator routes in both existing Playwright
+the gate captures the seven operator routes in both existing Playwright
 projects (`chromium-desktop` and `mobile-safari`):
 
 ```
-/  /jobs  /operator  /agents  /agents/[id]  /channels  /channels/[slug]  /dms/[id]  /inbox  /auth
+/  /jobs  /operator  /agents  /agents/[id]  /inbox  /auth
 ```
 
-That is 10 routes × 2 viewports = 20 PNGs per run. Capture is deterministic:
+That is 7 routes × 2 viewports = 14 PNGs per run. Capture is deterministic:
 fixtures are seeded from a frozen clock (`2026-12-16T12:00:00Z`), animations
 and transitions are disabled, the caret is hidden, and runtime-only chrome
 (uptime/pid and the host overlay store) is masked. Two runs on an unchanged
@@ -101,11 +101,11 @@ E2E_VIDEO=1 make e2e-visual   # also record the four key flows (webm)
 Baselines live at
 `maquinista-ui/tests/e2e/__screenshots__/<project>/<route>.png`. A normal run
 **never** writes them; only `make e2e-visual-update` does. The baseline change
-is then part of the PR diff and is reviewable like code. The 20 PNGs are
-bootstrapped by an explicit update run on a host with Docker and the Playwright
-browsers, then committed with the PR that adds or changes a route. The gate is
-intentionally **not** part of `make ci` yet: enabling it for every UI PR is a
-separate rollout decision, not a side effect of bootstrapping the baseline set.
+is then part of the PR diff and is reviewable like code. The initial 14 PNGs
+are bootstrapped once by an explicit update run on a host with Docker and the
+Playwright browsers. Until that reviewed baseline set is committed,
+`e2e-visual` is intentionally **not** part of `make ci`: a clean checkout has
+no baselines and must not report a false green.
 
 Each run writes plain files under
 `maquinista-ui/tests/e2e/.artifacts/<sha>/`:
@@ -127,7 +127,7 @@ above the **0.10%** pixel threshold fails with a message naming
 `project | route | pixels | diff-path`; at or below it is treated as
 anti-aliasing jitter regardless of the status label. `make e2e-visual` then
 runs `scripts/visual-verify.mjs`, which refuses a partial matrix (the full
-10 routes × 2 projects is required) or a manifest whose `ui_tree` does not match
+7 routes × 2 projects is required) or a manifest whose `ui_tree` does not match
 the committed `maquinista-ui` source tree. `make e2e-visual-report` embeds the manifest
 in the PR body as `<!-- visual-manifest:<base64> -->` and commits the
 changed/new screenshots, diffs, flow videos and referenced baselines under

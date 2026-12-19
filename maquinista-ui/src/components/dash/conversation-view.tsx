@@ -227,12 +227,16 @@ export function ConversationView(props: Props) {
         {timeline.map((entry, index) => {
           if (entry.kind === "db") {
             const it = entry.item;
-            if (it.kind === "inbox") {
-              // User message — compact, right-aligned, no bubble chrome
+            const bubbleID = it.message_id ?? it.id;
+            if (it.kind === "inbox" && (it.from_kind ?? "user") === "user") {
+              // Operator message — compact, right-aligned, no bubble chrome.
+              // The gateway collapses channel fan-out rows by message_id, so
+              // one post is one bubble even when the channel has N agents.
               return (
                 <motion.div
-                  key={`db-inbox-${it.id}`}
-                  data-testid={`conv-bubble-${it.id}`}
+                  key={`db-inbox-${bubbleID}`}
+                  data-testid="conv-user-message"
+                  data-bubble-id={it.id}
                   className="flex w-full justify-end"
                   initial={{ opacity: 0, y: 6 }}
                   animate={{ opacity: 1, y: 0 }}
@@ -250,10 +254,19 @@ export function ConversationView(props: Props) {
                 </motion.div>
               );
             }
+            // Agent/system messages (outbox replies and channel A2A inbox
+            // rows) are left-aligned with the sender named explicitly.
+            const sender = it.kind === "inbox"
+              ? it.from_id || it.from_kind || "system"
+              : it.agent_handle || it.agent_id;
+            const badge = it.kind === "inbox"
+              ? (it.from_kind ?? "system").toUpperCase()
+              : "APP";
             return (
               <motion.div
-                key={`db-outbox-${it.id}`}
-                data-testid={`conv-bubble-${it.id}`}
+                key={`db-${it.kind}-${bubbleID}`}
+                data-testid={it.kind === "inbox" ? "conv-agent-message" : "conv-app-message"}
+                data-bubble-id={it.id}
                 className="flex w-full flex-col items-start justify-start"
                 initial={{ opacity: 0, y: 12, scale: 0.96 }}
                 animate={{ opacity: 1, y: 0, scale: 1 }}
@@ -261,14 +274,12 @@ export function ConversationView(props: Props) {
                 transition={{ type: "spring", stiffness: 380, damping: 30, delay: Math.min(index * 0.04, 0.3) }}
               >
                 <div
-                  data-testid="app-attribution"
+                  data-testid={it.kind === "inbox" ? "inbox-attribution" : "app-attribution"}
                   className="mb-1 flex items-center gap-1.5 pl-1 text-[11px] text-muted-foreground"
                 >
-                  <span className="font-medium text-foreground">
-                    {it.agent_handle || it.agent_id}
-                  </span>
+                  <span className="font-medium text-foreground">{sender}</span>
                   <span className="inline-flex h-4 items-center rounded-full border border-border px-1.5 text-[9px] font-semibold uppercase tracking-wide">
-                    APP
+                    {badge}
                   </span>
                 </div>
                 <div className="max-w-[80%] rounded-2xl px-3 py-2 text-sm bg-muted/50 text-foreground border border-border/60">

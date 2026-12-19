@@ -91,7 +91,7 @@ All routes are thin SELECT/UPDATE wrappers; `dashboard:read` for GETs and
 | PATCH/DELETE | `/agents/{id}/workspaces/{wsId}` | activate / archive workspace |
 | GET/POST | `/channels` | list / create web channels |
 | GET | `/channels/{ref}` | channel detail by slug or id |
-| GET | `/channels/{ref}/timeline` (alias `/messages`) | channel timeline (latest N per direction) |
+| GET | `/channels/{ref}/timeline` (alias `/messages`) | channel timeline (latest N per direction, fan-out rows collapsed by `message_id`) |
 | POST | `/channels/{ref}/messages` (alias `/message`) | fan a message into member agent inboxes |
 | POST | `/channels/{ref}/join`, `/leave` | operator membership |
 | POST/DELETE | `/channels/{ref}/members[/{kind}/{memberId}]` | add / remove a member |

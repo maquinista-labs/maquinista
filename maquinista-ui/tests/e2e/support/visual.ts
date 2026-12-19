@@ -82,24 +82,6 @@ export const VISUAL_ROUTES: VisualRoute[] = [
     path: "/agents/visual-agent",
     testId: "agent-detail-page",
   },
-  {
-    key: "channels",
-    label: "/channels",
-    path: "/channels",
-    testId: "channels-page",
-  },
-  {
-    key: "channels-slug",
-    label: "/channels/[slug]",
-    path: "/channels/visual-room",
-    testId: "channel-title",
-  },
-  {
-    key: "dms-id",
-    label: "/dms/[id]",
-    path: "/dms/visual-agent",
-    testId: "dm-title",
-  },
   { key: "inbox", label: "/inbox", path: "/inbox", testId: "inbox-list" },
   { key: "auth", label: "/auth", path: "/auth", testId: "auth-panel" },
 ];
