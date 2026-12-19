@@ -49,15 +49,22 @@ provider implementation (`linear.go` for Linear).
   as a fresh task and repoints `ticket_issue_map.task_id` in the same
   transaction (the old task stays in the record, with a re-entry observation
   on the new row). A mapping to a live task keeps the single-owner no-op.
-  For non-`done` stale mappings the card's provider `updatedAt` must be newer
-  than the task's `status_since`: that is the difference between a deliberate
-  move back to Todo and a card the sync loop simply has not mirrored yet. A
-  `failed` mapping without a provider timestamp keeps the Todo-is-intake rule;
-  a timestamp-less `pending_approval` park does not — it is a bridge-authored
-  refusal waiting for a human, and re-claiming it every tick would clone the
-  parked task. Without this the map row would block the issue forever — the
-  other MAQ-86 shape (Todo + pipeline label, no active task), and the MAQ-358
-  class where a promoted card's old mapping was failed/pending
+  For non-`done` stale mappings the card's provider `updatedAt` must normally
+  be newer than the task's `status_since`: that is the difference between a
+  deliberate move back to Todo and a card the sync loop simply has not mirrored
+  yet. Two escape hatches keep a stale mapping from wedging the issue forever
+  (MAQ-380): if the map already mirrors the stale status
+  (`pending_state == last_synced_state` equals the derived column), sync has
+  nothing left to push and only intake can recover it; and once the task has
+  been non-live past the 15 min `todoReclaimGrace`, sync has had every
+  reasonable chance to move the card, so intake reclaims even when the
+  provider/DB timestamps disagree (clock skew). A `failed` mapping without a
+  provider timestamp keeps the Todo-is-intake rule; a timestamp-less
+  `pending_approval` park does not — it is a bridge-authored refusal waiting
+  for a human, and re-claiming it every tick would clone the parked task.
+  Without this the map row would block the issue forever — the other MAQ-86
+  shape (Todo + pipeline label, no active task), and the MAQ-358 class where
+  a promoted card's old mapping was failed/pending
 - **Repo registry (ADR-0016 R-02):** `MAQUINISTA_REPOS` (`internal/pipeline/repos.go`)
   maps a ticket's `repo:<slug>` label to the repo it targets — slug →
   `{path, base, gate}` (inline JSON env value or `@/path/to/file`). Defaults:
