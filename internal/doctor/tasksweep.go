@@ -417,7 +417,7 @@ func filePendingTaskCards(ctx context.Context, pool *pgxpool.Pool, filer Filer, 
 		res.Filed++
 		log.Printf("doctor: task card %q filed as %s (%s)", c.taskID, issueKey, issueURL)
 		if !thisRun[c.taskID] {
-			pipeline.Notifyf(ctx, pool, "📎 operator card %s filed for task %q: %s",
+			pipeline.Notifyf(ctx, pool, "📎 Operator card filed — %s: task %q — %s",
 				issueKey, cur.Title, issueURL)
 		}
 	}
@@ -497,9 +497,9 @@ func resolveTaskCards(ctx context.Context, pool *pgxpool.Pool, cfg Config, res *
 		for _, c := range closedRows {
 			log.Printf("doctor: task card %q resolved (%s)", c.dedupKey, arm.why)
 			if arm.why == resolvedHealed {
-				pipeline.Notifyf(ctx, pool, "✅ operator card resolved: task %s healed — the doctor card closed itself.", c.dedupKey)
+				pipeline.Notifyf(ctx, pool, "✅ Operator card resolved — task %s healed — the doctor card closed itself.", c.dedupKey)
 			} else {
-				pipeline.Notifyf(ctx, pool, "✅ operator card resolved: task %s was deleted — the doctor card closed itself.", c.dedupKey)
+				pipeline.Notifyf(ctx, pool, "✅ Operator card resolved — task %s was deleted — the doctor card closed itself.", c.dedupKey)
 			}
 			if cfg.Filer != nil && c.issueID != nil && *c.issueID != "" {
 				if err := cfg.Filer.CloseCard(ctx, *c.issueID); err != nil {

@@ -341,7 +341,7 @@ func (s *SidecarRunner) recordStall(ctx context.Context, li legInfo, attempt int
 	// Give-up: the event must be observable beyond the ledger (MAQ-324 AC 3)
 	// — one Pipeline note + one operator card, both deduped downstream.
 	pipeline.NotifyTaskf(ctx, s.pool, li.taskID,
-		"⏱️ %s: the model hung before its first token — no activity for %s after %d drive attempt(s); in-place retries are spent. The pipeline re-dispatches the same round as an infrastructure retry; anything this abandoned leg emits later is ignored. No action needed.",
+		"⏱️ First-token stall — %s: the model hung before its first token — no activity for %s after %d drive attempt(s); in-place retries are spent. The pipeline re-dispatches the same round as an infrastructure retry; anything this abandoned leg emits later is ignored. No action needed.",
 		pipeline.TaskTitle(ctx, s.pool, li.taskID), bound, attempt)
 	s.fileStallCard(ctx, li, attempt, timeout, bound)
 }

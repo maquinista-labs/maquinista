@@ -128,11 +128,11 @@ func redispatchEmptyReview(ctx context.Context, pool *pgxpool.Pool, taskID strin
 
 	if landed == "ready" {
 		NotifyTaskf(ctx, pool, taskID,
-			"🔁 %s: review dispatch found no delivered artifact (%v) — sent back to implementation for a fresh attempt. No action needed.",
+			"🔁 Redispatch — %s: review dispatch found no delivered artifact (%v) — sent back to implementation for a fresh attempt. No action needed.",
 			TaskTitle(ctx, pool, taskID), cause)
 	} else {
 		NotifyTaskf(ctx, pool, taskID,
-			"🆘 %s: review keeps reaching an empty branch (%v) — the machine gave up and is waiting for you.",
+			"🆘 Needs human — %s: review keeps reaching an empty branch (%v) — the machine gave up and is waiting for you.",
 			TaskTitle(ctx, pool, taskID), cause)
 	}
 	return true, nil

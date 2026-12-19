@@ -290,12 +290,12 @@ func recordPreReviewGateRejection(ctx context.Context, pool *pgxpool.Pool, taskI
 
 	if landed == "pending_approval" {
 		notifyTaskf(ctx, pool, taskID,
-			"🆘 %s: the pre-review %s gate failed on branch %s for the %dth time — `%s` %s. Parked needs-human instead of cycling another implementation. Fix and re-push, then requeue.\nCompiler/vet output (first %d lines):\n%s",
+			"🆘 Gate failed — %s: the pre-review %s gate failed on branch %s for the %dth time — `%s` %s. Parked needs-human instead of cycling another implementation. Fix and re-push, then requeue.\nCompiler/vet output (first %d lines):\n%s",
 			taskTitle(ctx, pool, taskID), step, branch, failures, gateCmd, cause, maxBuildErrLines, output)
 		return nil
 	}
 	notifyTaskf(ctx, pool, taskID,
-		"🔁 %s: the pre-review %s gate failed on branch %s — `%s` %s. Sent back to the implementor with the build output; no review round was consumed (attempt %d of %d). No action needed.\nCompiler/vet output (first %d lines):\n%s",
+		"🔁 Sent back to the implementor — %s: the pre-review %s gate failed on branch %s — `%s` %s. Sent back to the implementor with the build output; no review round was consumed (attempt %d of %d). No action needed.\nCompiler/vet output (first %d lines):\n%s",
 		taskTitle(ctx, pool, taskID), step, branch, gateCmd, cause, failures, maxPreReviewGateFailures, maxBuildErrLines, output)
 	return nil
 }
@@ -346,7 +346,7 @@ func recordPreReviewGateInfra(ctx context.Context, pool *pgxpool.Pool, taskID, b
 		return fmt.Errorf("record pre-review infra: %w", err)
 	}
 	notifyTaskf(ctx, pool, taskID,
-		"🆘 %s: the pre-review compilation gate could not run — %v. This is infrastructure/toolchain trouble, NOT a code defect; the branch was not rejected. Parked needs-human. Fix the host toolchain/git state, then requeue.",
+		"🆘 Gate unavailable — %s: the pre-review compilation gate could not run — %v. This is infrastructure/toolchain trouble, NOT a code defect; the branch was not rejected. Parked needs-human. Fix the host toolchain/git state, then requeue.",
 		taskTitle(ctx, pool, taskID), cause)
 	return nil
 }

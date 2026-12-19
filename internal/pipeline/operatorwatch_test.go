@@ -83,7 +83,7 @@ func TestOperatorWatch_EntryThenIdempotent(t *testing.T) {
 	if len(notes) != 1 {
 		t.Fatalf("operator notes = %d, want 1: %v", len(notes), notes)
 	}
-	for _, want := range []string{"Operator queue", "MAQ-701", "Walk the gate", "linear.app"} {
+	for _, want := range []string{"New operator card", "MAQ-701", "Walk the gate", "linear.app"} {
 		if !strings.Contains(notes[0], want) {
 			t.Errorf("entry note %q missing %q", notes[0], want)
 		}

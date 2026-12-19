@@ -99,6 +99,10 @@ func TestRetireFrozenClaims(t *testing.T) {
 	if n := pipelineNotifyCount(t, pool, "went silent"); n != 1 {
 		t.Fatalf("🆘 notes = %d, want exactly 1", n)
 	}
+	// The card names the requeue disposition (MAQ-428).
+	if n := pipelineNotifyCount(t, pool, "Implementor silent — retired; work requeued"); n != 1 {
+		t.Fatalf("requeue retire notes with the right action = %d, want 1", n)
+	}
 
 	// The reaper hands off: requeues to ready for a fresh -rN spawn.
 	reaped, err := ReapStaleClaims(ctx, pool)
@@ -354,6 +358,11 @@ func TestRetireFrozenClaims_RespawnCapParks(t *testing.T) {
 	}
 	if got := taskStatus(t, pool, "FP"); got != "pending_approval" {
 		t.Fatalf("task status = %q, want pending_approval (cap reached — no requeue)", got)
+	}
+	// The retire card names the park disposition (MAQ-428) — it must not
+	// claim the implementor was requeued.
+	if n := pipelineNotifyCount(t, pool, "Implementor silent — retired; parked needs-human"); n != 1 {
+		t.Fatalf("park retire notes with the right action = %d, want 1", n)
 	}
 	// The reaper must not touch the parked task.
 	reaped, err := ReapStaleClaims(ctx, pool)
@@ -622,6 +631,10 @@ func TestRetireFrozenClaims_NeverStreamedClassifiedStall(t *testing.T) {
 	}
 	if got := taskStatus(t, pool, "FS"); got != "failed" {
 		t.Fatalf("status after infra cap = %q, want failed (distinct from Needs Human)", got)
+	}
+	// The retire card names the infra stop (MAQ-428) — never a requeue.
+	if n := pipelineNotifyCount(t, pool, "Implementor silent — retired; stopped as an infrastructure failure"); n != 1 {
+		t.Fatalf("infra-stop retire notes with the right action = %d, want 1", n)
 	}
 	var stopNote string
 	if err := pool.QueryRow(ctx, `

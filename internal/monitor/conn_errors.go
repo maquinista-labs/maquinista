@@ -241,7 +241,7 @@ func (m *Monitor) detectConnectionErrors(src TranscriptSource, sess ActiveSessio
 		log.Printf("monitor: connection-error journal agent=%s task=%s: %v", agentID, taskID, err)
 	}
 	pipeline.NotifyTaskf(ctx, m.pool, taskID,
-		"⚠️ %s: %s is retrying its LLM call inside the sandbox VM — %d consecutive `Connection error` turns with zero tokens. The leg is still running but making no progress; if the host egress path stays down the freeze watchdog will retire it at the normal bound. Check the VM's serial.log for `egress: host dial`.",
+		"⚠️ LLM connection error — %s: %s is retrying its LLM call inside the sandbox VM — %d consecutive `Connection error` turns with zero tokens. The leg is still running but making no progress; if the host egress path stays down the freeze watchdog will retire it at the normal bound. Check the VM's serial.log for `egress: host dial`.",
 		pipeline.TaskTitle(ctx, m.pool, taskID), role, count)
 }
 

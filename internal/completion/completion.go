@@ -243,6 +243,6 @@ func mustJSON(a protocol.DoneAck) []byte {
 // not.
 func notifyGuestPR(ctx context.Context, pool *pgxpool.Pool, taskID, url, agentID string) {
 	pipeline.NotifyTaskf(ctx, pool, taskID,
-		"📤 %s: guest agent recorded PR (vsock completion channel, %s) — task completes when the done envelope lands.\n🔗 PR: %s",
+		"📤 PR opened — %s: guest agent recorded it (vsock completion channel, %s) — task completes when the done envelope lands.\n🔗 PR: %s",
 		pipeline.TaskTitle(ctx, pool, taskID), agentID, url)
 }

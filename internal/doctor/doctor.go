@@ -886,7 +886,7 @@ func filePending(ctx context.Context, pool *pgxpool.Pool, filer Filer, openedThi
 		if !thisRun[c.dedupKey] {
 			// Opened on an earlier sweep, filed only now — announce the
 			// board copy; the open itself was already announced.
-			pipeline.Notifyf(ctx, pool, "📎 operator card %s filed for agent %q (pane %s:%s): %s",
+			pipeline.Notifyf(ctx, pool, "📎 Operator card filed — %s: agent %q (pane %s:%s) — %s",
 				issueKey, c.dedupKey, c.session, c.window, issueURL)
 		}
 	}
@@ -964,9 +964,9 @@ func resolveHealed(ctx context.Context, pool *pgxpool.Pool, cfg Config, res *Res
 				who = fmt.Sprintf("agent %q", c.handle)
 			}
 			if arm.why == resolvedHealed {
-				pipeline.Notifyf(ctx, pool, "✅ operator card resolved: %s registered a runner session — the doctor card closed itself.", who)
+				pipeline.Notifyf(ctx, pool, "✅ Operator card resolved — %s registered a runner session — the doctor card closed itself.", who)
 			} else {
-				pipeline.Notifyf(ctx, pool, "✅ operator card resolved: %s left the live set — the doctor card closed itself.", who)
+				pipeline.Notifyf(ctx, pool, "✅ Operator card resolved — %s left the live set — the doctor card closed itself.", who)
 			}
 			if cfg.Filer != nil && c.issueID != nil && *c.issueID != "" {
 				if err := cfg.Filer.CloseCard(ctx, *c.issueID); err != nil {

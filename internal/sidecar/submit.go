@@ -192,7 +192,7 @@ func (s *SidecarRunner) recordSubmitParked(ctx context.Context, parked *SubmitPa
 	}
 	if inboxAttempt <= 1 {
 		pipeline.NotifyTaskf(ctx, s.pool, li.taskID,
-			"🆘 %s: the runner never took its prompt — the text stayed in the input box after %d clean Enters and no transcript was produced. The message will retry; if it keeps failing the freeze watchdog re-dispatches the leg.",
+			"🆘 Prompt not accepted — %s: the runner never took its prompt — the text stayed in the input box after %d clean Enters and no transcript was produced. The message will retry; if it keeps failing the freeze watchdog re-dispatches the leg.",
 			pipeline.TaskTitle(ctx, s.pool, li.taskID), parked.Attempts)
 	}
 }

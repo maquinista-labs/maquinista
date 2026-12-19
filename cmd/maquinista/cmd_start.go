@@ -222,7 +222,7 @@ func runOrchestratorSupervised(ctx context.Context) error {
 				log.Printf("reconcile: window-binding sweep: %d LIVE row(s) held collided window ids: %s",
 					res.Mismatched, strings.Join(res.MismatchRows, "; "))
 				pipeline.Notifyf(sweepCtx, pool,
-					"🧹 boot: tmux window-id collision after restart — %d live agent row(s) claimed window ids now owned by other panes; their outbox attribution and watchdog freshness were feeding the wrong rows. Bindings cleared, agents respawn clean:\n%s",
+					"🧹 Boot repair — tmux window-id collision after restart: %d live agent row(s) claimed window ids now owned by other panes; their outbox attribution and watchdog freshness were feeding the wrong rows. Bindings cleared, agents respawn clean:\n%s",
 					res.Mismatched, strings.Join(res.MismatchRows, "\n"))
 			}
 		}

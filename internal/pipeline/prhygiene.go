@@ -456,7 +456,7 @@ func parkPRHygieneFailure(ctx context.Context, pool *pgxpool.Pool, taskID string
 	}
 	summary := fmt.Sprintf("PR hygiene lint could not self-correct before review: %v (mechanical failure — not a review verdict).", cause)
 	notifyTaskf(ctx, pool, taskID,
-		"🆘 %s: %s The task is parked pending_approval so a human can fix the PR shape; no review round was consumed.",
+		"🆘 PR hygiene failed — %s: %s The task is parked pending_approval so a human can fix the PR shape; no review round was consumed.",
 		TaskTitle(ctx, pool, taskID), summary)
 	fan.notify(ctx, pool, taskID, summary)
 }

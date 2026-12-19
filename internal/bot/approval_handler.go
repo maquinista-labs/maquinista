@@ -49,7 +49,7 @@ func (h *ApprovalHandler) HandlePendingApproval(ev listener.TaskEvent) {
 		body = body[:300] + "..."
 	}
 
-	text := fmt.Sprintf("Approval required\n\n%s\nProject: %s\n\n%s",
+	text := fmt.Sprintf("🆘 Approval required — %s\nProject: %s\n\n%s",
 		detail.Task.Title, project, body)
 	text = h.decorateLinks(ev.TaskID, text)
 
@@ -103,7 +103,7 @@ func (h *ApprovalHandler) decorateLinks(taskID, text string) string {
 	var b strings.Builder
 	b.WriteString(text)
 	if ticketURL != nil && *ticketURL != "" {
-		b.WriteString("\n🎫 Issue: " + *ticketURL)
+		b.WriteString("\n🎫 Ticket: " + *ticketURL)
 	}
 	if prURL != nil && *prURL != "" {
 		b.WriteString("\n🔗 PR: " + *prURL)
