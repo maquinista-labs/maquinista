@@ -1038,6 +1038,26 @@ The reviewer arm additionally salvages its victim's undelivered write-up
 (see **Salvaged findings on watchdog respawn**, above) so the respawned
 round verifies + delivers instead of re-reviewing from scratch.
 
+- **Egress-loss class (MAQ-357/MAQ-427).** The monitor's
+  connection-error detector writes a fresh `cause=egress_loss` observation
+  while the leg is still alive (three consecutive assistant
+  `Connection error` turns with zero tokens). `egressPass` runs after the
+  verdict passes and turns that signal into a leg transition immediately,
+  instead of waiting out the freeze bound:
+  - the first loss in an episode retires the leg and re-drives it once on
+    the same round/episode (reviewer re-issues the round, fixer re-arms the
+    fix row, implementor/healer requeues the claim, merger re-arms the merge
+    episode). Egress retires never spend the true-freeze respawn budget.
+  - a second loss in the same episode (reviewer/fixer round prefix,
+    implementor task prefix, merger episode) stops the task as an explicit
+    infrastructure failure: status `failed`, metadata
+    `stop_reason=infra` / `infra_cause=egress_loss`, and a verdict row that
+    names the egress loss and says no VERDICT landed. This is deliberately
+    distinct from the round-cap `request_changes` park — an egress-frozen
+    reviewer never read the diff, so no review verdict may be fabricated.
+  The signal is fresh-gated (5m) so a stale observation cannot retire a leg
+  that recovered while the daemon was down.
+
 **Respawn cap (MAQ-31, round-2 review).** The in-round re-dispatch is a
 loop, and a systemic silent-worker outage would spin it forever —
 freeze→respawn→freeze every ~31m, one 🆘 per cycle. So each episode has a
