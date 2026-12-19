@@ -298,7 +298,7 @@ func retiredAction(agentID, disposition string) string {
 		role = "Fixer"
 	case "reviewer":
 		role = "Reviewer"
-	case "implementor":
+	case "implementor", "impl":
 		role = "Implementor"
 	case "merger":
 		role = "Merge agent"
@@ -330,6 +330,12 @@ func notifyVerdict(ctx context.Context, pool *pgxpool.Pool, fan parkFanout, task
 	// links ride on every verdict (decoration in NotifyTask); the approve
 	// proposal names each approve path next to its clickable link.
 	switch {
+	case verdict == VerdictNeedsHuman:
+		notifyTaskf(ctx, pool, taskID,
+			"🆘 Needs human — %s: the reviewer escalated — needs your call. Reply `approve` (merge as-is) or `reject` here, or comment the same on the ticket issue (link below).",
+			label)
+		// MAQ-34: the PR + ticket issue learn about the escalation too.
+		fan.notify(ctx, pool, taskID, "Reviewer escalated — human decision needed.")
 	case landed == "pending_approval":
 		notifyTaskf(ctx, pool, taskID,
 			"🆘 Round cap reached — %s: review hit its round cap (%d rounds without an approval) — parked for you. Decide: reply `approve` or `reject` here, comment the same on the ticket issue, or run `maquinista approve %s` / `maquinista reject %s`.",
@@ -346,11 +352,5 @@ func notifyVerdict(ctx context.Context, pool *pgxpool.Pool, fan parkFanout, task
 		notifyTaskf(ctx, pool, taskID,
 			"🔁 Changes requested — %s: the reviewer requested changes (round %d) — a fixer is picking it up. No action needed.",
 			label, round)
-	default: // needs_human
-		notifyTaskf(ctx, pool, taskID,
-			"🆘 Needs human — %s: the reviewer escalated — needs your call. Reply `approve` (merge as-is) or `reject` here, or comment the same on the ticket issue (link below).",
-			label)
-		// MAQ-34: the PR + ticket issue learn about the escalation too.
-		fan.notify(ctx, pool, taskID, "Reviewer escalated — human decision needed.")
 	}
 }

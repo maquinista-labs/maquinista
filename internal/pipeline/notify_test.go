@@ -60,7 +60,7 @@ func TestVerdict_NotifyPerOutcome(t *testing.T) {
 	}{
 		{"approve", VerdictApprove, false, []string{"✅", "Review approved", "review approved (round 0)", "queued for merge", "reply `approve` here", "comment `approve` on the ticket issue"}},
 		{"request-changes", VerdictRequestChanges, false, []string{"🔁", "Changes requested", "the reviewer requested changes (round 0)", "fixer is picking it up", "No action needed"}},
-		{"needs-human", VerdictNeedsHuman, false, []string{"🆘", "Needs human", "parked for you", "reply `approve` or `reject`", "comment the same on the ticket issue"}},
+		{"needs-human", VerdictNeedsHuman, false, []string{"🆘", "Needs human", "the reviewer escalated", "needs your call", "`approve`", "`reject`", "comment the same on the ticket issue"}},
 		{"round-cap", VerdictRequestChanges, true, []string{"🆘", "Round cap reached", "round cap (3 rounds without an approval)", "parked for you", "reply `approve` or `reject`"}},
 	}
 	for _, c := range cases {
@@ -357,11 +357,11 @@ func TestNotifyRendering_HumanReadablePins(t *testing.T) {
 	ctx := context.Background()
 
 	const (
-		taskID    = "caa43bb1-2bab-4ccf-baae-64b4c4daa55a"
-		issueID   = "d4c75be0-4029-4805-9937-c4a2b569e656"
-		issueURL  = "https://linear.app/brisaai/issue/MAQ-34/human-review-parks"
-		prURL     = "https://github.com/maquinista-labs/maquinista/pull/34"
-		agentID   = "implementor-" + taskID + "-r4"
+		taskID   = "caa43bb1-2bab-4ccf-baae-64b4c4daa55a"
+		issueID  = "d4c75be0-4029-4805-9937-c4a2b569e656"
+		issueURL = "https://linear.app/brisaai/issue/MAQ-34/human-review-parks"
+		prURL    = "https://github.com/maquinista-labs/maquinista/pull/34"
+		agentID  = "implementor-" + taskID + "-r4"
 	)
 	execOK(t, pool, `
 		INSERT INTO tasks (id, title, status, pr_url, metadata)
