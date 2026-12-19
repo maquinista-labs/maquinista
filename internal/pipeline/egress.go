@@ -139,7 +139,7 @@ func disposeEgressVictim(ctx context.Context, pool *pgxpool.Pool, v egressVictim
 			prefix, spent, EgressRetryCap)
 		human := fmt.Sprintf("the %s kept losing upstream LLM egress after %d re-drive(s) — stopped the task for an infrastructure failure (not a needs-human verdict). No VERDICT was delivered.",
 			label, spent)
-		applied, err := RetireFrozenAgentCause(ctx, pool, v.agentID, v.taskID, note, human, CauseEgressLoss, func(tx pgx.Tx) error {
+		applied, err := RetireFrozenAgentCause(ctx, pool, v.agentID, v.taskID, "retired; stopped as an infrastructure failure", note, human, CauseEgressLoss, func(tx pgx.Tx) error {
 			if v.role == fixerRole {
 				if err := releaseFixEpisodeTx(ctx, tx, v.taskID); err != nil {
 					return err
@@ -158,14 +158,39 @@ func disposeEgressVictim(ctx context.Context, pool *pgxpool.Pool, v egressVictim
 		return nil
 	}
 
+	// A superseded fixer episode has no request_changes verdict behind it,
+	// so releasing the fix row alone would leave the task changes_requested
+	// with no leg able to re-derive it (the MAQ-54 shape). Requeue to ready,
+	// exactly like the freeze watchdog's superseded fixer arm.
+	fixerSuperseded := false
+	if v.role == fixerRole {
+		fixerSuperseded, err = fixerEpisodeSuperseded(ctx, pool, v.taskID)
+		if err != nil {
+			return err
+		}
+		if fixerSuperseded {
+			redrive = "returned the task to the ready queue for a fresh worker (the fixer leg cannot re-derive the episode)"
+		}
+	}
+
 	note := fmt.Sprintf("%s — egress loss: sustained upstream LLM connection errors in the guest transcript; auto-retired, %s (no respawn budget burned)",
 		prefix, redrive)
 	human := fmt.Sprintf("the %s lost upstream LLM egress (repeated connection errors) — retired it and %s. No action needed.",
 		label, redrive)
-	applied, err := RetireFrozenAgentCause(ctx, pool, v.agentID, v.taskID, note, human, CauseEgressLoss, func(tx pgx.Tx) error {
+	disposition := "retired and re-armed"
+	if fixerSuperseded || v.role == WorkerRole || v.role == HealerRole {
+		disposition = "retired; returned to the ready queue"
+	}
+	applied, err := RetireFrozenAgentCause(ctx, pool, v.agentID, v.taskID, disposition, note, human, CauseEgressLoss, func(tx pgx.Tx) error {
 		switch v.role {
 		case fixerRole:
-			return releaseFixEpisodeTx(ctx, tx, v.taskID)
+			if err := releaseFixEpisodeTx(ctx, tx, v.taskID); err != nil {
+				return err
+			}
+			if fixerSuperseded {
+				return requeueFixerEpisodeTx(ctx, tx, v.taskID)
+			}
+			return nil
 		case WorkerRole, HealerRole:
 			return requeueClaimedTx(ctx, tx, v.taskID)
 		default:
