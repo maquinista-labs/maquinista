@@ -65,20 +65,36 @@ maquinista-ui (Next.js)          maquinista-router (operator cookie)
 | POST | `/api/sandbox/disk/gc` | Surface the existing `maquinista sandbox disk gc` verb via `MAQUINISTA_BIN` (MAQ-58) |
 | GET | `/api/sandbox/egress` | Recent `sandbox_egress_audit` rows, optional `?agent_id=` + `?limit=` (MAQ-58) |
 | GET | `/api/operator` | Active human-action cards from the local `operator_queue_state` mirror, oldest first (ADR-0017 OC-3) |
+| GET/POST | `/api/channels` | List / create web channels |
+| GET | `/api/channels/:ref` | Channel detail by slug or id (members, joined state) |
+| GET | `/api/channels/:ref/timeline` | Channel chat timeline (latest N per direction, rendered oldest-first) |
+| POST | `/api/channels/:ref/messages` | Send a channel message into every member agent's inbox |
+| POST | `/api/channels/:ref/join`, `/leave` | Add / remove the operator membership |
+| POST/DELETE | `/api/channels/:ref/members[/:kind/:memberId]` | Add / remove an agent or user member |
 
-## Web channels (substrate, ADR-0012 F-1 / S-1b)
+## Web channels and DMs (ADR-0012 F-1 / F-2 / S-3a)
 
-The dashboard has no channel routes or UI yet. Migration `059_channels.sql` lands the
-object the S-3a chat surface will consume: `channels`, `channel_members`, and a nullable
-`channel_id` destination stamp on `agent_inbox` / `agent_outbox`. Telegram remains the
-live channel surface; the dashboard still reads per-agent timelines directly and the
-relay/dispatcher paths ignore the stamp.
+The dashboard ships the web chat surface: `/channels` is the directory +
+create flow, `/channels/[slug]` is a shared room, and `/dms/[id]` promotes the
+per-agent timeline into the same chat layout. The fifth bottom-nav tab opens
+`/channels`.
 
-The mapping for S-3a is intentionally direct: a channel URL resolves a `channels` row
-(by `slug`), membership comes from `channel_members` (agents are already members; humans
-join when F-5 supplies real users), and the timeline is the existing inbox/outbox query
-filtered by `channel_id`. No new message table, no gateway route, and no routing change
-is part of this substrate slice.
+Channel URLs resolve a `channels` row by `slug` (or id); membership comes from
+`channel_members` (agents and the operator join explicitly; F-5 will replace
+the single `operator` identity with real users). Messages remain the existing
+`agent_inbox` / `agent_outbox` rows filtered by `channel_id` — no parallel
+message table. The channel timeline selects the latest N rows per direction
+and orders them oldest-first for rendering, so a busy room never freezes on
+its first 200 messages.
+
+Web sends write `agent_inbox` with `origin_channel='dashboard'` and the channel
+stamp; agent replies inherit `channel_id` from `in_reply_to` via
+`mailbox.AppendOutbox`. Telegram topics stay on their own relay/dispatcher
+path and are not `channels` rows. Dashboard DMs use the agent endpoints
+directly and remain channel-less.
+
+No new routing ladder tier is involved: channel membership is resolved by the
+gateway when fanning a message out to member agents.
 
 ## Operator view — "what do I owe the machine" (ADR-0017 OC-3)
 

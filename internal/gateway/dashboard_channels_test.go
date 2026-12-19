@@ -196,3 +196,76 @@ func TestDashboardChannels_TelegramStaysUnstamped(t *testing.T) {
 		t.Fatalf("Telegram reply channel_id = %q; want NULL", *replyChannel)
 	}
 }
+
+// TestDashboardChannels_TimelineReturnsNewest guards the chat-surface window:
+// the timeline must take the latest N rows per direction, then render them
+// oldest-first. A plain ASC LIMIT permanently stops at the oldest rows once a
+// channel outgrows the window.
+func TestDashboardChannels_TimelineReturnsNewest(t *testing.T) {
+	pool := setup(t)
+	defer pool.Close()
+	ctx := context.Background()
+
+	token, _, srv := harness(t, pool, []string{ScopeDashboardRead, ScopeDashboardAct})
+
+	var channelID string
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO channels (slug, name, kind)
+		VALUES ('newest-window', 'Newest Window', 'channel')
+		RETURNING id::text
+	`).Scan(&channelID); err != nil {
+		t.Fatalf("seed channel: %v", err)
+	}
+	// Five rows per direction; a window of 3 must keep the newest three,
+	// not the oldest three.
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO agent_inbox
+			(agent_id, from_kind, origin_channel, content, status, enqueued_at, channel_id)
+		SELECT 'atlas', 'user', 'dashboard',
+		       jsonb_build_object('type', 'text', 'text', 'inbox ' || i),
+		       'pending', NOW() + make_interval(secs => i), $1
+		FROM generate_series(0, 4) AS i
+	`, channelID); err != nil {
+		t.Fatalf("seed inbox: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO agent_outbox (agent_id, content, created_at, channel_id)
+		SELECT 'atlas',
+		       jsonb_build_object('type', 'text', 'text', 'outbox ' || i),
+		       NOW() + make_interval(secs => i), $1
+		FROM generate_series(0, 4) AS i
+	`, channelID); err != nil {
+		t.Fatalf("seed outbox: %v", err)
+	}
+
+	resp, body := doJSON(t, http.MethodGet,
+		srv.URL+"/api/channels/newest-window/timeline?limit=3", token, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET timeline = %d (%v); want 200", resp.StatusCode, body)
+	}
+	items, _ := body["items"].([]any)
+	if len(items) != 6 {
+		t.Fatalf("timeline items = %d (%v); want 6 (3 per direction)", len(items), items)
+	}
+	seen := map[string]bool{}
+	var excerpts []string
+	for _, raw := range items {
+		it, _ := raw.(map[string]any)
+		excerpt, _ := it["excerpt"].(string)
+		excerpts = append(excerpts, excerpt)
+		seen[excerpt] = true
+	}
+	for _, old := range []string{"inbox 0", "inbox 1", "outbox 0", "outbox 1"} {
+		if seen[old] {
+			t.Fatalf("timeline kept stale row %q: %v", old, excerpts)
+		}
+	}
+	for _, newest := range []string{"inbox 4", "outbox 4"} {
+		if !seen[newest] {
+			t.Fatalf("timeline missing newest row %q: %v", newest, excerpts)
+		}
+	}
+	if excerpts[0] != "inbox 2" && excerpts[0] != "outbox 2" {
+		t.Fatalf("timeline is not oldest-first within the window: %v", excerpts)
+	}
+}

@@ -1932,7 +1932,7 @@ recovery is operator work (`tasks set-pr`) or a merge-leg re-arm.
 ### Visual evidence gate (MAQ-376)
 
 The UI slice (`maquinista-ui/**`) has a second gate: a PR touching it must
-carry reviewable visual evidence. `make e2e-visual` captures the seven
+carry reviewable visual evidence. `make e2e-visual` captures the ten
 dashboard routes in both Playwright projects, compares them to the committed
 baselines under `maquinista-ui/tests/e2e/__screenshots__/`, and writes
 `maquinista-ui/tests/e2e/.artifacts/<sha>/visual-manifest.json` (one row per
@@ -1942,7 +1942,7 @@ proves, plus optional flow videos). The `ui_tree` digest covers the
 so later evidence publishes cannot invalidate the manifest that produced them.
 Only the explicit `make e2e-visual-update` target writes
 baselines; a normal run never updates them. The producer verifies the full
-7-route × 2-project matrix after Playwright and fails on a missing fixture
+10-route × 2-project matrix after Playwright and fails on a missing fixture
 rather than skipping routes to a false green. The initial baseline PNGs are
 bootstrapped by an explicit update run and committed for review; until that
 bootstrap exists, `e2e-visual` stays out of `make ci` so a clean checkout

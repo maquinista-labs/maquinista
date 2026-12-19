@@ -555,32 +555,31 @@ func (s *Server) handleDashChannelTimeline(w http.ResponseWriter, r *http.Reques
 	}
 	limit := parseLimit(r.URL.Query().Get("limit"), 200, 500)
 	rows, err := s.pool.Query(ctx, `
-		SELECT kind, id::text, agent_id, agent_handle, agent_role,
-		       from_kind, from_id, origin_channel, content, status, at
-		FROM (
-			(
-				SELECT 'inbox' AS kind, i.id, i.agent_id,
-				       a.handle AS agent_handle, a.role AS agent_role,
-				       i.from_kind, i.from_id, i.origin_channel,
-				       i.content, i.status, i.enqueued_at AS at
-				FROM agent_inbox i
-				LEFT JOIN agents a ON a.id = i.agent_id
-				WHERE i.channel_id = $1
-			)
-			UNION ALL
-			(
-				SELECT 'outbox' AS kind, o.id, o.agent_id,
-				       a.handle AS agent_handle, a.role AS agent_role,
-				       NULL::text AS from_kind, NULL::text AS from_id,
-				       NULL::text AS origin_channel,
-				       o.content, o.status, o.created_at AS at
-				FROM agent_outbox o
-				LEFT JOIN agents a ON a.id = o.agent_id
-				WHERE o.channel_id = $1
-			)
-		) t
+		(
+			SELECT 'inbox' AS kind, i.id, i.agent_id,
+			       a.handle AS agent_handle, a.role AS agent_role,
+			       i.from_kind, i.from_id, i.origin_channel,
+			       i.content, i.status, i.enqueued_at AS at
+			FROM agent_inbox i
+			LEFT JOIN agents a ON a.id = i.agent_id
+			WHERE i.channel_id = $1
+			ORDER BY i.enqueued_at DESC, i.id DESC
+			LIMIT $2
+		)
+		UNION ALL
+		(
+			SELECT 'outbox' AS kind, o.id, o.agent_id,
+			       a.handle AS agent_handle, a.role AS agent_role,
+			       NULL::text AS from_kind, NULL::text AS from_id,
+			       NULL::text AS origin_channel,
+			       o.content, o.status, o.created_at AS at
+			FROM agent_outbox o
+			LEFT JOIN agents a ON a.id = o.agent_id
+			WHERE o.channel_id = $1
+			ORDER BY o.created_at DESC, o.id DESC
+			LIMIT $2
+		)
 		ORDER BY at ASC, id ASC
-		LIMIT $2
 	`, ch.ID, limit)
 	if err != nil {
 		writeNoStore(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})

@@ -89,6 +89,12 @@ All routes are thin SELECT/UPDATE wrappers; `dashboard:read` for GETs and
 | DELETE | `/agents/{id}/delete` | hard delete |
 | GET/POST | `/agents/{id}/workspaces` | list / create workspace |
 | PATCH/DELETE | `/agents/{id}/workspaces/{wsId}` | activate / archive workspace |
+| GET/POST | `/channels` | list / create web channels |
+| GET | `/channels/{ref}` | channel detail by slug or id |
+| GET | `/channels/{ref}/timeline` (alias `/messages`) | channel timeline (latest N per direction) |
+| POST | `/channels/{ref}/messages` (alias `/message`) | fan a message into member agent inboxes |
+| POST | `/channels/{ref}/join`, `/leave` | operator membership |
+| POST/DELETE | `/channels/{ref}/members[/{kind}/{memberId}]` | add / remove a member |
 | GET | `/agents/{id}/sandbox` | VM panel (backend, instance state, overlay, egress) |
 | GET | `/sandbox/disk` | overlay store summary + GC dry run |
 | POST | `/sandbox/disk/gc` | surface the existing disk GC verb |
