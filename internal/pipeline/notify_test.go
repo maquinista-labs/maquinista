@@ -318,6 +318,28 @@ func TestFixEpisode_NotifyRoundStarted(t *testing.T) {
 
 // ---- MAQ-37 pinned before/after examples ----
 
+// TestRetiredAction_NamesDisposition (MAQ-428): the retire headline's action
+// follows what the arm actually did, not the role alone — a park or infra
+// stop must never render as "re-armed".
+func TestRetiredAction_NamesDisposition(t *testing.T) {
+	cases := []struct {
+		agentID, disposition, want string
+	}{
+		{"implementor-t-r1", "retired; work requeued", "Implementor silent — retired; work requeued"},
+		{"implementor-t-r1", "retired; parked needs-human", "Implementor silent — retired; parked needs-human"},
+		{"reviewer-t-r1", "retired; parked needs-human", "Reviewer silent — retired; parked needs-human"},
+		{"reviewer-t-r1", "retired; stopped as an infrastructure failure", "Reviewer silent — retired; stopped as an infrastructure failure"},
+		{"fixer-t-r1", "retired and re-armed", "Fixer silent — retired and re-armed"},
+		{"fixer-t-r1", "retired; returned to the ready queue", "Fixer silent — retired; returned to the ready queue"},
+		{"merger-t", "retired; parked needs-human", "Merge agent silent — retired; parked needs-human"},
+	}
+	for _, c := range cases {
+		if got := retiredAction(c.agentID, c.disposition); got != c.want {
+			t.Errorf("retiredAction(%q, %q) = %q, want %q", c.agentID, c.disposition, got, c.want)
+		}
+	}
+}
+
 // TestNotifyRendering_HumanReadablePins (MAQ-37 AC5): pinned before/after
 // examples. BEFORE is the retired Pipeline-topic shape — raw task UUID in
 // the headline, the internal agent id echoed twice, Go durations ("30m0s"),
@@ -355,7 +377,7 @@ func TestNotifyRendering_HumanReadablePins(t *testing.T) {
 	// headline from TaskTitle, sentence from the human field, links ride
 	// with NotifyTask's decoration.
 	human := fmt.Sprintf("the implementor (round 4) hung 3 times (each ~%s with no activity) — the machine gave up and is waiting for you.", DurHuman(30*time.Minute))
-	NotifyTaskf(ctx, pool, taskID, "🆘 %s — %s: %s", retiredAction(agentID), TaskTitle(ctx, pool, taskID), human)
+	NotifyTaskf(ctx, pool, taskID, "🆘 %s — %s: %s", retiredAction(agentID, "retired; work requeued"), TaskTitle(ctx, pool, taskID), human)
 
 	texts := pipelineNotifyTextsPool(t, pool)
 	if len(texts) != 1 {

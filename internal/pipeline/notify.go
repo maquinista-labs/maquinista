@@ -284,22 +284,28 @@ func RoleHuman(role, agentID string) string {
 	return "the " + role
 }
 
-// retiredAction names a retire card's action by role (MAQ-428): the emoji
-// is a cue, not the whole message. A reader should learn what happened from
-// the text even when two roles share the same 🆘.
-func retiredAction(agentID string) string {
+// retiredAction names a retire card's action by role and disposition
+// (MAQ-428): the emoji is a cue, not the whole message. A reader should
+// learn what happened from the text even when two roles share the same 🆘.
+// disposition is supplied by the arm that retired the worker — "retired and
+// re-armed", "retired; parked needs-human", "retired; stopped as an
+// infrastructure failure" — so the card never claims a re-arm on a park or
+// an infra stop.
+func retiredAction(agentID, disposition string) string {
+	var role string
 	switch agentRole(agentID) {
 	case "fixer":
-		return "Fixer silent — retired and re-armed"
+		role = "Fixer"
 	case "reviewer":
-		return "Reviewer silent — retired and re-armed"
+		role = "Reviewer"
 	case "implementor":
-		return "Implementor silent — retired; work requeued"
+		role = "Implementor"
 	case "merger":
-		return "Merge agent silent — parked"
+		role = "Merge agent"
 	default:
-		return "Agent silent — retired"
+		role = "Agent"
 	}
+	return fmt.Sprintf("%s silent — %s", role, disposition)
 }
 
 // notifyVerdict turns an applied review verdict into the Pipeline-topic

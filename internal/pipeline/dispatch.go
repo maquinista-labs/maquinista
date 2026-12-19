@@ -1207,7 +1207,7 @@ func retireGaveUpReviewer(ctx context.Context, pool *pgxpool.Pool, r liveReviewe
 	if spent >= cap {
 		note := fmt.Sprintf("%s — first-token stall: the sidecar gave up before the model emitted a first token; %d first_token_stall retries already spent (cap %d), stopping as infrastructure failure — no VERDICT landed", prefix, spent, cap)
 		human := fmt.Sprintf("the reviewer never received a first token after %d infrastructure retries — stopped the task for an infrastructure failure (not a needs-human verdict). No VERDICT was delivered.", spent)
-		applied, err := RetireFrozenAgentCause(ctx, pool, r.agentID, r.taskID, note, human, CauseFirstTokenStall, func(tx pgx.Tx) error {
+		applied, err := RetireFrozenAgentCause(ctx, pool, r.agentID, r.taskID, "retired; stopped as an infrastructure failure", note, human, CauseFirstTokenStall, func(tx pgx.Tx) error {
 			return StopInfraTx(ctx, tx, r.taskID, "review", note)
 		})
 		if err != nil {
@@ -1221,7 +1221,7 @@ func retireGaveUpReviewer(ctx context.Context, pool *pgxpool.Pool, r liveReviewe
 	}
 	note := fmt.Sprintf("%s — first-token stall: the sidecar gave up before the model emitted a first token; late output from the abandoned leg discarded — no VERDICT counted%s; auto-retired, same round re-dispatched", prefix, NeverStreamedSuffix)
 	human := "the reviewer hung before the model responded — retired the stalled leg and re-dispatched the same round. Its late output was ignored. No action needed."
-	applied, err := RetireFrozenAgentCause(ctx, pool, r.agentID, r.taskID, note, human, CauseFirstTokenStall, nil)
+	applied, err := RetireFrozenAgentCause(ctx, pool, r.agentID, r.taskID, "retired; same round re-dispatched", note, human, CauseFirstTokenStall, nil)
 	if err != nil {
 		return err
 	}
