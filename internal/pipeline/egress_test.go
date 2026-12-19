@@ -159,3 +159,44 @@ func TestEgressPass_ImplementorRequeuesThenStops(t *testing.T) {
 		t.Fatalf("metadata infra_cause = %q, want %q", infraCause, CauseEgressLoss)
 	}
 }
+
+func TestEgressPass_SupersededFixerRequeuesReady(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	seedFixEpisode(t, pool, "ef", "uuid-ef", "/tmp/wt-ef", 2)
+	// A comment reround superseded the request_changes episode: the fixer leg
+	// has no verdict it can re-derive, so releasing the fix row alone would
+	// wedge the task. The egress re-drive must requeue to ready instead.
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, agent_id, kind, content, created_at)
+		VALUES ('ef', 'reviewer-ef', 'verdict', 'VERDICT: approve', NOW() + interval '1 second')
+	`)
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, agent_id, kind, content)
+		VALUES ('ef', 'fixer-ef', 'fix', 'round 2')
+	`)
+	seedFixer(t, pool, "fixer-ef", "ef")
+	execOK(t, pool, `UPDATE agents SET started_at = NOW() - interval '2 minutes' WHERE id = 'fixer-ef'`)
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, agent_id, kind, content, cause, created_at)
+		VALUES ('ef', 'fixer-ef', 'observation',
+		        'connection-error: fixer accumulated 3 consecutive assistant `Connection error` entries with zero tokens',
+		        $1, NOW())
+	`, CauseEgressLoss)
+
+	if err := egressPass(ctx, pool, "sess", nil); err != nil {
+		t.Fatalf("egressPass: %v", err)
+	}
+	if got := agentStatus(t, pool, "fixer-ef"); got != "dead" {
+		t.Fatalf("fixer after egress loss = %q, want dead", got)
+	}
+	if got := taskCol(t, pool, "ef", "status"); got != "ready" {
+		t.Fatalf("task after superseded fixer egress loss = %q, want ready", got)
+	}
+	if n := count(t, pool, `
+		SELECT COUNT(*) FROM task_context
+		WHERE task_id = 'ef' AND kind = 'fix' AND content = 'round 2'
+	`); n != 0 {
+		t.Fatalf("fix rows after egress re-drive = %d, want 0 (episode released)", n)
+	}
+}
