@@ -11,11 +11,13 @@
 // The guestagent now retries the host dial (MAQ-357). This detector is the
 // second half: after N *consecutive* assistant connection-error entries (the
 // transcript's own evidence of a sustained upstream outage), write ONE
-// task_context observation and ONE Pipeline notification before the freeze.
-// It deliberately does NOT write an agent_outbox row: that is the watchdog's
-// liveness signal, and swallowing the freeze is not the fix — the operator
-// must see the failing leg, and a genuinely dead host still retires on the
-// normal state transition.
+// task_context observation (cause=egress_loss) and ONE Pipeline notification
+// before the freeze. It deliberately does NOT write an agent_outbox row:
+// that is the watchdog's liveness signal, and swallowing the freeze is not
+// the fix — the operator must see the failing leg, and a genuinely dead host
+// still retires on the normal state transition. Since MAQ-427 the cause is
+// also the pipeline's hand-off: its egress pass retires the leg and re-drives
+// it once, then stops a repeat loss as an explicit infrastructure failure.
 //
 // Detection is tail-based and rides transcript growth, exactly like the
 // turn-end shadow signal: VMSource flags the newest mirror, the detector
@@ -234,14 +236,19 @@ func (m *Monitor) detectConnectionErrors(src TranscriptSource, sess ActiveSessio
 
 	note := "connection-error: " + role + " accumulated " + itoa(count) +
 		" consecutive assistant `Connection error` entries with zero tokens; guest egress upstream unreachable (last entry " + lastID + ")"
+	// MAQ-427: the cause is the hand-off to the pipeline's egress pass. It
+	// retires the leg immediately and re-drives it once (same round/episode),
+	// then stops a repeat loss as an explicit infrastructure failure instead
+	// of letting the freeze watchdog burn the respawn budget into a
+	// misleading round-cap park.
 	if _, err := m.pool.Exec(ctx, `
-		INSERT INTO task_context (task_id, agent_id, kind, content)
-		VALUES ($1, $2, 'observation', $3)
-	`, taskID, agentID, note); err != nil {
+		INSERT INTO task_context (task_id, agent_id, kind, content, cause)
+		VALUES ($1, $2, 'observation', $3, $4)
+	`, taskID, agentID, note, pipeline.CauseEgressLoss); err != nil {
 		log.Printf("monitor: connection-error journal agent=%s task=%s: %v", agentID, taskID, err)
 	}
 	pipeline.NotifyTaskf(ctx, m.pool, taskID,
-		"⚠️ %s: %s is retrying its LLM call inside the sandbox VM — %d consecutive `Connection error` turns with zero tokens. The leg is still running but making no progress; if the host egress path stays down the freeze watchdog will retire it at the normal bound. Check the VM's serial.log for `egress: host dial`.",
+		"⚠️ %s: %s is retrying its LLM call inside the sandbox VM — %d consecutive `Connection error` turns with zero tokens. The pipeline will retire this leg and re-drive it once; a second egress loss stops the task as an infrastructure failure instead of parking it at the round cap. Check the VM's serial.log for `egress: host dial`.",
 		pipeline.TaskTitle(ctx, m.pool, taskID), role, count)
 }
 
