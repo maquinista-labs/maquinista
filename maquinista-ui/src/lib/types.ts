@@ -175,10 +175,42 @@ export type ConversationItem = {
   /** "inbox" | "outbox" — direction. */
   kind: "inbox" | "outbox";
   id: string;
+  /** Logical message behind a fan-out; channel posts share this across agents. */
+  message_id?: string;
   agent_id: string;
+  agent_handle?: string | null;
+  agent_role?: string | null;
   from_kind?: "user" | "agent" | "system";
+  from_id?: string | null;
+  origin_channel?: string | null;
+  status?: string;
   excerpt: string | null;
   at: string;
+};
+
+export type ChannelMember = {
+  member_kind: "user" | "agent";
+  member_id: string;
+  role: "owner" | "member";
+  joined_at: string;
+  handle?: string | null;
+  status?: string | null;
+  display_name: string;
+};
+
+export type Channel = {
+  id: string;
+  slug: string;
+  name: string;
+  kind: "channel" | "dm";
+  description: string;
+  created_by: string | null;
+  archived_at: string | null;
+  created_at: string;
+  updated_at: string;
+  members: ChannelMember[];
+  member_count: number;
+  joined: boolean;
 };
 
 export type KPIs = {

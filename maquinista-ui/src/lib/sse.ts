@@ -82,11 +82,15 @@ export function useDashStream() {
             queryClient.invalidateQueries({ queryKey: ["agents"] });
             queryClient.invalidateQueries({ queryKey: ["inbox"] });
             queryClient.invalidateQueries({ queryKey: ["conversation"] });
+            queryClient.invalidateQueries({ queryKey: ["channels"] });
+            queryClient.invalidateQueries({ queryKey: ["channel"] });
             break;
           case "agent_outbox_new":
             queryClient.invalidateQueries({ queryKey: ["agents"] });
             queryClient.invalidateQueries({ queryKey: ["outbox"] });
             queryClient.invalidateQueries({ queryKey: ["conversation"] });
+            queryClient.invalidateQueries({ queryKey: ["channels"] });
+            queryClient.invalidateQueries({ queryKey: ["channel"] });
             break;
           case "channel_delivery_new":
             queryClient.invalidateQueries({ queryKey: ["outbox"] });

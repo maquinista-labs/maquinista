@@ -1,0 +1,44 @@
+// Channels index — Server Component. Loads channels + agents through the
+// router at first paint; the client component handles creation and live SSE.
+
+import { ChannelsClient } from "@/components/dash/channels-client";
+import { ChatDirectory } from "@/components/dash/chat-directory";
+import { serverGetJSON } from "@/lib/server-api";
+import type { AgentListItem, Channel } from "@/lib/types";
+
+export const dynamic = "force-dynamic";
+export const revalidate = 0;
+
+export default async function ChannelsPage() {
+  let channels: Channel[] = [];
+  let agents: AgentListItem[] = [];
+  let error: string | null = null;
+  try {
+    const [channelBody, agentBody] = await Promise.all([
+      serverGetJSON<{ channels: Channel[] }>("/api/channels"),
+      serverGetJSON<{ agents: AgentListItem[] }>("/api/agents"),
+    ]);
+    channels = channelBody.channels ?? [];
+    agents = agentBody.agents ?? [];
+  } catch (err) {
+    error = err instanceof Error ? err.message : String(err);
+  }
+
+  return (
+    <section className="mx-auto max-w-screen-md px-4 py-6">
+      {error ? (
+        <p
+          data-testid="channels-error"
+          className="rounded border border-destructive/60 bg-destructive/10 p-3 text-sm text-destructive"
+        >
+          {error}
+        </p>
+      ) : (
+        <div className="grid gap-4 md:grid-cols-[210px_1fr]">
+          <ChatDirectory channels={channels} agents={agents} />
+          <ChannelsClient initialChannels={channels} agents={agents} />
+        </div>
+      )}
+    </section>
+  );
+}
