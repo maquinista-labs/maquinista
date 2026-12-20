@@ -352,23 +352,18 @@ func ReapStaleClaims(ctx context.Context, pool *pgxpool.Pool) (int, error) {
 }
 
 // taskHasOpenPR reports whether a ready task already carries a live PR
-// artifact. pr_state is authoritative when present (the merge flow stamps
-// merged/closed); an empty state on a recorded URL is treated as open for
-// legacy rows, and a live merge_queue entry is an independent open-PR
-// signal (MAQ-436).
-func taskHasOpenPR(prURL, prState string, liveMerge bool) bool {
-	if liveMerge {
-		return true
-	}
+// artifact. pr_state is authoritative: only an explicit 'open' counts.
+// An empty/NULL state is NOT an open PR — the re-dispatch transitions
+// (pre-review gate, no-artifact review/fixer delivery, undelivered approval
+// intent) deliberately clear pr_state while leaving pr_url in place to
+// request a fresh implementation, and those rows must reach EnsureAgent.
+// A live merge_queue entry is handled separately: it implies the task is
+// past review and belongs in ready_to_merge (MAQ-436).
+func taskHasOpenPR(prURL, prState string) bool {
 	if strings.TrimSpace(prURL) == "" {
 		return false
 	}
-	switch strings.ToLower(strings.TrimSpace(prState)) {
-	case "merged", "closed":
-		return false
-	default:
-		return true
-	}
+	return strings.EqualFold(strings.TrimSpace(prState), "open")
 }
 
 // openPRSuffix renders the URL as a log/observation suffix when known.
@@ -421,31 +416,38 @@ func DispatchOne(ctx context.Context, pool *pgxpool.Pool, cfg Config) (bool, err
 		return false, fmt.Errorf("claim task: %w", err)
 	}
 	// MAQ-436: never resolver-spawn an implementor for a task whose
-	// deliverable is already an OPEN PR. The task was re-armed (a requeue,
-	// a stale-claim reap, a silent-success requeue, a board re-entry) but
-	// its branch is already in review/merge — minting a fresh worker only
-	// fails on the existing PR or duplicates the round. Route the exact
-	// state the artifact implies (review) and let the dispatch pass own the
-	// follow-up; the observation records why no worker was spawned.
-	if taskHasOpenPR(prURL, prState, liveMerge) {
+	// deliverable is already an OPEN PR or whose merge is already queued.
+	// The task was re-armed (a requeue, a stale-claim reap, a silent-success
+	// requeue, a board re-entry) but its branch is already in review/merge —
+	// minting a fresh worker only fails on the existing PR or duplicates the
+	// round. Route the exact state the artifact implies: a live merge_queue
+	// entry is past review, so the task belongs in ready_to_merge for the
+	// drainer; otherwise an open PR belongs in review. The observation
+	// records why no worker was spawned.
+	if liveMerge || taskHasOpenPR(prURL, prState) {
+		target := "review"
+		note := fmt.Sprintf("resolver dedup: task already has an OPEN PR%s — no implementor spawned; routed to review (mark-review) so the dispatch pass follows up on the existing PR", openPRSuffix(prURL))
+		if liveMerge {
+			target = "ready_to_merge"
+			note = fmt.Sprintf("resolver dedup: task already has a LIVE merge_queue entry%s — no implementor spawned; left in ready_to_merge so the merge drainer continues the queued merge", openPRSuffix(prURL))
+		}
 		if _, err := tx.Exec(ctx, `
 			UPDATE tasks
-			SET status = 'review', claimed_by = NULL, claimed_at = NULL
+			SET status = $2, claimed_by = NULL, claimed_at = NULL
 			WHERE id = $1 AND status = 'ready'
-		`, taskID); err != nil {
-			return false, fmt.Errorf("route open-PR task to review: %w", err)
+		`, taskID, target); err != nil {
+			return false, fmt.Errorf("route dedup task to %s: %w", target, err)
 		}
-		note := fmt.Sprintf("resolver dedup: task already has an OPEN PR%s — no implementor spawned; routed to review (mark-review) so the dispatch pass follows up on the existing PR", openPRSuffix(prURL))
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO task_context (task_id, kind, content)
 			VALUES ($1, 'observation', $2)
 		`, taskID, note); err != nil {
-			return false, fmt.Errorf("open-PR dedup note: %w", err)
+			return false, fmt.Errorf("dedup note: %w", err)
 		}
 		if err := tx.Commit(ctx); err != nil {
-			return false, fmt.Errorf("commit open-PR route: %w", err)
+			return false, fmt.Errorf("commit dedup route: %w", err)
 		}
-		log.Printf("taskscheduler: ready task %s has an OPEN PR%s — implementor not spawned; routed to review", taskID, openPRSuffix(prURL))
+		log.Printf("taskscheduler: ready task %s%s — implementor not spawned; routed to %s", taskID, openPRSuffix(prURL), target)
 		return true, nil
 	}
 	// Structural dead end (MAQ-13): no worktree_path means EnsureAgent can

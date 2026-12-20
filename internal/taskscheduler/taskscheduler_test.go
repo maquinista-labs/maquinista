@@ -91,6 +91,38 @@ func TestDispatchOne_ClosedPRSpawns(t *testing.T) {
 	}
 }
 
+func TestDispatchOne_NullPRStateSpawns(t *testing.T) {
+	pool := setup(t)
+	ctx := context.Background()
+
+	// The re-dispatch transitions (pre-review gate, no-artifact delivery,
+	// undelivered approval) clear pr_state while leaving pr_url in place to
+	// request a fresh implementation. That is NOT an open PR.
+	dir := t.TempDir()
+	exec(t, pool, `INSERT INTO tasks (id, title, status, worktree_path, pr_url)
+		VALUES ('NPR', 'invalidated pr', 'ready', $1, 'https://github.com/o/r/pull/9')`, dir)
+
+	spawned := false
+	cfg := Config{EnsureAgent: func(_ context.Context, _, taskID string) (string, error) {
+		spawned = true
+		_, err := pool.Exec(ctx, `
+			INSERT INTO agents (id, tmux_session, tmux_window, task_id, status, role)
+			VALUES ($1, 'maquinista', $1, $2, 'working', 'implementor')
+		`, "impl-"+taskID, taskID)
+		return "impl-" + taskID, err
+	}}
+
+	if ok, err := DispatchOne(ctx, pool, cfg); err != nil || !ok {
+		t.Fatalf("ok=%v err=%v", ok, err)
+	}
+	if !spawned {
+		t.Fatal("EnsureAgent not called: pr_state NULL is not an open PR (fresh implementation requested)")
+	}
+	if got := taskStatus(t, pool, "NPR"); got != "claimed" {
+		t.Fatalf("status = %q, want claimed", got)
+	}
+}
+
 func TestDispatchOne_LiveMergeQueueBlocksSpawn(t *testing.T) {
 	pool := setup(t)
 	ctx := context.Background()
@@ -113,8 +145,15 @@ func TestDispatchOne_LiveMergeQueueBlocksSpawn(t *testing.T) {
 	if spawned {
 		t.Fatal("EnsureAgent called while a live merge_queue entry exists")
 	}
-	if got := taskStatus(t, pool, "MQR"); got != "review" {
-		t.Fatalf("status = %q, want review", got)
+	// A live merge entry is past review; routing it to review would make
+	// the drainer release it and spawn an unnecessary reviewer. ready_to_merge
+	// is the drainer's precondition, so the queued entry stays live.
+	if got := taskStatus(t, pool, "MQR"); got != "ready_to_merge" {
+		t.Fatalf("status = %q, want ready_to_merge", got)
+	}
+	if n := maq436Count(t, pool, `SELECT count(*) FROM merge_queue
+		WHERE task_id = 'MQR' AND status IN ('pending','merging')`); n != 1 {
+		t.Fatalf("live merge_queue rows = %d, want 1 (entry must not be stranded)", n)
 	}
 }
 
