@@ -100,8 +100,9 @@ func TestMigration059_MembershipFoundation(t *testing.T) {
 	}
 
 	// Ownership is intentionally sticky: demoting or deleting the owner
-	// binding leaves the canonical agent→owner edge intact for cost
-	// attribution. Only an explicit membership operation reassigns it.
+	// binding leaves the canonical agent→owner edge intact for session caps
+	// and future permissions. Only an explicit membership operation reassigns
+	// it.
 	if _, err := pool.Exec(ctx, `
 		UPDATE topic_agent_bindings SET binding_type='observer'
 		WHERE topic_id=42 AND agent_id='legacy-agent'`); err != nil {

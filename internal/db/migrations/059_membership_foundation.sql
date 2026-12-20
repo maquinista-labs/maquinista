@@ -11,7 +11,12 @@
 --     bindings remain the Telegram (user, thread)→agent mapping; they no
 --     longer have to be re-derived to answer "who owns this agent?".
 --   * Existing agents are backfilled to the owner user (and to the user named
---     by their earliest owner binding when one exists).
+--     by their most recent owner binding when one exists).
+--
+-- The cost-ledger triggers from migration 042 are deliberately left untouched:
+-- their turn-time attribution (inbox origin user, else owner binding) must not
+-- change in this substrate PR. `agents.owner_user_id` is for session caps and
+-- future per-agent permissions, not a rewrite of historical cost attribution.
 --
 -- Humans and agents share one membership universe: the S-1b substrate
 -- (059_channels.sql) supplies `channel_members`, and this migration adds the
@@ -87,24 +92,25 @@ FROM (
     WHERE binding_type = 'owner'
       AND user_id IS NOT NULL
       AND user_id <> ''
-    ORDER BY agent_id, created_at ASC
+    ORDER BY agent_id, created_at DESC
 ) b
 WHERE a.id = b.agent_id;
 
 COMMENT ON COLUMN agents.owner_user_id IS
-  'MAQ-383 membership: canonical agent→owner edge (users.id). Ownership is sticky across owner-binding deletion/demotion (cost attribution); topic bindings remain the current Telegram (user,thread)→agent map.';
+  'MAQ-383 membership: canonical agent→owner edge (users.id). Ownership is sticky across owner-binding deletion/demotion (session caps, future permissions); topic bindings remain the current Telegram (user,thread)→agent map. Cost-ledger attribution is unchanged and still snapshots inbox origin / owner binding at turn time.';
 
 -- New owner bindings keep the canonical edge fresh for every existing write
 -- path (tier-3 spawn, picker, topic provisioner, legacy state.go). The
 -- trigger only promotes owner bindings; observer bindings never confer
--- ownership.
+-- ownership. When an agent has multiple owner bindings, the most recent
+-- owner-binding write wins (matching the migration backfill's created_at
+-- ordering).
 --
 -- Lifecycle contract: ownership is deliberately sticky. Deleting an owner
 -- binding, or changing it to observer, does NOT clear agents.owner_user_id.
--- The canonical edge is the agent's historical/cost-attribution owner; the
--- binding table remains the live Telegram routing map. Reassigning ownership
--- requires an explicit future membership operation, not an unbind side
--- effect.
+-- The canonical edge is the agent's historical owner; the binding table
+-- remains the live Telegram routing map. Reassigning ownership requires an
+-- explicit future membership operation, not an unbind side effect.
 CREATE OR REPLACE FUNCTION membership_sync_agent_owner()
 RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
@@ -134,57 +140,6 @@ CREATE TRIGGER membership_agent_owner
     WHEN (NEW.binding_type = 'owner' AND NEW.user_id IS NOT NULL AND NEW.user_id <> '')
     EXECUTE FUNCTION membership_sync_agent_owner();
 
--- Cost attribution previously fell back to the earliest owner binding when an
--- inbox row carried no origin user. The canonical edge now answers the same
--- question directly, so keep the ledger trigger free of binding re-derivation.
-CREATE OR REPLACE FUNCTION cost_ledger_on_turn() RETURNS TRIGGER
-LANGUAGE plpgsql AS $$
-DECLARE
-    snap_user TEXT;
-    snap_task TEXT;
-BEGIN
-    snap_user := COALESCE(
-        (SELECT ai.origin_user_id FROM agent_inbox ai WHERE ai.id = NEW.inbox_id),
-        (SELECT a.owner_user_id FROM agents a WHERE a.id = NEW.agent_id)
-    );
-    snap_task := (SELECT a.task_id FROM agents a WHERE a.id = NEW.agent_id);
-
-    INSERT INTO cost_ledger AS l
-        (agent_id, model, user_id, task_id,
-         turns, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-         captured_cents, turn_seconds, first_turn_at, last_turn_at, updated_at)
-    VALUES
-        (NEW.agent_id, NEW.model, snap_user, snap_task,
-         1, NEW.input_tokens, NEW.output_tokens, NEW.cache_read, NEW.cache_write,
-         NEW.input_usd_cents + NEW.output_usd_cents,
-         EXTRACT(EPOCH FROM (NEW.finished_at - NEW.started_at)),
-         NEW.started_at, NEW.finished_at, NOW())
-    ON CONFLICT (agent_id, model) DO UPDATE SET
-        user_id            = COALESCE(l.user_id, EXCLUDED.user_id),
-        task_id            = COALESCE(l.task_id, EXCLUDED.task_id),
-        turns              = l.turns + 1,
-        input_tokens       = l.input_tokens + EXCLUDED.input_tokens,
-        output_tokens      = l.output_tokens + EXCLUDED.output_tokens,
-        cache_read_tokens  = l.cache_read_tokens + EXCLUDED.cache_read_tokens,
-        cache_write_tokens = l.cache_write_tokens + EXCLUDED.cache_write_tokens,
-        captured_cents     = l.captured_cents + EXCLUDED.captured_cents,
-        turn_seconds       = l.turn_seconds + EXCLUDED.turn_seconds,
-        last_turn_at       = EXCLUDED.last_turn_at,
-        updated_at         = NOW();
-    RETURN NULL;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION cost_ledger_on_agent() RETURNS TRIGGER
-LANGUAGE plpgsql AS $$
-BEGIN
-    UPDATE cost_ledger SET
-        session_started_at = NEW.started_at,
-        turn_end_at        = NEW.last_turn_end_at,
-        user_id            = COALESCE(cost_ledger.user_id, NEW.owner_user_id),
-        task_id            = COALESCE(cost_ledger.task_id, NEW.task_id),
-        updated_at         = NOW()
-    WHERE agent_id = NEW.id;
-    RETURN NULL;
-END;
-$$;
+-- Intentionally no cost_ledger_on_turn()/cost_ledger_on_agent() override here.
+-- Migration 042 owns ledger attribution; MAQ-383 must not reassign historical
+-- cost from the new canonical owner edge.

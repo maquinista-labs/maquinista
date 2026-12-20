@@ -61,18 +61,23 @@ It is deliberately separate from the Telegram routing map:
 
 - `topic_agent_bindings` still answers **(user, thread) → agent** for the
   tier-2 ladder and topic provisioning.
-- `agents.owner_user_id` answers **agent → owner** for session caps, cost
-  attribution and future per-agent permissions. `routing.ResolveAgentOwner`
-  reads it with one query (`agents` ⟕ `users` ⟕ `operator_credentials`);
-  callers must not re-derive ownership from bindings.
+- `agents.owner_user_id` answers **agent → owner** for session caps and
+  future per-agent permissions. `routing.ResolveAgentOwner` reads it with
+  one query (`agents` ⟕ `users` ⟕ `operator_credentials`); callers must not
+  re-derive ownership from bindings. The MAQ-47 cost ledger is deliberately
+  **not** migrated to this edge in S-4a: its triggers keep the turn-time
+  attribution they have always had (inbox origin user, else the agent's
+  earliest owner binding), so historical cost is never reassigned.
 - Every owner binding insert/update syncs the canonical edge through the
   `membership_agent_owner` trigger, and the column defaults to the `owner`
-  user so pre-membership and system agents never dangle. Ownership is
+  user so pre-membership and system agents never dangle. When an agent has
+  multiple owner bindings, the most recent write wins; the migration
+  backfill matches that with the latest `created_at`. Ownership is
   deliberately **sticky**: deleting an owner binding or demoting it to
   observer does not clear or reassign `agents.owner_user_id` — the edge is
-  the historical/cost-attribution owner, while the binding table remains the
-  live Telegram routing map. Explicit reassignment needs a membership
-  operation, not an unbind side effect.
+  the historical owner (session caps, future permissions), while the
+  binding table remains the live Telegram routing map. Explicit reassignment
+  needs a membership operation, not an unbind side effect.
 - `users` also links dashboard identities (`dashboard:<username>` →
   `operator_credentials`). See `arch/dashboard.md` for auth modes.
 
