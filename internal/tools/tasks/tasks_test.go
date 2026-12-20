@@ -436,6 +436,65 @@ func TestMarkClosed_FailsTask(t *testing.T) {
 	}
 }
 
+// TestTerminalDoors_RetireTaskAgents (MAQ-437): mark-merged and mark-closed
+// both resolve the task, so every agent row bound to it must stop reading as
+// a live claim. Historical dead rows stay dead; a stale running/stopped row
+// is retired with the flip.
+func TestTerminalDoors_RetireTaskAgents(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		mark     func(context.Context, *pgxpool.Pool, string) error
+		wantTask string
+	}{
+		{"mark-merged", MarkMerged, "done"},
+		{"mark-closed", MarkClosed, "failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := setup(t)
+			ctx := context.Background()
+			if err := CreateTask(ctx, pool, Task{ID: "A", Title: "A"}); err != nil {
+				t.Fatal(err)
+			}
+			seedDeliveryWorktree(t, ctx, pool, "A", true)
+			if err := SetPRUrl(ctx, pool, "A", "https://x/1"); err != nil {
+				t.Fatal(err)
+			}
+			// One historical dead row and one stale live row (the unique
+			// live-slot index permits exactly one non-dead row per task).
+			if _, err := pool.Exec(ctx, `
+				INSERT INTO agents (id, tmux_session, tmux_window, role, task_id, status,
+				                    runner_type, cwd, window_name, started_at, last_seen, stop_requested)
+				VALUES ('fixer-old', 'sess', 'fixer-old', 'fixer', 'A', 'dead',
+				        'pi', '/tmp/wt', 'fixer-old', NOW(), NOW(), FALSE),
+				       ('fixer-live', 'sess', 'fixer-live', 'fixer', 'A', 'running',
+				        'pi', '/tmp/wt', 'fixer-live', NOW(), NOW(), FALSE)
+			`); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := tc.mark(ctx, pool, "A"); err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			var status string
+			if err := pool.QueryRow(ctx, `SELECT status FROM tasks WHERE id='A'`).Scan(&status); err != nil {
+				t.Fatal(err)
+			}
+			if status != tc.wantTask {
+				t.Errorf("task status = %q, want %q", status, tc.wantTask)
+			}
+			var live int
+			if err := pool.QueryRow(ctx, `
+				SELECT COUNT(*) FROM agents WHERE task_id='A' AND status <> 'dead'
+			`).Scan(&live); err != nil {
+				t.Fatal(err)
+			}
+			if live != 0 {
+				t.Errorf("%d non-dead agent row(s) left for the resolved task, want 0", live)
+			}
+		})
+	}
+}
+
 func TestRelease_RetiresImplementorRow(t *testing.T) {
 	pool := setup(t)
 	ctx := context.Background()

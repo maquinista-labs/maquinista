@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -471,7 +472,40 @@ func MarkDone(pool *pgxpool.Pool, taskID, agentID, summary string) error {
 		return fmt.Errorf("releasing agent: %w", err)
 	}
 
+	// A resolved task cannot leave another live row behind (a stale
+	// implementor/fixer/reviewer from an earlier round). The caller's own row
+	// was just detached above; this retires the rest. Pipeline tasks branch to
+	// 'review' and still must not carry a stale claimant into the next leg.
+	if _, err := RetireTaskAgents(ctx, tx, taskID); err != nil {
+		return fmt.Errorf("retiring task agents: %w", err)
+	}
+
 	return tx.Commit(ctx)
+}
+
+// TaskExecer is the Exec surface shared by *pgxpool.Pool and pgx.Tx, so a
+// terminal task transition can retire its agent rows in the same transaction
+// as the flip.
+type TaskExecer interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+}
+
+// RetireTaskAgents marks every non-dead agent row bound to a task dead. A
+// terminal task has no live workers left: leaving running/stopped/archived
+// rows behind makes every later claim guard read a corpse as live. The rows
+// themselves stay (historical evidence); only their status changes. The
+// tmux_window binding is released too, same as the watchdog retire, so a
+// reused window id can never be attributed to this task's dead corpse.
+// Idempotent; returns the number of rows retired.
+func RetireTaskAgents(ctx context.Context, exec TaskExecer, taskID string) (int64, error) {
+	tag, err := exec.Exec(ctx, `
+		UPDATE agents SET status='dead', last_seen=NOW(), tmux_window=''
+		WHERE task_id = $1 AND status <> 'dead'
+	`, taskID)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
 }
 
 // RecordFailure records a test failure and resets the task to ready, or marks it failed
