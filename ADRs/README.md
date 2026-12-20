@@ -16,10 +16,10 @@ Status lifecycle: Proposed → Accepted → Deprecated/Superseded.
 | [0006](0006-ticket-provider-abstraction.md) | Ticket-provider abstraction — vendor-neutral pipeline core behind a TicketProvider seam | Proposed |
 | [0007](0007-kagent-benchmark.md) | kagent benchmark — stay the course; adopt OTel tracing, checkpoint/fork, temporal verdict guards | Proposed |
 | [0008](0008-turn-end-completion-contract.md) | Turn-end completion contract for pipeline agents — watchdog demoted to backstop | Accepted |
-| [0009](0009-grok-bot-coding-product-mvp-and-pricing.md) | Grok-bot-style coding product on maquinista — landscape, gaps, MVP, pricing | Accepted (Rev 3) |
+| [0009](0009-grok-bot-coding-product-mvp-and-pricing.md) | Grok-bot-style coding product on maquinista — landscape, gaps, MVP, pricing | Accepted (Rev 6 — web-app-first, 2026-12-18) |
 | [0010](0010-sandbox-provider-seam.md) | sandbox.Provider — execution-substrate seam with tmux as first backend | Accepted (05/12/2026) |
 | [0011](0011-openbot-x2-benchmark.md) | OpenBot ×2 benchmark — stay the course on chat-native execution; adopt ACP runner adapter, task lifecycle verbs, spec'd product API | Proposed |
-| [0012](0012-laze-benchmark.md) | Laze benchmark — keep chassis and web UI; evolve toward web channels, agent members with durable context, permissions, collaboration, artifact apps | Proposed (amended 2026-12-05) |
+| [0012](0012-laze-benchmark.md) | Laze benchmark — keep chassis and web UI; evolve toward web channels, agent members with durable context, permissions, collaboration, artifact apps | Proposed (amended 2026-12-18 — trigger check) |
 | [0013](0013-external-clients-brisar-agents-hermes-client.md) | External clients of the maquinista — origin + shared contract (ten protocol decisions); split 02/12/2026 into 0014 (Brisar) and 0015 (Hermes) | Accepted (split) |
 | [0014](0014-brisar-agents-inside-maquinista.md) | Brisar agents inside the maquinista — classes, envelope v1, runner contract, phases (P0 gate → P5c), migration M0–M4 | Accepted |
 | [0015](0015-hermes-external-client.md) | Hermes as first external client — HTTP gateway + `mqn_` tokens, MCP tools, completion webhooks at P4, CLI fallback | Accepted |
@@ -33,3 +33,4 @@ Status lifecycle: Proposed → Accepted → Deprecated/Superseded.
 | [0023](0023-backlog-promotion-in-engine.md) | Backlog promotion inside the engine — capacity-triggered admission behind `MAQUINISTA_PROMOTE`, idle-fill for p3, starvation counters | Proposed |
 | [0024](0024-post-merge-deploy.md) | Post-merge deploy via systemd path unit + hourly binary-freshness alarm; retires the external deploy-sync cron | Accepted (2026-12-14) |
 | [0025](0025-worker-names-and-addressing.md) | Worker names and cross-conversation addressing — durable `(task, role)` aliases over ephemeral pipeline legs | Proposed |
+| [0026](0026-scheduled-tasks.md) | Scheduled tasks — engine-owned cadence, M0 admission reuse (single board admission writer), unattended microVM runs, RT-01 guard rails | Proposed |

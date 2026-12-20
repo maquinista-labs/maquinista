@@ -897,3 +897,69 @@ func TestClaimReady_ReclaimsNonLiveMappings(t *testing.T) {
 		t.Errorf("live: task rows = %d (err=%v), want exactly 1", n, err)
 	}
 }
+
+// TestClaimReady_ReclaimsStrandedTodoCards pins the MAQ-380 bridge-stall
+// class: a Todo card whose mapped task is non-live can never be rescued by
+// sync when the map already mirrors that status (there is nothing left to
+// push), and a stale provider updatedAt/status_since comparison (clock skew)
+// must not keep it blocked forever. Intake recovers it either because sync is
+// settled on the stale status or because the task has been non-live past the
+// grace window.
+func TestClaimReady_ReclaimsStrandedTodoCards(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	cfg := TicketsConfig{TeamID: "team-maq", Project: "brisa"}
+
+	// claimParked seeds a fresh claim then parks it with the given map
+	// bookkeeping and age. updatedAt is deliberately OLDER than status_since
+	// (the clock-skew shape that defeated the timestamp-only guard).
+	claimParked := func(n int, pending, last, ageSQL string) Issue {
+		t.Helper()
+		iss := seedIssue(n)
+		prov := &fakeTickets{todo: []Issue{iss}}
+		if seen, claimed, err := claimReady(ctx, pool, prov, cfg); err != nil || seen != 1 || claimed != 1 {
+			t.Fatalf("%d: first claim: seen=%d claimed=%d err=%v, want 1/1", n, seen, claimed, err)
+		}
+		execOK(t, pool, `
+			UPDATE tasks SET status = 'pending_approval'
+			WHERE metadata->>'ticket_issue_id' = $1`, iss.ID)
+		execOK(t, pool, `
+			UPDATE tasks SET status_since = NOW() - $2::interval
+			WHERE metadata->>'ticket_issue_id' = $1`, iss.ID, ageSQL)
+		execOK(t, pool, `
+			UPDATE ticket_issue_map
+			SET pending_state = $2, last_synced_state = $3
+			WHERE issue_id = $1`, iss.ID, pending, last)
+		iss.UpdatedAt = time.Now().Add(-2 * time.Hour)
+		return iss
+	}
+
+	t.Run("sync settled on Needs Human", func(t *testing.T) {
+		iss := claimParked(70, ColNeedsHuman.String(), ColNeedsHuman.String(), "0 seconds")
+		seen, claimed, err := claimReady(ctx, pool, &fakeTickets{todo: []Issue{iss}}, cfg)
+		if err != nil || seen != 1 || claimed != 1 {
+			t.Fatalf("seen=%d claimed=%d err=%v, want 1/1 (sync has nothing left to push)", seen, claimed, err)
+		}
+	})
+
+	t.Run("aged past the reclaim grace", func(t *testing.T) {
+		iss := claimParked(71, ColInReview.String(), ColInReview.String(), "1 hour")
+		seen, claimed, err := claimReady(ctx, pool, &fakeTickets{todo: []Issue{iss}}, cfg)
+		if err != nil || seen != 1 || claimed != 1 {
+			t.Fatalf("seen=%d claimed=%d err=%v, want 1/1 (sync had ample time to move the card)", seen, claimed, err)
+		}
+	})
+
+	t.Run("still inside the grace defers to sync", func(t *testing.T) {
+		iss := claimParked(72, ColInReview.String(), ColInReview.String(), "0 seconds")
+		seen, claimed, err := claimReady(ctx, pool, &fakeTickets{todo: []Issue{iss}}, cfg)
+		if err != nil || seen != 1 || claimed != 0 {
+			t.Fatalf("seen=%d claimed=%d err=%v, want 1/0 (card may simply be one sync tick behind)", seen, claimed, err)
+		}
+		var tasks int
+		if err := pool.QueryRow(ctx, `
+			SELECT count(*) FROM tasks WHERE metadata->>'ticket_issue_id' = $1`, iss.ID).Scan(&tasks); err != nil || tasks != 1 {
+			t.Errorf("task rows = %d (err=%v), want 1 (no duplicate)", tasks, err)
+		}
+	})
+}

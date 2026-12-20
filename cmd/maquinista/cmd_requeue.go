@@ -58,7 +58,7 @@ re-read per attempt.`,
 		// the system of record, a failed notify must not fail the requeue.
 		if out.Provisioned {
 			pipeline.NotifyTaskf(context.Background(), pool, resolvedID,
-				"🔄 %s: requeued to ready by %s — worktree provisioned from repo:%s (%s), so the claim re-enters instead of parking again.",
+				"🔄 Re-armed — %s: requeued to ready by %s — worktree provisioned from repo:%s (%s), so the claim re-enters instead of parking again.",
 				resolvedID, actor, out.RepoSlug, out.WorktreePath)
 			fmt.Printf("Requeued: %s (by %s) — worktree provisioned from repo:%s: %s\n",
 				resolvedID, actor, out.RepoSlug, out.WorktreePath)
@@ -66,7 +66,7 @@ re-read per attempt.`,
 		}
 
 		pipeline.NotifyTaskf(context.Background(), pool, resolvedID,
-			"🔄 %s: requeued to ready by %s — needs-human park released, next round updates the same PR.",
+			"🔄 Re-armed — %s: requeued to ready by %s — needs-human park released, next round updates the same PR.",
 			resolvedID, actor)
 
 		fmt.Printf("Requeued: %s (by %s)\n", resolvedID, actor)

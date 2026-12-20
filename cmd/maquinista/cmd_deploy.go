@@ -580,7 +580,7 @@ func alertDeployFreshness(ctx context.Context, msg string) {
 	if pool == nil {
 		return
 	}
-	pipeline.Notifyf(ctx, pool, "🚨 %s", msg)
+	pipeline.Notifyf(ctx, pool, "🚨 Deploy alert — %s", msg)
 }
 
 // ---- swap helpers ----------------------------------------------------------

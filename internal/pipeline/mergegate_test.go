@@ -202,6 +202,50 @@ func TestGateLeaksConcurrentOwner(t *testing.T) {
 	}
 }
 
+// TestGateLeaks_LiveSelfCloneNotLeak (2026-12-19 regression): the owner marker
+// holds the creating PROCESS's pid, but one process (the daemon) can own
+// several live gates at once. Cleanup in that process used to see its own
+// other gate clone as an abandoned self-owned tree and delete it, taking the
+// running test binary's TMPDIR with it (every later t.TempDir() failed with
+// stat on the clone root). A registered live root must be skipped; an
+// unregistered self-pid root (legacy/abandoned) must still leak.
+func TestGateLeaks_LiveSelfCloneNotLeak(t *testing.T) {
+	root := t.TempDir()
+	cwd := t.TempDir() // unrelated: never the host tree being swept
+
+	stamp := func(name string) string {
+		t.Helper()
+		dir := filepath.Join(root, gateCloneDirPrefix+name)
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, gateOwnerMarker), []byte(strconv.Itoa(os.Getpid())), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+		return dir
+	}
+
+	live := stamp("self-live")
+	markGateRootLive(live)
+	t.Cleanup(func() { unmarkGateRootLive(live) })
+	abandoned := stamp("self-abandoned")
+
+	leaks, skipped := gateLeaks(root, cwd, gateCloneDirPrefix)
+	if len(leaks) != 1 || leaks[0] != abandoned {
+		t.Fatalf("leaks = %v, want exactly the unregistered self-owned tree %q", leaks, abandoned)
+	}
+	if len(skipped) != 1 || skipped[0] != live+" (live in this process)" {
+		t.Errorf("skipped = %v, want only the registered live self clone %q", skipped, live)
+	}
+	if gateRegisteredPathIsLeak(filepath.Join(live, "tree"), cwd, gateCloneDirPrefix) {
+		t.Errorf("registered live self clone %q read as a leaked worktree", live)
+	}
+	if !gateRegisteredPathIsLeak(filepath.Join(abandoned, "tree"), cwd, gateCloneDirPrefix) {
+		t.Errorf("unregistered self-owned tree %q did not read as a leak", abandoned)
+	}
+}
+
 // TestGateRegisteredPath_LiveHostCloneNotLeak (gate round 6 regression): the
 // registry half of assertNoGateLeak used to flag any worktree path containing
 // a gate prefix. When the suite runs inside a gate, TMPDIR is the host

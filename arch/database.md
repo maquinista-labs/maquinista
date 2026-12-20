@@ -42,12 +42,14 @@ All consumers use `LISTEN` + a poll fallback (10 s) so a missed `NOTIFY`
 | `agent_souls` | Per-agent identity / system prompt fields; optional `vcpus` / `mem_mib` are the per-agent VM shape (0 = backend default, MAQ-292) |
 | `soul_templates` | Reusable soul blueprints (same optional VM sizing hints) |
 | `agent_memory` | Key/value memory blocks appended to soul render |
-| `agent_inbox` | Inbound messages to agents |
-| `agent_outbox` | Outbound responses from agents |
+| `agent_inbox` | Inbound messages to agents. Nullable `channel_id` (migration 059) stamps a web-channel destination; current Telegram/dashboard/A2A writers leave it NULL |
+| `agent_outbox` | Outbound responses from agents. Nullable `channel_id` mirrors the inbox stamp; relay/dispatcher ignore it until S-3a |
 | `channel_deliveries` | Per-channel delivery rows fanned out by relay |
+| `channels` | First-class channel object for the web chat surface (ADR-0012 F-1/S-1b): slug, name, `kind` (`channel`/`dm`), description, optional `archived_at`. Substrate only — Telegram topics keep routing; no rows are backfilled |
+| `channel_members` | Membership universe for `channels` (ADR-0012 F-1/F-5): `(channel_id, member_kind, member_id)` where kind is `user` or `agent`, plus `role` (`owner`/`member`). `member_id` is namespaced TEXT until the F-5 `users` table exists. The primary key makes re-join an upsert |
 | `topic_agent_bindings` | Telegram topic → agent routing |
 | `agent_workspaces` | Per-agent git worktrees / workspace records |
-| `artifacts` | Agent-published self-contained HTML bundles (MAQ-382 / ADR-0012 S-1a, migration 059): inline `bundle` for the viewer-first sandboxed dashboard panel, `(agent_id, slug)` stable update key, durable UUID id, `hosted_slug`/`url_stub` for the disabled-by-default hosting seam. `agent_id` is text with no FK so bundles outlive ephemeral agents |
+| `artifacts` | Agent-published self-contained HTML bundles (MAQ-382 / ADR-0012 S-1a, migration 060): inline `bundle` for the viewer-first sandboxed dashboard panel, `(agent_id, slug)` stable update key, durable UUID id, `hosted_slug`/`url_stub` for the disabled-by-default hosting seam. `agent_id` is text with no FK so bundles outlive ephemeral agents |
 | `conversations` | Multi-turn conversation threads (A2A + human) |
 | `tasks` | Orchestrator task graph. `status_since` (migration 051) is the wall clock of the last status change — trigger `tasks_status_since` bumps it only on a real transition (no-op writes to the same value don't); the time-in-state signal the doctor's state-vs-artifact checks (MAQ-321) threshold on. Rows pre-dating the migration start their clock at the migration instant (conservative: stuck tasks wait one grace before carding). `spawn_failures` + `spawn_backoff_until` (migration 055, MAQ-339) are the scheduler's spawn ladder: the claim pass skips a `ready` task until its window closes, and 5 consecutive failures park the task instead of churning. `parked_mergeup_heals` (migration 058, MAQ-364) counts successful explicit approve-head rematerializations of a parked branch — observable per task in `maquinista show` / task JSON |
 | `ticket_issue_map` | Ticket issue ↔ task mirror; the row is the bridge claim |

@@ -259,7 +259,7 @@ const parkCardNeedle = "This task is parked pending human review"
 // is the reround-guard needle (parkCardNeedle) — keep it verbatim.
 func parkFanoutBody(ctx context.Context, pool *pgxpool.Pool, taskID, summary string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "🆘 %s\n\n", TaskTitle(ctx, pool, taskID))
+	fmt.Fprintf(&b, "🆘 Needs human — %s\n\n", TaskTitle(ctx, pool, taskID))
 	if summary != "" {
 		b.WriteString(strings.TrimSpace(summary))
 		b.WriteString("\n\n")

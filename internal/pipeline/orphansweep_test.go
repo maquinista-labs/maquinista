@@ -329,7 +329,7 @@ func TestOrphanSweep_RetiresUnrecoverableRow(t *testing.T) {
 		t.Fatalf("PASS-check: status = %q, want dead", got)
 	}
 	if n := count(t, pool, `SELECT count(*) FROM agent_outbox
-		WHERE agent_id = 'pipeline' AND content->>'text' LIKE '%orphan sweep%fixer-notaskid%'`); n != 1 {
+		WHERE agent_id = 'pipeline' AND content->>'text' LIKE '%Orphan retired — pipeline row fixer-notaskid%'`); n != 1 {
 		t.Fatalf("alerts = %d, want 1", n)
 	}
 	// Second tick: the retire is the dedup — no second alert.
@@ -337,7 +337,7 @@ func TestOrphanSweep_RetiresUnrecoverableRow(t *testing.T) {
 		t.Fatalf("second orphanSweepPass: %v", err)
 	}
 	if n := count(t, pool, `SELECT count(*) FROM agent_outbox
-		WHERE agent_id = 'pipeline' AND content->>'text' LIKE '%orphan sweep%fixer-notaskid%'`); n != 1 {
+		WHERE agent_id = 'pipeline' AND content->>'text' LIKE '%Orphan retired — pipeline row fixer-notaskid%'`); n != 1 {
 		t.Fatalf("alerts after 2nd tick = %d, want 1", n)
 	}
 	t.Log("PASS TestOrphanSweep_RetiresUnrecoverableRow")

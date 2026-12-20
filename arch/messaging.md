@@ -137,6 +137,25 @@ origin delivery.
 This means the dashboard shows agent responses immediately once the outbox
 row exists, even if the relay and dispatcher are not running.
 
+## A2A loop guard (ADR-0012 F-3 / S-2a)
+
+A2A deliveries from one agent to another (relay mention fanout with
+`origin_channel='a2a'`, sync `AskAgent` with `origin_channel='a2a:sync'`)
+pass through `a2a.GuardDelivery` inside the same transaction as the inbox
+insert. It keeps a per-pair consecutive-message count derived from the pair's
+`agent_inbox` a2a history (no new table): a send or sync reply by the other
+party resets the run. The `N`th consecutive message from the same sender
+(`MAQUINISTA_A2A_LOOP_MAX`, default **12**) is blocked and replaced by a
+visible system event — an `agent_inbox` row with `from_kind='system'`,
+`from_id='a2a-loop-guard'`, `status='processed'`, the pair's
+`conversation_id`, and content `{type:"system", event:"a2a_loop_guard",
+reason:"consecutive_pair_cap", from, to, consecutive, max, text}` — so the
+conversation timeline and agent timeline show the trip instead of silently
+dropping the message, plus a daemon log line. The feature flag
+`MAQUINISTA_A2A_LOOP_GUARD` defaults on and is read per delivery alongside the
+cap (no binary redeploy/rebuild to toggle; `off`/`0`/`false` disables). The
+guard does not touch `MaxSpawnDepth`/`SpawnSubagent` delegation semantics.
+
 ## Inbox echo pipeline (dashboard → Telegram mirror)
 
 When a user sends a message from the dashboard (or any future non-Telegram
@@ -185,6 +204,48 @@ Adding a new channel requires no structural changes:
 3. Wire both goroutines into `runOrchestratorSupervised` in `cmd_start.go`.
 
 The `inbox_echoes` table and fanout loop are channel-agnostic by design.
+
+## Web channels substrate (ADR-0012 F-1 / S-1b)
+
+There is now a first-class channel object, but **no message path uses it yet**. Migration
+`059_channels.sql` adds the substrate; S-3a is the first consumer.
+
+```sql
+channels (
+    id          UUID        -- stable destination handle
+    slug        TEXT        -- human URL key, UNIQUE
+    name        TEXT
+    kind        TEXT        -- 'channel' | 'dm' (DM upgrade is F-2/S-3a)
+    description TEXT
+    created_by  TEXT        -- namespaced actor id (no users FK until F-5)
+    archived_at TIMESTAMPTZ
+    created_at, updated_at
+)
+
+channel_members (
+    channel_id  UUID        -- FK → channels, cascade
+    member_kind TEXT        -- 'user' | 'agent' (the F-1/F-5 membership universe)
+    member_id   TEXT        -- agent id today; user id once F-5 lands
+    role        TEXT        -- 'owner' | 'member' (not an F-6 permission grant)
+    joined_at, last_read_at
+    PRIMARY KEY (channel_id, member_kind, member_id)
+)
+```
+
+Messages stay in `agent_inbox` / `agent_outbox`: both gained a nullable `channel_id`
+destination stamp. A channel message is therefore still one inbox/outbox row with a
+channel destination, not a second timeline table. All current writers leave the stamp
+NULL; relay, dispatcher and dashboard reads are unchanged. Backfill is intentionally
+zero rows — Telegram bindings are not rewritten into channels.
+
+When S-3a lands, the dashboard chat surface can:
+
+- write `agent_inbox` with `origin_channel='dashboard'` (or a future `channel`) plus
+  `channel_id`, keeping `origin_*` fields as the actor hint;
+- read `agent_outbox WHERE channel_id = ?` for the channel timeline;
+- resolve mention/membership from `channel_members` without touching Telegram routing.
+
+Telegram topics keep working exactly as before; they are not rows in `channels`.
 
 ## Telegram topic bindings
 
@@ -236,6 +297,16 @@ reply → PR comment"). Task-scoping is also the rendering seam (MAQ-37):
 and the PR URL when one exists, and notes are written for the human —
 `[MAQ-n] <title>` headlines, worker roles instead of internal agent ids,
 plain-language status sentences (`arch/pipeline.md`, "Telegram plumbing").
+Every card opens with its emoji **and** a readable action name — e.g.
+`🆘 Fixer silent — retired and re-armed — [MAQ-n] …` or
+`🔄 Re-armed — [MAQ-n] …` — so the icon is a visual cue, not the only
+signal (MAQ-428). The action follows the **disposition of the arm that
+retired the worker**, not just its role: a respawn-cap park reads
+`🆘 Reviewer silent — retired; parked needs-human — [MAQ-n] …`, and an
+exhausted first-token-stall budget reads `retired; stopped as an
+infrastructure failure`. No card may claim a re-arm when the task was
+actually parked or stopped. Ticket/PR link lines keep their explicit
+`Ticket:` / `PR:` labels.
 
 ## in_reply_to is a routing hint, not required
 

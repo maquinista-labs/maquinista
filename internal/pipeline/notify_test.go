@@ -58,10 +58,10 @@ func TestVerdict_NotifyPerOutcome(t *testing.T) {
 		bumpRounds    bool
 		wantSubstr    []string
 	}{
-		{"approve", VerdictApprove, false, []string{"✅", "review approved (round 0)", "queued for merge", "reply `approve` here", "comment `approve` on the ticket issue"}},
-		{"request-changes", VerdictRequestChanges, false, []string{"🔁", "the reviewer requested changes (round 0)", "fixer is picking it up", "No action needed"}},
-		{"needs-human", VerdictNeedsHuman, false, []string{"🆘", "parked for you", "reply `approve` or `reject`", "comment the same on the ticket issue"}},
-		{"round-cap", VerdictRequestChanges, true, []string{"🆘", "round cap (3 rounds without an approval)", "parked for you", "reply `approve` or `reject`"}},
+		{"approve", VerdictApprove, false, []string{"✅", "Review approved", "review approved (round 0)", "queued for merge", "reply `approve` here", "comment `approve` on the ticket issue"}},
+		{"request-changes", VerdictRequestChanges, false, []string{"🔁", "Changes requested", "the reviewer requested changes (round 0)", "fixer is picking it up", "No action needed"}},
+		{"needs-human", VerdictNeedsHuman, false, []string{"🆘", "Needs human", "the reviewer escalated", "needs your call", "`approve`", "`reject`", "comment the same on the ticket issue"}},
+		{"round-cap", VerdictRequestChanges, true, []string{"🆘", "Round cap reached", "round cap (3 rounds without an approval)", "parked for you", "reply `approve` or `reject`"}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -318,6 +318,28 @@ func TestFixEpisode_NotifyRoundStarted(t *testing.T) {
 
 // ---- MAQ-37 pinned before/after examples ----
 
+// TestRetiredAction_NamesDisposition (MAQ-428): the retire headline's action
+// follows what the arm actually did, not the role alone — a park or infra
+// stop must never render as "re-armed".
+func TestRetiredAction_NamesDisposition(t *testing.T) {
+	cases := []struct {
+		agentID, disposition, want string
+	}{
+		{"implementor-t-r1", "retired; work requeued", "Implementor silent — retired; work requeued"},
+		{"implementor-t-r1", "retired; parked needs-human", "Implementor silent — retired; parked needs-human"},
+		{"reviewer-t-r1", "retired; parked needs-human", "Reviewer silent — retired; parked needs-human"},
+		{"reviewer-t-r1", "retired; stopped as an infrastructure failure", "Reviewer silent — retired; stopped as an infrastructure failure"},
+		{"fixer-t-r1", "retired and re-armed", "Fixer silent — retired and re-armed"},
+		{"fixer-t-r1", "retired; returned to the ready queue", "Fixer silent — retired; returned to the ready queue"},
+		{"merger-t", "retired; parked needs-human", "Merge agent silent — retired; parked needs-human"},
+	}
+	for _, c := range cases {
+		if got := retiredAction(c.agentID, c.disposition); got != c.want {
+			t.Errorf("retiredAction(%q, %q) = %q, want %q", c.agentID, c.disposition, got, c.want)
+		}
+	}
+}
+
 // TestNotifyRendering_HumanReadablePins (MAQ-37 AC5): pinned before/after
 // examples. BEFORE is the retired Pipeline-topic shape — raw task UUID in
 // the headline, the internal agent id echoed twice, Go durations ("30m0s"),
@@ -335,11 +357,11 @@ func TestNotifyRendering_HumanReadablePins(t *testing.T) {
 	ctx := context.Background()
 
 	const (
-		taskID    = "caa43bb1-2bab-4ccf-baae-64b4c4daa55a"
-		issueID   = "d4c75be0-4029-4805-9937-c4a2b569e656"
-		issueURL  = "https://linear.app/brisaai/issue/MAQ-34/human-review-parks"
-		prURL     = "https://github.com/maquinista-labs/maquinista/pull/34"
-		agentID   = "implementor-" + taskID + "-r4"
+		taskID   = "caa43bb1-2bab-4ccf-baae-64b4c4daa55a"
+		issueID  = "d4c75be0-4029-4805-9937-c4a2b569e656"
+		issueURL = "https://linear.app/brisaai/issue/MAQ-34/human-review-parks"
+		prURL    = "https://github.com/maquinista-labs/maquinista/pull/34"
+		agentID  = "implementor-" + taskID + "-r4"
 	)
 	execOK(t, pool, `
 		INSERT INTO tasks (id, title, status, pr_url, metadata)
@@ -355,7 +377,7 @@ func TestNotifyRendering_HumanReadablePins(t *testing.T) {
 	// headline from TaskTitle, sentence from the human field, links ride
 	// with NotifyTask's decoration.
 	human := fmt.Sprintf("the implementor (round 4) hung 3 times (each ~%s with no activity) — the machine gave up and is waiting for you.", DurHuman(30*time.Minute))
-	NotifyTaskf(ctx, pool, taskID, "🆘 %s: %s", TaskTitle(ctx, pool, taskID), human)
+	NotifyTaskf(ctx, pool, taskID, "🆘 %s — %s: %s", retiredAction(agentID, "retired; work requeued"), TaskTitle(ctx, pool, taskID), human)
 
 	texts := pipelineNotifyTextsPool(t, pool)
 	if len(texts) != 1 {
@@ -364,7 +386,7 @@ func TestNotifyRendering_HumanReadablePins(t *testing.T) {
 	text := texts[0]
 
 	// AC1: the headline carries [MAQ-n] + title, never the raw uuid.
-	if !strings.HasPrefix(text, "🆘 [MAQ-34] Human-review parks must also comment on the ticket: ") {
+	if !strings.HasPrefix(text, "🆘 Implementor silent — retired; work requeued — [MAQ-34] Human-review parks must also comment on the ticket: ") {
 		t.Errorf("headline = %q, want a \"[MAQ-34] <title>\" prefix", text)
 	}
 	for _, want := range []string{"the implementor (round 4) hung 3 times", "~30m", "waiting for you"} {
@@ -380,7 +402,7 @@ func TestNotifyRendering_HumanReadablePins(t *testing.T) {
 		}
 	}
 	// AC2: links always — Linear issue + PR, one line each.
-	for _, want := range []string{"🎫 Issue: " + issueURL, "🔗 PR: " + prURL} {
+	for _, want := range []string{"🎫 Ticket: " + issueURL, "🔗 PR: " + prURL} {
 		if !strings.Contains(text, want) {
 			t.Errorf("note %q missing link line %q", text, want)
 		}

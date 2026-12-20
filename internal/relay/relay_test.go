@@ -378,3 +378,106 @@ func TestA2A_Idempotent_ReplaySameOutbox(t *testing.T) {
 		t.Errorf("beta inbox count after replay = %d, want 1 (unique(origin_channel,external_msg_id) must dedupe)", count)
 	}
 }
+
+func TestA2A_LoopGuardTripsAtCapAndResetsOnOtherParty(t *testing.T) {
+	t.Setenv("MAQUINISTA_A2A_LOOP_GUARD", "on")
+	t.Setenv("MAQUINISTA_A2A_LOOP_MAX", "3")
+	pool := setup(t)
+	ctx := context.Background()
+
+	send := func(from, to string) {
+		t.Helper()
+		outboxID := uuid.New()
+		mustExec(t, pool, `
+			INSERT INTO agent_outbox (id, agent_id, content)
+			VALUES ($1, $2, $3::jsonb)
+		`, outboxID, from, `{"text":"[@`+to+`: ping]"}`)
+		if ok, err := ProcessOne(ctx, pool, "w1"); err != nil || !ok {
+			t.Fatalf("%s→%s ProcessOne: ok=%v err=%v", from, to, ok, err)
+		}
+	}
+
+	// Two consecutive alpha→beta messages are under the cap of 3.
+	send("alpha", "beta")
+	send("alpha", "beta")
+	var delivered int
+	pool.QueryRow(ctx, `SELECT COUNT(*) FROM agent_inbox WHERE agent_id='beta' AND from_kind='agent' AND from_id='alpha'`).Scan(&delivered)
+	if delivered != 2 {
+		t.Fatalf("delivered before cap = %d, want 2", delivered)
+	}
+
+	// The third trips the cap: blocked, not delivered, visible system event.
+	send("alpha", "beta")
+	pool.QueryRow(ctx, `SELECT COUNT(*) FROM agent_inbox WHERE agent_id='beta' AND from_kind='agent' AND from_id='alpha'`).Scan(&delivered)
+	if delivered != 2 {
+		t.Errorf("delivered at cap = %d, want 2 (third blocked)", delivered)
+	}
+	var systemEvents, convoIDNotNull int
+	pool.QueryRow(ctx, `
+		SELECT COUNT(*), COUNT(conversation_id)
+		FROM agent_inbox
+		WHERE from_kind='system' AND from_id='a2a-loop-guard'
+		  AND agent_id='beta' AND status='processed'
+		  AND content->>'event' = 'a2a_loop_guard'
+	`).Scan(&systemEvents, &convoIDNotNull)
+	if systemEvents != 1 {
+		t.Errorf("visible system events = %d, want 1", systemEvents)
+	}
+	if convoIDNotNull != 1 {
+		t.Errorf("system event without conversation_id: %d, want 1", convoIDNotNull)
+	}
+
+	// The other party sends: counter resets, so alpha→beta is allowed again.
+	send("beta", "alpha")
+	send("alpha", "beta")
+	pool.QueryRow(ctx, `SELECT COUNT(*) FROM agent_inbox WHERE agent_id='beta' AND from_kind='agent' AND from_id='alpha'`).Scan(&delivered)
+	if delivered != 3 {
+		t.Errorf("delivered after reset = %d, want 3", delivered)
+	}
+	pool.QueryRow(ctx, `SELECT COUNT(*) FROM agent_inbox WHERE from_kind='system' AND from_id='a2a-loop-guard'`).Scan(&systemEvents)
+	if systemEvents != 1 {
+		t.Errorf("system events after resume = %d, want 1", systemEvents)
+	}
+}
+
+func TestA2A_LoopGuardFlagWithoutRedeploy(t *testing.T) {
+	t.Setenv("MAQUINISTA_A2A_LOOP_MAX", "2")
+	t.Setenv("MAQUINISTA_A2A_LOOP_GUARD", "off")
+	pool := setup(t)
+	ctx := context.Background()
+
+	send := func(from, to string) {
+		t.Helper()
+		outboxID := uuid.New()
+		mustExec(t, pool, `
+			INSERT INTO agent_outbox (id, agent_id, content)
+			VALUES ($1, $2, $3::jsonb)
+		`, outboxID, from, `{"text":"[@`+to+`: ping]"}`)
+		if ok, err := ProcessOne(ctx, pool, "w1"); err != nil || !ok {
+			t.Fatalf("%s→%s ProcessOne: ok=%v err=%v", from, to, ok, err)
+		}
+	}
+
+	// Flag off: three consecutive messages pass despite cap 2.
+	send("alpha", "beta")
+	send("alpha", "beta")
+	send("alpha", "beta")
+	var delivered int
+	pool.QueryRow(ctx, `SELECT COUNT(*) FROM agent_inbox WHERE agent_id='beta' AND from_kind='agent' AND from_id='alpha'`).Scan(&delivered)
+	if delivered != 3 {
+		t.Fatalf("flag off delivered = %d, want 3", delivered)
+	}
+
+	// Flip the flag in-process (no rebuild/redeploy): next delivery trips.
+	t.Setenv("MAQUINISTA_A2A_LOOP_GUARD", "on")
+	send("alpha", "beta")
+	pool.QueryRow(ctx, `SELECT COUNT(*) FROM agent_inbox WHERE agent_id='beta' AND from_kind='agent' AND from_id='alpha'`).Scan(&delivered)
+	if delivered != 3 {
+		t.Errorf("flag on delivered = %d, want 3 (blocked)", delivered)
+	}
+	var systemEvents int
+	pool.QueryRow(ctx, `SELECT COUNT(*) FROM agent_inbox WHERE from_kind='system' AND from_id='a2a-loop-guard'`).Scan(&systemEvents)
+	if systemEvents != 1 {
+		t.Errorf("system events after flag on = %d, want 1", systemEvents)
+	}
+}

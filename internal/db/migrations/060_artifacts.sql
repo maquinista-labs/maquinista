@@ -1,4 +1,4 @@
--- 059_artifacts.sql — MAQ-382 / ADR-0012 S-1a artifact falsifier.
+-- 060_artifacts.sql — MAQ-382 / ADR-0012 S-1a artifact falsifier.
 --
 -- One row per published agent artifact. The bundle is stored inline so the
 -- dashboard viewer keeps working with hosting disabled (viewer-first). A

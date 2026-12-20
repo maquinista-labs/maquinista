@@ -272,7 +272,7 @@ func TestSetPRUrl_RefusesNothingDelivered(t *testing.T) {
 		ORDER BY id DESC LIMIT 1`).Scan(&note); qerr != nil {
 		t.Fatalf("refusal note: %v", qerr)
 	}
-	for _, want := range []string{"set-pr refused", "nothing delivered", "0 commits ahead of origin/main"} {
+	for _, want := range []string{"Set-PR refused", "nothing delivered", "0 commits ahead of origin/main"} {
 		if !strings.Contains(note, want) {
 			t.Errorf("refusal note %q missing %q", note, want)
 		}

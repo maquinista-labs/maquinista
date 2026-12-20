@@ -95,10 +95,24 @@ func AskAgent(ctx context.Context, pool *pgxpool.Pool, from, to, question string
 		return nil, err
 	}
 
+	// Enforce the A2A per-pair consecutive-message cap before enqueueing.
+	// The system event is written in this transaction; commit it even when
+	// the delivery itself is blocked so the trip stays visible.
+	externalMsgID := "ask:" + uuid.New().String()
+	tripped, err := GuardDelivery(askCtx, tx, "a2a:sync", externalMsgID, from, canonical, convoID)
+	if err != nil {
+		return nil, fmt.Errorf("loop guard: %w", err)
+	}
+	if tripped {
+		if err := tx.Commit(askCtx); err != nil {
+			return nil, fmt.Errorf("commit loop guard: %w", err)
+		}
+		return nil, fmt.Errorf("%w: %s -> %s consecutive cap reached", ErrLoopGuardTripped, from, canonical)
+	}
+
 	// Insert the request into the target's inbox.
 	var inboxID uuid.UUID
 	content, _ := json.Marshal(map[string]string{"type": "text", "text": question})
-	externalMsgID := "ask:" + uuid.New().String()
 	err = tx.QueryRow(askCtx, `
 		INSERT INTO agent_inbox
 			(agent_id, conversation_id, from_kind, from_id,

@@ -267,24 +267,24 @@ func applyOperatorCard(ctx context.Context, pool *pgxpool.Pool, card OperatorIss
 
 	switch event {
 	case operatorEventEntry:
-		notifyOperatorf(ctx, pool, "🆕 Operator queue: %s\nAsk: %s\n🎫 %s",
+		notifyOperatorf(ctx, pool, "🆕 New operator card — %s\nAsk: %s\n🎫 Ticket: %s",
 			operatorCardLabel(card), operatorAsk(card), card.URL)
 	case operatorEventReping:
 		waited := "a while"
 		if next.QueuedAt != nil {
 			waited = DurHuman(now.Sub(*next.QueuedAt))
 		}
-		notifyOperatorf(ctx, pool, "⏳ Operator queue: %s has waited %s without a state change — still needs you.\nAsk: %s\n🎫 %s",
+		notifyOperatorf(ctx, pool, "⏳ Operator card waiting — %s: waited %s without a state change — still needs you.\nAsk: %s\n🎫 Ticket: %s",
 			operatorCardLabel(card), waited, operatorAsk(card), card.URL)
 	case operatorEventClosure:
-		notifyOperatorf(ctx, pool, "✅ Operator queue closed: %s (%s)\n🎫 %s",
+		notifyOperatorf(ctx, pool, "✅ Operator card closed — %s (%s)\n🎫 Ticket: %s",
 			operatorCardLabel(card), state, card.URL)
 	case operatorEventAnomaly:
 		if anomalyReason == "no-priority" {
-			notifyOperatorf(ctx, pool, "⚠️ Operator queue anomaly: %s is in Todo with no priority (Linear priority 0/No priority) — the intake validator rejects it as not promotable. Set a priority before it can be claimed; a machine card in Todo must be promotable.\n🎫 %s",
+			notifyOperatorf(ctx, pool, "⚠️ Operator card anomaly — %s: in Todo with no priority (Linear priority 0/No priority) — the intake validator rejects it as not promotable. Set a priority before it can be claimed; a machine card in Todo must be promotable.\n🎫 Ticket: %s",
 				operatorCardLabel(card), card.URL)
 		} else {
-			notifyOperatorf(ctx, pool, "⚠️ Operator queue anomaly: %s is in Todo with no queue label (neither `operator` nor `pipeline`/`heal`) — unclaimed and untyped. File it as `operator` or a machine queue label.\n🎫 %s",
+			notifyOperatorf(ctx, pool, "⚠️ Operator card anomaly — %s: in Todo with no queue label (neither `operator` nor `pipeline`/`heal`) — unclaimed and untyped. File it as `operator` or a machine queue label.\n🎫 Ticket: %s",
 				operatorCardLabel(card), card.URL)
 		}
 	}

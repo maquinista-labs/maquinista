@@ -59,7 +59,7 @@ func TestArtifactPublishViewerAndHosting(t *testing.T) {
 	if viewer.body != html {
 		t.Fatalf("viewer body = %q", viewer.body)
 	}
-	csp := viewer.header["Content-Security-Policy"]
+	csp := viewer.header.Get("Content-Security-Policy")
 	for _, want := range []string{"sandbox allow-scripts", "default-src 'none'", "connect-src 'none'"} {
 		if !strings.Contains(csp, want) {
 			t.Fatalf("viewer CSP missing %q: %q", want, csp)
@@ -80,8 +80,8 @@ func TestArtifactPublishViewerAndHosting(t *testing.T) {
 	if hosted.status != http.StatusOK || hosted.body != html {
 		t.Fatalf("hosted with switch on = %d %q", hosted.status, hosted.body)
 	}
-	if !strings.Contains(hosted.header["Content-Security-Policy"], "sandbox allow-scripts") {
-		t.Fatalf("hosted CSP missing sandbox: %q", hosted.header["Content-Security-Policy"])
+	if !strings.Contains(hosted.header.Get("Content-Security-Policy"), "sandbox allow-scripts") {
+		t.Fatalf("hosted CSP missing sandbox: %q", hosted.header.Get("Content-Security-Policy"))
 	}
 }
 
