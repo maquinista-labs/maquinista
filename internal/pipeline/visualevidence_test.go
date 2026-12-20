@@ -44,7 +44,7 @@ func TestParseVisualManifest_RoundTrip(t *testing.T) {
 	if err != nil || !found {
 		t.Fatalf("ParseVisualManifest = %+v, %v, %v", m, found, err)
 	}
-	if m.Schema != visualManifestSchema || len(m.Routes) != 14 || m.Routes[0].Route != "/" {
+	if m.Schema != visualManifestSchema || len(m.Routes) != 16 || m.Routes[0].Route != "/" {
 		t.Fatalf("manifest = %+v", m)
 	}
 	if err := CheckVisualManifest(m); err != nil {

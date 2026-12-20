@@ -82,6 +82,12 @@ export const VISUAL_ROUTES: VisualRoute[] = [
     path: "/agents/visual-agent",
     testId: "agent-detail-page",
   },
+  {
+    key: "agents-id-artifacts",
+    label: "/agents/[id]?tab=artifacts",
+    path: "/agents/visual-agent?tab=artifacts",
+    testId: "artifact-panel",
+  },
   { key: "inbox", label: "/inbox", path: "/inbox", testId: "inbox-list" },
   { key: "auth", label: "/auth", path: "/auth", testId: "auth-panel" },
 ];

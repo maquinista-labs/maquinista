@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/maquinista-labs/maquinista/internal/a2a"
+	"github.com/maquinista-labs/maquinista/internal/artifact"
 )
 
 // Config bundles the server knobs.
@@ -76,6 +77,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/healthz" {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))
+		return
+	}
+
+	// Hosting seam (MAQ-382): unauthenticated ONLY when the switch is
+	// explicitly enabled. Disabled keeps the viewer as the product and makes
+	// the forecast URL stub a 404, never a silent public route.
+	if isHostedPath(r.URL.Path) {
+		if !artifact.HostingEnabledFromEnv() {
+			writeError(w, http.StatusNotFound, "artifact hosting is disabled")
+			return
+		}
+		s.serveHosted(w, r)
 		return
 	}
 

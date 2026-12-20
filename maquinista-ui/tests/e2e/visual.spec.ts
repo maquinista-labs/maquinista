@@ -5,7 +5,7 @@
 // recorded in a per-run visual-manifest.json. The four key operator flows are
 // optionally recorded as webm videos (`E2E_VIDEO=1`).
 //
-// Default `make e2e-visual` run: 7 routes × 2 projects, no baseline writes.
+// Default `make e2e-visual` run: 8 routes × 2 projects, no baseline writes.
 // `make e2e-visual-update` is the only target that writes baselines.
 
 import { expect, test } from "@playwright/test";
@@ -13,6 +13,7 @@ import { expect, test } from "@playwright/test";
 import {
   cleanTables,
   insertAgent,
+  insertArtifact,
   insertOperatorCard,
   pgUrlFromState,
   withDb,
@@ -233,6 +234,19 @@ async function seedRouteFixture(route: VisualRoute) {
     case "agents-id":
       await seedAgentsFixture();
       break;
+    case "agents-id-artifacts":
+      await seedAgentsFixture();
+      await insertArtifact({
+        agentId: "visual-agent",
+        slug: "visual-app",
+        title: "Visual App",
+        html: `<!doctype html><html><body>
+<h1>Visual App</h1>
+<p>Artifact panel visual evidence.</p>
+<style>body{font-family:system-ui,sans-serif;padding:1rem;color:#111}</style>
+</body></html>`,
+      });
+      break;
     case "inbox":
       await seedInboxFixture();
       break;
@@ -263,6 +277,14 @@ test.describe("visual evidence — every dashboard route", () => {
       }
       await waitForRoute(page, route);
       await hideRuntimeChrome(page, route);
+      if (route.key === "agents-id-artifacts") {
+        // The panel is visible before the sandboxed bundle finishes loading.
+        // Wait for the frame document so the capture includes the rendered app.
+        await page
+          .frameLocator('[data-testid="artifact-frame"]')
+          .locator("body")
+          .waitFor({ state: "visible" });
+      }
 
       const result = await captureRoute({ page, testInfo, route });
       if (result.failure) {

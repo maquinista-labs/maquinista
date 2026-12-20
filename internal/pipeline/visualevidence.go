@@ -49,10 +49,10 @@ var (
 
 // The evidence contract is a fixed matrix, not merely "some rows": every
 // dashboard route in every configured Playwright project. These are the same
-// seven labels as VISUAL_ROUTES in maquinista-ui/tests/e2e/support/visual.ts.
+// eight labels as VISUAL_ROUTES in maquinista-ui/tests/e2e/support/visual.ts.
 var (
 	visualExpectedProjects = []string{"chromium-desktop", "mobile-safari"}
-	visualExpectedRoutes   = []string{"/", "/jobs", "/operator", "/agents", "/agents/[id]", "/inbox", "/auth"}
+	visualExpectedRoutes   = []string{"/", "/jobs", "/operator", "/agents", "/agents/[id]", "/agents/[id]?tab=artifacts", "/inbox", "/auth"}
 )
 
 // VisualManifestRoute is one route/viewport row in the manifest.

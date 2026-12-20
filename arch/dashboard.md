@@ -65,6 +65,9 @@ maquinista-ui (Next.js)          maquinista-router (operator cookie)
 | POST | `/api/sandbox/disk/gc` | Surface the existing `maquinista sandbox disk gc` verb via `MAQUINISTA_BIN` (MAQ-58) |
 | GET | `/api/sandbox/egress` | Recent `sandbox_egress_audit` rows, optional `?agent_id=` + `?limit=` (MAQ-58) |
 | GET | `/api/operator` | Active human-action cards from the local `operator_queue_state` mirror, oldest first (ADR-0017 OC-3) |
+| GET | `/api/agents/:id/artifacts` | Published bundles for the agent (artifact/v1, ADR-0012 S-1a) |
+| GET | `/api/artifacts/:id` | Artifact metadata + URL stub/hosting state |
+| GET | `/api/artifacts/:id/html` | Inline HTML bundle, served with the sandbox CSP for the iframe viewer |
 
 ## Web channels (substrate, ADR-0012 F-1 / S-1b)
 
@@ -94,6 +97,16 @@ table through the gateway and never calls the Linear API.
   success, not missing data.
 - **Freshness** — the mirror table has no NOTIFY trigger, so the client polls
   while open (30 s) and a reload always reads the latest ledger.
+
+## Artifacts viewer (ADR-0012 S-1a, MAQ-382)
+
+The agent detail has an **Artifacts** tab: published bundles are listed on the
+left and the selected one renders in a right-panel iframe with
+`sandbox="allow-scripts"` (no `allow-same-origin`). The gateway response also
+carries `Content-Security-Policy: sandbox allow-scripts; default-src 'none'; …
+connect-src 'none'`, so host-origin access fails closed even if the frame
+attribute is removed. Viewer-first: this works with hosting disabled. See
+[artifacts.md](artifacts.md).
 
 ## Sandbox / VM surface (MAQ-58, ADR-0010/0012 amendment)
 
