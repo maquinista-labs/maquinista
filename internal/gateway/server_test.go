@@ -3,6 +3,9 @@ package gateway
 import (
 	"bufio"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -630,3 +633,83 @@ func TestServer_StreamSSE(t *testing.T) {
 
 // fetchToken was removed: each test client mints its own token via
 // CreateClient with a unique name.
+
+func signTestIdentity(secret, identity string) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac.Write([]byte(identity))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func TestAudit_IdentityRequiresRouterSignature(t *testing.T) {
+	pool := setup(t)
+	defer pool.Close()
+	ctx := context.Background()
+	token, clientID, err := CreateClient(ctx, pool, "identity-test", []string{ScopeInboxWrite})
+	if err != nil {
+		t.Fatalf("create client: %v", err)
+	}
+	const secret = "shared-identity-secret"
+	cfg := DefaultConfig("")
+	cfg.IdentitySecret = secret
+	srv := httptest.NewServer(New(pool, cfg))
+	defer srv.Close()
+
+	post := func(identity, signature string) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, srv.URL+"/inbox",
+			strings.NewReader(`{"agent":"atlas","text":"hi"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		if identity != "" {
+			req.Header.Set(identityHeaderName, identity)
+		}
+		if signature != "" {
+			req.Header.Set(identitySignatureHeaderName, signature)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusAccepted {
+			t.Fatalf("status = %d; want 202", resp.StatusCode)
+		}
+	}
+
+	readIdentity := func() (string, bool) {
+		t.Helper()
+		var subject []byte
+		if err := pool.QueryRow(ctx, `
+			SELECT subject FROM gateway_audit
+			WHERE client_id = $1 ORDER BY at DESC LIMIT 1
+		`, clientID).Scan(&subject); err != nil {
+			t.Fatalf("audit row: %v", err)
+		}
+		var subj map[string]any
+		if err := json.Unmarshal(subject, &subj); err != nil {
+			t.Fatalf("audit subject: %v", err)
+		}
+		identity, ok := subj["identity"].(string)
+		return identity, ok
+	}
+
+	// A direct mqn_ caller cannot forge an unsigned identity claim.
+	post("forged", "")
+	if identity, ok := readIdentity(); ok {
+		t.Fatalf("unsigned identity %q was audited; want ignored", identity)
+	}
+
+	// Nor can it forge one with the wrong signing key.
+	post("forged", signTestIdentity("wrong-secret", "forged"))
+	if identity, ok := readIdentity(); ok {
+		t.Fatalf("wrongly-signed identity %q was audited; want ignored", identity)
+	}
+
+	// The router's signed identity is recorded.
+	post("operator", signTestIdentity(secret, "operator"))
+	if identity, ok := readIdentity(); !ok || identity != "operator" {
+		t.Fatalf("audited identity = %q (present=%v); want operator", identity, ok)
+	}
+}

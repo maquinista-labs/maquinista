@@ -57,6 +57,17 @@ func newProxy(cfg *Config) *httputil.ReverseProxy {
 		// Browser credentials stop at the edge. The gateway speaks only mqn_.
 		pr.Out.Header.Del("Cookie")
 		pr.Out.Header.Del("Authorization")
+		// Forward the verified operator identity when the router has one. The
+		// incoming header was stripped before auth, so only the signed session
+		// can populate it; the signature binds it to the shared identity
+		// secret.
+		if identity := pr.In.Header.Get(identityHeaderName); identity != "" {
+			pr.Out.Header.Set(identityHeaderName, identity)
+			pr.Out.Header.Set(identitySignatureHeaderName, pr.In.Header.Get(identitySignatureHeaderName))
+		} else {
+			pr.Out.Header.Del(identityHeaderName)
+			pr.Out.Header.Del(identitySignatureHeaderName)
+		}
 		if cfg.UpstreamToken != "" {
 			pr.Out.Header.Set("Authorization", "Bearer "+cfg.UpstreamToken)
 		}
@@ -83,6 +94,11 @@ func newProxy(cfg *Config) *httputil.ReverseProxy {
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// The browser never gets to name an identity: only the router's verified
+	// session may set this header (MAQ-383 dashboard identity mode).
+	r.Header.Del(identityHeaderName)
+	r.Header.Del(identitySignatureHeaderName)
+
 	switch r.URL.Path {
 	case "/health", "/healthz", "/readyz":
 		s.writeHealth(w, r)
@@ -114,11 +130,22 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.cfg.AuthMode == "password" {
+	if s.cfg.AuthMode == "password" || s.cfg.AuthMode == "identity" {
 		username, ok := s.sessions.FromRequest(r)
 		if !ok {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthenticated"})
 			return
+		}
+		// The gateway audits this as the request identity. Identity mode is
+		// additive: password remains the credential fallback until the
+		// Telegram/widget session mint is wired. The header is HMAC-signed so
+		// a direct gateway caller cannot forge it with an mqn_ token alone.
+		if s.cfg.IdentitySecret != "" {
+			r.Header.Set(identityHeaderName, username)
+			r.Header.Set(identitySignatureHeaderName, signIdentity(s.cfg.IdentitySecret, username))
+		} else {
+			r.Header.Del(identityHeaderName)
+			r.Header.Del(identitySignatureHeaderName)
 		}
 		log.Printf("maquinista-router: %s %s user=%q ip=%s", r.Method, r.URL.Path, username, ip)
 	} else {

@@ -35,7 +35,11 @@ token with `dashboard:read` / `dashboard:act` scopes (minted in MAQ-87).
 
 The proxy strips incoming `Cookie` / `Authorization` before forwarding and
 maps the browser's `/api/*` surface onto the gateway's canonical prefix-free
-routes (`/api/healthz` → `/healthz`, `/api/stream` → `/stream`).
+routes (`/api/healthz` → `/healthz`, `/api/stream` → `/stream`). In
+`password`/`identity` modes it also strips any browser-supplied
+`X-Maquinista-Identity` and re-adds the value from the verified session, signed
+with `ROUTER_IDENTITY_SECRET` as `X-Maquinista-Identity-Signature`, so the
+gateway audits a real (non-forgeable) identity rather than a client claim.
 `FlushInterval=-1` gives SSE immediate passthrough; there is no separate SSE
 endpoint on the router and no WriteTimeout on its HTTP server.
 
@@ -46,10 +50,11 @@ endpoint on the router and no WriteTimeout on its HTTP server.
 | `ROUTER_LISTEN` (or `MAQUINISTA_ROUTER_ADDR`) | `:8080` | listen address |
 | `ROUTER_UPSTREAM_URL` | required | gateway public origin (tunnel hostname) |
 | `ROUTER_UPSTREAM_TOKEN` | — | router's `mqn_` token, sent as Bearer |
-| `ROUTER_AUTH_MODE` | `password` | `password` or `none` |
+| `ROUTER_AUTH_MODE` | `password` | `password`, `identity`, or `none`. `identity` is the MAQ-383 membership path: it uses the same signed session gate and forwards the verified username upstream as a signed `X-Maquinista-Identity`; password stays the credential fallback |
 | `ROUTER_OPERATORS` / `ROUTER_OPERATORS_FILE` | — | JSON array (or one object) of `{username,salt,hash,iter}` |
 | `ROUTER_OPERATOR_USERNAME`, `_SALT`, `_PASSWORD_HASH`, `_ITER`, `_PASSWORD` | — | single-operator fallback |
 | `ROUTER_SESSION_SECRET` | random per process | HMAC key for session cookies; set for replicas |
+| `ROUTER_IDENTITY_SECRET` | — | Shared HMAC key for signing `X-Maquinista-Identity`; must match the gateway's `MAQUINISTA_GATEWAY_IDENTITY_SECRET`; required in `identity` mode |
 | `ROUTER_COOKIE_SECURE` | `true` | Secure cookie flag |
 | `ROUTER_RATE_LIMIT_PER_MIN` | `600` | general requests per IP |
 | `ROUTER_LOGIN_RATE_LIMIT_PER_MIN` | `60` | login attempts per IP |
