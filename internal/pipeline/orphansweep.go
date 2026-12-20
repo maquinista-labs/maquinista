@@ -181,7 +181,7 @@ func backfillLiveOrphan(ctx context.Context, pool *pgxpool.Pool, o orphanAgent, 
 	`, taskID, o.id, note); err != nil {
 		log.Printf("pipeline: orphan sweep: observation for %s: %v", o.id, err)
 	}
-	notifyTaskf(ctx, pool, taskID, "🩹 %s: %s — unbound %s row (%s) re-attached to the task; its turn is processable again.",
+	notifyTaskf(ctx, pool, taskID, "🩹 Orphan reattached — %s: %s — unbound %s row (%s) re-attached to the task; its turn is processable again.",
 		TaskTitle(ctx, pool, taskID), note, o.status, o.id)
 	log.Printf("pipeline: orphan sweep: backfilled task_id of live %s row %s → %s", o.role, o.id, taskID)
 }
@@ -241,8 +241,8 @@ func retireCompletedOrphan(ctx context.Context, pool *pgxpool.Pool, o orphanAgen
 			`, taskID, o.id, note); err != nil {
 				log.Printf("pipeline: orphan sweep: observation for %s: %v", o.id, err)
 			}
-			notifyTaskf(ctx, pool, taskID, "🆘 %s: %s — a completed fixer's round went unprocessed; the episode was re-armed and a fresh fixer respawns.",
-				TaskTitle(ctx, pool, taskID), note)
+			notifyTaskf(ctx, pool, taskID, "🔄 Re-armed: fresh fixer round %d — %s: %s — a completed fixer's round went unprocessed; a fresh fixer respawns for the same round.",
+				round, TaskTitle(ctx, pool, taskID), note)
 			log.Printf("pipeline: orphan sweep: retired completed fixer %s (task %s still changes_requested) — episode re-armed", o.id, taskID)
 			return
 		}
@@ -271,7 +271,7 @@ func retireUnrecoverableOrphan(ctx context.Context, pool *pgxpool.Pool, o orphan
 		return // raced — the winner alerted
 	}
 	retireOrphanPrompts(ctx, pool, o.id)
-	notifyf(ctx, pool, "🆘 orphan sweep: pipeline row %s (role %s, status %s) had no task binding and no recoverable task id — retired dead. If this id was minted by the pipeline, the spawn path bypassed its task contract.", o.id, o.role, o.status)
+	notifyf(ctx, pool, "🆘 Orphan retired — pipeline row %s (role %s, status %s) had no task binding and no recoverable task id — retired dead. If this id was minted by the pipeline, the spawn path bypassed its task contract.", o.id, o.role, o.status)
 	log.Printf("pipeline: orphan sweep: retired unrecoverable row %s (role %s)", o.id, o.role)
 }
 

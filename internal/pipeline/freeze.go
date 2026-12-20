@@ -477,7 +477,7 @@ func fixerTurnEndReReviewPass(ctx context.Context, pool *pgxpool.Pool, sessionNa
 		}
 		note := fmt.Sprintf("watchdog: fixer turn-ended without done (round %d) — new commits landed on the branch; auto-retired, task sent straight to review (no respawn budget burned)", r.round)
 		human := "the fixer finished its work and pushed it without signalling done — retired it and sent the changes straight to review. No action needed."
-		applied, err := RetireFrozenAgentCause(ctx, pool, r.agentID, r.taskID, note, human, CauseSilentSuccess, func(tx pgx.Tx) error {
+		applied, err := RetireFrozenAgentCause(ctx, pool, r.agentID, r.taskID, "retired; sent to review", note, human, CauseSilentSuccess, func(tx pgx.Tx) error {
 			if err := releaseFixEpisodeTx(ctx, tx, r.taskID); err != nil {
 				return err
 			}
@@ -637,7 +637,7 @@ func watchdogPass(ctx context.Context, pool *pgxpool.Pool, idle, spawn time.Dura
 			}
 			note := fmt.Sprintf("watchdog: reviewer turn-ended without a verdict (round %d) — %s; auto-retired, fresh reviewer respawns in-round (no respawn budget burned)", r.round, freezeCause(idle, spawn))
 			human := fmt.Sprintf("the reviewer finished its turn without leaving a verdict — retired it and started a fresh reviewer, handing over the findings it wrote. No action needed.")
-			applied, err := RetireFrozenAgentCause(ctx, pool, r.agentID, r.taskID, note, human, CauseSilentSuccess, func(tx pgx.Tx) error {
+			applied, err := RetireFrozenAgentCause(ctx, pool, r.agentID, r.taskID, "retired; fresh reviewer respawns", note, human, CauseSilentSuccess, func(tx pgx.Tx) error {
 				return insertSalvagedFindingsTx(ctx, tx, r.taskID, r.agentID, salvage)
 			})
 			if err != nil {
@@ -680,7 +680,7 @@ func watchdogPass(ctx context.Context, pool *pgxpool.Pool, idle, spawn time.Dura
 			if stalls >= respawnCap {
 				note := fmt.Sprintf("%s — %s%s; %d first_token_stall retries already spent (cap %d), stopping as infrastructure failure — no VERDICT landed", prefix, freezeCause(idle, spawn), stallNote, stalls, respawnCap)
 				human := fmt.Sprintf("the reviewer never received a first token after %d infrastructure retries — stopped the task for an infrastructure failure (not a needs-human verdict). No VERDICT was delivered.", stalls)
-				applied, err := RetireFrozenAgentCause(ctx, pool, r.agentID, r.taskID, note, human, cause, func(tx pgx.Tx) error {
+				applied, err := RetireFrozenAgentCause(ctx, pool, r.agentID, r.taskID, "retired; stopped as an infrastructure failure", note, human, cause, func(tx pgx.Tx) error {
 					return StopInfraTx(ctx, tx, r.taskID, "review", note)
 				})
 				if err != nil {
@@ -704,7 +704,7 @@ func watchdogPass(ctx context.Context, pool *pgxpool.Pool, idle, spawn time.Dura
 			// still the exactly-once dedup.
 			note := fmt.Sprintf("watchdog: reviewer frozen (round %d) — %s%s; %d in-round respawns already spent, parking needs-human (no VERDICT landed)", r.round, freezeCause(idle, spawn), stallNote, spent)
 			human := fmt.Sprintf("the reviewer hung %d times (each ~%s with no activity) — the machine gave up and is waiting for you. No VERDICT was delivered.", spent, DurHuman(idle))
-			applied, err := RetireFrozenAgentCause(ctx, pool, r.agentID, r.taskID, note, human, cause, func(tx pgx.Tx) error {
+			applied, err := RetireFrozenAgentCause(ctx, pool, r.agentID, r.taskID, "retired; parked needs-human", note, human, cause, func(tx pgx.Tx) error {
 				return ParkEpisodeTx(ctx, tx, r.taskID, "review", note)
 			})
 			if err != nil {
@@ -735,7 +735,7 @@ func watchdogPass(ctx context.Context, pool *pgxpool.Pool, idle, spawn time.Dura
 		if stalled {
 			human = fmt.Sprintf("the reviewer hung before the model even responded (~%s with no activity) — retired it and started a fresh reviewer for the same round. No action needed.", DurHuman(idle))
 		}
-		applied, err := RetireFrozenAgentCause(ctx, pool, r.agentID, r.taskID, note, human, cause, func(tx pgx.Tx) error {
+		applied, err := RetireFrozenAgentCause(ctx, pool, r.agentID, r.taskID, "retired; fresh reviewer respawns", note, human, cause, func(tx pgx.Tx) error {
 			return insertSalvagedFindingsTx(ctx, tx, r.taskID, r.agentID, salvage)
 		})
 		if err != nil {
@@ -775,7 +775,7 @@ func watchdogPass(ctx context.Context, pool *pgxpool.Pool, idle, spawn time.Dura
 			if fixEpisodeAdvanced(ctx, pool, r.taskID, r.round, r.worktree) {
 				note := fmt.Sprintf("watchdog: fixer frozen (round %d) — turn ended without done but new commits landed on the branch; auto-retired, task sent straight to review (no respawn budget burned)", r.round)
 				human := "the fixer finished its work and pushed it without signalling done — retired it and sent the changes straight to review. No action needed."
-				applied, err := RetireFrozenAgentCause(ctx, pool, r.agentID, r.taskID, note, human, CauseSilentSuccess, func(tx pgx.Tx) error {
+				applied, err := RetireFrozenAgentCause(ctx, pool, r.agentID, r.taskID, "retired; sent to review", note, human, CauseSilentSuccess, func(tx pgx.Tx) error {
 					if err := releaseFixEpisodeTx(ctx, tx, r.taskID); err != nil {
 						return err
 					}
@@ -803,7 +803,7 @@ func watchdogPass(ctx context.Context, pool *pgxpool.Pool, idle, spawn time.Dura
 			if spent >= respawnCap {
 				note := fmt.Sprintf("watchdog: fixer frozen (round %d) — turn ended without done and no new commit landed; %d commit-less re-arms already spent, parking needs-human", r.round, spent)
 				human := fmt.Sprintf("the fixer ended its turn %d times without pushing a fix or signalling done — the machine gave up and is waiting for you.", spent)
-				applied, err := RetireFrozenAgentCause(ctx, pool, r.agentID, r.taskID, note, human, CauseSilentSuccessNoWork, func(tx pgx.Tx) error {
+				applied, err := RetireFrozenAgentCause(ctx, pool, r.agentID, r.taskID, "retired; parked needs-human", note, human, CauseSilentSuccessNoWork, func(tx pgx.Tx) error {
 					if err := releaseFixEpisodeTx(ctx, tx, r.taskID); err != nil {
 						return err
 					}
@@ -826,7 +826,11 @@ func watchdogPass(ctx context.Context, pool *pgxpool.Pool, idle, spawn time.Dura
 				note += " via ready requeue (no request_changes verdict behind it — the fixer leg cannot re-derive)"
 				human = "the fixer ended its turn without pushing a fix or signalling done — retired it and returned the task to the ready queue; a fresh worker picks it up and re-derives the round. No action needed yet."
 			}
-			applied, err := RetireFrozenAgentCause(ctx, pool, r.agentID, r.taskID, note, human, CauseSilentSuccessNoWork, func(tx pgx.Tx) error {
+			disposition := "retired and re-armed"
+			if superseded {
+				disposition = "retired; returned to the ready queue"
+			}
+			applied, err := RetireFrozenAgentCause(ctx, pool, r.agentID, r.taskID, disposition, note, human, CauseSilentSuccessNoWork, func(tx pgx.Tx) error {
 				if err := releaseFixEpisodeTx(ctx, tx, r.taskID); err != nil {
 					return err
 				}
@@ -869,7 +873,7 @@ func watchdogPass(ctx context.Context, pool *pgxpool.Pool, idle, spawn time.Dura
 			if stalls >= respawnCap {
 				note := fmt.Sprintf("%s — %s%s; %d first_token_stall retries already spent (cap %d), stopping as infrastructure failure — no VERDICT landed", fixPrefix, freezeCause(idle, spawn), stallNote, stalls, respawnCap)
 				human := fmt.Sprintf("the fixer never received a first token after %d infrastructure retries — stopped the task for an infrastructure failure (not a needs-human verdict). No VERDICT was delivered.", stalls)
-				applied, err := RetireFrozenAgentCause(ctx, pool, r.agentID, r.taskID, note, human, fixerCause, func(tx pgx.Tx) error {
+				applied, err := RetireFrozenAgentCause(ctx, pool, r.agentID, r.taskID, "retired; stopped as an infrastructure failure", note, human, fixerCause, func(tx pgx.Tx) error {
 					if err := releaseFixEpisodeTx(ctx, tx, r.taskID); err != nil {
 						return err
 					}
@@ -895,7 +899,7 @@ func watchdogPass(ctx context.Context, pool *pgxpool.Pool, idle, spawn time.Dura
 			// changes_requested re-arms clean.
 			note := fmt.Sprintf("watchdog: fixer frozen (round %d) — %s%s; %d episode re-arms already spent, parking needs-human (no VERDICT landed)", r.round, freezeCause(idle, spawn), stallNote, spent)
 			human := fmt.Sprintf("the fixer hung %d times (each ~%s with no activity) — the machine gave up and is waiting for you. No VERDICT was delivered.", spent, DurHuman(idle))
-			applied, err := RetireFrozenAgentCause(ctx, pool, r.agentID, r.taskID, note, human, fixerCause, func(tx pgx.Tx) error {
+			applied, err := RetireFrozenAgentCause(ctx, pool, r.agentID, r.taskID, "retired; parked needs-human", note, human, fixerCause, func(tx pgx.Tx) error {
 				if err := releaseFixEpisodeTx(ctx, tx, r.taskID); err != nil {
 					return err
 				}
@@ -926,7 +930,11 @@ func watchdogPass(ctx context.Context, pool *pgxpool.Pool, idle, spawn time.Dura
 			note = fmt.Sprintf("watchdog: fixer frozen (round %d) — %s%s; auto-retired, episode re-armed via ready requeue (no request_changes verdict behind it — the fixer leg cannot re-derive)", r.round, freezeCause(idle, spawn), stallNote)
 			human = fmt.Sprintf("the fixer went silent (~%s with no activity) — retired it and returned the task to the ready queue; a fresh worker picks it up and re-derives the round. No action needed.", DurHuman(idle))
 		}
-		applied, err := RetireFrozenAgentCause(ctx, pool, r.agentID, r.taskID, note, human, fixerCause, func(tx pgx.Tx) error {
+		disposition := "retired and re-armed"
+		if superseded {
+			disposition = "retired; returned to the ready queue"
+		}
+		applied, err := RetireFrozenAgentCause(ctx, pool, r.agentID, r.taskID, disposition, note, human, fixerCause, func(tx pgx.Tx) error {
 			// Release the episode: fixerCandidatesSQL keys on the round's
 			// fix row, so deleting it lets the next fixerPass mint a fresh
 			// fixer (-rN) for the SAME round. The frozen agent's own fix
@@ -983,7 +991,7 @@ func releaseFixEpisodeTx(ctx context.Context, tx pgx.Tx, taskID string) error {
 // plain-language sentence the 🆘 carries (MAQ-37 — ids and timings live in
 // the ledger, prose in the notification).
 func RetireFrozenAgent(ctx context.Context, pool *pgxpool.Pool, agentID, taskID, note, human string) (bool, error) {
-	return retireFrozenAgentTx(ctx, pool, agentID, taskID, note, human, "", nil)
+	return retireFrozenAgentTx(ctx, pool, agentID, taskID, "retired", note, human, "", nil)
 }
 
 // RetireFrozenAgentCleanup is RetireFrozenAgent with a same-tx cleanup hook,
@@ -991,16 +999,19 @@ func RetireFrozenAgent(ctx context.Context, pool *pgxpool.Pool, agentID, taskID,
 // arms delete the round's fix row with it) — atomic with the guarded
 // retire, so a raced no-op never releases an episode it didn't win.
 func RetireFrozenAgentCleanup(ctx context.Context, pool *pgxpool.Pool, agentID, taskID, note, human string, cleanup func(pgx.Tx) error) (bool, error) {
-	return retireFrozenAgentTx(ctx, pool, agentID, taskID, note, human, "", cleanup)
+	return retireFrozenAgentTx(ctx, pool, agentID, taskID, "retired", note, human, "", cleanup)
 }
 
 // RetireFrozenAgentCause is RetireFrozenAgentCleanup with the ADR-0008
 // freeze cause riding the observation row (task_context.cause):
 // CauseSilentSuccess (no respawn budget burn) or CauseTrueFreeze (counts
 // against the cap). Empty cause = unclassified (pre-ADR callers). The human
-// sentence contract is RetireFrozenAgent's (MAQ-37).
-func RetireFrozenAgentCause(ctx context.Context, pool *pgxpool.Pool, agentID, taskID, note, human, cause string, cleanup func(pgx.Tx) error) (bool, error) {
-	return retireFrozenAgentTx(ctx, pool, agentID, taskID, note, human, cause, cleanup)
+// sentence contract is RetireFrozenAgent's (MAQ-37). disposition is the
+// arm's plain-language outcome and renders after the role in the 🆘 headline
+// (e.g. "retired and re-armed", "retired; parked needs-human") — each arm
+// passes what it actually did, never a role-wide default.
+func RetireFrozenAgentCause(ctx context.Context, pool *pgxpool.Pool, agentID, taskID, disposition, note, human, cause string, cleanup func(pgx.Tx) error) (bool, error) {
+	return retireFrozenAgentTx(ctx, pool, agentID, taskID, disposition, note, human, cause, cleanup)
 }
 
 // retireFrozenAgentTx is the shared retire: one tx — guarded status→dead,
@@ -1018,7 +1029,7 @@ func RetireFrozenAgentCause(ctx context.Context, pool *pgxpool.Pool, agentID, ta
 // premise — so the rows are undriven and safe to drop. Implementors don't
 // need it (the scheduler's Upsert repoints) and reviewers grow a fresh
 // round key, but uniformity costs nothing and un-wedges every shape.
-func retireFrozenAgentTx(ctx context.Context, pool *pgxpool.Pool, agentID, taskID, note, human, cause string, extra func(pgx.Tx) error) (bool, error) {
+func retireFrozenAgentTx(ctx context.Context, pool *pgxpool.Pool, agentID, taskID, disposition, note, human, cause string, extra func(pgx.Tx) error) (bool, error) {
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		return false, err
@@ -1039,7 +1050,7 @@ func retireFrozenAgentTx(ctx context.Context, pool *pgxpool.Pool, agentID, taskI
 	// The note (ids, timings) went to the task_context ledger above; the
 	// notification carries only the human sentence (MAQ-37). Links ride
 	// via NotifyTask's decoration.
-	notifyTaskf(ctx, pool, taskID, "🆘 %s: %s", TaskTitle(ctx, pool, taskID), human)
+	notifyTaskf(ctx, pool, taskID, "🆘 %s — %s: %s", retiredAction(agentID, disposition), TaskTitle(ctx, pool, taskID), human)
 	return true, nil
 }
 

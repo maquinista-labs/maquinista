@@ -142,7 +142,7 @@ func SetPRUrl(ctx context.Context, pool *pgxpool.Pool, taskID, url string) error
 	}
 	if _, derr := gitrepo.CheckDelivery(wt, "", "origin/main"); derr != nil {
 		pipeline.NotifyTaskf(ctx, pool, taskID,
-			"⛔ %s: set-pr refused — %v. Task stays %s.", title, derr, status)
+			"⛔ Set-PR refused — %s: %v. Task stays %s.", title, derr, status)
 		return derr
 	}
 
@@ -178,11 +178,11 @@ func SetPRUrl(ctx context.Context, pool *pgxpool.Pool, taskID, url string) error
 	// the wording: ready_to_merge was kept (MAQ-325), everything else took
 	// the review flip.
 	if status == "ready_to_merge" {
-		pipeline.NotifyTaskf(ctx, pool, taskID, "🔗 %s: PR linked → ready_to_merge kept (no review downgrade).\n🔗 PR: %s",
+		pipeline.NotifyTaskf(ctx, pool, taskID, "🔗 PR linked — %s: ready_to_merge kept (no review downgrade).\n🔗 PR: %s",
 			pipeline.TaskTitle(ctx, pool, taskID), url)
 		return nil
 	}
-	pipeline.NotifyTaskf(ctx, pool, taskID, "📤 %s: PR opened → review.\n🔗 PR: %s",
+	pipeline.NotifyTaskf(ctx, pool, taskID, "📤 PR opened — %s: review.\n🔗 PR: %s",
 		pipeline.TaskTitle(ctx, pool, taskID), url)
 	return nil
 }

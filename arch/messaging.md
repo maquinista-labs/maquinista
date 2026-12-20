@@ -297,6 +297,16 @@ reply → PR comment"). Task-scoping is also the rendering seam (MAQ-37):
 and the PR URL when one exists, and notes are written for the human —
 `[MAQ-n] <title>` headlines, worker roles instead of internal agent ids,
 plain-language status sentences (`arch/pipeline.md`, "Telegram plumbing").
+Every card opens with its emoji **and** a readable action name — e.g.
+`🆘 Fixer silent — retired and re-armed — [MAQ-n] …` or
+`🔄 Re-armed — [MAQ-n] …` — so the icon is a visual cue, not the only
+signal (MAQ-428). The action follows the **disposition of the arm that
+retired the worker**, not just its role: a respawn-cap park reads
+`🆘 Reviewer silent — retired; parked needs-human — [MAQ-n] …`, and an
+exhausted first-token-stall budget reads `retired; stopped as an
+infrastructure failure`. No card may claim a re-arm when the task was
+actually parked or stopped. Ticket/PR link lines keep their explicit
+`Ticket:` / `PR:` labels.
 
 ## in_reply_to is a routing hint, not required
 

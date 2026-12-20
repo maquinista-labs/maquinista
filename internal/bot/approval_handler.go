@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"strconv"
@@ -48,8 +49,9 @@ func (h *ApprovalHandler) HandlePendingApproval(ev listener.TaskEvent) {
 		body = body[:300] + "..."
 	}
 
-	text := fmt.Sprintf("Approval required\n\n%s\nProject: %s\n\n%s",
+	text := fmt.Sprintf("🆘 Approval required — %s\nProject: %s\n\n%s",
 		detail.Task.Title, project, body)
+	text = h.decorateLinks(ev.TaskID, text)
 
 	// Build inline keyboard. MAQ-364: approve is an explicit decision —
 	// accept the current head (→ ready_to_merge) or request another round
@@ -78,6 +80,35 @@ func (h *ApprovalHandler) HandlePendingApproval(ev listener.TaskEvent) {
 	}
 	// MAQ-333 AC 4: the journal line proving the card leg fired for a park.
 	log.Printf("approval: card posted for task %s (chat %d, topic %d)", ev.TaskID, chatID, topicID)
+}
+
+// decorateLinks appends the Linear issue and PR URLs to an approval card —
+// the same decoration the Pipeline-topic notes already get (pipeline's
+// decorateTaskNote, MAQ-37): a parked card without links forces the reviewer
+// to hunt for the PR on GitHub and the issue on Linear by hand. Best-effort
+// by the card's contract: an unavailable DB or an unreadable task row logs
+// and degrades to the undecorated text.
+func (h *ApprovalHandler) decorateLinks(taskID, text string) string {
+	pool := h.bot.getPool()
+	if pool == nil {
+		return text
+	}
+	var ticketURL, prURL *string
+	if err := pool.QueryRow(context.Background(),
+		`SELECT metadata->>'ticket_url', pr_url FROM tasks WHERE id = $1`,
+		taskID).Scan(&ticketURL, &prURL); err != nil {
+		log.Printf("approval: decorate %s: %v", taskID, err)
+		return text
+	}
+	var b strings.Builder
+	b.WriteString(text)
+	if ticketURL != nil && *ticketURL != "" {
+		b.WriteString("\n🎫 Ticket: " + *ticketURL)
+	}
+	if prURL != nil && *prURL != "" {
+		b.WriteString("\n🔗 PR: " + *prURL)
+	}
+	return b.String()
 }
 
 // PostApprovalCard posts the Approvals-topic card for one parked task —

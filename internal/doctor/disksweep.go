@@ -205,7 +205,7 @@ func filePendingDiskCards(ctx context.Context, pool *pgxpool.Pool, filer Filer, 
 		res.Filed++
 		log.Printf("doctor: disk card %q filed as %s (%s)", c.path, issueKey, issueURL)
 		if !thisRun[c.path] {
-			pipeline.Notifyf(ctx, pool, "📎 operator card %s filed for %s: %s",
+			pipeline.Notifyf(ctx, pool, "📎 Operator card filed — %s: %s (%s)",
 				issueKey, c.path, issueURL)
 		}
 	}
@@ -246,7 +246,7 @@ func resolveDiskCards(ctx context.Context, pool *pgxpool.Pool, cfg Config, path 
 	res.DiskHealed += len(closedRows)
 	for _, c := range closedRows {
 		log.Printf("doctor: disk card %q resolved (%s)", c.path, resolvedHealed)
-		pipeline.Notifyf(ctx, pool, "✅ operator card resolved: %s free space is back above the floor — the doctor card closed itself.", c.path)
+		pipeline.Notifyf(ctx, pool, "✅ Operator card resolved — %s free space is back above the floor — the doctor card closed itself.", c.path)
 		if cfg.Filer != nil && c.issueID != nil && *c.issueID != "" {
 			if err := cfg.Filer.CloseCard(ctx, *c.issueID); err != nil {
 				log.Printf("doctor: close board disk card %s: %v (card row already resolved; board copy stays open)", *c.issueID, err)

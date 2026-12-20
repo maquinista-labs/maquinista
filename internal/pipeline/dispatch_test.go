@@ -965,6 +965,12 @@ func TestWatchdog_RespawnCapParks(t *testing.T) {
 	if got := agentStatus(t, pool, "reviewer-tc"); got != "dead" {
 		t.Fatalf("capped reviewer status = %q, want dead", got)
 	}
+	// The retire card names the disposition (MAQ-428): this arm parked the
+	// task — it must not claim the reviewer was re-armed.
+	if n := count(t, pool, `SELECT COUNT(*) FROM agent_outbox
+		WHERE agent_id='pipeline' AND content->>'text' LIKE '🆘 Reviewer silent — retired; parked needs-human — %'`); n != 1 {
+		t.Fatalf("park retire notes with the right action = %d, want 1", n)
+	}
 	var verdict string
 	if err := pool.QueryRow(ctx, `
 		SELECT content FROM task_context WHERE task_id='tc' AND kind='verdict'

@@ -170,7 +170,7 @@ func armMergeConflictAgent(ctx context.Context, pool *pgxpool.Pool, cfg MergeCon
 		return err
 	}
 
-	notifyTaskf(ctx, pool, taskID, "🔀 %s: the merge hit rebase conflicts on branch %s — a merge agent is resolving them (attempt %d/%d). Conflicting files:\n%s",
+	notifyTaskf(ctx, pool, taskID, "🔀 Merge conflicts — %s: rebase conflicts on branch %s — a merge agent is resolving them (attempt %d/%d). Conflicting files:\n%s",
 		taskTitle(ctx, pool, taskID), entry.Branch, attempts, maxAttempts,
 		strings.Join(conflictErr.Files, "\n"))
 	log.Printf("pipeline: merge %s conflict: armed merger episode attempt %d/%d (%v)", taskID, attempts, maxAttempts, conflictErr)
@@ -331,7 +331,7 @@ func mergerSpawnPass(ctx context.Context, pool *pgxpool.Pool, spawn ReviewSpawne
 			if applied {
 				log.Printf("pipeline: merger: stale episode on %s → needs_human", c.taskID)
 				// MAQ-37: the stale bound renders ~2h, not Go's 2h0m0s.
-				notifyTaskf(ctx, pool, c.taskID, "🆘 %s: a merge-conflict fix session was armed but never started (~%s) — parked for you. Resolve by hand or re-approve.",
+				notifyTaskf(ctx, pool, c.taskID, "🆘 Merge agent silent — %s: a merge-conflict fix session was armed but never started (~%s) — parked for you. Resolve by hand or re-approve.",
 					taskTitle(ctx, pool, c.taskID), DurHuman(mergerStaleAfter))
 				fan.notify(ctx, pool, c.taskID, "A merge-conflict fix session was armed but never started — parked until a human decides.")
 			}
@@ -529,7 +529,7 @@ func mergerVerdictPass(ctx context.Context, pool *pgxpool.Pool, sessionName stri
 				if label == "" {
 					label = TaskTitle(ctx, pool, m.taskID)
 				}
-				notifyTaskf(ctx, pool, m.taskID, "🔀 %s: the merge agent resolved the conflict (attempt %d) — back in the merge queue. No action needed.",
+				notifyTaskf(ctx, pool, m.taskID, "🔀 Conflicts resolved — %s: the merge agent resolved the conflict (attempt %d) — back in the merge queue. No action needed.",
 					label, m.marker.Attempt)
 				log.Printf("pipeline: merger: verdict merged on %s (%s) — merge path resumes", m.taskID, m.agentID)
 			}
@@ -545,7 +545,7 @@ func mergerVerdictPass(ctx context.Context, pool *pgxpool.Pool, sessionName stri
 				if label == "" {
 					label = TaskTitle(ctx, pool, m.taskID)
 				}
-				notifyTaskf(ctx, pool, m.taskID, "🆘 %s: the merge agent could not resolve the conflicts on branch %s. Conflicting files:\n%s\nParked for you — resolve by hand or re-approve.",
+				notifyTaskf(ctx, pool, m.taskID, "🆘 Merge conflicts — %s: the merge agent could not resolve the conflicts on branch %s. Conflicting files:\n%s\nParked for you — resolve by hand or re-approve.",
 					label, m.marker.Branch, strings.Join(m.marker.Files, "\n"))
 				fan.notify(ctx, pool, m.taskID, fmt.Sprintf("The merge agent could not resolve the rebase conflict on branch %s.", m.marker.Branch))
 				log.Printf("pipeline: merger: verdict needs_human on %s (%s) — parked", m.taskID, m.agentID)
@@ -726,7 +726,7 @@ func mergerWatchdogPass(ctx context.Context, pool *pgxpool.Pool, idle, spawn tim
 				label = TaskTitle(ctx, pool, m.taskID)
 			}
 			log.Printf("pipeline: merger: watchdog retired stalled merger %s on %s → needs_human", m.agentID, m.taskID)
-			notifyTaskf(ctx, pool, m.taskID, "🆘 %s: the merge agent went silent (~%s with no activity) mid-resolution — parked for you. Resolve by hand or re-approve.",
+			notifyTaskf(ctx, pool, m.taskID, "🆘 Merge agent silent — %s: went silent (~%s with no activity) mid-resolution — parked for you. Resolve by hand or re-approve.",
 				label, DurHuman(idle))
 			fan.notify(ctx, pool, m.taskID, "The merge agent froze mid-conflict-resolution — parked until a human decides.")
 			killReviewerPane(sessionName, m.session, m.window, killWindow)

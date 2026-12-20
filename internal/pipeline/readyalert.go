@@ -111,7 +111,7 @@ func readyNoPRAlertPass(ctx context.Context, pool *pgxpool.Pool) error {
 			continue // another pass owns this stint's note
 		}
 		NotifyTaskf(ctx, pool, s.id,
-			"⏳ %s: ready to merge but no PR recorded for %s — the merge queue skips tasks without a PR link, so this was invisible. If a PR exists on GitHub, record it: `./maquinista tasks set-pr --id %s --url <pr-url>`; otherwise the open-PR leg is stuck (check orchestrator logs).",
+			"⏳ Ready to merge without PR — %s: no PR recorded for %s — the merge queue skips tasks without a PR link, so this was invisible. If a PR exists on GitHub, record it: `./maquinista tasks set-pr --id %s --url <pr-url>`; otherwise the open-PR leg is stuck (check orchestrator logs).",
 			TaskTitle(ctx, pool, s.id), DurHuman(readyNoPRAlertAfter), s.id)
 		log.Printf("pipeline: ready-no-pr alert: task %s stuck since %s", s.id, s.anchor)
 	}

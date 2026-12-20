@@ -153,7 +153,7 @@ func RetireFrozenClaims(ctx context.Context, pool *pgxpool.Pool, idle, spawn tim
 			if stalls >= respawnCap {
 				note := fmt.Sprintf("watchdog: implementor %s frozen — no outbox activity for %s past the %s spawn grace%s; tmux pane for this id: %s; %d first_token_stall retries already spent (cap %d), stopping as infrastructure failure — no VERDICT landed", f.agentID, idle, spawn, stallNote, pane, stalls, respawnCap)
 				human := fmt.Sprintf("the implementor never received a first token after %d infrastructure retries — stopped the task for an infrastructure failure (not a needs-human verdict). No VERDICT was delivered.", stalls)
-				applied, err := pipeline.RetireFrozenAgentCause(ctx, pool, f.agentID, f.taskID, note, human, cause, func(tx pgx.Tx) error {
+				applied, err := pipeline.RetireFrozenAgentCause(ctx, pool, f.agentID, f.taskID, "retired; stopped as an infrastructure failure", note, human, cause, func(tx pgx.Tx) error {
 					return pipeline.StopInfraTx(ctx, tx, f.taskID, "claimed", note)
 				})
 				if err != nil {
@@ -191,7 +191,11 @@ func RetireFrozenClaims(ctx context.Context, pool *pgxpool.Pool, idle, spawn tim
 				return pipeline.ParkEpisodeTx(ctx, tx, f.taskID, "claimed", note)
 			}
 		}
-		applied, err := pipeline.RetireFrozenAgentCause(ctx, pool, f.agentID, f.taskID, note, human, cause, cleanup)
+		disposition := "retired; work requeued"
+		if cleanup != nil {
+			disposition = "retired; parked needs-human"
+		}
+		applied, err := pipeline.RetireFrozenAgentCause(ctx, pool, f.agentID, f.taskID, disposition, note, human, cause, cleanup)
 		if err != nil {
 			return retired, err
 		}
@@ -266,7 +270,11 @@ func retireSilentSuccess(ctx context.Context, pool *pgxpool.Pool, f frozenVictim
 	} else {
 		note += "; claim requeues to ready (no respawn budget burned)"
 	}
-	applied, err := pipeline.RetireFrozenAgentCause(ctx, pool, f.agentID, f.taskID, note, silentSuccessHuman(artifacts), pipeline.CauseSilentSuccess, cleanup)
+	disposition := "retired; work requeued"
+	if artifacts {
+		disposition = "retired; sent to review"
+	}
+	applied, err := pipeline.RetireFrozenAgentCause(ctx, pool, f.agentID, f.taskID, disposition, note, silentSuccessHuman(artifacts), pipeline.CauseSilentSuccess, cleanup)
 	if err != nil {
 		return false, err
 	}

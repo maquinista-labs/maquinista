@@ -179,7 +179,7 @@ func bridgeLivenessPass(ctx context.Context, pool *pgxpool.Pool) error {
 		lastOKs = h.LastOKAt.UTC().Format(time.RFC3339)
 	}
 	Notifyf(ctx, pool,
-		"🆘 Ticket bridge stalled: no successful intake poll in over %s (provider %s, last ok %s%s). Pipeline tickets are not being claimed — check the orchestrator logs. Note: intake claims `Todo`+`pipeline` issues only; an `operator` card sitting in Todo is the designed resting state, never a stall.",
+		"🆘 Ticket bridge stalled — no successful intake poll in over %s (provider %s, last ok %s%s). Pipeline tickets are not being claimed — check the orchestrator logs. Note: intake claims `Todo`+`pipeline` issues only; an `operator` card sitting in Todo is the designed resting state, never a stall.",
 		DurHuman(bound), h.Provider, lastOKs, detail)
 	return nil
 }

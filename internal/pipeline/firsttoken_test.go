@@ -266,6 +266,11 @@ func TestWatchdog_StallClassifiedAndReissued(t *testing.T) {
 	if got := taskCol(t, pool, "sr", "status"); got != "failed" {
 		t.Fatalf("status after infra cap = %q, want failed (distinct from Needs Human)", got)
 	}
+	// The retire card names the infra stop (MAQ-428) — never a re-arm.
+	if n := count(t, pool, `SELECT COUNT(*) FROM agent_outbox
+		WHERE agent_id='pipeline' AND content->>'text' LIKE '🆘 Reviewer silent — retired; stopped as an infrastructure failure — %'`); n != 1 {
+		t.Fatalf("infra-stop retire notes with the right action = %d, want 1", n)
+	}
 	if got := taskCol(t, pool, "sr", "review_rounds"); got != "1" {
 		t.Fatalf("review_rounds after repeated stalls = %q, want 1 (rounds were never infra currency)", got)
 	}

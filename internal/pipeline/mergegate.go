@@ -52,6 +52,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -84,7 +85,10 @@ const (
 	// ~10 sibling PgContainer suites ran concurrently). A tree whose marker
 	// names a live foreign process is a concurrent neighbor, not a leak; a
 	// tree with no marker or a dead owner is abandoned and still trips the
-	// check.
+	// check. A process's own live clones are tracked in liveGateRoots (the
+	// marker alone cannot tell two concurrent gates from the same daemon
+	// apart, and reclaiming one would pull TMPDIR out from under a running
+	// test binary).
 	gateOwnerMarker = "owner.pid"
 	// goBuildDirPrefix is the Go toolchain's per-run work-directory prefix
 	// (TMPDIR/GOTMPDIR/go-buildNNN). The gate sets both TMPDIR and GOTMPDIR
@@ -176,6 +180,38 @@ const (
 // production always compiles with the stock Go toolchain from PATH.
 var buildGateCmd = []string{"go", "build", "./..."}
 
+// liveGateRoots tracks the gate clone roots THIS process is still using.
+// The owner.pid marker identifies the creating process, not an individual
+// gate: the daemon may run several gates concurrently, all stamped with its
+// own pid. Without this set, a second gate's cleanup sweep would classify
+// the first gate's live clone as an abandoned self-owned tree and delete it
+// — taking the running test suite's TMPDIR with it (the 2026-12-19 gate red:
+// every t.TempDir() after the sweep failed with stat on the clone root).
+// Roots created by other processes stay protected by the marker + pidAlive
+// check; roots with no marker or a dead owner remain reclaimable leaks.
+var (
+	liveGateRootsMu sync.Mutex
+	liveGateRoots   = map[string]bool{}
+)
+
+func markGateRootLive(root string) {
+	liveGateRootsMu.Lock()
+	liveGateRoots[filepath.Clean(root)] = true
+	liveGateRootsMu.Unlock()
+}
+
+func unmarkGateRootLive(root string) {
+	liveGateRootsMu.Lock()
+	delete(liveGateRoots, filepath.Clean(root))
+	liveGateRootsMu.Unlock()
+}
+
+func gateRootLiveInProcess(root string) bool {
+	liveGateRootsMu.Lock()
+	defer liveGateRootsMu.Unlock()
+	return liveGateRoots[filepath.Clean(root)]
+}
+
 // gateTree materializes ref (e.g. "origin/t-<id>/feature") in a detached
 // throwaway worktree of the repo behind worktreeDir. The caller MUST call
 // cleanup on every path (git remove first, then a raw rm + prune if git
@@ -227,6 +263,10 @@ func gateTree(worktreeDir, ref string) (dir string, cleanup func(), err error) {
 	if err != nil {
 		return "", nil, fmt.Errorf("gate tree: temp dir: %w", err)
 	}
+	// Register the root before anything else can run a cleanup sweep: the
+	// marker file alone cannot distinguish this live gate from another
+	// (possibly abandoned) gate belonging to the same process.
+	markGateRootLive(root)
 	// Stamp ownership so a concurrent suite (or the daemon's own gate)
 	// running on the same box can tell this LIVE clone apart from an
 	// abandoned one (see gateOwnerMarker). Best-effort: a clone that fails
@@ -240,6 +280,7 @@ func gateTree(worktreeDir, ref string) (dir string, cleanup func(), err error) {
 			return
 		}
 		done = true
+		unmarkGateRootLive(root)
 		if rmErr := git.WorktreeRemove(repo, dir); rmErr != nil {
 			os.RemoveAll(dir)
 			_ = git.WorktreePrune(repo)
@@ -317,17 +358,22 @@ func cleanupStaleGoBuildDirs(root string, now time.Time) {
 }
 
 // gateLeaks reports gate-tree leftovers under root for the given prefixes,
-// excluding the host tree the suite itself runs inside (cwd ancestry) and
-// clones whose owner marker names a live foreign process — those belong to
-// a concurrent run on this shared box, not to us. Everything else (no
-// marker, dead owner, our own still-alive tree) is a leak. skipped carries
-// the neighbor trees, for log visibility.
+// excluding the host tree the suite itself runs inside (cwd ancestry),
+// clone roots this process still has open (liveGateRoots), and clones whose
+// owner marker names a live foreign process — those belong to concurrent
+// runs on this shared box, not to us. Everything else (no marker, dead
+// owner, an unregistered self-owned tree) is a leak. skipped carries the
+// neighbor trees, for log visibility.
 func gateLeaks(root, cwd string, prefixes ...string) (leaks, skipped []string) {
 	isHost := func(p string) bool { return p == cwd || strings.HasPrefix(cwd, p+string(filepath.Separator)) }
 	for _, prefix := range prefixes {
 		leftovers, _ := filepath.Glob(filepath.Join(root, prefix+"*"))
 		for _, l := range leftovers {
 			if isHost(l) {
+				continue
+			}
+			if gateRootLiveInProcess(l) {
+				skipped = append(skipped, fmt.Sprintf("%s (live in this process)", l))
 				continue
 			}
 			raw, err := os.ReadFile(filepath.Join(l, gateOwnerMarker))
@@ -381,6 +427,9 @@ func gateRegisteredPathIsLeak(path, cwd string, prefixes ...string) bool {
 			}
 			if p == cwd || strings.HasPrefix(cwd, p+string(filepath.Separator)) {
 				return false // the host tree the suite runs inside
+			}
+			if gateRootLiveInProcess(p) {
+				return false // one of this process's live gates, not a leak
 			}
 			raw, err := os.ReadFile(filepath.Join(p, gateOwnerMarker))
 			if err == nil {
@@ -1074,7 +1123,7 @@ func parkGateFailure(ctx context.Context, pool *pgxpool.Pool, fan parkFanout, ta
 	if landed == "pending_approval" {
 		next = fmt.Sprintf("Parked for you after %d gate failures. Fix and re-push, then approve to retry the merge (reply `approve` here, comment `approve` on the ticket issue, or run `maquinista approve %s`).", failed, shortTaskID(taskID))
 	}
-	notifyTaskf(ctx, pool, taskID, "🆘 %s: the %s gate failed on branch %s — `%s` %s. %s:\n%s\n%s",
+	notifyTaskf(ctx, pool, taskID, "🆘 Gate failed — %s: the %s gate failed on branch %s — `%s` %s. %s:\n%s\n%s",
 		taskTitle(ctx, pool, taskID), step, entry.Branch, gateCmd, cause, outLabel, output, next)
 	if landed == "pending_approval" {
 		// MAQ-34: the runaway park fans out to the PR + ticket issue

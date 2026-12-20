@@ -263,7 +263,7 @@ func parkExhaustedMerge(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfig
 	summary := fmt.Sprintf("The merge failed %d times against %s (last attempt %s); the queue stopped auto-retrying.",
 		fails, tree, lastFail.UTC().Format(time.RFC3339))
 	db.AddObservation(pool, taskID, "merger", "Merge retry cap hit. "+summary)
-	notifyTaskf(ctx, pool, taskID, "🆘 %s: %s Re-approve to retry the merge — that enqueues a fresh entry with a fresh budget; pushing a fix starts one too.",
+	notifyTaskf(ctx, pool, taskID, "🆘 Merge retry cap reached — %s: %s Re-approve to retry the merge — that enqueues a fresh entry with a fresh budget; pushing a fix starts one too.",
 		taskTitle(ctx, pool, taskID), summary)
 	parkFanout{card: cfg.Card}.notify(ctx, pool, taskID, summary)
 	log.Printf("pipeline: merge %s parked after %d failures against %s", taskID, fails, tree)
@@ -462,7 +462,7 @@ func parkMergeRepoMismatch(ctx context.Context, pool *pgxpool.Pool, fan parkFano
 	summary := fmt.Sprintf("Merge refused: the task worktree's origin is %s (%s), but PR %s targets %s — they are different repos, so the queue would derive the branch/base from the wrong tree. Nothing was merged or re-parented. Fix the ticket's repo label or the worktree, then requeue/re-approve. (worktree: %s)",
 		originURL, originRepo, prURL, prRepo, worktree)
 	db.AddObservation(pool, taskID, "merger", summary)
-	notifyTaskf(ctx, pool, taskID, "🆘 %s: %s", taskTitle(ctx, pool, taskID), summary)
+	notifyTaskf(ctx, pool, taskID, "🆘 Merge refused — %s: %s", taskTitle(ctx, pool, taskID), summary)
 	fan.notify(ctx, pool, taskID, summary)
 	log.Printf("pipeline: merge %s refused — worktree origin %s (%s) != PR repo %s (%s)", taskID, originURL, originRepo, prURL, prRepo)
 	return true, nil
@@ -811,7 +811,7 @@ func finishMergeGH(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfig, fan
 			// maxAttempts), so the one-liner fires once per distinct red
 			// and cannot spam the way an unbounded release loop would.
 			// MAQ-37: task-stamped so the link decoration applies here too.
-			notifyTaskf(ctx, pool, taskID, "🟥 %s: CI is red on PR #%d (attempt %d/%d) — released; the merge queue re-checks automatically. No action needed.",
+			notifyTaskf(ctx, pool, taskID, "🟥 CI red — %s: CI is red on PR #%d (attempt %d/%d) — released; the merge queue re-checks automatically. No action needed.",
 				TaskTitle(ctx, pool, taskID), pr, attempts, maxAttempts)
 			log.Printf("pipeline: merge %s CI failed on PR #%d (attempt %d/%d) — will re-check", taskID, pr, attempts, cfg.MaxAttempts)
 			return nil
@@ -828,7 +828,7 @@ func finishMergeGH(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfig, fan
 		}
 		db.AddObservation(pool, taskID, "merger",
 			fmt.Sprintf("CI failed %d times on PR #%d — parked needs-human.", attempts, pr))
-		notifyTaskf(ctx, pool, taskID, "🆘 %s: CI failed %d times on PR #%d — parked for you. Fix and re-push, then approve to retry the merge (reply `approve` here, comment `approve` on the ticket issue, or run `maquinista approve %s`).",
+		notifyTaskf(ctx, pool, taskID, "🆘 CI failed — %s: CI failed %d times on PR #%d — parked for you. Fix and re-push, then approve to retry the merge (reply `approve` here, comment `approve` on the ticket issue, or run `maquinista approve %s`).",
 			taskTitle(ctx, pool, taskID), attempts, pr, shortTaskID(taskID))
 		// MAQ-34: the park also comments the PR + ticket issue (exactly once
 		// per park episode).
@@ -902,7 +902,7 @@ func finishMergeGH(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfig, fan
 		db.AddObservation(pool, taskID, "merger",
 			fmt.Sprintf("Branch %s moved %s (%s → %s) — verdict discarded; re-gating the new tip.",
 				entry.Branch, when, shortSHA(gatedSHA), shortSHA(nowSHA)))
-		notifyTaskf(ctx, pool, taskID, "🔁 %s: the branch moved %s — re-gating %s. No action needed.",
+		notifyTaskf(ctx, pool, taskID, "🔁 Branch moved — %s: moved %s — re-gating %s. No action needed.",
 			taskTitle(ctx, pool, taskID), when, shortSHA(nowSHA))
 		if err := db.ReleaseMergeEntry(pool, entry.ID); err != nil {
 			return fmt.Errorf("pipeline: releasing %d: %w", entry.ID, err)
@@ -957,7 +957,7 @@ func finishMergeGH(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfig, fan
 	}
 	db.AddObservation(pool, taskID, "merger",
 		fmt.Sprintf("PR #%d squash-merged into %s (%s).", pr, base, mergeSHA))
-	notifyTaskf(ctx, pool, taskID, "✅ %s merged — PR #%d squash-merged into %s.%s",
+	notifyTaskf(ctx, pool, taskID, "✅ Merged — %s: PR #%d squash-merged into %s.%s",
 		taskTitle(ctx, pool, taskID), pr, base, commitLinkSuffix(prURLof(ctx, pool, taskID), mergeSHA))
 
 	// Post-merge deploy trigger (ADR-0024). The worktree still exists here;
@@ -1039,7 +1039,7 @@ func parkMergeConflict(ctx context.Context, pool *pgxpool.Pool, fan parkFanout, 
 	// EX-06: the needs-human question carries the conflict files so the
 	// human can decide without opening the worktree. (Conflict →
 	// merger-agent resolution stays deferred; the plan records why.)
-	notifyTaskf(ctx, pool, taskID, "🆘 %s: the merge hit rebase conflicts on branch %s. Conflicting files:\n%s\nParked for you — resolve by hand, or re-approve to send a merge agent.",
+	notifyTaskf(ctx, pool, taskID, "🆘 Merge conflicts — %s: rebase conflicts on branch %s. Conflicting files:\n%s\nParked for you — resolve by hand, or re-approve to send a merge agent.",
 		taskTitle(ctx, pool, taskID), entry.Branch, strings.Join(conflictErr.Files, "\n"))
 	fan.notify(ctx, pool, taskID, fmt.Sprintf("Rebase conflict on branch %s. Conflicting files:\n%s", entry.Branch, strings.Join(conflictErr.Files, "\n")))
 	log.Printf("pipeline: merge %s conflict: %v", taskID, conflictErr)
@@ -1077,7 +1077,7 @@ func failMerge(ctx context.Context, pool *pgxpool.Pool, fan parkFanout, entryID 
 	// gates the repeats), so the anchor comment below still describes one
 	// episode per real cause.
 	db.AddObservation(pool, taskID, "merger", fmt.Sprintf("Merge failed: %s (entry %d terminal — re-approve to re-enqueue).", msg, entryID))
-	notifyTaskf(ctx, pool, taskID, "⚠️ %s: the merge machinery failed — %s. The work is safe. Approve again to retry the merge: reply `approve %s` here or comment `approve` on the ticket issue.",
+	notifyTaskf(ctx, pool, taskID, "⚠️ Merge machinery failed — %s: %s. The work is safe. Approve again to retry the merge: reply `approve %s` here or comment `approve` on the ticket issue.",
 		taskTitle(ctx, pool, taskID), msg, shortTaskID(taskID))
 	fan.notify(ctx, pool, taskID, fmt.Sprintf("Merge failed — %s. The queue entry is failed; re-approve to re-enqueue the merge.", msg))
 	log.Printf("pipeline: merge %s failed: %s", taskID, msg)

@@ -345,7 +345,7 @@ func ReapStaleClaims(ctx context.Context, pool *pgxpool.Pool) (int, error) {
 		// MAQ-22: the guarded UPDATE above flips the row exactly once per
 		// release, so the requeue-after-heal one-liner is exactly-once too.
 		// Task-stamped (MAQ-37): the issue/PR links ride with the note.
-		pipeline.NotifyTaskf(ctx, pool, id, "🔄 %s: requeued to ready — stale claim healed (the agent died mid-flight); a fresh implementor picks it up. No action needed.",
+		pipeline.NotifyTaskf(ctx, pool, id, "🔄 Re-armed — %s: requeued to ready — stale claim healed (the agent died mid-flight); a fresh implementor picks it up. No action needed.",
 			pipeline.TaskTitle(ctx, pool, id))
 	}
 	return len(reaped), nil
@@ -404,7 +404,7 @@ func DispatchOne(ctx context.Context, pool *pgxpool.Pool, cfg Config) (bool, err
 			return false, fmt.Errorf("commit park: %w", err)
 		}
 		log.Printf("taskscheduler: task %s parked needs-human: no worktree_path (implementor can never spawn)", taskID)
-		pipeline.NotifyTaskf(ctx, pool, taskID, "🆘 %s: no worktree_path — cannot spawn an implementor. Parked needs-human. Provision the worktree, set tasks.worktree_path, flip the task back to 'ready'.",
+		pipeline.NotifyTaskf(ctx, pool, taskID, "🆘 Needs human — %s: no worktree_path — cannot spawn an implementor. Parked needs-human. Provision the worktree, set tasks.worktree_path, flip the task back to 'ready'.",
 			pipeline.TaskTitle(ctx, pool, taskID))
 		if cfg.ParkFanout != nil {
 			cfg.ParkFanout(ctx, taskID, "No worktree_path — cannot spawn an implementor. Provision the worktree, set tasks.worktree_path, flip the task back to 'ready'.")
@@ -514,7 +514,7 @@ func DispatchOne(ctx context.Context, pool *pgxpool.Pool, cfg Config) (bool, err
 		// MAQ-37: the claim names the role, never the minted worker id, and
 		// is task-stamped so the issue/PR links + reply-to-task key ride
 		// along.
-		pipeline.NotifyTaskf(ctx, pool, taskID, "📋 %s: claimed by %s — /work-on-task dispatched.",
+		pipeline.NotifyTaskf(ctx, pool, taskID, "📋 Task claimed — %s: claimed by %s — /work-on-task dispatched.",
 			pipeline.TaskTitle(ctx, pool, taskID), pipeline.RoleHuman(role, agentID))
 	}
 
@@ -595,7 +595,7 @@ func parkSpawnFailed(ctx context.Context, pool *pgxpool.Pool, cfg Config, taskID
 		return err
 	}
 	log.Printf("taskscheduler: task %s parked needs-human after %d spawn failures: %v", taskID, failures, cause)
-	pipeline.NotifyTaskf(ctx, pool, taskID, "🆘 %s: spawn failed %d times in a row (%v). Parked needs-human instead of looping. Fix the cause, then `maquinista requeue`.",
+	pipeline.NotifyTaskf(ctx, pool, taskID, "🆘 Spawn failed — %s: failed %d times in a row (%v). Parked needs-human instead of looping. Fix the cause, then `maquinista requeue`.",
 		pipeline.TaskTitle(ctx, pool, taskID), failures, cause)
 	if cfg.ParkFanout != nil {
 		cfg.ParkFanout(ctx, taskID, fmt.Sprintf("Spawn failed %d times in a row (%v). Parked needs-human; fix the cause, then requeue.", failures, cause))
@@ -633,7 +633,7 @@ func parkSpawnFailure(ctx context.Context, pool *pgxpool.Pool, cfg Config, taskI
 		return err
 	}
 	log.Printf("taskscheduler: task %s parked needs-human: %v", taskID, cause)
-	pipeline.NotifyTaskf(ctx, pool, taskID, "🆘 %s: %s", pipeline.TaskTitle(ctx, pool, taskID), notifyText)
+	pipeline.NotifyTaskf(ctx, pool, taskID, "🆘 Needs human — %s: %s", pipeline.TaskTitle(ctx, pool, taskID), notifyText)
 	if cfg.ParkFanout != nil {
 		cfg.ParkFanout(ctx, taskID, fanoutSummary)
 	}

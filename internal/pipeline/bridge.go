@@ -153,6 +153,15 @@ func ClaimIssueParked(ctx context.Context, pool *pgxpool.Pool, iss Issue, teamID
 	return claimIssue(ctx, pool, iss, teamID, project, nil, "pending_approval", observation, false)
 }
 
+// todoReclaimGrace is how long a non-live mapped task may sit behind a Todo
+// card before intake reclaims it even without a newer provider timestamp.
+// The sync loop normally mirrors a park/terminal status within one 10 s
+// tick, so this only fires on real drift (a failed/backing-off push, stale
+// bookkeeping, or a provider/DB clock disagreement). It is deliberately
+// longer than the sync backoff cap (10 min) so an outage cannot cause a
+// duplicate claim before sync gets its next chance.
+const todoReclaimGrace = 15 * time.Minute
+
 // taskStatusOwnsPipeline reports whether a mapped task is still an active
 // owner of its ticket. These are the statuses that will themselves move the
 // task forward; a card for one of them appearing in Todo is sync lag, not a
@@ -203,34 +212,49 @@ func claimIssue(ctx context.Context, pool *pgxpool.Pool, iss Issue, teamID, proj
 	oldTaskID := ""
 	oldTaskStatus := ""
 	if reclaimStale {
-		var mappedStatus string
+		var mappedStatus, mappedPending, mappedLast string
 		var mappedSince time.Time
 		err := tx.QueryRow(ctx, `
-			SELECT m.task_id, t.status, t.status_since
+			SELECT m.task_id, t.status, t.status_since,
+			       COALESCE(m.pending_state, ''), COALESCE(m.last_synced_state, '')
 			FROM   ticket_issue_map m
 			JOIN   tasks t ON t.id = m.task_id
 			WHERE  m.issue_id = $1
-			FOR UPDATE OF m`, iss.ID).Scan(&oldTaskID, &mappedStatus, &mappedSince)
+			FOR UPDATE OF m`, iss.ID).Scan(&oldTaskID, &mappedStatus, &mappedSince, &mappedPending, &mappedLast)
 		switch {
 		case err == nil:
 			if taskStatusOwnsPipeline(mappedStatus) {
 				return false, nil // still owned by a live task
 			}
 			// Done mappings always re-enter (the original contract). For
-			// every other stale status, require evidence that the card was
-			// deliberately moved after the task parked: otherwise a card
-			// still catching up with the sync loop (the task just parked,
-			// the card not yet mirrored) would be claimed as a duplicate.
+			// every other stale status, normally require evidence that the
+			// card was deliberately moved after the task parked: otherwise
+			// a card still catching up with the sync loop (the task just
+			// parked, the card not yet mirrored) would be claimed as a
+			// duplicate. Two escape hatches keep a stale mapping from
+			// wedging the issue forever:
+			//   - the map already mirrors the stale status (pending_state
+			//     == last_synced_state == the derived column), so sync has
+			//     nothing left to push — only intake can recover it;
+			//   - the task has been non-live past todoReclaimGrace, so sync
+			//     has had every reasonable chance to move the card. This
+			//     also absorbs clock skew between Linear's updatedAt and
+			//     the daemon's status_since (MAQ-380: a Todo card parked
+			//     for a day, still unreclaimed because the timestamps
+			//     disagreed).
 			// A failed mapping without a provider timestamp keeps the
 			// Todo-is-intake rule; a pending_approval mapping does not — it
 			// is a bridge-authored refusal waiting for a human, and
 			// re-claiming it on every tick would clone the parked task.
 			if mappedStatus != "done" {
-				if iss.UpdatedAt.IsZero() {
-					if mappedStatus == "pending_approval" {
-						return false, nil
-					}
-				} else if !iss.UpdatedAt.After(mappedSince) {
+				syncSettled := mappedPending != "" && mappedPending == mappedLast
+				if d, ok := DerivedState(mappedStatus, false); ok {
+					syncSettled = syncSettled && mappedLast == d.String()
+				}
+				boardMoved := !iss.UpdatedAt.IsZero() && iss.UpdatedAt.After(mappedSince)
+				aged := time.Since(mappedSince) >= todoReclaimGrace
+				failedZeroTimestamp := mappedStatus == "failed" && iss.UpdatedAt.IsZero()
+				if !boardMoved && !syncSettled && !aged && !failedZeroTimestamp {
 					return false, nil
 				}
 			}
