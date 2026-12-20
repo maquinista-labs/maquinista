@@ -296,6 +296,15 @@ implementor:
   does not stat; a bad path fails the spawn with a readable error and
   DispatchOne reverts the task to `ready` behind a backoff window (below)
   for a later tick
+- **open-PR dedup (MAQ-436):** before claiming a ready task, DispatchOne
+  checks for an open deliverable — a recorded `pr_url` whose `pr_state` is
+  not `merged`/`closed` (empty state counts as open for legacy rows), or a
+  live `merge_queue` entry (`pending`/`merging`). A task that already has an
+  OPEN PR is never re-spawned as a fresh implementor: the claim tx flips it
+  to `review` (a `task_context` observation records the dedup) and the
+  dispatch pass follows up on the existing PR. This closes the post-park
+  resolver loop where a re-armed task with a deliverable already in review
+  kept minting workers that failed on the existing PR
 - **worktree-less park (MAQ-13):** a `ready` task with no `worktree_path` is
   never claimed at all — DispatchOne parks it `pending_approval` inside the
   claim tx with a `task_context` verdict note and ONE Pipeline-topic ping.

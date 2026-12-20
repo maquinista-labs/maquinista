@@ -28,6 +28,105 @@ func setup(t *testing.T) *pgxpool.Pool {
 	return pool
 }
 
+func TestDispatchOne_OpenPRRoutesToReviewNoSpawn(t *testing.T) {
+	pool := setup(t)
+	ctx := context.Background()
+
+	dir := t.TempDir()
+	exec(t, pool, `INSERT INTO tasks (id, title, status, worktree_path, pr_url, pr_state)
+		VALUES ('OPR', 'already open', 'ready', $1, 'https://github.com/o/r/pull/436', 'open')`, dir)
+
+	spawned := false
+	cfg := Config{EnsureAgent: func(_ context.Context, _, _ string) (string, error) {
+		spawned = true
+		return "impl-OPR", nil
+	}}
+
+	ok, err := DispatchOne(ctx, pool, cfg)
+	if err != nil || !ok {
+		t.Fatalf("ok=%v err=%v", ok, err)
+	}
+	if spawned {
+		t.Fatal("EnsureAgent called for a task that already has an OPEN PR")
+	}
+	if got := taskStatus(t, pool, "OPR"); got != "review" {
+		t.Fatalf("status = %q, want review (mark-review route)", got)
+	}
+	if n := maq436Count(t, pool, `SELECT count(*) FROM task_context
+		WHERE task_id = 'OPR' AND kind = 'observation' AND content LIKE '%OPEN PR%'`); n != 1 {
+		t.Fatalf("dedup observation rows = %d, want 1", n)
+	}
+	if n := maq436Count(t, pool, `SELECT count(*) FROM agent_inbox
+		WHERE origin_channel = 'task' AND external_msg_id = 'task:OPR'`); n != 0 {
+		t.Fatalf("implementor prompt rows = %d, want 0", n)
+	}
+}
+
+func TestDispatchOne_ClosedPRSpawns(t *testing.T) {
+	pool := setup(t)
+	ctx := context.Background()
+
+	dir := t.TempDir()
+	exec(t, pool, `INSERT INTO tasks (id, title, status, worktree_path, pr_url, pr_state)
+		VALUES ('CPR', 'closed pr', 'ready', $1, 'https://github.com/o/r/pull/1', 'closed')`, dir)
+
+	spawned := false
+	cfg := Config{EnsureAgent: func(_ context.Context, _, taskID string) (string, error) {
+		spawned = true
+		_, err := pool.Exec(ctx, `
+			INSERT INTO agents (id, tmux_session, tmux_window, task_id, status, role)
+			VALUES ($1, 'maquinista', $1, $2, 'working', 'implementor')
+		`, "impl-"+taskID, taskID)
+		return "impl-" + taskID, err
+	}}
+
+	if ok, err := DispatchOne(ctx, pool, cfg); err != nil || !ok {
+		t.Fatalf("ok=%v err=%v", ok, err)
+	}
+	if !spawned {
+		t.Fatal("EnsureAgent not called: a closed PR is not an open deliverable")
+	}
+	if got := taskStatus(t, pool, "CPR"); got != "claimed" {
+		t.Fatalf("status = %q, want claimed", got)
+	}
+}
+
+func TestDispatchOne_LiveMergeQueueBlocksSpawn(t *testing.T) {
+	pool := setup(t)
+	ctx := context.Background()
+
+	dir := t.TempDir()
+	exec(t, pool, `INSERT INTO tasks (id, title, status, worktree_path)
+		VALUES ('MQR', 'merge queued', 'ready', $1)`, dir)
+	exec(t, pool, `INSERT INTO merge_queue (task_id, agent_id, branch, worktree_dir, base_branch)
+		VALUES ('MQR', 'merger', 'maq436', $1, 'main')`, dir)
+
+	spawned := false
+	cfg := Config{EnsureAgent: func(_ context.Context, _, _ string) (string, error) {
+		spawned = true
+		return "impl-MQR", nil
+	}}
+
+	if ok, err := DispatchOne(ctx, pool, cfg); err != nil || !ok {
+		t.Fatalf("ok=%v err=%v", ok, err)
+	}
+	if spawned {
+		t.Fatal("EnsureAgent called while a live merge_queue entry exists")
+	}
+	if got := taskStatus(t, pool, "MQR"); got != "review" {
+		t.Fatalf("status = %q, want review", got)
+	}
+}
+
+func maq436Count(t *testing.T, pool *pgxpool.Pool, sql string, args ...any) int {
+	t.Helper()
+	var n int
+	if err := pool.QueryRow(context.Background(), sql, args...).Scan(&n); err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	return n
+}
+
 func TestDispatchOne_ReadyTaskFlow(t *testing.T) {
 	pool := setup(t)
 	ctx := context.Background()

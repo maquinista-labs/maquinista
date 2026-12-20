@@ -351,6 +351,34 @@ func ReapStaleClaims(ctx context.Context, pool *pgxpool.Pool) (int, error) {
 	return len(reaped), nil
 }
 
+// taskHasOpenPR reports whether a ready task already carries a live PR
+// artifact. pr_state is authoritative when present (the merge flow stamps
+// merged/closed); an empty state on a recorded URL is treated as open for
+// legacy rows, and a live merge_queue entry is an independent open-PR
+// signal (MAQ-436).
+func taskHasOpenPR(prURL, prState string, liveMerge bool) bool {
+	if liveMerge {
+		return true
+	}
+	if strings.TrimSpace(prURL) == "" {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(prState)) {
+	case "merged", "closed":
+		return false
+	default:
+		return true
+	}
+}
+
+// openPRSuffix renders the URL as a log/observation suffix when known.
+func openPRSuffix(prURL string) string {
+	if u := strings.TrimSpace(prURL); u != "" {
+		return " (" + u + ")"
+	}
+	return ""
+}
+
 // DispatchOne claims one ready task that has no live agent and routes it.
 // A task whose only agent rows are 'stopped'/'archived'/'dead' IS
 // claimable — those rows are released (flipped to 'dead') atomically with
@@ -360,6 +388,8 @@ func DispatchOne(ctx context.Context, pool *pgxpool.Pool, cfg Config) (bool, err
 	var taskID string
 	var roleFromMeta *string
 	var worktree *string
+	var prURL, prState string
+	var liveMerge bool
 
 	tx, err := pool.Begin(ctx)
 	if err != nil {
@@ -368,7 +398,11 @@ func DispatchOne(ctx context.Context, pool *pgxpool.Pool, cfg Config) (bool, err
 	defer tx.Rollback(ctx)
 
 	err = tx.QueryRow(ctx, `
-		SELECT id, metadata->>'role', worktree_path
+		SELECT id, metadata->>'role', worktree_path,
+		       COALESCE(pr_url, ''), COALESCE(pr_state, ''),
+		       EXISTS (
+		         SELECT 1 FROM merge_queue q
+		         WHERE q.task_id = t.id AND q.status IN ('pending','merging'))
 		FROM tasks t
 		WHERE status = 'ready'
 		  AND (t.spawn_backoff_until IS NULL OR t.spawn_backoff_until <= NOW())
@@ -379,12 +413,40 @@ func DispatchOne(ctx context.Context, pool *pgxpool.Pool, cfg Config) (bool, err
 		ORDER BY priority DESC, created_at
 		FOR UPDATE SKIP LOCKED
 		LIMIT 1
-	`).Scan(&taskID, &roleFromMeta, &worktree)
+	`).Scan(&taskID, &roleFromMeta, &worktree, &prURL, &prState, &liveMerge)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
 		return false, fmt.Errorf("claim task: %w", err)
+	}
+	// MAQ-436: never resolver-spawn an implementor for a task whose
+	// deliverable is already an OPEN PR. The task was re-armed (a requeue,
+	// a stale-claim reap, a silent-success requeue, a board re-entry) but
+	// its branch is already in review/merge — minting a fresh worker only
+	// fails on the existing PR or duplicates the round. Route the exact
+	// state the artifact implies (review) and let the dispatch pass own the
+	// follow-up; the observation records why no worker was spawned.
+	if taskHasOpenPR(prURL, prState, liveMerge) {
+		if _, err := tx.Exec(ctx, `
+			UPDATE tasks
+			SET status = 'review', claimed_by = NULL, claimed_at = NULL
+			WHERE id = $1 AND status = 'ready'
+		`, taskID); err != nil {
+			return false, fmt.Errorf("route open-PR task to review: %w", err)
+		}
+		note := fmt.Sprintf("resolver dedup: task already has an OPEN PR%s — no implementor spawned; routed to review (mark-review) so the dispatch pass follows up on the existing PR", openPRSuffix(prURL))
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO task_context (task_id, kind, content)
+			VALUES ($1, 'observation', $2)
+		`, taskID, note); err != nil {
+			return false, fmt.Errorf("open-PR dedup note: %w", err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return false, fmt.Errorf("commit open-PR route: %w", err)
+		}
+		log.Printf("taskscheduler: ready task %s has an OPEN PR%s — implementor not spawned; routed to review", taskID, openPRSuffix(prURL))
+		return true, nil
 	}
 	// Structural dead end (MAQ-13): no worktree_path means EnsureAgent can
 	// never spawn (it refuses worktree-less tasks by design), so claiming
