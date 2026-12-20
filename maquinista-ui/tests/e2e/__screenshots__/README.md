@@ -17,6 +17,6 @@ Then review the PNG diff and commit it with the same PR. `make e2e-visual`
 never writes this directory; a missing baseline is reported as `new` and fails
 the gate so the first capture is a deliberate, reviewable baseline change.
 
-The initial 14 PNGs (7 routes × 2 projects) still have to be bootstrapped by
-that explicit update run. Until they are committed, `e2e-visual` stays out of
-`make ci`; a clean checkout with no baselines must not report a green gate.
+The initial 16 PNGs (8 routes × 2 projects) were bootstrapped by that explicit
+update run. `e2e-visual` stays out of `make ci`: a clean checkout with missing
+baselines must not report a green gate.

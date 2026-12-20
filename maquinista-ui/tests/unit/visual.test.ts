@@ -60,7 +60,7 @@ describe("visual regression comparator", () => {
     expect(diff.ratio).toBeGreaterThan(VISUAL_THRESHOLD_RATIO);
   });
 
-  it("pins the documented threshold and the seven-route matrix", () => {
+  it("pins the documented threshold and the eight-route matrix", () => {
     expect(VISUAL_THRESHOLD_RATIO).toBe(0.001);
     expect(VISUAL_ROUTES.map((r) => r.label)).toEqual([
       "/",
@@ -68,6 +68,7 @@ describe("visual regression comparator", () => {
       "/operator",
       "/agents",
       "/agents/[id]",
+      "/agents/[id]?tab=artifacts",
       "/inbox",
       "/auth",
     ]);

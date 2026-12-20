@@ -150,7 +150,7 @@ export async function insertOutbox(
 }
 
 /**
- * insertArtifact writes one published bundle (artifact/v1, migration 059).
+ * insertArtifact writes one published bundle (artifact/v1, migration 060).
  * The script attempts a host-origin fetch and records whether CSP blocked it;
  * the e2e spec reads that attribute from inside the sandboxed iframe.
  */

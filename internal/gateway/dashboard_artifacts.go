@@ -112,4 +112,3 @@ func writeArtifactHTML(w http.ResponseWriter, bundle string) {
 func isHostedPath(path string) bool {
 	return len(path) > 8 && path[:8] == "/hosted/"
 }
-
