@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # Run tests. On pass: mark done — ticket tasks re-enter 'review' so the
 # pipeline's dispatch loop mints a fresh reviewer (the done-path branch of
-# db.MarkDone, which nothing calls; this script is the completion route).
-# On fail: write failure to context, reset to ready.
-# Both guarded UPDATEs match claimed_by with or without the '@' prefix:
+# db.MarkDone; this script is the pane completion route and mirrors that
+# function's result/claim/release/retire statements).
+# On fail: write failure to context, reset to ready, or — at max attempts —
+# mark failed. Both terminal branches retire every non-dead agent row bound
+# to the task, same as the Go terminal doors (MAQ-437).
+# The guarded UPDATEs match claimed_by with or without the '@' prefix:
 # the task scheduler writes claimed_by='@'+agentID while AGENT_ID is bare.
 set -euo pipefail
 
@@ -42,6 +45,11 @@ if [ "$EXIT_CODE" -eq 0 ]; then
 
     UPDATE agents SET task_id=NULL, status='idle', last_seen=NOW()
     WHERE id='$AGENT_ID';
+
+    -- A resolved task cannot leave another live row behind: retire every
+    -- remaining non-dead row (the caller was just detached above).
+    UPDATE agents SET status='dead', last_seen=NOW(), tmux_window=''
+    WHERE task_id='$TASK_ID' AND status <> 'dead';
   "
   echo "✓ Done: $TASK_ID"
 
@@ -75,7 +83,16 @@ $TRUNCATED" | sed "s/'/''/g")')")
   "
 
   if [ "$ATTEMPT" -ge "$MAX" ]; then
-    psql "$DB" -c "UPDATE tasks SET status='failed' WHERE id='$TASK_ID';"
+    psql "$DB" -c "
+      UPDATE tasks SET status='failed' WHERE id='$TASK_ID';
+
+      UPDATE agents SET task_id=NULL, status='idle', last_seen=NOW()
+      WHERE id='$AGENT_ID';
+
+      -- Failed is terminal: no worker may stay bound to the task.
+      UPDATE agents SET status='dead', last_seen=NOW(), tmux_window=''
+      WHERE task_id='$TASK_ID' AND status <> 'dead';
+    "
     echo "✗ Failed after $ATTEMPT attempts: $TASK_ID"
     exit 1
   else

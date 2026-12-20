@@ -705,6 +705,14 @@ func TestResolveComment_SpawnsMergerSession(t *testing.T) {
 	ctx := context.Background()
 
 	taskID, worktree := seedResolveTask(t, pool, "pending_approval")
+	// A stale live row from an earlier round would collide with the merger's
+	// uq_agents_task_live slot; resolve must retire it first (MAQ-437).
+	staleAgent := "stale-" + taskID
+	execOK(t, pool, `
+		INSERT INTO agents (id, tmux_session, tmux_window, role, task_id, status,
+		                    runner_type, started_at, last_seen, stop_requested)
+		VALUES ($1, 'sess', $1, 'fixer', $2, 'running', 'pi', NOW(), NOW(), FALSE)
+	`, staleAgent, taskID)
 	src := &fakeComments{}
 	sp := &fakeMergerSpawner{t: t, pool: pool, insertRow: true}
 	d := CommentDeps{
@@ -761,6 +769,16 @@ func TestResolveComment_SpawnsMergerSession(t *testing.T) {
 	var status string
 	if err := pool.QueryRow(ctx, `SELECT status FROM tasks WHERE id = $1`, taskID).Scan(&status); err != nil || status != "pending_approval" {
 		t.Errorf("status = %q err=%v, want pending_approval", status, err)
+	}
+	// Only the freshly spawned merger is live; the stale row was retired.
+	var staleStatus string
+	if err := pool.QueryRow(ctx, `SELECT status FROM agents WHERE id = $1`, staleAgent).Scan(&staleStatus); err != nil || staleStatus != "dead" {
+		t.Errorf("stale agent status = %q err=%v, want dead", staleStatus, err)
+	}
+	var live int
+	if err := pool.QueryRow(ctx,
+		`SELECT count(*) FROM agents WHERE task_id = $1 AND status <> 'dead'`, taskID).Scan(&live); err != nil || live != 1 {
+		t.Errorf("live rows = %d err=%v, want 1 (the merger)", live, err)
 	}
 }
 

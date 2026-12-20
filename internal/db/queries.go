@@ -420,9 +420,10 @@ func ClaimByID(pool *pgxpool.Pool, taskID, agentID string) (*Task, error) {
 // from there; the sync loop mirrors 'review' as In Review.
 //
 // This is THE guarded done transition (ADR-0008): scripts/maquinista-done
-// executes its SQL verbatim in the pane, and the MAQ-303 guest completion
-// channel (internal/completion) calls it over the vsock envelope — one
-// guarded code path, two transports. The claim guard matches both claimed_by
+// mirrors its SQL in the pane, and the MAQ-303 guest completion channel
+// (internal/completion) calls it over the vsock envelope — one guarded code
+// path, two transports. Keep the pane script's release + retire statements
+// in lockstep with this function. The claim guard matches both claimed_by
 // spellings: the task scheduler writes '@'+agentID while AGENT_ID env (and
 // every VM instance id) is bare.
 func MarkDone(pool *pgxpool.Pool, taskID, agentID, summary string) error {
@@ -436,7 +437,7 @@ func MarkDone(pool *pgxpool.Pool, taskID, agentID, summary string) error {
 	// The claim guard fires FIRST: a claim mismatch (task raced out of
 	// 'claimed', wrong agent, replay after completion) no-ops the whole
 	// transition — no result row, no agent release. The pane script
-	// (scripts/maquinista-done) keeps its own verbatim SQL; this function
+	// (scripts/maquinista-done) keeps its own mirrored SQL; this function
 	// is the guarded code path the completion channel relies on.
 	tag, err := tx.Exec(ctx, `
 		UPDATE tasks

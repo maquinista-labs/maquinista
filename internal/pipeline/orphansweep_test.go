@@ -46,6 +46,12 @@ func runDoneScriptSQL(t *testing.T, pool *pgxpool.Pool, taskID, agentID string) 
 		UPDATE agents SET task_id=NULL, status='idle', last_seen=NOW()
 		WHERE id=$1
 	`, agentID)
+	// MAQ-437: the script's success branch also retires every remaining
+	// non-dead row bound to the resolved task.
+	execOK(t, pool, `
+		UPDATE agents SET status='dead', last_seen=NOW(), tmux_window=''
+		WHERE task_id=$1 AND status <> 'dead'
+	`, taskID)
 }
 
 // AC1: a reround-spawned fixer row carries the task binding.
