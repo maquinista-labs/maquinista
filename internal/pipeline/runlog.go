@@ -273,6 +273,12 @@ func completeDoneWithRunLog(ctx context.Context, pool *pgxpool.Pool, taskID, bra
 		if err := insertRunLog(ctx, tx, f); err != nil {
 			return err
 		}
+		// The task is resolved: every agent row still bound to it (a dead
+		// reviewer, a stale fixer leg, a stopped implementor) must stop
+		// reading as a live claim for the next task that reuses this shape.
+		if _, err := db.RetireTaskAgents(ctx, tx, taskID); err != nil {
+			return fmt.Errorf("pipeline: retiring agents for %s: %w", taskID, err)
+		}
 	}
 	return tx.Commit(ctx)
 }

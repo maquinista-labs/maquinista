@@ -76,6 +76,54 @@ func TestMarkDone_PipelineTaskGoesToReview(t *testing.T) {
 	}
 }
 
+// TestMarkDone_RetiresStaleTaskAgents (MAQ-437): done is a terminal resolve
+// door. The caller's own (unbound) row is released as before, and a stale
+// non-dead row still bound to the task is retired so it cannot read as a live
+// claim for the next round.
+func TestMarkDone_RetiresStaleTaskAgents(t *testing.T) {
+	pool, _ := dbtest.PgContainer(t)
+	if _, err := RunMigrations(pool); err != nil {
+		t.Fatalf("RunMigrations: %v", err)
+	}
+	ctx := context.Background()
+	seedClaimedTask(t, pool, "pipe-2", "agent-3", `{"ticket_issue_id":"uuid-78"}`)
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO agents (id, tmux_session, tmux_window, status, role, task_id, runner_type)
+		VALUES ('stale-3', 'sess', 'stale-3', 'running', 'fixer', 'pipe-2', 'pi')
+	`); err != nil {
+		t.Fatalf("seed stale agent: %v", err)
+	}
+
+	if err := MarkDone(pool, "pipe-2", "agent-3", "did the thing"); err != nil {
+		t.Fatalf("MarkDone: %v", err)
+	}
+
+	var callerStatus, staleStatus string
+	if err := pool.QueryRow(ctx,
+		`SELECT status FROM agents WHERE id='agent-3'`).Scan(&callerStatus); err != nil {
+		t.Fatalf("caller row: %v", err)
+	}
+	if err := pool.QueryRow(ctx,
+		`SELECT status FROM agents WHERE id='stale-3'`).Scan(&staleStatus); err != nil {
+		t.Fatalf("stale row: %v", err)
+	}
+	if callerStatus != "idle" {
+		t.Errorf("caller status = %q, want idle", callerStatus)
+	}
+	if staleStatus != "dead" {
+		t.Errorf("stale status = %q, want dead", staleStatus)
+	}
+	var live int
+	if err := pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM agents WHERE task_id='pipe-2' AND status <> 'dead'
+	`).Scan(&live); err != nil {
+		t.Fatalf("count live rows: %v", err)
+	}
+	if live != 0 {
+		t.Errorf("%d non-dead row(s) left for the resolved task, want 0", live)
+	}
+}
+
 // TestMarkDone_PlainTaskStillDone proves the branch is metadata-gated:
 // non-pipeline tasks complete exactly as before (EX-03 regression guard).
 func TestMarkDone_PlainTaskStillDone(t *testing.T) {

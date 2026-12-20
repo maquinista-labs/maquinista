@@ -12,6 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/maquinista-labs/maquinista/internal/db"
 	gitrepo "github.com/maquinista-labs/maquinista/internal/git"
 	"github.com/maquinista-labs/maquinista/internal/pipeline"
 )
@@ -206,14 +207,7 @@ func MarkReview(ctx context.Context, pool *pgxpool.Pool, taskID string) error {
 // it would force status='done'), that slot stays blocked. The task row
 // itself is untouched. Idempotent. Returns the number of rows retired.
 func Release(ctx context.Context, pool *pgxpool.Pool, taskID string) (int64, error) {
-	tag, err := pool.Exec(ctx, `
-		UPDATE agents SET status='dead', last_seen=NOW()
-		WHERE task_id = $1 AND status <> 'dead'
-	`, taskID)
-	if err != nil {
-		return 0, err
-	}
-	return tag.RowsAffected(), nil
+	return db.RetireTaskAgents(ctx, pool, taskID)
 }
 
 // TaskByPR looks up the task whose pr_url matches url. Used by
@@ -239,7 +233,12 @@ func TaskByPR(ctx context.Context, pool *pgxpool.Pool, url string) (string, erro
 // Idempotent against the pipeline's guarded done-transition capture:
 // ON CONFLICT (task_id) DO NOTHING keeps the first row.
 func MarkMerged(ctx context.Context, pool *pgxpool.Pool, taskID string) error {
-	tag, err := pool.Exec(ctx, `
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	tag, err := tx.Exec(ctx, `
 		UPDATE tasks
 		SET pr_state='merged', status='done', done_at=$2
 		WHERE id=$1
@@ -250,6 +249,15 @@ func MarkMerged(ctx context.Context, pool *pgxpool.Pool, taskID string) error {
 	if tag.RowsAffected() == 0 {
 		return fmt.Errorf("no task %q", taskID)
 	}
+	// A done task has no live workers: retire every row for it in the same
+	// transaction as the flip (mark-merged is the pr-closer/foreign path that
+	// previously left stale running/stopped rows behind claim guards).
+	if _, err := db.RetireTaskAgents(ctx, tx, taskID); err != nil {
+		return fmt.Errorf("retiring task agents: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
 	if err := pipeline.CaptureRunLog(ctx, pool, taskID); err != nil {
 		return fmt.Errorf("run-log capture: %w (re-run mark-merged to retry — the row is the system of record)", err)
 	}
@@ -259,7 +267,12 @@ func MarkMerged(ctx context.Context, pool *pgxpool.Pool, taskID string) error {
 // MarkClosed flips pr_state='closed', status='failed' — the PR was
 // rejected/abandoned. Dependents stay 'pending'.
 func MarkClosed(ctx context.Context, pool *pgxpool.Pool, taskID string) error {
-	tag, err := pool.Exec(ctx, `
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	tag, err := tx.Exec(ctx, `
 		UPDATE tasks SET pr_state='closed', status='failed' WHERE id=$1
 	`, taskID)
 	if err != nil {
@@ -268,5 +281,10 @@ func MarkClosed(ctx context.Context, pool *pgxpool.Pool, taskID string) error {
 	if tag.RowsAffected() == 0 {
 		return fmt.Errorf("no task %q", taskID)
 	}
-	return nil
+	// Failed is terminal too: retire every agent row for the task so no later
+	// guard reads a dead round as a live claim.
+	if _, err := db.RetireTaskAgents(ctx, tx, taskID); err != nil {
+		return fmt.Errorf("retiring task agents: %w", err)
+	}
+	return tx.Commit(ctx)
 }

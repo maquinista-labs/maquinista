@@ -119,12 +119,27 @@ func TestCompleteDoneWithRunLog_RidesGuardedTransition(t *testing.T) {
 	// The fixture seeds status='done' — reset to the guard's required
 	// pre-state.
 	execOK(t, pool, `UPDATE tasks SET status = 'ready_to_merge' WHERE id = $1`, taskID)
+	// A stale non-dead row from an earlier round must be retired with the
+	// terminal flip (MAQ-437).
+	execOK(t, pool, `
+		INSERT INTO agents (id, tmux_session, tmux_window, role, task_id, status,
+		                    runner_type, started_at, last_seen, stop_requested)
+		VALUES ('stale-rl', 'sess', 'stale-rl', 'fixer', $1, 'running',
+		        'pi', NOW(), NOW(), FALSE)
+	`, taskID)
 
 	if err := completeDoneWithRunLog(ctx, pool, taskID, "rl-branch", "abc123", wt); err != nil {
 		t.Fatalf("completeDoneWithRunLog: %v", err)
 	}
 	if n := runLogCount(t, pool, taskID); n != 1 {
 		t.Fatalf("run-log rows after first done = %d, want 1", n)
+	}
+	var staleStatus string
+	if err := pool.QueryRow(ctx, `SELECT status FROM agents WHERE id='stale-rl'`).Scan(&staleStatus); err != nil {
+		t.Fatalf("stale row: %v", err)
+	}
+	if staleStatus != "dead" {
+		t.Errorf("stale agent status = %q, want dead (retired with the done flip)", staleStatus)
 	}
 	// Retry (queue re-run / crash replay): the guard rejects the flip, the
 	// capture must not fire again.

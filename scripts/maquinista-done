@@ -1,9 +1,15 @@
 #!/usr/bin/env bash
 # Run tests. On pass: mark done — ticket tasks re-enter 'review' so the
 # pipeline's dispatch loop mints a fresh reviewer (the done-path branch of
-# db.MarkDone, which nothing calls; this script is the completion route).
-# On fail: write failure to context, reset to ready.
-# Both guarded UPDATEs match claimed_by with or without the '@' prefix:
+# db.MarkDone; this script is the pane completion route and mirrors that
+# function's result/claim/release/retire statements).
+# On fail: write failure to context, reset to ready, or — at max attempts —
+# mark failed. Both terminal branches retire every remaining non-dead agent
+# row bound to the task, same as the Go terminal doors (MAQ-437).
+# Every mutation is gated on the same claim guard as db.MarkDone: a replay or
+# claim mismatch (the task already advanced to the next leg, with a fresh
+# reviewer bound to it) must not release/retire that leg's live agent.
+# The guarded UPDATEs match claimed_by with or without the '@' prefix:
 # the task scheduler writes claimed_by='@'+agentID while AGENT_ID is bare.
 set -euo pipefail
 
@@ -30,18 +36,33 @@ if [ "$EXIT_CODE" -eq 0 ]; then
   # Safely quote the summary for SQL
   QUOTED_SUMMARY=$(psql "$DB" -t -A -c "SELECT quote_literal(E'$(printf '%s' "$SUMMARY" | sed "s/'/''/g")')")
 
+  # The claim guard fires first: if it matches no row (replay after the
+  # first run already flipped the task, or a claim race), every CTE below
+  # sees an empty `flipped` and no-ops — crucially the retire, which would
+  # otherwise kill the reviewer the next leg just bound to this task.
   psql "$DB" -c "
-    WITH ctx AS (
+    WITH flipped AS (
+      UPDATE tasks SET
+        status = CASE WHEN metadata->>'ticket_issue_id' IS NOT NULL THEN 'review' ELSE 'done' END,
+        done_at=NOW(), claimed_by=NULL, claimed_at=NULL
+      WHERE id='$TASK_ID' AND claimed_by IN ('$AGENT_ID', '@$AGENT_ID')
+      RETURNING id
+    ),
+    ctx AS (
       INSERT INTO task_context (task_id, agent_id, kind, content)
-      VALUES ('$TASK_ID', '$AGENT_ID', 'result', $QUOTED_SUMMARY)
+      SELECT id, '$AGENT_ID', 'result', $QUOTED_SUMMARY FROM flipped
+    ),
+    caller AS (
+      UPDATE agents SET task_id=NULL, status='idle', last_seen=NOW()
+      WHERE id='$AGENT_ID' AND EXISTS (SELECT 1 FROM flipped)
+      RETURNING id
     )
-    UPDATE tasks SET
-      status = CASE WHEN metadata->>'ticket_issue_id' IS NOT NULL THEN 'review' ELSE 'done' END,
-      done_at=NOW(), claimed_by=NULL, claimed_at=NULL
-    WHERE id='$TASK_ID' AND claimed_by IN ('$AGENT_ID', '@$AGENT_ID');
-
-    UPDATE agents SET task_id=NULL, status='idle', last_seen=NOW()
-    WHERE id='$AGENT_ID';
+    -- A resolved task cannot leave another live row behind: retire every
+    -- remaining non-dead row (the caller was just detached above).
+    UPDATE agents SET status='dead', last_seen=NOW(), tmux_window=''
+    WHERE task_id='$TASK_ID' AND status <> 'dead'
+      AND id <> '$AGENT_ID'
+      AND EXISTS (SELECT 1 FROM flipped);
   "
   echo "✓ Done: $TASK_ID"
 
@@ -75,16 +96,36 @@ $TRUNCATED" | sed "s/'/''/g")')")
   "
 
   if [ "$ATTEMPT" -ge "$MAX" ]; then
-    psql "$DB" -c "UPDATE tasks SET status='failed' WHERE id='$TASK_ID';"
+    # Same claim guard as the done branch: a replay must not fail a task
+    # that has already advanced, nor retire its next-leg agent.
+    psql "$DB" -c "
+      WITH flipped AS (
+        UPDATE tasks SET status='failed'
+        WHERE id='$TASK_ID' AND claimed_by IN ('$AGENT_ID', '@$AGENT_ID')
+        RETURNING id
+      ),
+      caller AS (
+        UPDATE agents SET task_id=NULL, status='idle', last_seen=NOW()
+        WHERE id='$AGENT_ID' AND EXISTS (SELECT 1 FROM flipped)
+        RETURNING id
+      )
+      -- Failed is terminal: no worker may stay bound to the task.
+      UPDATE agents SET status='dead', last_seen=NOW(), tmux_window=''
+      WHERE task_id='$TASK_ID' AND status <> 'dead'
+        AND id <> '$AGENT_ID'
+        AND EXISTS (SELECT 1 FROM flipped);
+    "
     echo "✗ Failed after $ATTEMPT attempts: $TASK_ID"
     exit 1
   else
     psql "$DB" -c "
-      UPDATE tasks SET status='ready', claimed_by=NULL, claimed_at=NULL
-      WHERE id='$TASK_ID' AND claimed_by IN ('$AGENT_ID', '@$AGENT_ID');
-
+      WITH flipped AS (
+        UPDATE tasks SET status='ready', claimed_by=NULL, claimed_at=NULL
+        WHERE id='$TASK_ID' AND claimed_by IN ('$AGENT_ID', '@$AGENT_ID')
+        RETURNING id
+      )
       UPDATE agents SET task_id=NULL, status='idle', last_seen=NOW()
-      WHERE id='$AGENT_ID';
+      WHERE id='$AGENT_ID' AND EXISTS (SELECT 1 FROM flipped);
     "
     echo "⚠ Tests failed (attempt $ATTEMPT/$MAX). Task reset to ready."
     exit 1

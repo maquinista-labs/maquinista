@@ -44,6 +44,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/maquinista-labs/maquinista/internal/db"
 	"github.com/maquinista-labs/maquinista/internal/mailbox"
 )
 
@@ -373,6 +374,14 @@ func resolveCommentHandler(ctx context.Context, hc CommentContext) error {
 	}
 	if worktree == "" {
 		return fmt.Errorf("%w: task %s has no worktree — nothing to rebase", ErrNotApplicable, hc.TaskID)
+	}
+	// A parked task may still carry rows from earlier rounds (running fixers,
+	// stopped reviewers). They are corpses by definition here — the task is
+	// waiting on a human, not driving a worker — and leaving them live makes
+	// the merger mint bounce off uq_agents_task_live. Retire every row first;
+	// the freshly spawned merger is the only live row afterwards.
+	if _, err := db.RetireTaskAgents(ctx, hc.Pool, hc.TaskID); err != nil {
+		return fmt.Errorf("pipeline: resolve comment: retiring stale agents for %s: %w", hc.TaskID, err)
 	}
 	branch, files := latestMergeEntry(ctx, hc.Pool, hc.TaskID)
 

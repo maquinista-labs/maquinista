@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -419,9 +420,10 @@ func ClaimByID(pool *pgxpool.Pool, taskID, agentID string) (*Task, error) {
 // from there; the sync loop mirrors 'review' as In Review.
 //
 // This is THE guarded done transition (ADR-0008): scripts/maquinista-done
-// executes its SQL verbatim in the pane, and the MAQ-303 guest completion
-// channel (internal/completion) calls it over the vsock envelope — one
-// guarded code path, two transports. The claim guard matches both claimed_by
+// mirrors its SQL in the pane, and the MAQ-303 guest completion channel
+// (internal/completion) calls it over the vsock envelope — one guarded code
+// path, two transports. Keep the pane script's release + retire statements
+// in lockstep with this function. The claim guard matches both claimed_by
 // spellings: the task scheduler writes '@'+agentID while AGENT_ID env (and
 // every VM instance id) is bare.
 func MarkDone(pool *pgxpool.Pool, taskID, agentID, summary string) error {
@@ -435,7 +437,7 @@ func MarkDone(pool *pgxpool.Pool, taskID, agentID, summary string) error {
 	// The claim guard fires FIRST: a claim mismatch (task raced out of
 	// 'claimed', wrong agent, replay after completion) no-ops the whole
 	// transition — no result row, no agent release. The pane script
-	// (scripts/maquinista-done) keeps its own verbatim SQL; this function
+	// (scripts/maquinista-done) keeps its own mirrored SQL; this function
 	// is the guarded code path the completion channel relies on.
 	tag, err := tx.Exec(ctx, `
 		UPDATE tasks
@@ -471,7 +473,40 @@ func MarkDone(pool *pgxpool.Pool, taskID, agentID, summary string) error {
 		return fmt.Errorf("releasing agent: %w", err)
 	}
 
+	// A resolved task cannot leave another live row behind (a stale
+	// implementor/fixer/reviewer from an earlier round). The caller's own row
+	// was just detached above; this retires the rest. Pipeline tasks branch to
+	// 'review' and still must not carry a stale claimant into the next leg.
+	if _, err := RetireTaskAgents(ctx, tx, taskID); err != nil {
+		return fmt.Errorf("retiring task agents: %w", err)
+	}
+
 	return tx.Commit(ctx)
+}
+
+// TaskExecer is the Exec surface shared by *pgxpool.Pool and pgx.Tx, so a
+// terminal task transition can retire its agent rows in the same transaction
+// as the flip.
+type TaskExecer interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+}
+
+// RetireTaskAgents marks every non-dead agent row bound to a task dead. A
+// terminal task has no live workers left: leaving running/stopped/archived
+// rows behind makes every later claim guard read a corpse as live. The rows
+// themselves stay (historical evidence); only their status changes. The
+// tmux_window binding is released too, same as the watchdog retire, so a
+// reused window id can never be attributed to this task's dead corpse.
+// Idempotent; returns the number of rows retired.
+func RetireTaskAgents(ctx context.Context, exec TaskExecer, taskID string) (int64, error) {
+	tag, err := exec.Exec(ctx, `
+		UPDATE agents SET status='dead', last_seen=NOW(), tmux_window=''
+		WHERE task_id = $1 AND status <> 'dead'
+	`, taskID)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
 }
 
 // RecordFailure records a test failure and resets the task to ready, or marks it failed

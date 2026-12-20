@@ -1229,7 +1229,12 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
   squash lands: entry `merged` with the squash SHA, task
   `ready_to_merge → done` with `pr_state=merged`, one observation, a
   best-effort board push to Done, then worktree + local + remote branch
-  cleanup.
+  cleanup. The done flip and the agent-row cascade commit in one tx
+  (MAQ-437): every non-dead row bound to the task is marked dead, so a
+  retired/stopped leg from an earlier round cannot be read as a live claim
+  afterward. The same cascade rides the manual `mark-merged` / `mark-closed`
+  doors and the `maquinista resolve` comment (before it spawns a fresh
+  merger), via `db.RetireTaskAgents`.
 - **CI gate** — pending checks release the entry back to `pending` (a later
   pass retries); failed checks bump `attempts` and release below the cap
   with a `🟥 gate red (ci)` one-liner (MAQ-22 — one per distinct red,
