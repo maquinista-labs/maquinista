@@ -298,13 +298,19 @@ implementor:
   for a later tick
 - **open-PR dedup (MAQ-436):** before claiming a ready task, DispatchOne
   checks for an open deliverable — a recorded `pr_url` whose `pr_state` is
-  not `merged`/`closed` (empty state counts as open for legacy rows), or a
-  live `merge_queue` entry (`pending`/`merging`). A task that already has an
-  OPEN PR is never re-spawned as a fresh implementor: the claim tx flips it
-  to `review` (a `task_context` observation records the dedup) and the
-  dispatch pass follows up on the existing PR. This closes the post-park
-  resolver loop where a re-armed task with a deliverable already in review
-  kept minting workers that failed on the existing PR
+  exactly `open` (an empty/NULL state is NOT open: the re-dispatch
+  transitions deliberately clear `pr_state` while leaving `pr_url` to
+  request a fresh implementation), or a live `merge_queue` entry
+  (`pending`/`merging`). An open PR is never re-spawned as a fresh
+  implementor: the claim tx flips the task to `review` (a `task_context`
+  observation records the dedup) and the dispatch pass follows up on the
+  existing PR; a live `merge_queue` entry instead flips it to
+  `ready_to_merge` so the merge drainer continues the queued merge. Dedup
+  only fires when the task has a usable `worktree_path`; worktree-less tasks
+  fall through to the MAQ-13 park below (review/merge dispatch both require a
+  worktree, so deduping them would strand the task). This closes the
+  post-park resolver loop where a re-armed task with a deliverable already
+  in review kept minting workers that failed on the existing PR
 - **worktree-less park (MAQ-13):** a `ready` task with no `worktree_path` is
   never claimed at all — DispatchOne parks it `pending_approval` inside the
   claim tx with a `task_context` verdict note and ONE Pipeline-topic ping.

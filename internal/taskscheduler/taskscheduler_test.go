@@ -62,6 +62,42 @@ func TestDispatchOne_OpenPRRoutesToReviewNoSpawn(t *testing.T) {
 	}
 }
 
+func TestDispatchOne_OpenPRWithoutWorktreeParks(t *testing.T) {
+	pool := setup(t)
+	ctx := context.Background()
+
+	// A recorded open PR does not make a worktree-less task reviewable: review
+	// dispatch and the merge drainer both require a worktree, so the dedup
+	// route would strand it. MAQ-13 must park it needs-human instead.
+	exec(t, pool, `INSERT INTO tasks (id, title, status, pr_url, pr_state)
+		VALUES ('OPNW', 'open pr no worktree', 'ready', 'https://github.com/o/r/pull/436', 'open')`)
+
+	spawned := false
+	cfg := Config{EnsureAgent: func(_ context.Context, _, _ string) (string, error) {
+		spawned = true
+		return "impl-OPNW", nil
+	}}
+
+	ok, err := DispatchOne(ctx, pool, cfg)
+	if err != nil || !ok {
+		t.Fatalf("ok=%v err=%v", ok, err)
+	}
+	if spawned {
+		t.Fatal("EnsureAgent called for a worktree-less task")
+	}
+	if got := taskStatus(t, pool, "OPNW"); got != "pending_approval" {
+		t.Fatalf("status = %q, want pending_approval (MAQ-13 park)", got)
+	}
+	if n := maq436Count(t, pool, `SELECT count(*) FROM task_context
+		WHERE task_id = 'OPNW' AND kind = 'verdict'`); n != 1 {
+		t.Fatalf("park verdict rows = %d, want 1", n)
+	}
+	if n := maq436Count(t, pool, `SELECT count(*) FROM task_context
+		WHERE task_id = 'OPNW' AND kind = 'observation' AND content LIKE '%resolver dedup%'`); n != 0 {
+		t.Fatalf("dedup observation rows = %d, want 0", n)
+	}
+}
+
 func TestDispatchOne_ClosedPRSpawns(t *testing.T) {
 	pool := setup(t)
 	ctx := context.Background()

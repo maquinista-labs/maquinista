@@ -424,7 +424,12 @@ func DispatchOne(ctx context.Context, pool *pgxpool.Pool, cfg Config) (bool, err
 	// entry is past review, so the task belongs in ready_to_merge for the
 	// drainer; otherwise an open PR belongs in review. The observation
 	// records why no worker was spawned.
-	if liveMerge || taskHasOpenPR(prURL, prState) {
+	//
+	// Only a task with a usable worktree can be routed to review/ready_to_merge:
+	// both paths select on worktree_path, so deduping a worktree-less task would
+	// strand it in a state no dispatcher picks up. Leave those to the MAQ-13
+	// park below, which runs first by this guard.
+	if (worktree != nil && *worktree != "") && (liveMerge || taskHasOpenPR(prURL, prState)) {
 		target := "review"
 		note := fmt.Sprintf("resolver dedup: task already has an OPEN PR%s — no implementor spawned; routed to review (mark-review) so the dispatch pass follows up on the existing PR", openPRSuffix(prURL))
 		if liveMerge {
