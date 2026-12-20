@@ -60,6 +60,30 @@ func TestMigration059_MembershipFoundation(t *testing.T) {
 		t.Errorf("default owner_user_id = %q, want owner", owner)
 	}
 
+	// Regression: 059 must leave migration 042's ledger attribution untouched.
+	// A turn from an agent with no inbox origin and no owner binding stays
+	// unattributed even though the canonical owner defaults to 'owner'.
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO agents (id, tmux_session, tmux_window, status)
+		VALUES ('ledger-agent', 's', 'lw', 'stopped')`); err != nil {
+		t.Fatalf("insert ledger agent: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO agent_turn_costs
+			(agent_id, model, input_tokens, output_tokens, cache_read, cache_write,
+			 input_usd_cents, output_usd_cents, started_at, finished_at)
+		VALUES ('ledger-agent', 'ledger-model', 1, 0, 0, 0, 1, 0, NOW(), NOW())`); err != nil {
+		t.Fatalf("insert ledger turn: %v", err)
+	}
+	var ledgerUser *string
+	if err := pool.QueryRow(ctx, `
+		SELECT user_id FROM cost_ledger WHERE agent_id='ledger-agent'`).Scan(&ledgerUser); err != nil {
+		t.Fatalf("select ledger user: %v", err)
+	}
+	if ledgerUser != nil {
+		t.Errorf("unbound turn ledger user = %q, want NULL", *ledgerUser)
+	}
+
 	// An owner binding syncs the canonical edge and materializes the user.
 	if _, err := pool.Exec(ctx, `
 		INSERT INTO topic_agent_bindings
