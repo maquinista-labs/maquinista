@@ -190,6 +190,16 @@ func mergerEpisodePending(ctx context.Context, pool *pgxpool.Pool, taskID string
 	if live {
 		return true, nil
 	}
+	// A fresh lock means a merger leg still owns the worktree even when its
+	// agents row was retired by an earlier cleanup. Never let the merge
+	// processor rebase/push underneath it (MAQ-438).
+	locked, err := mergerLockActive(ctx, pool, taskID, MergerLockStaleAfter())
+	if err != nil {
+		return false, err
+	}
+	if locked {
+		return true, nil
+	}
 	return hasUnconsumedMergeConflict(ctx, pool, taskID)
 }
 
@@ -257,7 +267,16 @@ func latestMergeConflict(ctx context.Context, pool *pgxpool.Pool, taskID string)
 // ---- dispatch-loop passes -------------------------------------------------
 
 // mergerPass runs the merger spawn + prompt-heal arms (dispatch loop).
+// Kept as the compact test seam; production passes the pane-kill seam through
+// mergerPassWith so a stale lock can retire the old leg's window.
 func mergerPass(ctx context.Context, pool *pgxpool.Pool, spawn ReviewSpawner, fan parkFanout) error {
+	return mergerPassWith(ctx, pool, spawn, fan, "", nil)
+}
+
+func mergerPassWith(ctx context.Context, pool *pgxpool.Pool, spawn ReviewSpawner, fan parkFanout, sessionName string, killWindow func(session, windowID string) error) error {
+	if err := mergerStaleLockSweepPass(ctx, pool, sessionName, killWindow, MergerLockStaleAfter()); err != nil {
+		return err
+	}
 	if err := mergerSpawnPass(ctx, pool, spawn, fan); err != nil {
 		return err
 	}
@@ -289,6 +308,11 @@ WHERE t.status = 'ready_to_merge'
                       || ' attempt ' || (m.content::jsonb->>'attempt'))`
 
 func mergerSpawnPass(ctx context.Context, pool *pgxpool.Pool, spawn ReviewSpawner, fan parkFanout) error {
+	// Direct callers (tests, future CLI passes) get the stale-lock cleanup
+	// too; mergerPassWith does the pane-killing variant first.
+	if err := mergerStaleLockSweepPass(ctx, pool, "", nil, MergerLockStaleAfter()); err != nil {
+		return err
+	}
 	rows, err := pool.Query(ctx, mergerCandidatesSQL)
 	if err != nil {
 		return err
@@ -343,6 +367,25 @@ func mergerSpawnPass(ctx context.Context, pool *pgxpool.Pool, spawn ReviewSpawne
 			log.Printf("pipeline: merger: mint %s: %v", c.taskID, err)
 			continue
 		}
+		// MAQ-438: one merger leg per task. The stale sweep above normally
+		// clears the way; this acquisition still guards against a second
+		// dispatch process racing us between sweep and spawn.
+		prevAgent, acquired, err := acquireMergerLock(ctx, pool, c.taskID, agentID, MergerLockStaleAfter())
+		if err != nil {
+			log.Printf("pipeline: merger: acquire lock %s: %v", c.taskID, err)
+			continue
+		}
+		if !acquired {
+			log.Printf("pipeline: merger: task %s locked by live merger %s — waiting", c.taskID, prevAgent)
+			continue
+		}
+		if prevAgent != "" && prevAgent != agentID {
+			// Stale takeover: retire the old row before the new spawn so the
+			// unique-live index does not bounce it. The pane-kill seam if any
+			// is handled by mergerStaleLockSweepPass; this is the DB guard for
+			// a lock that went stale between the sweep and this acquisition.
+			releaseOldMergerRow(ctx, pool, prevAgent)
+		}
 		runnerType, model, err := resolveTemplateExecFor(ctx, pool, MergerSoulTemplate)
 		if err != nil {
 			log.Printf("pipeline: merger: resolve exec for %s: %v", c.taskID, err)
@@ -357,6 +400,7 @@ func mergerSpawnPass(ctx context.Context, pool *pgxpool.Pool, spawn ReviewSpawne
 			Model:          model,
 		})
 		if err != nil {
+			releaseMergerLock(ctx, pool, c.taskID, agentID)
 			if handleUniqueLiveBlocker(ctx, pool, c.taskID, err, DefaultImplementorIdleAfter, "merger") {
 				continue
 			}
@@ -636,6 +680,9 @@ func applyMergerMerged(ctx context.Context, pool *pgxpool.Pool, agentID, taskID 
 	if err != nil {
 		return false, err
 	}
+	if _, err := tx.Exec(ctx, `DELETE FROM merger_locks WHERE task_id=$1 AND (agent_id=$2 OR $2 = '')`, taskID, agentID); err != nil {
+		return false, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return false, err
 	}
@@ -687,6 +734,9 @@ func parkMergerConflict(ctx context.Context, pool *pgxpool.Pool, agentID, taskID
 			return false, err
 		}
 	}
+	if _, err := tx.Exec(ctx, `DELETE FROM merger_locks WHERE task_id=$1 AND (agent_id=$2 OR $2 = '')`, taskID, agentID); err != nil {
+		return false, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return false, err
 	}
@@ -698,6 +748,7 @@ func retireMerger(ctx context.Context, pool *pgxpool.Pool, agentID string) {
 	if _, err := pool.Exec(ctx, `UPDATE agents SET status='dead', last_seen=NOW() WHERE id=$1 AND status <> 'dead'`, agentID); err != nil {
 		log.Printf("pipeline: merger: retire %s: %v", agentID, err)
 	}
+	releaseMergerLockByAgent(ctx, pool, agentID)
 }
 
 // ---- watchdog arm ----------------------------------------------------------

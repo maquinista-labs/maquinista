@@ -321,7 +321,7 @@ func RunDispatch(ctx context.Context, pool *pgxpool.Pool, cfg DispatchConfig, sp
 		if err := fixerPass(ctx, pool, cfg.Gh, spawn, cfg.ImplementorIdleAfter); err != nil {
 			log.Printf("pipeline: dispatch: fixer pass: %v", err)
 		}
-		if err := mergerPass(ctx, pool, spawn, fan); err != nil {
+		if err := mergerPassWith(ctx, pool, spawn, fan, cfg.SessionName, killWindow); err != nil {
 			log.Printf("pipeline: dispatch: merger spawn pass: %v", err)
 		}
 		if err := mergerVerdictPass(ctx, pool, cfg.SessionName, killWindow, fan); err != nil {

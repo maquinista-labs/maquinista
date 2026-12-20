@@ -1184,6 +1184,7 @@ already own a worktree take the plain verb, unchanged.
 | `PIPELINE_AUTO_MERGE` | gh mode only: truthy (`1`/`true`/`yes`/`t`/`y`) lets the queue merge without the approve verb | `0` |
 | `PIPELINE_MERGE_AGENT` | gh mode only: truthy arms the merger-agent conflict leg (MAQ-15) — rebase conflicts spawn a `pipeline-merger` agent instead of parking needs-human | `0` |
 | `MAQUINISTA_MERGE_ATTEMPTS_MAX` | red-PR reclaim cap before the task parks needs-human | `5` |
+| `MAQUINISTA_MERGER_LOCK_STALE` | merger-leg lock takeover bound (MAQ-438): a lock with no transcript heartbeat for this long may be claimed by a replacement leg | `15m` |
 | `PIPELINE_GH_ALLOWED_LOGINS` | GitHub logins allowed to issue PR comment commands; unset = repo-collaborator check via gh | (collaborators) |
 | `PIPELINE_GH_COMMENTS_POLL` | comment-command poll interval (floor 30s) | `60s` |
 | `PIPELINE_GH_BOT_TOKEN` | posting identity for every machine PR comment (verdicts, pickups, merge-up notes, park fan-out — MAQ-323): a GitHub App installation token or bot-account PAT; unset = ambient gh auth (human identity, needles-only guard) | (ambient) |
@@ -1460,7 +1461,12 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
   re-approved tasks run the merger path exactly once per entry. Processors
   guard on task status and on in-flight episodes (live merger or unconsumed
   marker → release untouched), so no merge can complete behind a
-  needs-human verdict and no worktree is touched mid-resolution. With
+  needs-human verdict and no worktree is touched mid-resolution. A
+  task-scoped `merger_locks` row (MAQ-438) makes ownership explicit: the
+  leg acquires it before spawn and refreshes `heartbeat_at` from transcript
+  growth; a heartbeat older than `MAQUINISTA_MERGER_LOCK_STALE` lets a
+  replacement take over (retiring and killing the old pane). The resolve
+  verb sweeps lingering merger panes before its own spawn. With
   `PIPELINE_MERGE_AGENT=0` (default) conflicts take the MAQ-26 merge-up leg
   above.
 - **Human gate** — `PIPELINE_AUTO_MERGE=0` (default) makes every processing
@@ -1593,7 +1599,10 @@ task via `tasks.pr_url`).
   push `--force-with-lease`, post the merge proposal — **the merger never
   merges**; `approve` re-runs the gate. Exactly-once rides the shared
   comment claim (dedup id `resolve:<task>:<comment>`); an episode marker in
-  `task_context` audits the spawn. Gates: task must be `pending_approval`
+  `task_context` audits the spawn. Before retiring the task's old agent rows
+  the verb sweeps every lingering merger pane for the task and releases its
+  `merger_locks` row (MAQ-438), so a replaced leg cannot keep rebasing or
+  pushing behind the new session. Gates: task must be `pending_approval`
   and carry a worktree — otherwise a clean `no_op`.
 - **Target resolution (id-less)** — primary: `tasks.pr_url` ending in
   `/pull/<n>`; fallback: `merge_queue.branch` matching the PR head branch.
