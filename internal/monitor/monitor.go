@@ -12,6 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/maquinista-labs/maquinista/internal/config"
+	"github.com/maquinista-labs/maquinista/internal/pipeline"
 	"github.com/maquinista-labs/maquinista/internal/state"
 )
 
@@ -108,6 +109,9 @@ func (m *Monitor) touchTranscriptLiveness(windowID string) {
 		`UPDATE agents SET last_transcript_at = NOW() WHERE id = $1`, agentID); err != nil {
 		log.Printf("monitor: transcript liveness update agent=%s: %v", agentID, err)
 	}
+	// MAQ-438: transcript growth is also the merger leg's lock heartbeat.
+	// A non-merger has no lock row, so this is a guarded no-op.
+	pipeline.TouchMergerLock(ctx, m.pool, agentID)
 }
 
 // AddSource adds a TranscriptSource to be polled by the monitor.

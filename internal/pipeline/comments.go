@@ -375,6 +375,12 @@ func resolveCommentHandler(ctx context.Context, hc CommentContext) error {
 	if worktree == "" {
 		return fmt.Errorf("%w: task %s has no worktree — nothing to rebase", ErrNotApplicable, hc.TaskID)
 	}
+	// MAQ-438: kill any lingering merger session for this task BEFORE the
+	// stale-row cleanup below clears its tmux_window binding. A replaced leg
+	// must not keep rebasing/pushing behind the new session's back.
+	if err := sweepMergerSessions(ctx, hc.Pool, hc.TaskID, hc.Merge.SessionName, hc.Merge.KillWindow); err != nil {
+		return fmt.Errorf("pipeline: resolve comment: sweeping lingering mergers for %s: %w", hc.TaskID, err)
+	}
 	// A parked task may still carry rows from earlier rounds (running fixers,
 	// stopped reviewers). They are corpses by definition here — the task is
 	// waiting on a human, not driving a worker — and leaving them live makes
@@ -388,6 +394,18 @@ func resolveCommentHandler(ctx context.Context, hc CommentContext) error {
 	agentID, err := mintAgentID(ctx, hc.Pool, mergerRole, hc.TaskID)
 	if err != nil {
 		return fmt.Errorf("pipeline: resolve comment: mint merger %s: %w", hc.TaskID, err)
+	}
+	// The lock is task-scoped: only one merger may own this worktree. The
+	// sweep above released the previous leg's lock.
+	prevAgent, acquired, err := acquireMergerLock(ctx, hc.Pool, hc.TaskID, agentID, MergerLockStaleAfter())
+	if err != nil {
+		return fmt.Errorf("pipeline: resolve comment: acquiring merger lock %s: %w", hc.TaskID, err)
+	}
+	if !acquired {
+		return fmt.Errorf("pipeline: resolve comment: task %s still locked by live merger %s — refusing a second leg", hc.TaskID, prevAgent)
+	}
+	if prevAgent != "" && prevAgent != agentID {
+		releaseOldMergerRow(ctx, hc.Pool, prevAgent)
 	}
 	runnerType, model, err := resolveTemplateExecFor(ctx, hc.Pool, MergerSoulTemplate)
 	if err != nil {
@@ -404,6 +422,7 @@ func resolveCommentHandler(ctx context.Context, hc CommentContext) error {
 		RunnerType:     runnerType,
 		Model:          model,
 	}); err != nil {
+		releaseMergerLock(ctx, hc.Pool, hc.TaskID, agentID)
 		return fmt.Errorf("pipeline: resolve comment: spawn merger %s for %s: %w", agentID, hc.TaskID, err)
 	}
 	// Marker + prompt in one tx AFTER the spawn (fixer ordering): the
