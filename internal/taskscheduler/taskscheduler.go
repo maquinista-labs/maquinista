@@ -383,7 +383,7 @@ func DispatchOne(ctx context.Context, pool *pgxpool.Pool, cfg Config) (bool, err
 	var taskID string
 	var roleFromMeta *string
 	var worktree *string
-	var prURL, prState string
+	var prURL, prState, ticketIssue string
 	var liveMerge bool
 
 	tx, err := pool.Begin(ctx)
@@ -395,6 +395,7 @@ func DispatchOne(ctx context.Context, pool *pgxpool.Pool, cfg Config) (bool, err
 	err = tx.QueryRow(ctx, `
 		SELECT id, metadata->>'role', worktree_path,
 		       COALESCE(pr_url, ''), COALESCE(pr_state, ''),
+		       COALESCE(metadata->>'ticket_issue_id', ''),
 		       EXISTS (
 		         SELECT 1 FROM merge_queue q
 		         WHERE q.task_id = t.id AND q.status IN ('pending','merging'))
@@ -408,7 +409,7 @@ func DispatchOne(ctx context.Context, pool *pgxpool.Pool, cfg Config) (bool, err
 		ORDER BY priority DESC, created_at
 		FOR UPDATE SKIP LOCKED
 		LIMIT 1
-	`).Scan(&taskID, &roleFromMeta, &worktree, &prURL, &prState, &liveMerge)
+	`).Scan(&taskID, &roleFromMeta, &worktree, &prURL, &prState, &ticketIssue, &liveMerge)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
@@ -429,7 +430,18 @@ func DispatchOne(ctx context.Context, pool *pgxpool.Pool, cfg Config) (bool, err
 	// both paths select on worktree_path, so deduping a worktree-less task would
 	// strand it in a state no dispatcher picks up. Leave those to the MAQ-13
 	// park below, which runs first by this guard.
-	if (worktree != nil && *worktree != "") && (liveMerge || taskHasOpenPR(prURL, prState)) {
+	//
+	// An OPEN PR only implies `review` for a ticket-mapped (pipeline) task:
+	// every review consumer — review dispatch, liveness, the doctor's stalled
+	// sweep — is pipeline-scoped. A non-pipeline task can legitimately reach
+	// `ready` with pr_url/pr_state='open' (the guest completion channel stamps
+	// the PR without a status flip, then a stale-claim reap requeues it), and
+	// routing it to `review` would strand it where no pass selects it. Those
+	// keep the legacy fresh-spawn path. A live merge_queue entry is not
+	// ticket-scoped (the merge drainer selects on ready_to_merge), so it still
+	// routes there.
+	dedupOpenPR := ticketIssue != "" && taskHasOpenPR(prURL, prState)
+	if (worktree != nil && *worktree != "") && (liveMerge || dedupOpenPR) {
 		target := "review"
 		note := fmt.Sprintf("resolver dedup: task already has an OPEN PR%s — no implementor spawned; routed to review (mark-review) so the dispatch pass follows up on the existing PR", openPRSuffix(prURL))
 		if liveMerge {
@@ -438,7 +450,7 @@ func DispatchOne(ctx context.Context, pool *pgxpool.Pool, cfg Config) (bool, err
 		}
 		if _, err := tx.Exec(ctx, `
 			UPDATE tasks
-			SET status = $2, claimed_by = NULL, claimed_at = NULL
+			SET status = $2, done_at = NOW(), claimed_by = NULL, claimed_at = NULL
 			WHERE id = $1 AND status = 'ready'
 		`, taskID, target); err != nil {
 			return false, fmt.Errorf("route dedup task to %s: %w", target, err)

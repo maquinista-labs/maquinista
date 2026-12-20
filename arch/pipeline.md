@@ -302,13 +302,17 @@ implementor:
   transitions deliberately clear `pr_state` while leaving `pr_url` to
   request a fresh implementation), or a live `merge_queue` entry
   (`pending`/`merging`). An open PR is never re-spawned as a fresh
-  implementor: the claim tx flips the task to `review` (a `task_context`
-  observation records the dedup) and the dispatch pass follows up on the
-  existing PR; a live `merge_queue` entry instead flips it to
-  `ready_to_merge` so the merge drainer continues the queued merge. Dedup
-  only fires when the task has a usable `worktree_path`; worktree-less tasks
-  fall through to the MAQ-13 park below (review/merge dispatch both require a
-  worktree, so deduping them would strand the task). This closes the
+  implementor for a ticket-mapped (pipeline) task: the claim tx flips it to
+  `review` with a fresh `done_at` (a `task_context` observation records the
+  dedup) and the dispatch pass follows up on the existing PR; a live
+  `merge_queue` entry instead flips it to `ready_to_merge` so the merge
+  drainer continues the queued merge. Dedup only fires when the task has a
+  usable `worktree_path`; worktree-less tasks fall through to the MAQ-13
+  park below (review/merge dispatch both require a worktree, so deduping them
+  would strand the task). An open PR on a NON-pipeline task keeps the legacy
+  fresh-spawn path: every review consumer (review dispatch, liveness, the
+  doctor's stalled sweep) is pipeline-scoped, so `review` would strand the
+  row. This closes the
   post-park resolver loop where a re-armed task with a deliverable already
   in review kept minting workers that failed on the existing PR
 - **worktree-less park (MAQ-13):** a `ready` task with no `worktree_path` is

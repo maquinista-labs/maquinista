@@ -33,8 +33,9 @@ func TestDispatchOne_OpenPRRoutesToReviewNoSpawn(t *testing.T) {
 	ctx := context.Background()
 
 	dir := t.TempDir()
-	exec(t, pool, `INSERT INTO tasks (id, title, status, worktree_path, pr_url, pr_state)
-		VALUES ('OPR', 'already open', 'ready', $1, 'https://github.com/o/r/pull/436', 'open')`, dir)
+	exec(t, pool, `INSERT INTO tasks (id, title, status, worktree_path, pr_url, pr_state, metadata)
+		VALUES ('OPR', 'already open', 'ready', $1, 'https://github.com/o/r/pull/436', 'open',
+		        '{"ticket_issue_id":"issue-436"}'::jsonb)`, dir)
 
 	spawned := false
 	cfg := Config{EnsureAgent: func(_ context.Context, _, _ string) (string, error) {
@@ -59,6 +60,50 @@ func TestDispatchOne_OpenPRRoutesToReviewNoSpawn(t *testing.T) {
 	if n := maq436Count(t, pool, `SELECT count(*) FROM agent_inbox
 		WHERE origin_channel = 'task' AND external_msg_id = 'task:OPR'`); n != 0 {
 		t.Fatalf("implementor prompt rows = %d, want 0", n)
+	}
+	// Review dispatch budgets failures from done_at; a dedup re-entry is a
+	// fresh review episode and must not inherit a previous episode's markers.
+	if n := maq436Count(t, pool, `SELECT count(*) FROM tasks
+		WHERE id = 'OPR' AND done_at IS NOT NULL`); n != 1 {
+		t.Fatalf("done_at rows = %d, want 1 (fresh review episode)", n)
+	}
+}
+
+func TestDispatchOne_OpenPRNonPipelineSpawns(t *testing.T) {
+	pool := setup(t)
+	ctx := context.Background()
+
+	// Every review consumer (review dispatch, liveness, doctor stalled sweep)
+	// is pipeline-scoped. A non-pipeline task can reach `ready` with an open
+	// PR (guest completion stamps the PR without a status flip, then a
+	// stale-claim reap requeues it); routing it to `review` would strand it
+	// where no pass selects it, so the dedup must leave the legacy spawn path.
+	dir := t.TempDir()
+	exec(t, pool, `INSERT INTO tasks (id, title, status, worktree_path, pr_url, pr_state)
+		VALUES ('NPP', 'non-pipeline open pr', 'ready', $1, 'https://github.com/o/r/pull/437', 'open')`, dir)
+
+	spawned := false
+	cfg := Config{EnsureAgent: func(_ context.Context, _, taskID string) (string, error) {
+		spawned = true
+		_, err := pool.Exec(ctx, `
+			INSERT INTO agents (id, tmux_session, tmux_window, task_id, status, role)
+			VALUES ($1, 'maquinista', $1, $2, 'working', 'implementor')
+		`, "impl-"+taskID, taskID)
+		return "impl-" + taskID, err
+	}}
+
+	if ok, err := DispatchOne(ctx, pool, cfg); err != nil || !ok {
+		t.Fatalf("ok=%v err=%v", ok, err)
+	}
+	if !spawned {
+		t.Fatal("EnsureAgent not called: a non-pipeline open PR has no review consumer")
+	}
+	if got := taskStatus(t, pool, "NPP"); got != "claimed" {
+		t.Fatalf("status = %q, want claimed (legacy spawn path)", got)
+	}
+	if n := maq436Count(t, pool, `SELECT count(*) FROM task_context
+		WHERE task_id = 'NPP' AND kind = 'observation' AND content LIKE '%resolver dedup%'`); n != 0 {
+		t.Fatalf("dedup observation rows = %d, want 0", n)
 	}
 }
 
