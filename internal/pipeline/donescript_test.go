@@ -2,9 +2,12 @@ package pipeline
 
 // MAQ-437: the pane completion route (scripts/maquinista-done) is a terminal
 // resolve door too. These tests execute the real script against the test
-// Postgres so its success and max-attempt-failure branches cannot drift from
-// db.MarkDone/db.RecordFailure: both must leave zero non-dead agent rows
-// bound to the resolved task.
+// Postgres so its success branch cannot drift from db.MarkDone: the guarded
+// flip lands, then the caller is released and every remaining live row bound
+// to the task is retired. The max-attempt-failure branch is the pane's own
+// terminal door and must leave zero non-dead rows as well. (db.RecordFailure
+// has no callers; the pane script owns this route, so it is not in lockstep
+// with it.)
 
 import (
 	"context"
@@ -99,6 +102,60 @@ func TestDoneScript_RetiresTerminalAgents(t *testing.T) {
 		}
 		if staleStatus != "dead" {
 			t.Errorf("stale status = %q, want dead", staleStatus)
+		}
+	})
+
+	// A replay after a retry (the first run flipped the task to review, then a
+	// later step under set -e failed) must not retire the reviewer the next leg
+	// bound to the task. The claim guard no-ops the whole transition, including
+	// release and retire.
+	t.Run("replay leaves next-leg reviewer live", func(t *testing.T) {
+		execOK(t, pool, `
+			INSERT INTO tasks (id, title, status, claimed_by, metadata, attempt, max_attempts)
+			VALUES ('ds-replay', 'done script replay', 'claimed', 'caller-replay',
+			        '{"ticket_issue_id":"uuid-ds-replay"}'::jsonb, 1, 3)
+		`)
+		execOK(t, pool, `
+			INSERT INTO agents (id, tmux_session, tmux_window, role, task_id, status,
+			                    runner_type, started_at, last_seen, stop_requested)
+			VALUES ('caller-replay', 'sess', 'caller-replay', 'implementor', NULL, 'working',
+			        'pi', NOW(), NOW(), FALSE)
+		`)
+
+		if err := runDoneScript(t, script, dsn, "ds-replay", "caller-replay", "true"); err != nil {
+			t.Fatalf("script first run: %v", err)
+		}
+		// The next leg spawned a reviewer against the task before the retry.
+		execOK(t, pool, `
+			INSERT INTO agents (id, tmux_session, tmux_window, role, task_id, status,
+			                    runner_type, started_at, last_seen, stop_requested)
+			VALUES ('reviewer-replay', 'sess', 'reviewer-replay', 'reviewer', 'ds-replay',
+			        'running', 'pi', NOW(), NOW(), FALSE)
+		`)
+
+		if err := runDoneScript(t, script, dsn, "ds-replay", "caller-replay", "true"); err != nil {
+			t.Fatalf("script replay: %v", err)
+		}
+		if got := taskCol(t, pool, "ds-replay", "status"); got != "review" {
+			t.Errorf("task status = %q, want review", got)
+		}
+		var reviewerStatus string
+		if err := pool.QueryRow(ctx, `
+			SELECT status FROM agents WHERE id='reviewer-replay'
+		`).Scan(&reviewerStatus); err != nil {
+			t.Fatal(err)
+		}
+		if reviewerStatus != "running" {
+			t.Errorf("next-leg reviewer status = %q, want running (replay must not retire it)", reviewerStatus)
+		}
+		var resultRows int
+		if err := pool.QueryRow(ctx, `
+			SELECT COUNT(*) FROM task_context WHERE task_id='ds-replay' AND kind='result'
+		`).Scan(&resultRows); err != nil {
+			t.Fatal(err)
+		}
+		if resultRows != 1 {
+			t.Errorf("result context rows = %d, want 1 (replay must not duplicate)", resultRows)
 		}
 	})
 
