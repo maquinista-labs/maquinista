@@ -29,7 +29,7 @@ func commentTime(s string) time.Time {
 // ---- pure units ---------------------------------------------------------
 
 func TestVerdictCommentBody(t *testing.T) {
-	body := verdictCommentBody(2, VerdictRequestChanges, "1. missing tests\nVERDICT: request_changes")
+	body := verdictCommentBody(2, VerdictRequestChanges, "1. missing tests\nVERDICT: request_changes", "")
 	if !strings.HasPrefix(body, "[review round 2] VERDICT: request_changes\n") {
 		t.Errorf("body missing marker+verdict header: %q", body)
 	}
@@ -37,9 +37,15 @@ func TestVerdictCommentBody(t *testing.T) {
 		t.Errorf("body missing findings: %q", body)
 	}
 	// Empty findings degrade to a placeholder — the verdict line still ships.
-	degraded := verdictCommentBody(1, VerdictApprove, "  ")
+	degraded := verdictCommentBody(1, VerdictApprove, "  ", "")
 	if !strings.Contains(degraded, "VERDICT: approve") || !strings.Contains(degraded, "(findings unavailable)") {
 		t.Errorf("degraded body = %q", degraded)
+	}
+
+	// MAQ-435: the verdict comment quotes the PR head SHA the reviewer read.
+	head := verdictCommentBody(2, VerdictApprove, "findings", "29bc2cd00112233445566778899aabbccddeeff00")
+	if !strings.Contains(head, "(head 29bc2cd00112233445566778899aabbccddeeff00)") {
+		t.Errorf("head SHA missing from verdict body: %q", head)
 	}
 }
 

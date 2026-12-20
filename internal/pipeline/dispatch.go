@@ -409,6 +409,14 @@ func dispatchPassWith(ctx context.Context, pool *pgxpool.Pool, g GhRunner, spawn
 	}
 
 	for _, c := range cands {
+		// MAQ-435: judge the pushed PR head, never a stale local checkout.
+		// A sync failure refuses this leg for the tick instead of letting it
+		// read an unknown tree; the next dispatch pass retries.
+		headSHA, synced, syncErr := syncWorktreeToPRHead(ctx, pool, g, c.taskID, c.worktree)
+		if syncErr != nil {
+			log.Printf("pipeline: dispatch: %s worktree sync to PR head failed — reviewer not spawned: %v", c.taskID, syncErr)
+			continue
+		}
 		// MAQ-364: a review task whose branch carries no delivered artifact
 		// cannot produce a reviewable round — re-dispatch it before minting a
 		// reviewer (and before spending a review round on a zero diff).
@@ -438,6 +446,9 @@ func dispatchPassWith(ctx context.Context, pool *pgxpool.Pool, g GhRunner, spawn
 		if err != nil {
 			log.Printf("pipeline: dispatch: mint %s: %v", c.taskID, err)
 			continue
+		}
+		if synced {
+			recordPRHead(ctx, pool, c.taskID, agentID, headSHA)
 		}
 		// Zero-author guard (fresh-mint makes this structural; the explicit
 		// check catches identity pathologies). Violation → Needs Human.
@@ -1437,6 +1448,14 @@ func fixerPass(ctx context.Context, pool *pgxpool.Pool, g GhRunner, spawn Review
 	}
 
 	for _, c := range cands {
+		// MAQ-435: a fixer continues the PR branch — sync the checkout to the
+		// pushed head before it reads the current tree. A sync failure refuses
+		// this episode for the tick; the next pass retries.
+		headSHA, synced, syncErr := syncWorktreeToPRHead(ctx, pool, g, c.taskID, c.worktree)
+		if syncErr != nil {
+			log.Printf("pipeline: dispatch: %s worktree sync to PR head failed — fixer not spawned: %v", c.taskID, syncErr)
+			continue
+		}
 		// MAQ-365: a fixer round on a branch that delivered nothing cannot
 		// resolve findings — re-dispatch implementation before minting a
 		// fixer and spending a fixer/review round on an empty tree.
@@ -1447,6 +1466,9 @@ func fixerPass(ctx context.Context, pool *pgxpool.Pool, g GhRunner, spawn Review
 		if err != nil {
 			log.Printf("pipeline: dispatch: mint fixer %s: %v", c.taskID, err)
 			continue
+		}
+		if synced {
+			recordPRHead(ctx, pool, c.taskID, agentID, headSHA)
 		}
 		runnerType, model, err := resolveTemplateExecFor(ctx, pool, FixerSoulTemplate)
 		if err != nil {

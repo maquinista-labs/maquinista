@@ -579,6 +579,16 @@ scope; it judges the diff, not formatting.
 **Spawn pass.** For every pipeline task in `review` with a worktree and no
 live reviewer agent:
 
+- **PR-head checkout sync (MAQ-435)**: before any gate or mint, the task
+  PR's `headRefOid` is fetched (`GhRunner.PRHeadSHA`), the object is
+  verified in the worktree's object store after `git fetch origin`, and the
+  checkout is reset (`git reset --hard <sha>`). A leg that cannot be synced
+  (gh/git failure, missing object, reset failure) is refused for that tick
+  and retried on the next; it never judges an unknown tree. The synced SHA
+  is recorded as a per-agent `task_context` row (kind `pr_head`) so the
+  verdict comment quotes the exact head that was reviewed. Fixture paths,
+  runners without the optional surface, and tasks without a PR keep the
+  legacy no-sync path.
 - **delivery gate (MAQ-364)**: the branch is checked against `origin/main`
   with `git.CheckDelivery` before a reviewer is minted. A branch with zero
   commits or zero changed files is not a reviewable round: the task goes
@@ -749,7 +759,9 @@ line is logged loudly and never transitions. On a verdict:
 - **PR verdict comment (MAQ-16)** — BEFORE the guarded transition, dispatch
   posts one `[review round N]` comment on the PR (`GhRunner.PRPostComment`):
   marker + the verdict line + the reviewer's findings tail — the PR page is
-  self-describing. Posting runs first so a crash between post and
+  self-describing. Since MAQ-435 the header also quotes the PR head SHA the
+  leg was synced to (`(head <sha>)`), so a verdict names the exact commit it
+  judged. Posting runs first so a crash between post and
   transition heals on the next tick (verdict re-parsed; the round marker
   dedups the repost — exactly one comment per round across
   requeue/prompt-heal paths), whereas the other order would lose the
@@ -773,6 +785,11 @@ line is logged loudly and never transitions. On a verdict:
 worktree and a `request_changes` verdict row is re-claimed by a fresh fixer
 session in the SAME worktree/PR:
 
+- **PR-head checkout sync (MAQ-435)**: the same pre-spawn sync runs before
+  the delivery gate/fixer mint, so a fixer continues from the pushed PR
+  head rather than a stale local generation. A sync failure refuses the
+  episode for the tick (next pass retries) and the SHA is recorded for the
+  leg's prompt/comment attribution.
 - **delivery gate (MAQ-365)**: before a fixer is minted, the branch is
   checked against `origin/main` with `git.CheckDelivery`. A branch with
   zero commits or zero changed files has nothing for the fixer to resolve:

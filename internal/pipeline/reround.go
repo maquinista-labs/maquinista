@@ -288,9 +288,20 @@ func spawnCommentFixer(ctx context.Context, d CommentDeps, taskID string, rounds
 	if d.Spawn == nil {
 		return "", fmt.Errorf("pipeline: reround: no spawner wired (CommentDeps.Spawn)")
 	}
+	// MAQ-435: the comment-triggered fixer continues the PR branch too —
+	// reset the checkout to the pushed head before it reads the tree. A sync
+	// failure refuses the spawn; the comment is already claimed, so the
+	// operator's next comment (or the normal fixer pass) retries.
+	headSHA, synced, syncErr := syncWorktreeToPRHead(ctx, d.Pool, d.Gh, taskID, worktree)
+	if syncErr != nil {
+		return "", fmt.Errorf("pipeline: reround: sync %s to PR head: %w", taskID, syncErr)
+	}
 	agentID, err := mintAgentID(ctx, d.Pool, fixerRole, taskID)
 	if err != nil {
 		return "", fmt.Errorf("pipeline: reround: mint fixer for %s: %w", taskID, err)
+	}
+	if synced {
+		recordPRHead(ctx, d.Pool, taskID, agentID, headSHA)
 	}
 	runnerType, model, err := resolveTemplateExecFor(ctx, d.Pool, FixerSoulTemplate)
 	if err != nil {
