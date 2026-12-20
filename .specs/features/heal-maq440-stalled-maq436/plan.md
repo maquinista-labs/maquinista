@@ -13,7 +13,7 @@ class: `silent_success`; review round cap 3 reached.
 ## Diagnosis
 
 The task was not abandoned work. Its guest implementor and fixers had pushed
-four commits (`493c9ad`, `fc5f891`, `bd5160b` on the pre-heal branch) to
+three commits (`493c9ad`, `fc5f891`, `bd5160b` on the pre-heal branch) to
 `origin/maq436`, but the host worktree still sat at the spawn base `d0780a7`
 and no PR was ever opened. The review loop reached its round cap because each
 round left a real state-machine regression:
