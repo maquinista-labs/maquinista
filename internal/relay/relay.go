@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/maquinista-labs/maquinista/internal/a2a"
 	"github.com/maquinista-labs/maquinista/internal/db"
 )
 
@@ -228,6 +229,28 @@ func enqueueMentions(
 
 		content, _ := json.Marshal(map[string]string{"type": "text", "text": m.Text})
 		externalMsgID := outboxID.String() + ":" + canonical
+		// Idempotent replay: if this mention was already delivered, leave it
+		// alone (and skip the loop guard so a replay can't trip it).
+		var alreadyDelivered bool
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS(
+				SELECT 1 FROM agent_inbox
+				WHERE origin_channel = 'a2a' AND external_msg_id = $1
+			)
+		`, externalMsgID).Scan(&alreadyDelivered); err != nil {
+			return inserted, fmt.Errorf("check mention replay for %s: %w", canonical, err)
+		}
+		if alreadyDelivered {
+			continue
+		}
+		tripped, err := a2a.GuardDelivery(ctx, tx, "a2a", externalMsgID, fromAgent, canonical, convoID)
+		if err != nil {
+			return inserted, fmt.Errorf("a2a loop guard for %s→%s: %w", fromAgent, canonical, err)
+		}
+		if tripped {
+			// Guard wrote a visible system event; drop this delivery.
+			continue
+		}
 		tag, err := tx.Exec(ctx, `
 			INSERT INTO agent_inbox
 				(agent_id, conversation_id, from_kind, from_id,
