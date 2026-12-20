@@ -1,10 +1,11 @@
--- 059_membership_foundation.sql
+-- 061_membership_foundation.sql
 --
 -- MAQ-383 (ADR-0012 F-5 / slice S-4a): the membership foundation.
 --
 -- This closes the long-standing `arch/routing.md` defer — "agents has no
--- user_id column; owner bindings are the user→agent link" — without changing
--- any user-visible behavior. It lands the substrate only:
+-- user_id column; owner bindings are the user→agent link". It lands the
+-- substrate only: additive schema, no behavior change — in particular it
+-- does NOT change cost-ledger attribution (see below).
 --
 --   * `users` is the identity row for a human (Telegram, dashboard operator).
 --   * `agents.owner_user_id` is the canonical agent→owner edge. Owner topic

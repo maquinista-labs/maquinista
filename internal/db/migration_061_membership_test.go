@@ -1,6 +1,6 @@
 package db
 
-// Migration 059 (MAQ-383): membership foundation — users identity table,
+// Migration 061 (MAQ-383): membership foundation — users identity table,
 // agents.owner_user_id canonical edge, backfill defaults, and the owner-binding
 // trigger that keeps the edge fresh. The migration itself must not change
 // routing behavior, so the assertions here are schema + ownership only.
@@ -12,7 +12,7 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/dbtest"
 )
 
-func TestMigration059_MembershipFoundation(t *testing.T) {
+func TestMigration061_MembershipFoundation(t *testing.T) {
 	pool, _ := dbtest.PgContainer(t)
 	if _, err := RunMigrations(pool); err != nil {
 		t.Fatalf("RunMigrations: %v", err)
@@ -179,16 +179,16 @@ func TestMigration059_MembershipFoundation(t *testing.T) {
 		t.Error("dashboard identity missing operator_id")
 	}
 
-	// Re-applying 059 must backfill a pre-existing owner binding over the
+	// Re-applying 061 must backfill a pre-existing owner binding over the
 	// column default (the upgrade path for databases written before S-4a).
 	if _, err := pool.Exec(ctx, `UPDATE agents SET owner_user_id='owner' WHERE id='legacy-agent'`); err != nil {
 		t.Fatalf("reset owner: %v", err)
 	}
-	if _, err := pool.Exec(ctx, `DELETE FROM schema_migrations WHERE filename='059_membership_foundation.sql'`); err != nil {
+	if _, err := pool.Exec(ctx, `DELETE FROM schema_migrations WHERE filename='061_membership_foundation.sql'`); err != nil {
 		t.Fatalf("unmark migration: %v", err)
 	}
 	if _, err := RunMigrations(pool); err != nil {
-		t.Fatalf("re-run migration 059: %v", err)
+		t.Fatalf("re-run migration 061: %v", err)
 	}
 	if err := pool.QueryRow(ctx, `SELECT owner_user_id FROM agents WHERE id='legacy-agent'`).Scan(&owner); err != nil {
 		t.Fatalf("select backfilled owner: %v", err)
