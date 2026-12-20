@@ -6,6 +6,7 @@
 #   ROUTER_UPSTREAM_URL=https://gateway.<engine-ip>.sslip.io
 #   ROUTER_UPSTREAM_TOKEN=mqn_<router token with dashboard:read/dashboard:act>
 #   ROUTER_SESSION_SECRET=<32+ random bytes, stable across replicas>
+#   ROUTER_IDENTITY_SECRET=<shared with MAQUINISTA_GATEWAY_IDENTITY_SECRET>
 #   ROUTER_TRUSTED_PROXIES=<cluster pod CIDR, e.g. 10.42.0.0/16>
 #   ROUTER_OPERATORS=[{"username":"...","salt":"...","hash":"...","iter":600000}]
 #

@@ -35,7 +35,8 @@ All consumers use `LISTEN` + a poll fallback (10 s) so a missed `NOTIFY`
 
 | Table | Purpose |
 |-------|---------|
-| `agents` | One row per agent; status, tmux_window, runner_type, workspace, last_transcript_at (liveness, MAQ-9), last_turn_end_at + turn_end_nudged (ADR-0008 completion contract) |
+| `agents` | One row per agent; status, tmux_window, runner_type, workspace, last_transcript_at (liveness, MAQ-9), last_turn_end_at + turn_end_nudged (ADR-0008 completion contract), owner_user_id (MAQ-383 canonical agent→owner edge, sticky across unbind/demotion) |
+| `users` | Membership identities (MAQ-383): Telegram users, the `owner` fallback, and dashboard operators (`dashboard:<username>` linked to `operator_credentials`). The `membership_agent_owner` trigger keeps `agents.owner_user_id` synced from owner bindings |
 | `agent_turn_costs` | Per-turn token usage from runner usage events (monitor `CaptureTurn`); usd_cents frozen at insert time from `model_rates` |
 | `model_rates` | USD-cents per million tokens per model, versioned by `effective_from`; `v_model_rates_current` exposes the latest row per model |
 | `cost_ledger` | MAQ-47 cost-per-task ledger (ADR-0009 F0): trigger-maintained session×model rollup of `agent_turn_costs` + turn-end events, with `user_id`/`task_id` snapshotted at turn time so totals survive agent deletion (both raw tables cascade-delete with agents). Read via `maquinista ledger --by session\|task\|user`. No billing |
@@ -46,8 +47,8 @@ All consumers use `LISTEN` + a poll fallback (10 s) so a missed `NOTIFY`
 | `agent_outbox` | Outbound responses from agents. Nullable `channel_id` mirrors the inbox stamp; relay/dispatcher ignore it until S-3a |
 | `channel_deliveries` | Per-channel delivery rows fanned out by relay |
 | `channels` | First-class channel object for the web chat surface (ADR-0012 F-1/S-1b): slug, name, `kind` (`channel`/`dm`), description, optional `archived_at`. Substrate only — Telegram topics keep routing; no rows are backfilled |
-| `channel_members` | Membership universe for `channels` (ADR-0012 F-1/F-5): `(channel_id, member_kind, member_id)` where kind is `user` or `agent`, plus `role` (`owner`/`member`). `member_id` is namespaced TEXT until the F-5 `users` table exists. The primary key makes re-join an upsert |
-| `topic_agent_bindings` | Telegram topic → agent routing |
+| `channel_members` | Membership universe for `channels` (ADR-0012 F-1/F-5): `(channel_id, member_kind, member_id)` where kind is `user` or `agent`, plus `role` (`owner`/`member`). `member_id` is namespaced TEXT; F-5 `users` supplies the identity rows, and the primary key makes re-join an upsert |
+| `topic_agent_bindings` | Telegram (user, thread) → agent routing. Owner bindings also sync `agents.owner_user_id` (MAQ-383); they are no longer the only user→agent link |
 | `agent_workspaces` | Per-agent git worktrees / workspace records |
 | `artifacts` | Agent-published self-contained HTML bundles (MAQ-382 / ADR-0012 S-1a, migration 060): inline `bundle` for the viewer-first sandboxed dashboard panel, `(agent_id, slug)` stable update key, durable UUID id, `hosted_slug`/`url_stub` for the disabled-by-default hosting seam. `agent_id` is text with no FK so bundles outlive ephemeral agents |
 | `conversations` | Multi-turn conversation threads (A2A + human) |

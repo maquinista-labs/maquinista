@@ -134,6 +134,29 @@ The dashboard treats VM agents as first-class citizens **read-only**:
 No UI process connects to Postgres; the store is read stat-only and
 `sandbox_egress_rules` / `sandbox_egress_audit` are gateway-backed reads.
 
+## Identity and auth modes (MAQ-383)
+
+Membership identities live in `users` (migration 059): Telegram users, the
+baseline `owner`, and dashboard operators as `dashboard:<username>` linked to
+`operator_credentials`. Creating an operator via `/dashboard_user add` writes
+both rows atomically, so identity mode never invents a second credential
+store. `agents.owner_user_id` is the canonical agent→owner edge.
+
+The dashboard auth edge is the router (see [router.md](router.md)):
+
+- `ROUTER_AUTH_MODE=none` — no auth (loopback/single-operator posture).
+- `ROUTER_AUTH_MODE=password` — today's operator password + signed cookie.
+- `ROUTER_AUTH_MODE=identity` — the same signed session gate, forwarding the
+  verified username to the gateway as `X-Maquinista-Identity`, signed with the
+  shared `ROUTER_IDENTITY_SECRET` / `MAQUINISTA_GATEWAY_IDENTITY_SECRET` under
+  `X-Maquinista-Identity-Signature`. The gateway audits the identity only after
+  verifying the HMAC and ignores unsigned or browser-supplied claims. Password
+  remains the credential fallback until the Telegram/widget session mint is
+  wired.
+
+With identity off (`none`/`password`), dashboard behavior is exactly the
+pre-MAQ-383 path.
+
 ## Public edge
 
 The public path is the brisakube ingress hostname (interim sslip.io, MAQ-91

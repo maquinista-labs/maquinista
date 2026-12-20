@@ -508,3 +508,61 @@ func TestAgentRepoRoot(t *testing.T) {
 		t.Errorf("unknown agent = %q, %v; want empty, nil", root, err)
 	}
 }
+
+func TestResolveAgentOwner(t *testing.T) {
+	pool := setup(t)
+	ctx := context.Background()
+
+	// Backfilled/default edge: every agent answers from agents.owner_user_id.
+	owner, err := ResolveAgentOwner(ctx, pool, "alpha")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if owner == nil || owner.UserID != "owner" || owner.Handle != "owner" {
+		t.Errorf("default owner = %+v, want owner/owner", owner)
+	}
+
+	// An owner binding syncs the canonical edge (migration 059 trigger).
+	exec(t, pool, `
+		INSERT INTO topic_agent_bindings
+			(topic_id, agent_id, binding_type, user_id, thread_id, chat_id)
+		VALUES (991, 'beta', 'owner', '31337', '991', -991)
+	`)
+	owner, err = ResolveAgentOwner(ctx, pool, "beta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if owner == nil || owner.UserID != "31337" || owner.Handle != "user-31337" {
+		t.Errorf("bound owner = %+v, want user 31337", owner)
+	}
+	if owner.TelegramUserID == nil || *owner.TelegramUserID != 31337 {
+		t.Errorf("telegram id = %v, want 31337", owner.TelegramUserID)
+	}
+
+	// Dashboard identities join the same lookup.
+	exec(t, pool, `
+		INSERT INTO operator_credentials (username, pbkdf2_hash, salt)
+		VALUES ('test-op', 'hash', 'salt')
+	`)
+	exec(t, pool, `
+		INSERT INTO users (id, handle, kind, operator_id)
+		SELECT 'dashboard:test-op', 'dashboard:test-op', 'human', id
+		FROM operator_credentials WHERE username='test-op'
+	`)
+	exec(t, pool, `UPDATE agents SET owner_user_id='dashboard:test-op' WHERE id='gamma'`)
+	owner, err = ResolveAgentOwner(ctx, pool, "gamma")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if owner == nil || owner.UserID != "dashboard:test-op" || owner.OperatorIdentity != "dashboard:test-op" {
+		t.Errorf("dashboard owner = %+v", owner)
+	}
+
+	unknown, err := ResolveAgentOwner(ctx, pool, "no-such-agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unknown == nil || unknown.UserID != "" {
+		t.Errorf("unknown owner = %+v, want empty", unknown)
+	}
+}

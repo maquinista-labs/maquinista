@@ -264,6 +264,11 @@ topic_agent_bindings (
 -- UNIQUE (user_id, thread_id) WHERE binding_type = 'owner'
 ```
 
+Bindings are the Telegram **topic → agent** map. The canonical
+**agent → owner** edge is `agents.owner_user_id` (MAQ-383); owner-binding
+inserts/updates sync it through the `membership_agent_owner` trigger, so
+routing/session-cap/cost code must not re-derive ownership from bindings.
+
 Dashboard-spawned agents have no binding at creation time. The
 `RunTopicProvisioner` background goroutine (15 s interval):
 - **Creates** topics for agents without an owner binding.

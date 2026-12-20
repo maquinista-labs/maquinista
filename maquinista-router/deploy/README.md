@@ -51,6 +51,9 @@ Create the Secret (replace every value; never commit it):
 export ROUTER_UPSTREAM_URL='https://gateway.46-225-43-58.sslip.io'
 export ROUTER_UPSTREAM_TOKEN='mqn_...'
 export ROUTER_SESSION_SECRET="$(openssl rand -hex 32)"
+# Only needed for ROUTER_AUTH_MODE=identity; the gateway must carry the same
+# value as MAQUINISTA_GATEWAY_IDENTITY_SECRET.
+# export ROUTER_IDENTITY_SECRET="$(openssl rand -hex 32)"
 # Traefik's pod source range (k3s default pod CIDR); adjust to the cluster's
 # actual pod network so X-Forwarded-For is trusted hop by hop, not blindly.
 export ROUTER_TRUSTED_PROXIES='10.42.0.0/16'
@@ -60,6 +63,7 @@ kubectl create secret generic maquinista-router \
   --from-literal=ROUTER_UPSTREAM_URL="$ROUTER_UPSTREAM_URL" \
   --from-literal=ROUTER_UPSTREAM_TOKEN="$ROUTER_UPSTREAM_TOKEN" \
   --from-literal=ROUTER_SESSION_SECRET="$ROUTER_SESSION_SECRET" \
+  ${ROUTER_IDENTITY_SECRET:+--from-literal=ROUTER_IDENTITY_SECRET="$ROUTER_IDENTITY_SECRET"} \
   --from-literal=ROUTER_TRUSTED_PROXIES="$ROUTER_TRUSTED_PROXIES" \
   --from-literal=ROUTER_OPERATORS="$ROUTER_OPERATORS"
 ```

@@ -51,6 +51,10 @@ type Config struct {
 	SessionSecret       string
 	SessionTTL          time.Duration
 	CookieSecure        bool
+	// IdentitySecret is shared with the gateway and HMAC-signs the verified
+	// operator identity forwarded upstream. Without it the router forwards no
+	// identity header at all.
+	IdentitySecret      string
 	APILimitPerMinute   int
 	LoginLimitPerMinute int
 	// TrustedProxies are the ingress/load-balancer networks whose
@@ -68,6 +72,7 @@ func LoadConfig() (*Config, error) {
 		UpstreamToken:       strings.TrimSpace(os.Getenv("ROUTER_UPSTREAM_TOKEN")),
 		AuthMode:            strings.ToLower(strings.TrimSpace(os.Getenv("ROUTER_AUTH_MODE"))),
 		SessionSecret:       strings.TrimSpace(os.Getenv("ROUTER_SESSION_SECRET")),
+		IdentitySecret:      strings.TrimSpace(os.Getenv("ROUTER_IDENTITY_SECRET")),
 		SessionTTL:          defaultSessionTTL,
 		CookieSecure:        envBool("ROUTER_COOKIE_SECURE", true),
 		APILimitPerMinute:   envInt("ROUTER_RATE_LIMIT_PER_MIN", defaultAPILimitPerMin),
@@ -77,8 +82,8 @@ func LoadConfig() (*Config, error) {
 	if cfg.AuthMode == "" {
 		cfg.AuthMode = defaultAuthMode
 	}
-	if cfg.AuthMode != "none" && cfg.AuthMode != "password" {
-		return nil, fmt.Errorf("ROUTER_AUTH_MODE=%q (want none or password)", cfg.AuthMode)
+	if cfg.AuthMode != "none" && cfg.AuthMode != "password" && cfg.AuthMode != "identity" {
+		return nil, fmt.Errorf("ROUTER_AUTH_MODE=%q (want none, password or identity)", cfg.AuthMode)
 	}
 
 	rawUpstream := strings.TrimSpace(os.Getenv("ROUTER_UPSTREAM_URL"))
@@ -109,9 +114,9 @@ func LoadConfig() (*Config, error) {
 	}
 	cfg.Operators = ops
 
-	if cfg.AuthMode == "password" {
+	if cfg.AuthMode == "password" || cfg.AuthMode == "identity" {
 		if len(cfg.Operators) == 0 {
-			return nil, fmt.Errorf("ROUTER_AUTH_MODE=password requires ROUTER_OPERATORS (or ROUTER_OPERATOR_USERNAME + ROUTER_OPERATOR_PASSWORD/HASH/SALT)")
+			return nil, fmt.Errorf("ROUTER_AUTH_MODE=%s requires ROUTER_OPERATORS (or ROUTER_OPERATOR_USERNAME + ROUTER_OPERATOR_PASSWORD/HASH/SALT)", cfg.AuthMode)
 		}
 		if cfg.SessionSecret == "" {
 			secret, err := randomHex(32)
@@ -121,6 +126,9 @@ func LoadConfig() (*Config, error) {
 			cfg.SessionSecret = secret
 			log.Printf("maquinista-router: WARNING ROUTER_SESSION_SECRET unset; using a per-process random secret (set it for multi-replica deployments)")
 		}
+	}
+	if cfg.AuthMode == "identity" && cfg.IdentitySecret == "" {
+		return nil, fmt.Errorf("ROUTER_AUTH_MODE=identity requires ROUTER_IDENTITY_SECRET (shared with the gateway identity secret)")
 	}
 
 	return cfg, nil
