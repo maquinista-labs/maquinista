@@ -351,6 +351,29 @@ func ReapStaleClaims(ctx context.Context, pool *pgxpool.Pool) (int, error) {
 	return len(reaped), nil
 }
 
+// taskHasOpenPR reports whether a ready task already carries a live PR
+// artifact. pr_state is authoritative: only an explicit 'open' counts.
+// An empty/NULL state is NOT an open PR — the re-dispatch transitions
+// (pre-review gate, no-artifact review/fixer delivery, undelivered approval
+// intent) deliberately clear pr_state while leaving pr_url in place to
+// request a fresh implementation, and those rows must reach EnsureAgent.
+// A live merge_queue entry is handled separately: it implies the task is
+// past review and belongs in ready_to_merge (MAQ-436).
+func taskHasOpenPR(prURL, prState string) bool {
+	if strings.TrimSpace(prURL) == "" {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(prState), "open")
+}
+
+// openPRSuffix renders the URL as a log/observation suffix when known.
+func openPRSuffix(prURL string) string {
+	if u := strings.TrimSpace(prURL); u != "" {
+		return " (" + u + ")"
+	}
+	return ""
+}
+
 // DispatchOne claims one ready task that has no live agent and routes it.
 // A task whose only agent rows are 'stopped'/'archived'/'dead' IS
 // claimable — those rows are released (flipped to 'dead') atomically with
@@ -360,6 +383,8 @@ func DispatchOne(ctx context.Context, pool *pgxpool.Pool, cfg Config) (bool, err
 	var taskID string
 	var roleFromMeta *string
 	var worktree *string
+	var prURL, prState, ticketIssue string
+	var liveMerge bool
 
 	tx, err := pool.Begin(ctx)
 	if err != nil {
@@ -368,7 +393,12 @@ func DispatchOne(ctx context.Context, pool *pgxpool.Pool, cfg Config) (bool, err
 	defer tx.Rollback(ctx)
 
 	err = tx.QueryRow(ctx, `
-		SELECT id, metadata->>'role', worktree_path
+		SELECT id, metadata->>'role', worktree_path,
+		       COALESCE(pr_url, ''), COALESCE(pr_state, ''),
+		       COALESCE(metadata->>'ticket_issue_id', ''),
+		       EXISTS (
+		         SELECT 1 FROM merge_queue q
+		         WHERE q.task_id = t.id AND q.status IN ('pending','merging'))
 		FROM tasks t
 		WHERE status = 'ready'
 		  AND (t.spawn_backoff_until IS NULL OR t.spawn_backoff_until <= NOW())
@@ -379,12 +409,63 @@ func DispatchOne(ctx context.Context, pool *pgxpool.Pool, cfg Config) (bool, err
 		ORDER BY priority DESC, created_at
 		FOR UPDATE SKIP LOCKED
 		LIMIT 1
-	`).Scan(&taskID, &roleFromMeta, &worktree)
+	`).Scan(&taskID, &roleFromMeta, &worktree, &prURL, &prState, &ticketIssue, &liveMerge)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
 		return false, fmt.Errorf("claim task: %w", err)
+	}
+	// MAQ-436: never resolver-spawn an implementor for a task whose
+	// deliverable is already an OPEN PR or whose merge is already queued.
+	// The task was re-armed (a requeue, a stale-claim reap, a silent-success
+	// requeue, a board re-entry) but its branch is already in review/merge —
+	// minting a fresh worker only fails on the existing PR or duplicates the
+	// round. Route the exact state the artifact implies: a live merge_queue
+	// entry is past review, so the task belongs in ready_to_merge for the
+	// drainer; otherwise an open PR belongs in review. The observation
+	// records why no worker was spawned.
+	//
+	// Only a task with a usable worktree can be routed to review/ready_to_merge:
+	// both paths select on worktree_path, so deduping a worktree-less task would
+	// strand it in a state no dispatcher picks up. Leave those to the MAQ-13
+	// park below, which runs first by this guard.
+	//
+	// An OPEN PR only implies `review` for a ticket-mapped (pipeline) task:
+	// every review consumer — review dispatch, liveness, the doctor's stalled
+	// sweep — is pipeline-scoped. A non-pipeline task can legitimately reach
+	// `ready` with pr_url/pr_state='open' (the guest completion channel stamps
+	// the PR without a status flip, then a stale-claim reap requeues it), and
+	// routing it to `review` would strand it where no pass selects it. Those
+	// keep the legacy fresh-spawn path. A live merge_queue entry is not
+	// ticket-scoped (the merge drainer selects on ready_to_merge), so it still
+	// routes there.
+	dedupOpenPR := ticketIssue != "" && taskHasOpenPR(prURL, prState)
+	if (worktree != nil && *worktree != "") && (liveMerge || dedupOpenPR) {
+		target := "review"
+		note := fmt.Sprintf("resolver dedup: task already has an OPEN PR%s — no implementor spawned; routed to review (mark-review) so the dispatch pass follows up on the existing PR", openPRSuffix(prURL))
+		if liveMerge {
+			target = "ready_to_merge"
+			note = fmt.Sprintf("resolver dedup: task already has a LIVE merge_queue entry%s — no implementor spawned; left in ready_to_merge so the merge drainer continues the queued merge", openPRSuffix(prURL))
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE tasks
+			SET status = $2, done_at = NOW(), claimed_by = NULL, claimed_at = NULL
+			WHERE id = $1 AND status = 'ready'
+		`, taskID, target); err != nil {
+			return false, fmt.Errorf("route dedup task to %s: %w", target, err)
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO task_context (task_id, kind, content)
+			VALUES ($1, 'observation', $2)
+		`, taskID, note); err != nil {
+			return false, fmt.Errorf("dedup note: %w", err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return false, fmt.Errorf("commit dedup route: %w", err)
+		}
+		log.Printf("taskscheduler: ready task %s%s — implementor not spawned; routed to %s", taskID, openPRSuffix(prURL), target)
+		return true, nil
 	}
 	// Structural dead end (MAQ-13): no worktree_path means EnsureAgent can
 	// never spawn (it refuses worktree-less tasks by design), so claiming
