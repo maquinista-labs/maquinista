@@ -66,6 +66,8 @@ export async function cleanTables(): Promise<void> {
     // artifacts.agent_id has no FK (durable bundle outlives agents) so the
     // agent cascade does not cover this table; truncate it explicitly.
     await c.query("TRUNCATE TABLE artifacts");
+    await c.query("TRUNCATE TABLE task_operator_actions CASCADE");
+    await c.query("TRUNCATE TABLE tasks CASCADE");
     await c.query("TRUNCATE TABLE agents CASCADE");
     // sandbox_egress_audit has NO FK on agents (migration 043 — the
     // security log outlives agent rows), so agents CASCADE does not

@@ -177,7 +177,7 @@ func (s *Server) handleDashTaskActionPost(w http.ResponseWriter, r *http.Request
 		actor = client.Name
 	}
 
-	res, err := pipeline.ExecuteOperatorAction(r.Context(), s.pool, pipeline.OperatorActionDeps{}, pipeline.OperatorActionRequest{
+	res, err := pipeline.ExecuteOperatorAction(r.Context(), s.pool, s.cfg.OperatorActions, pipeline.OperatorActionRequest{
 		TaskID:         id,
 		Verb:           verb,
 		Actor:          actor,

@@ -49,7 +49,7 @@ type ApproveOptions struct {
 // ApproveOutcome reports what ApproveRef saw and did.
 type ApproveOutcome struct {
 	TaskID string // resolved (full) task id
-	Status string // task status observed before acting
+	Status string // latest task status after acting (fresh read after a transition/merge)
 	Ran    bool   // true when the gh merge flow ran for this task
 	Forced bool   // true when --force lifted changes_requested to ready_to_merge
 	// Accepted is true when a pending_approval task took the accept-head
@@ -120,13 +120,16 @@ func approveRef(ctx context.Context, pool *pgxpool.Pool, mCfg MergeConfig, prov 
 		}
 		if forced {
 			out.Forced = true
+			out.Status = "ready_to_merge"
 			if mCfg.Mode != MergeModeGH {
 				return out, nil
 			}
 			if err := RunMergeOnApprove(ctx, pool, mCfg, prov, teamID, taskID); err != nil {
+				refreshApproveStatus(pool, taskID, out)
 				return out, err
 			}
 			out.Ran = true
+			refreshApproveStatus(pool, taskID, out)
 			return out, nil
 		}
 		// Raced out of changes_requested: fall through to the normal status
@@ -157,9 +160,11 @@ func approveRef(ctx context.Context, pool *pgxpool.Pool, mCfg MergeConfig, prov 
 			db.AddObservation(pool, taskID, "merger", note)
 		}
 		if err := RunMergeOnApprove(ctx, pool, mCfg, prov, teamID, taskID); err != nil {
+			refreshApproveStatus(pool, taskID, out)
 			return out, err
 		}
 		out.Ran = true
+		refreshApproveStatus(pool, taskID, out)
 		return out, nil
 	default:
 		return out, nil
@@ -187,6 +192,7 @@ func approvePending(ctx context.Context, pool *pgxpool.Pool, mCfg MergeConfig, p
 		notifyTaskf(ctx, pool, taskID, "🔁 Another round requested — %s: requested by %s — the implementor is re-dispatched on the same worktree/PR.",
 			taskTitle(ctx, pool, taskID), actor)
 		out.Reround = true
+		out.Status = "ready"
 		return out, nil
 	}
 
@@ -228,7 +234,17 @@ func approvePending(ctx context.Context, pool *pgxpool.Pool, mCfg MergeConfig, p
 	notifyTaskf(ctx, pool, taskID, "✅ Current head accepted — %s: accepted by %s — the card moved to Ready to Merge (no implementor re-dispatch).",
 		taskTitle(ctx, pool, taskID), actor)
 	out.Accepted = true
+	out.Status = "ready_to_merge"
 	return out, nil
+}
+
+// refreshApproveStatus records the post-action task state so the shared
+// operator-action result never reports the status the task had before the
+// transition or merge attempt.
+func refreshApproveStatus(pool *pgxpool.Pool, taskID string, out *ApproveOutcome) {
+	if fresh, err := db.GetTask(pool, taskID); err == nil && fresh != nil {
+		out.Status = fresh.Status
+	}
 }
 
 // forceChangesRequestedToReady is the --force state transition: only

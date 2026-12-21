@@ -5,6 +5,7 @@ package pipeline
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -132,5 +133,27 @@ func TestOperatorActionInvestigateAsksOwner(t *testing.T) {
 	}
 	if n != 1 {
 		t.Fatalf("owner inbox rows=%d, want 1", n)
+	}
+}
+
+func TestOperatorActionForceMergeReportsPostTransitionStatus(t *testing.T) {
+	pool := seedOperatorActionTask(t, "oa-force", "changes_requested")
+	ctx := context.Background()
+
+	res, err := ExecuteOperatorAction(ctx, pool, OperatorActionDeps{}, OperatorActionRequest{
+		TaskID: "oa-force", Verb: OperatorActionForceMerge, Actor: "erin",
+		Source: "dashboard", Confirm: true, ExpectedStatus: "changes_requested",
+	})
+	if err != nil {
+		t.Fatalf("force merge: %v", err)
+	}
+	if !res.Changed || res.Result != "executed" {
+		t.Fatalf("force merge result=%+v, want executed/changed", res)
+	}
+	if got := taskCol(t, pool, "oa-force", "status"); got != "ready_to_merge" {
+		t.Fatalf("task status=%q, want ready_to_merge", got)
+	}
+	if !strings.Contains(res.Message, "task is now ready_to_merge") {
+		t.Fatalf("message=%q, want post-transition ready_to_merge", res.Message)
 	}
 }

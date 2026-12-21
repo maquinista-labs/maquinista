@@ -17,9 +17,12 @@ package pipeline
 //     the same verb on a NEW episode still runs.
 //   - buttons carry no parameters. snooze is fixed at 24h; verbs that need a
 //     parameter (reject reason, reround note, force merge confirmation) fall
-//     back to the thread / UI form. force_merge is intentionally absent from
-//     the catalog: the UI may offer it behind a confirm dialog only, and
-//     Telegram never renders it as a one-tap button.
+//     back to the thread / UI form. snooze is one-per-episode: the idempotency
+//     key is tied to the task's status@status_since, so re-snoozing an unchanged
+//     parked episode returns duplicate even after the 24h window expires; a new
+//     transition starts a fresh episode that can be snoozed again. force_merge
+//     is intentionally absent from the catalog: the UI may offer it behind a
+//     confirm dialog only, and Telegram never renders it as a one-tap button.
 
 import (
 	"context"
@@ -339,6 +342,9 @@ func ExecuteOperatorAction(ctx context.Context, pool *pgxpool.Pool, deps Operato
 		return finish(false, "executed", "investigation requested by "+actor, nil)
 
 	case OperatorActionSnooze:
+		// One snooze per parked episode (key = status@status_since). A second
+		// tap on the same episode is recorded as duplicate; only a new
+		// transition starts a fresh episode that can be snoozed again.
 		if !operatorHumanActionable(status) {
 			return finish(false, "noop", fmt.Sprintf("snooze does not apply to a %s task", status), nil)
 		}

@@ -11,6 +11,8 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/maquinista-labs/maquinista/internal/gateway"
+	"github.com/maquinista-labs/maquinista/internal/gh"
+	"github.com/maquinista-labs/maquinista/internal/pipeline"
 	"github.com/spf13/cobra"
 )
 
@@ -48,6 +50,7 @@ var gatewayServeCmd = &cobra.Command{
 			cancel()
 		}()
 		cfg := gatewayConfig(gatewayServeAddr)
+		cfg.OperatorActions = operatorActionDeps(pool, "dashboard", nil, "", nil)
 		log.Printf("gateway: listening on %s", cfg.Addr)
 		return gateway.Run(ctx, pool, cfg)
 	},
@@ -164,16 +167,63 @@ func splitComma(s string) []string {
 
 func joinComma(list []string) string { return strings.Join(list, ",") }
 
+// operatorActionDeps wires the shared MAQ-445 executor to the same
+// provider + gh approve/force-approve arms the Telegram path uses. Every
+// process that exposes the dashboard task actions (standalone gateway serve
+// and the daemon's in-process gateway) calls this so gh-mode approve / force
+// merge actually reaches the merge queue instead of failing with a nil runner.
+func operatorActionDeps(pool *pgxpool.Pool, surface string, card pipeline.ApprovalCardPoster, sessionName string, killWindow func(string, string) error) pipeline.OperatorActionDeps {
+	tCfg := pipeline.FromEnv()
+	prov, err := pipeline.NewProvider(tCfg.Provider, tCfg.APIKey)
+	if err != nil {
+		log.Printf("pipeline: %v", err)
+		prov = nil
+	}
+	mergeCfg := func() pipeline.MergeConfig {
+		mCfg := pipeline.MergeConfigFromEnv()
+		mCfg.Gh = gh.New()
+		mCfg.Card = card
+		mCfg.SessionName = sessionName
+		mCfg.KillWindow = killWindow
+		return mCfg
+	}
+	approve := func(ctx context.Context, taskID, actor string, force bool) (bool, string, error) {
+		note := fmt.Sprintf("approved via %s by %s", surface, actor)
+		if force {
+			note = fmt.Sprintf("operator confirmed force-merge via %s by %s", surface, actor)
+		}
+		out, err := pipeline.ApproveRefWithOptions(ctx, pool, mergeCfg(), prov, tCfg.TeamID, taskID, note,
+			pipeline.ApproveOptions{
+				Action: pipeline.ApproveAcceptHead,
+				Actor:  actor,
+				Force:  force,
+			})
+		if err != nil {
+			return false, "", err
+		}
+		return out.Ran || out.Accepted || out.Reround || out.Forced, out.Status, nil
+	}
+	return pipeline.OperatorActionDeps{
+		Approve: func(ctx context.Context, taskID, actor string) (bool, string, error) {
+			return approve(ctx, taskID, actor, false)
+		},
+		ForceApprove: func(ctx context.Context, taskID, actor string) (bool, string, error) {
+			return approve(ctx, taskID, actor, true)
+		},
+	}
+}
+
 // runGatewayInProcess starts the gateway inside a running daemon
 // (orchestrator) when MAQUINISTA_GATEWAY_LISTEN is set. Empty ⇒ the
 // gateway is not started — it stays an explicit, opt-in surface
 // (ADR-0015: "a new always-on surface to run and protect").
-func runGatewayInProcess(ctx context.Context, p *pgxpool.Pool, addr string) {
+func runGatewayInProcess(ctx context.Context, p *pgxpool.Pool, addr string, deps pipeline.OperatorActionDeps) {
 	if addr == "" || p == nil {
 		return
 	}
 	go func() {
 		cfg := gatewayConfig(addr)
+		cfg.OperatorActions = deps
 		log.Printf("gateway: listening on %s", cfg.Addr)
 		if err := gateway.Run(ctx, p, cfg); err != nil && ctx.Err() == nil {
 			log.Printf("gateway: %v", err)

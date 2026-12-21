@@ -5,7 +5,7 @@
 // recorded in a per-run visual-manifest.json. The four key operator flows are
 // optionally recorded as webm videos (`E2E_VIDEO=1`).
 //
-// Default `make e2e-visual` run: 8 routes × 2 projects, no baseline writes.
+// Default `make e2e-visual` run: 9 routes × 2 projects, no baseline writes.
 // `make e2e-visual-update` is the only target that writes baselines.
 
 import { expect, test } from "@playwright/test";
@@ -224,6 +224,33 @@ async function seedOperatorFixture() {
   });
 }
 
+async function seedTaskFixture() {
+  // One parked task with the shared operator quick-action catalog and a
+  // recorded decision so the task view renders its full surface.
+  await withDb(async (c) => {
+    await c.query(
+      `INSERT INTO tasks
+         (id, title, body, status, priority, metadata, pr_url, status_since)
+       VALUES ($1, $2, $3, 'pending_approval', 5, $4::jsonb, $5, $6)`,
+      [
+        "visual-task",
+        "[MAQ-445] Operator quick actions on the task view",
+        "Review the shared operator verb catalog and confirm the dashboard renders the same actions as the Telegram card.",
+        JSON.stringify({ ticket_url: "https://linear.app/brisaai/issue/MAQ-445" }),
+        "https://github.com/maquinista-labs/maquinista/pull/239",
+        at(-180),
+      ],
+    );
+    await c.query(
+      `INSERT INTO task_operator_actions
+         (task_id, verb, actor, source, result, detail, idempotency_key, created_at)
+       VALUES ($1, 'investigate', 'operator', 'dashboard', 'executed',
+               'investigation requested by operator', 'seed', $2)`,
+      ["visual-task", at(-60)],
+    );
+  });
+}
+
 async function seedRouteFixture(route: VisualRoute) {
   await cleanTables();
   switch (route.key) {
@@ -255,6 +282,9 @@ async function seedRouteFixture(route: VisualRoute) {
       break;
     case "operator":
       await seedOperatorFixture();
+      break;
+    case "tasks-id":
+      await seedTaskFixture();
       break;
     case "auth":
       break;
