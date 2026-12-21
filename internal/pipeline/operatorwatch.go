@@ -10,7 +10,9 @@ package pipeline
 //	aging re-ping active operator card unchanged for > 48h
 //	closure       operator card reaches Done/Cancel
 //	anomaly       untyped Todo card (neither operator nor machine queue label)
-//	              past the grace window — MAQ-60 can never be silent again
+//	              past the grace window — MAQ-60 can never be silent again;
+//	              also a no-priority machine card that REMAINS unclaimed (intake
+//	              self-heals priority 0 since MAQ-434, so persistence = stall)
 //
 // State lives in operator_queue_state (migration 057), so every event is
 // exactly-once per episode rather than replayed each tick. The watcher reads
@@ -112,10 +114,12 @@ func WatchOperatorQueue(ctx context.Context, pool *pgxpool.Pool, src OperatorQue
 }
 
 // todoAuditViolation is the periodic intake audit's per-card verdict. A Todo
-// card is valid when it is typed for the human queue (`operator`) or is a
-// promotable machine card: a machine queue label plus a defined priority.
-// Untyped cards and priority-less machine cards are the MAQ-366 parking
-// class; operator cards are exempt from the machine-label rule by design.
+// card is valid when it is typed for the human queue (`operator`) or carries
+// a machine queue label. Untyped cards are the MAQ-60 parking class. A
+// machine card with priority 0 is also reported: since MAQ-434 intake
+// self-heals the missing priority at claim time, a card that remains in Todo
+// with priority 0 is evidence the intake/sync leg is stalled. Operator cards
+// are exempt from the machine-label rule by design.
 func todoAuditViolation(card OperatorIssue) string {
 	if !strings.EqualFold(strings.TrimSpace(card.State), "Todo") {
 		return ""
@@ -161,10 +165,11 @@ func applyOperatorCard(ctx context.Context, pool *pgxpool.Pool, card OperatorIss
 	terminal := operatorStateTerminal(state)
 	active := !terminal
 
-	// Anomaly guard (ADR-0017 §4, extended by MAQ-366): a Todo card must be
-	// promotable or typed for the human queue. Untyped cards are invisible
-	// to both; machine cards with priority 0 (Linear "No priority") are not
-	// promotable either and would sit in Todo pretending to be queue work.
+	// Anomaly guard (ADR-0017 §4, extended by MAQ-366/MAQ-434): a Todo card
+	// must be typed for the human queue or carry a machine queue label.
+	// Untyped cards are invisible to both. A machine card with priority 0
+	// (Linear "No priority") is self-healed by intake at claim time, so one
+	// that persists in Todo means the intake/sync leg is not moving it.
 	// Operator cards deliberately carry no pipeline label and are exempt.
 	anomalyReason := todoAuditViolation(card)
 
@@ -281,7 +286,7 @@ func applyOperatorCard(ctx context.Context, pool *pgxpool.Pool, card OperatorIss
 			operatorCardLabel(card), state, card.URL)
 	case operatorEventAnomaly:
 		if anomalyReason == "no-priority" {
-			notifyOperatorf(ctx, pool, "⚠️ Operator card anomaly — %s: in Todo with no priority (Linear priority 0/No priority) — the intake validator rejects it as not promotable. Set a priority before it can be claimed; a machine card in Todo must be promotable.\n🎫 Ticket: %s",
+			notifyOperatorf(ctx, pool, "⚠️ Operator card anomaly — %s: still in Todo with no priority (Linear priority 0/No priority) — intake normally self-heals this by claiming at the default priority, so the card still sitting here means the intake/sync leg is stalled. Set a priority and check the bridge heartbeat.\n🎫 Ticket: %s",
 				operatorCardLabel(card), card.URL)
 		} else {
 			notifyOperatorf(ctx, pool, "⚠️ Operator card anomaly — %s: in Todo with no queue label (neither `operator` nor `pipeline`/`heal`) — unclaimed and untyped. File it as `operator` or a machine queue label.\n🎫 Ticket: %s",

@@ -17,9 +17,11 @@ label — not the column, not the issue type — decides who acts on it:
 | `heal` | machine | healer role at priority 7 (MAQ-221) | yes |
 | `operator` | human | operator: walk a gate, decide, approve | **never** |
 
-Machine cards (`pipeline` / `heal`) must also carry a defined priority
-(never Linear "No priority"/0). Intake's validator rejects a machine card
-missing either the queue label or the priority. `operator` is mutually
+Machine cards (`pipeline` / `heal`) should also carry a defined priority
+(never Linear "No priority"/0). Intake no longer rejects a priority-less
+machine card — since MAQ-434 it self-heals the missing priority by claiming
+at the default and recording an observation — but a real priority keeps the
+queue ordering intentional. `operator` is mutually
 exclusive with the machine labels: a card is either machine work or human
 action, never both. Orthogonal metadata labels (`profile:*`, `plan-gate`,
 `repo:<slug>`) do not change the queue class.
@@ -34,7 +36,9 @@ The full queue-class model and the watcher invariants live in
 2. **Label.** Add exactly one machine queue-class label: `pipeline` (normal
    implementation work) or `heal` (doctor/heal work). Never add `operator`.
 3. **Priority.** Set a real priority (1–4, never "No priority"/0). Intake
-   refuses a priority-less machine card.
+   self-heals a missing priority by claiming at the default and recording an
+   observation, so the card is not stranded — but the default is a hygiene
+   fallback, not a substitute for intentional ordering.
 4. **Repo pointer.** For a ticket targeting the deployment repo
    (maquinista), add no repo label — zero-friction, back-compatible. For a
    foreign repo, add one `repo:<slug>` label naming an entry in
@@ -192,10 +196,11 @@ It is **not** a ticket, and for foreign work it is **not** a maquinista PR.
 ## Operator cards
 
 > **Machine cards are not operator cards.** A `pipeline` (or `heal`) card
-> placed in `Todo` must also carry a defined priority (never Linear
-> "No priority"/0). Intake's validator rejects a card missing either the
-> machine queue label or the priority, and the periodic watcher audit reports
-> any such card already sitting in Todo.
+> placed in `Todo` should also carry a defined priority (never Linear
+> "No priority"/0). Intake self-heals a missing priority by claiming at the
+> default (MAQ-434); a card with no machine queue label is still rejected,
+> and the periodic watcher audit reports any such card already sitting in
+> Todo.
 
 An **operator card** is a Linear issue that asks a human to act — walk a
 phase gate, make a decision, approve or merge something the machine cannot.
@@ -326,4 +331,6 @@ was retro-tagged `operator` and is the first live operator card. Re-run the
 audit after filing or migrating cards; since OC-2 the anomaly guard makes
 this check automatic — an untyped Todo card past the grace window is posted
 to the Operator queue topic. The same audit flags a machine-labelled Todo
-card with no priority (intake rejects it).
+card with no priority that remains unclaimed; intake self-heals the missing
+priority (MAQ-434), so persistence is a stall signal rather than a normal
+rejection.
