@@ -133,6 +133,22 @@ func TestDashboardTaskRoutes_ScopesAndAudit(t *testing.T) {
 		t.Fatalf("actions after snooze = %v; want none while deferred", body["actions"])
 	}
 
+	// Once the 24h window passes without a status transition the same read
+	// must drop the expired badge and offer the verbs again; the old
+	// timestamp lingering in the payload made the UI look deferred forever.
+	mustExec(t, pool, `UPDATE tasks SET operator_snoozed_until = NOW() - INTERVAL '1 second' WHERE id='task-oa'`)
+	resp, body = doJSON(t, http.MethodGet, readSrv.URL+"/api/tasks/task-oa", readToken, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET after snooze expiry = %d (%v)", resp.StatusCode, body)
+	}
+	task, _ = body["task"].(map[string]any)
+	if task["snoozed_until"] != nil {
+		t.Fatalf("task after snooze expiry = %v; want snoozed_until nil", task)
+	}
+	if actions, ok := body["actions"].([]any); !ok || len(actions) == 0 {
+		t.Fatalf("actions after snooze expiry = %v; want the decision verbs back", body["actions"])
+	}
+
 	// Confirm-only force merge refuses an unconfirmed call (409) and the
 	// refusal is audited as a failed action.
 	resp, _ = doJSON(t, http.MethodPost, actSrv.URL+"/api/tasks/task-oa/force-merge", actToken, map[string]any{

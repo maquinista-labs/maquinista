@@ -239,11 +239,18 @@ func ExecuteOperatorAction(ctx context.Context, pool *pgxpool.Pool, deps Operato
 			fmt.Sprintf("card episode %s no longer matches %s", req.ExpectedEpisode, currentEpisode))
 	}
 
-	// The burst probe always runs, even for episode-bound cards: an exact
-	// double tap must collapse, while the status_since idempotency key keeps a
-	// fast new episode (same status, fresh status_since) from looking like the
-	// previous episode's burst.
-	if recent, rerr := recentOperatorAction(ctx, pool, req.TaskID, verb, status); rerr != nil {
+	// The burst probe always runs, but for a card that names its episode it
+	// only collapses a decision from that same episode. Without this bound a
+	// fast pending_approval -> failed -> pending_approval cycle would let the
+	// previous episode's recent row swallow the new episode's legitimate tap.
+	// Episode-less callers keep the plain verb+window probe: they cannot tell
+	// us which transition their tap belongs to, so proximity is the only
+	// signal available for a double-tap.
+	var burstSince *time.Time
+	if req.ExpectedStatus != "" && (req.ExpectedStatusSince != nil || req.ExpectedEpisode != "") {
+		burstSince = &statusSince
+	}
+	if recent, rerr := recentOperatorAction(ctx, pool, req.TaskID, verb, status, burstSince); rerr != nil {
 		log.Printf("pipeline: operator action %s/%s: burst probe: %v", req.TaskID, verb, rerr)
 	} else if recent != nil {
 		recent.Result = "duplicate"
@@ -505,18 +512,27 @@ func operatorHumanActionable(status string) bool {
 }
 
 // recentOperatorAction is the short-burst guard. It deliberately ignores
-// failed rows so a retry after an infrastructure error still runs.
-func recentOperatorAction(ctx context.Context, pool *pgxpool.Pool, taskID, verb, status string) (*OperatorActionResult, error) {
+// failed rows so a retry after an infrastructure error still runs. When
+// since is non-nil the probe is episode-bound: only a decision created at or
+// after that episode began can collapse the request.
+func recentOperatorAction(ctx context.Context, pool *pgxpool.Pool, taskID, verb, status string, since *time.Time) (*OperatorActionResult, error) {
 	var id int64
 	var result, detail string
+	episodeFilter := ""
+	args := []any{taskID, verb, operatorActionBurstWindow.Milliseconds()}
+	if since != nil {
+		episodeFilter = "AND created_at >= $4"
+		args = append(args, *since)
+	}
 	err := pool.QueryRow(ctx, `
 		SELECT id, result, COALESCE(detail, '')
 		FROM   task_operator_actions
 		WHERE  task_id = $1 AND verb = $2 AND result <> 'error'
 		  AND  created_at > NOW() - ($3::bigint * INTERVAL '1 millisecond')
+		  `+episodeFilter+`
 		ORDER  BY created_at DESC, id DESC
 		LIMIT  1
-	`, taskID, verb, operatorActionBurstWindow.Milliseconds()).Scan(&id, &result, &detail)
+	`, args...).Scan(&id, &result, &detail)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}

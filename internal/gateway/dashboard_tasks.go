@@ -59,6 +59,11 @@ func (s *Server) handleDashTaskGet(w http.ResponseWriter, r *http.Request, _ *Cl
 		return err
 	}
 
+	// Snooze is a deferral. An expired timestamp must read exactly like an
+	// unsnoozed task: the badge goes away and the decision verbs come back,
+	// both driven by the same future-only predicate.
+	snoozed := snoozedUntil != nil && snoozedUntil.After(time.Now())
+
 	task := map[string]any{
 		"id": taskID, "title": title, "body": body, "status": status,
 		"priority": priority, "project_id": projectID, "claimed_by": claimedBy,
@@ -67,7 +72,7 @@ func (s *Server) handleDashTaskGet(w http.ResponseWriter, r *http.Request, _ *Cl
 		"ticket_url": ticketURL, "pr_url": prURL,
 		"created_at": iso(createdAt), "status_since": iso(statusSince),
 	}
-	if snoozedUntil != nil {
+	if snoozed {
 		task["snoozed_until"] = iso(*snoozedUntil)
 	} else {
 		task["snoozed_until"] = nil
@@ -81,10 +86,9 @@ func (s *Server) handleDashTaskGet(w http.ResponseWriter, r *http.Request, _ *Cl
 		link = *prURL
 	}
 	actions := []map[string]any{}
-	// Snooze is a deferral. While the timestamp is in the future the decision
-	// verbs stay hidden; the task itself remains readable. The operator queue
-	// and origin projector apply the same filter.
-	snoozed := snoozedUntil != nil && snoozedUntil.After(time.Now())
+	// While the deferral is active the decision verbs stay hidden; the task
+	// itself remains readable. The operator queue and origin projector apply
+	// the same filter.
 	if !snoozed {
 		for _, d := range pipeline.OperatorActionsForStatus(status) {
 			item := map[string]any{

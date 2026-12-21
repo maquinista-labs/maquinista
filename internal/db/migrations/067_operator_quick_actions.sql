@@ -1,4 +1,4 @@
--- 066_operator_quick_actions.sql — MAQ-445.
+-- 067_operator_quick_actions.sql — MAQ-445.
 --
 -- Operator quick actions ride ONE server-side verb registry. This migration
 -- supplies the two durable pieces that registry needs:
