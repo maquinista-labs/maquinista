@@ -179,10 +179,12 @@ mirrors `agent_inbox` rows to Telegram — the **inbox echo pipeline**.
 ### How it works
 
 1. **Fanout** (`inboxecho.Run`) — subscribes to `NOTIFY agent_inbox_new`.
-   Claims inbox rows where `origin_channel NOT IN ('telegram', 'a2a')` and
-   `echo_processed = FALSE`. For each, inserts one `inbox_echoes` row per
-   owner binding (one per subscribed Telegram topic). Marks the inbox row
-   `echo_processed = TRUE`.
+   Claims inbox rows where `origin_channel NOT IN ('telegram', 'a2a')`,
+   `channel_id IS NULL`, and `echo_processed = FALSE`. For each, inserts one
+   `inbox_echoes` row per owner binding (one per subscribed Telegram topic).
+   Marks the inbox row `echo_processed = TRUE`. Channel-stamped posts are
+   web-only: the dashboard reads them directly, so they are never mirrored to
+   Telegram (matching the relay's outbound rule for channel-stamped replies).
 
 2. **Dispatch** (`inboxecho.RunDispatch`) — subscribes to `NOTIFY
    inbox_echo_new`. Claims pending `inbox_echoes` rows, formats the content

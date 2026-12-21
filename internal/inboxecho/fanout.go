@@ -42,7 +42,9 @@ func Run(ctx context.Context, pool *pgxpool.Pool, workerID string) error {
 }
 
 // ProcessOne claims a single unprocessed inbox row (origin_channel not in
-// 'telegram'/'a2a') and inserts inbox_echoes rows for every owner binding.
+// 'telegram'/'a2a', and not channel-stamped) and inserts inbox_echoes rows for
+// every owner binding. Channel-stamped rows are web-only: the dashboard reads
+// them directly, so echoing them to Telegram would leak the room.
 // Returns (true, nil) when a row was processed, (false, nil) when none pending.
 func ProcessOne(ctx context.Context, pool *pgxpool.Pool, _ string) (bool, error) {
 	tx, err := pool.BeginTx(ctx, pgx.TxOptions{})
@@ -60,6 +62,7 @@ func ProcessOne(ctx context.Context, pool *pgxpool.Pool, _ string) (bool, error)
 		FROM agent_inbox
 		WHERE NOT echo_processed
 		  AND origin_channel NOT IN ('telegram', 'a2a')
+		  AND channel_id IS NULL
 		ORDER BY enqueued_at
 		FOR UPDATE SKIP LOCKED
 		LIMIT 1
