@@ -330,3 +330,43 @@ export type Artifact = {
   created_at: string;
   updated_at: string;
 };
+
+// --- task view + operator quick actions (MAQ-445) -----------------------
+export type TaskAction = {
+  verb: string;
+  label: string;
+  description?: string;
+  /** Link actions carry a URL instead of executing a verb. */
+  url?: string;
+  /** Force merge is UI-only and must pass through a confirm dialog. */
+  confirm?: boolean;
+};
+
+export type TaskDecision = {
+  id: number;
+  verb: string;
+  actor: string;
+  source: string;
+  result: string;
+  detail?: string;
+  created_at: string;
+};
+
+export type TaskView = {
+  id: string;
+  title: string;
+  body: string;
+  status: string;
+  priority: number;
+  project_id: string | null;
+  claimed_by: string | null;
+  owner_agent_id: string | null;
+  origin_channel: string | null;
+  origin_chat_id: number | null;
+  origin_thread_id: string | null;
+  ticket_url: string | null;
+  pr_url: string | null;
+  created_at: string;
+  status_since: string;
+  snoozed_until: string | null;
+};

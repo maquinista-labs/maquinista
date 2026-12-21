@@ -2148,3 +2148,19 @@ publish evidence (that instruction shipped with the gate in
 `internal/pipeline/visualevidence.go` and its dispatch prompt block — both
 removed 2026-12-22; `ProcessMergeGH` no longer parses the PR body for the
 marker, and `parkGateFailure` no longer has a `visual` step label).
+
+## Operator quick actions (MAQ-445)
+
+Human-actionable origin cards (pending_approval / changes_requested / failed)
+carry the same parameterless verb set on both surfaces: approve, resolve,
+investigate, snooze (fixed 24h), repair card, Linear link. The origin
+projector writes the Telegram inline keyboard into `agent_outbox.content`
+(`buttons`); the dispatcher renders it as `reply_markup`. The dashboard task
+view reads `GET /tasks/{id}` and posts `POST /tasks/{id}/actions/{verb}`
+(gateway scopes `tasks:read` / `tasks:act`, audited like every dashboard
+call). Both channels call `pipeline.ExecuteOperatorAction`: it re-reads the
+task before acting (so stale buttons are safe no-ops), claims the
+`task_operator_actions` decision key (identical bursts collapse), runs the
+guarded state-machine transition, and journals the actor/task/verb/result.
+`force_merge` is deliberately absent from the catalog: only the dashboard
+offers it behind a confirm dialog, never the Telegram one-tap surface.

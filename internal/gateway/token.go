@@ -58,12 +58,19 @@ const (
 	// these UI-facing scopes.
 	ScopeDashboardRead = "dashboard:read"
 	ScopeDashboardAct  = "dashboard:act"
+
+	// Task quick-action scopes (MAQ-445). Dedicated to the task card surface
+	// so an external client can be granted read/act on tasks without holding
+	// the whole dashboard scope. The router may hold either family.
+	ScopeTasksRead = "tasks:read"
+	ScopeTasksAct  = "tasks:act"
 )
 
 // AllScopes is the full set; `gateway token add --all` expands to this.
 var AllScopes = []string{
 	ScopeInboxWrite, ScopeEventsRead, ScopeAskRun, ScopeWebhooksManage,
 	ScopeDecisionsWrite, ScopeDashboardRead, ScopeDashboardAct,
+	ScopeTasksRead, ScopeTasksAct,
 }
 
 // ErrUnknownToken is returned by Authenticate when the bearer token

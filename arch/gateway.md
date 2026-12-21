@@ -52,7 +52,9 @@ mcp-maquinista shim ──1:1 tool→endpoint──► internal/gateway  (authn,
 - Scopes: `inbox:write` (POST /inbox), `events:read` (conversation
   reads), `ask:run` (POST /a2a/ask), `webhooks:manage`, `decisions:write`
   (approve/reject/resume/cancel on a parked task), plus the dashboard
-  surface's `dashboard:read` (GET) and `dashboard:act` (mutations). The
+  surface's `dashboard:read` (GET) and `dashboard:act` (mutations), plus the
+  task-card surface's dedicated `tasks:read` / `tasks:act` (MAQ-445; the
+  routes accept either the task scope or its dashboard counterpart). The
   router's token carries only the two dashboard scopes; `/stream` accepts
   either `events:read` or `dashboard:read`. The scope set is re-read on
   every request — revoke takes effect immediately and fails closed.
@@ -105,6 +107,8 @@ All routes are thin SELECT/UPDATE wrappers; `dashboard:read` for GETs and
 | GET | `/fleet` | fleet-pulse work-state counts (ADR-0029 D1); no cost aggregates |
 | GET | `/kpis` | legacy cost KPIs, kept one release for the pre-OS-3 UI |
 | GET | `/operator` | operator queue mirror (ADR-0017 OC-3) |
+| GET | `/tasks/{id}` | task view, allowed operator verbs, decision log (MAQ-445) |
+| POST | `/tasks/{id}/actions/{verb}` | shared guarded operator action executor (MAQ-445) |
 | GET | `/agents/{id}/artifacts`, `/artifacts/{id}[/html]` | artifact store + inline sandboxed bundle (ADR-0012 S-1a) |
 | GET/POST | `/jobs` | list / create scheduled job |
 | PATCH/DELETE | `/jobs/{id}` | update / delete |

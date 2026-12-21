@@ -79,7 +79,8 @@ var gatewayTokenAddCmd = &cobra.Command{
 				case gateway.ScopeInboxWrite, gateway.ScopeEventsRead,
 					gateway.ScopeAskRun, gateway.ScopeWebhooksManage,
 					gateway.ScopeDecisionsWrite,
-					gateway.ScopeDashboardRead, gateway.ScopeDashboardAct:
+					gateway.ScopeDashboardRead, gateway.ScopeDashboardAct,
+					gateway.ScopeTasksRead, gateway.ScopeTasksAct:
 					scopes = append(scopes, s)
 				default:
 					return fmt.Errorf("unknown scope %q (valid: %s, or --all)",
