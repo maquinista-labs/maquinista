@@ -699,9 +699,17 @@ func ListUnmergedBranches(dir, baseBranch string) ([]string, error) {
 
 // ResetHard resets the working tree and index to HEAD.
 func ResetHard(dir string) error {
-	cmd := exec.Command("git", "-C", dir, "reset", "--hard", "HEAD")
+	return ResetHardTo(dir, "HEAD")
+}
+
+// ResetHardTo resets the working tree, index and current branch to ref (a
+// commit-ish such as a PR head SHA). Used by the pipeline's pre-review sync:
+// the checkout must materialize the exact tree the PR names, not a stale
+// local generation.
+func ResetHardTo(dir, ref string) error {
+	cmd := exec.Command("git", "-C", dir, "reset", "--hard", ref)
 	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("git reset --hard HEAD: %s: %w", string(out), err)
+		return fmt.Errorf("git reset --hard %s: %s: %w", ref, string(out), err)
 	}
 	return nil
 }

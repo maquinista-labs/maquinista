@@ -50,12 +50,22 @@ const reviewMarkerPrefix = "[review round "
 
 // verdictCommentBody renders the PR comment: marker + the contract verdict
 // line (AC: the PR is self-describing) + the reviewer's findings tail
-// (latestFindings, already capped at maxFindingsChars).
-func verdictCommentBody(round int, verdict, findings string) string {
+// (latestFindings, already capped at maxFindingsChars). The optional headSHA
+// (MAQ-435) is the exact PR head the reviewer's checkout was synced to;
+// quoting it makes a verdict attributable to a commit even after later
+// pushes move the PR. Variadic so older three-argument callers/tests keep
+// compiling without the annotation.
+func verdictCommentBody(round int, verdict, findings string, headSHA ...string) string {
 	if strings.TrimSpace(findings) == "" {
 		findings = "(findings unavailable)"
 	}
-	return fmt.Sprintf("%s VERDICT: %s\n\n%s", reviewCommentMarker(round), verdict, findings)
+	header := reviewCommentMarker(round)
+	if len(headSHA) > 0 {
+		if sha := strings.TrimSpace(headSHA[0]); sha != "" {
+			header += " (head " + sha + ")"
+		}
+	}
+	return fmt.Sprintf("%s VERDICT: %s\n\n%s", header, verdict, findings)
 }
 
 // taskPR resolves the task's PR number from pr_url. ok=false when the task
@@ -110,7 +120,7 @@ func postReviewVerdictComment(ctx context.Context, pool *pgxpool.Pool, g GhRunne
 		log.Printf("pipeline: dispatch: findings read for %s PR comment: %v — posting verdict only", taskID, err)
 		findings = ""
 	}
-	body := verdictCommentBody(round, verdict, findings)
+	body := verdictCommentBody(round, verdict, findings, prHeadForAgent(ctx, pool, taskID, agentID))
 	if err := g.PRPostComment(ctx, pr, body); err != nil {
 		log.Printf("pipeline: dispatch: PR #%d verdict comment for %s: %v (continuing)", pr, taskID, err)
 		return
