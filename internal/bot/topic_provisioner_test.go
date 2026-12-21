@@ -56,14 +56,17 @@ func TestCloseOrphanedTopics_SparesNotifierAndTaskRoles(t *testing.T) {
 	ctx := context.Background()
 
 	// pipeline notifier swept dead (the incident's precondition), a retired
-	// user agent (genuinely orphanable), and a live user agent (must keep
-	// its topic).
+	// user agent (genuinely orphanable), a live user agent (must keep its
+	// topic), and the coordinator swept dead by a spawn-readiness failure
+	// (the intake topic must survive its transient pane state).
 	seedAgent(t, pool, "pipeline", "notifier", "dead")
 	seedAgent(t, pool, "user-old", "user", "archived")
 	seedAgent(t, pool, "user-live", "user", "working")
+	seedAgent(t, pool, "coordinator", "user", "dead")
 	seedBinding(t, pool, 11228, "pipeline")
 	seedBinding(t, pool, 200, "user-old")
 	seedBinding(t, pool, 300, "user-live")
+	seedBinding(t, pool, 400, "coordinator")
 
 	// Fake Telegram API: record closeForumTopic calls, succeed at everything.
 	// getMe (fired by NewBotAPIWithClient) must return a User object.
@@ -113,6 +116,17 @@ func TestCloseOrphanedTopics_SparesNotifierAndTaskRoles(t *testing.T) {
 	}
 	if n != 1 {
 		t.Fatalf("live user binding count = %d, want 1", n)
+	}
+
+	// A dead coordinator is not orphaned: closing its topic would permanently
+	// remove the intake surface (ensureCoordinatorTopic refuses to recreate it
+	// for a dead row, and reconcile does not resurrect dead rows).
+	if err := pool.QueryRow(ctx,
+		`SELECT count(*) FROM topic_agent_bindings WHERE agent_id = 'coordinator' AND binding_type = 'owner'`).Scan(&n); err != nil {
+		t.Fatalf("coordinator binding query: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("dead coordinator binding count = %d, want 1 (intake topic must survive pane liveness)", n)
 	}
 
 	// The retired user agent loses binding and topic — the only close.
@@ -201,6 +215,70 @@ func TestEnsureOperatorQueueTopic(t *testing.T) {
 	// no-op, not a new forum topic every 15 s.
 	if err := b.ensureOperatorQueueTopic(ctx, pool); err != nil {
 		t.Fatalf("second ensureOperatorQueueTopic: %v", err)
+	}
+	if len(created) != 1 {
+		t.Fatalf("created topics after second pass = %v, want still one", created)
+	}
+}
+
+// TestEnsureCoordinatorTopic (MAQ-441): the seeded coordinator agent gets the
+// human-facing "Coordinator" topic and owner binding once; a second tick is a
+// no-op. Running before provisionMissingTopics keeps the lowercase handle from
+// naming the topic.
+func TestEnsureCoordinatorTopic(t *testing.T) {
+	pool, _ := dbtest.PgContainer(t)
+	if _, err := db.RunMigrations(pool); err != nil {
+		t.Fatalf("migrations: %v", err)
+	}
+	ctx := context.Background()
+
+	var created []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+		var result any = true
+		switch method {
+		case "getMe":
+			result = map[string]any{"id": 42, "is_bot": true, "first_name": "testbot", "username": "testbot"}
+		case "createForumTopic":
+			_ = r.ParseForm()
+			created = append(created, r.FormValue("name"))
+			result = map[string]any{"message_thread_id": 777}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": result})
+	}))
+	defer srv.Close()
+
+	api, err := tgbotapi.NewBotAPIWithClient("test", srv.URL+"/bot%s/%s", srv.Client())
+	if err != nil {
+		t.Fatalf("fake bot api: %v", err)
+	}
+	b := &Bot{
+		config: &config.Config{AllowedUsers: []int64{100}, AllowedGroups: []int64{-100}},
+		state:  state.NewState(),
+		api:    api,
+	}
+
+	if err := b.ensureCoordinatorTopic(ctx, pool); err != nil {
+		t.Fatalf("ensureCoordinatorTopic: %v", err)
+	}
+	if len(created) != 1 || created[0] != "Coordinator" {
+		t.Fatalf("created topics = %v, want exactly [Coordinator]", created)
+	}
+
+	var threadID string
+	if err := pool.QueryRow(ctx, `
+		SELECT thread_id FROM topic_agent_bindings
+		WHERE agent_id = 'coordinator' AND binding_type = 'owner'
+	`).Scan(&threadID); err != nil {
+		t.Fatalf("coordinator binding: %v", err)
+	}
+	if threadID != "777" {
+		t.Fatalf("coordinator thread = %q, want 777", threadID)
+	}
+
+	if err := b.ensureCoordinatorTopic(ctx, pool); err != nil {
+		t.Fatalf("second ensureCoordinatorTopic: %v", err)
 	}
 	if len(created) != 1 {
 		t.Fatalf("created topics after second pass = %v, want still one", created)

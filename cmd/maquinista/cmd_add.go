@@ -21,6 +21,11 @@ var (
 	addBody             string
 	addStatus           string
 	addRequiresApproval bool
+	addOriginChannel    string
+	addOriginThreadID   string
+	addOriginInboxID    string
+	addOwnerAgentID     string
+	addOriginChatID     int64
 )
 
 var addCmd = &cobra.Command{
@@ -55,8 +60,44 @@ var addCmd = &cobra.Command{
 			metadata, _ = json.Marshal(m)
 		}
 
-		if err := db.CreateTask(pool, id, title, addBody, addPriority, projPtr, metadata, addRequiresApproval); err != nil {
+		// ADR-0027 origin/owner stamps are written in the insert itself, so an
+		// invalid stamp cannot leave a half-created ready task behind. A
+		// non-empty --origin-inbox-id is an idempotency key: retrying the same
+		// ask returns the existing task instead of creating a duplicate.
+		var origin *db.TaskOrigin
+		if addOriginChannel != "" || addOriginChatID != 0 || addOriginThreadID != "" ||
+			addOriginInboxID != "" || addOwnerAgentID != "" {
+			owner, err := resolveOwnerAgentToken(addOwnerAgentID)
+			if err != nil {
+				return err
+			}
+			var chatID *int64
+			if addOriginChatID != 0 {
+				chatID = &addOriginChatID
+			}
+			var inboxID *string
+			if addOriginInboxID != "" {
+				inboxID = &addOriginInboxID
+			}
+			origin = &db.TaskOrigin{
+				Channel:      addOriginChannel,
+				ChatID:       chatID,
+				ThreadID:     addOriginThreadID,
+				InboxID:      inboxID,
+				OwnerAgentID: owner,
+			}
+		}
+
+		id, created, err := db.CreateTaskWithOrigin(pool, id, title, addBody, addPriority,
+			projPtr, metadata, addRequiresApproval, origin)
+		if err != nil {
 			return err
+		}
+		if !created {
+			// The origin inbox already owns a task (intake retry): report the
+			// existing id so the caller defers to the same task.
+			fmt.Printf("Task already exists for this ask: %s\n", id)
+			return nil
 		}
 
 		// Add dependencies.
@@ -106,6 +147,11 @@ func init() {
 	addCmd.Flags().StringVar(&addBody, "body", "", "task body/specification")
 	addCmd.Flags().StringVar(&addStatus, "status", "ready", "initial task status: ready, draft")
 	addCmd.Flags().BoolVar(&addRequiresApproval, "requires-approval", false, "require human approval before execution")
+	addCmd.Flags().StringVar(&addOriginChannel, "origin-channel", "", "origin channel (telegram | dashboard | …)")
+	addCmd.Flags().Int64Var(&addOriginChatID, "origin-chat-id", 0, "origin Telegram chat id")
+	addCmd.Flags().StringVar(&addOriginThreadID, "origin-thread-id", "", "origin Telegram thread id")
+	addCmd.Flags().StringVar(&addOriginInboxID, "origin-inbox-id", "", "origin agent_inbox row UUID")
+	addCmd.Flags().StringVar(&addOwnerAgentID, "owner-agent", "", "durable owner agent id (specialist the coordinator defers to)")
 	rootCmd.AddCommand(addCmd)
 }
 

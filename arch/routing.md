@@ -36,6 +36,17 @@ The tier-3 spawn id (`t-<chatID>-<threadID>`) is deterministic so
 re-spawning the same topic always reuses the same agent row and its
 conversation history.
 
+The **Coordinator** topic (ADR-0027 Option A) is an ordinary tier-2 owner
+binding to the persistent `coordinator` agent seeded by migration 064. Its
+topic is minted by the provisioner with the display name `Coordinator`; the
+agent turns each ask into exactly one task (origin + owner stamped) and
+defers via the existing A2A mention path. The dashboard chat pane reaches
+the same agent row and the same `agent_inbox`. Unlike ephemeral user agents,
+the coordinator's binding is exempt from `closeOrphanedTopics`: a spawn
+readiness failure may mark the row `dead`, but closing the topic would
+permanently remove the intake surface (the row is not resurrected by pane
+reconcile).
+
 ## Per-user concurrent session cap (tier-3 guard)
 
 Before a tier-3 spawn brings a new pane up, `routing.CheckSessionCap`

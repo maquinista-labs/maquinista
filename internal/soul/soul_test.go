@@ -108,8 +108,11 @@ func TestCreateFromTemplate_NoDefault_FallsBackToAgentID(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	// Operator deleted the default template.
-	if _, err := pool.Exec(ctx, `DELETE FROM soul_templates`); err != nil {
+	// Operator deleted the default template. Scope the delete to the default
+	// row: migrations 064+ clone templates into agent_souls (the seeded
+	// coordinator), and those clones reference their template, so deleting the
+	// whole catalog would be an FK violation rather than the intended state.
+	if _, err := pool.Exec(ctx, `DELETE FROM soul_templates WHERE is_default`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := pool.Exec(ctx, `

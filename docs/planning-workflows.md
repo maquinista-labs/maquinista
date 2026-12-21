@@ -100,7 +100,9 @@ User: /plan release
 **Flow (CLI):**
 ```
 maquinista add "Optimize DB query" --priority 8 --after task-abc --requires-approval
-  → db.CreateTask() — status="ready" by default, or "draft" with --status draft
+  → db.CreateTaskWithOrigin() — inserts the task + ADR-0027 origin/owner stamps atomically,
+    status="ready" by default or "draft" with --status draft; --origin-inbox-id is an
+    idempotency key (a retry reports the existing task instead of inserting a duplicate)
   → db.AddDependency() for each --after
 ```
 

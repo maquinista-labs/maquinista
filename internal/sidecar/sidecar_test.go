@@ -405,3 +405,76 @@ func mustExec(t *testing.T, pool *pgxpool.Pool, sql string, args ...any) {
 		t.Fatal(err)
 	}
 }
+
+// TestInboxPromptText_CoordinatorOriginEnvelope (MAQ-441): the coordinator
+// receives the inbox origin as a header only for a real user ask. System
+// catch-up rows and relayed A2A messages keep text-only drives so they do not
+// masquerade as tasks to classify.
+func TestInboxPromptText_CoordinatorOriginEnvelope(t *testing.T) {
+	const plain = "please fix"
+	ask := func() mailbox.InboxRow {
+		return mailbox.InboxRow{
+			ID:             uuid.MustParse("11111111-1111-1111-1111-111111111111"),
+			AgentID:        "coordinator",
+			FromKind:       "user",
+			OriginChannel:  ptrString("telegram"),
+			OriginThreadID: ptrString("42"),
+			OriginChatID:   ptrInt64(-1001),
+			Content:        []byte(`{"type":"text","text":"please fix"}`),
+		}
+	}
+
+	want := "[origin: channel=telegram chat_id=-1001 thread_id=42 inbox_id=11111111-1111-1111-1111-111111111111]\n\nplease fix"
+	if got := inboxPromptText(ask()); got != want {
+		t.Errorf("coordinator user ask = %q, want %q", got, want)
+	}
+
+	row := ask()
+	row.AgentID = "alpha"
+	if got := inboxPromptText(row); got != plain {
+		t.Errorf("non-coordinator prompt = %q, want text only", got)
+	}
+
+	row = ask()
+	row.FromKind = "system"
+	row.OriginChannel = ptrString("task")
+	row.OriginThreadID = nil
+	if got := inboxPromptText(row); got != plain {
+		t.Errorf("system catch-up prompt = %q, want text only", got)
+	}
+
+	row = ask()
+	row.FromKind = "agent"
+	row.OriginChannel = nil
+	row.OriginThreadID = nil
+	if got := inboxPromptText(row); got != plain {
+		t.Errorf("relayed A2A prompt = %q, want text only", got)
+	}
+
+	row = ask()
+	row.OriginThreadID = nil
+	want = "[origin: channel=telegram chat_id=-1001 thread_id= inbox_id=11111111-1111-1111-1111-111111111111]\n\nplease fix"
+	if got := inboxPromptText(row); got != want {
+		t.Errorf("user ask without thread = %q, want %q", got, want)
+	}
+
+	// Dashboard asks carry a channel but no Telegram chat/thread; the inbox id
+	// still travels so the typed task surface can converge on a retried ask.
+	row = ask()
+	row.OriginChannel = ptrString("dashboard")
+	row.OriginChatID = nil
+	row.OriginThreadID = nil
+	want = "[origin: channel=dashboard chat_id= thread_id= inbox_id=11111111-1111-1111-1111-111111111111]\n\nplease fix"
+	if got := inboxPromptText(row); got != want {
+		t.Errorf("dashboard ask = %q, want %q", got, want)
+	}
+
+	row = ask()
+	row.OriginChannel = nil
+	if got := inboxPromptText(row); got != plain {
+		t.Errorf("user ask without channel = %q, want text only", got)
+	}
+}
+
+func ptrString(s string) *string { return &s }
+func ptrInt64(n int64) *int64    { return &n }

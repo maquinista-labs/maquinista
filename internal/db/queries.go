@@ -136,14 +136,86 @@ type TreeNode struct {
 	Children []*TreeNode
 }
 
-// CreateTask inserts a new task.
+// CreateTask inserts a new task without ADR-0027 origin stamps.
 func CreateTask(pool *pgxpool.Pool, id, title, body string, priority int, projectID *string, metadata json.RawMessage, requiresApproval bool) error {
-	_, err := pool.Exec(context.Background(), `
-		INSERT INTO tasks (id, title, body, priority, project_id, metadata, requires_approval)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
-	`, id, title, body, priority, projectID, metadata, requiresApproval)
+	_, _, err := CreateTaskWithOrigin(pool, id, title, body, priority, projectID, metadata, requiresApproval, nil)
+	return err
+}
+
+// TaskOrigin holds the ADR-0027 stamps for a task created from a chat ask.
+// All fields are optional; CLI/ticket tasks pass nil. InboxID is the intake
+// idempotency key when non-NULL (uq_tasks_origin_inbox).
+type TaskOrigin struct {
+	Channel      string
+	ChatID       *int64
+	ThreadID     string
+	InboxID      *string
+	OwnerAgentID string
+}
+
+// CreateTaskWithOrigin inserts a task and its origin/owner stamps in one
+// statement. Stamping in the insert (instead of a follow-up UPDATE) means an
+// invalid UUID or owner FK cannot leave a half-created ready task behind.
+//
+// A non-NULL Origin.InboxID is an intake idempotency key: if the asking inbox
+// row already owns a task, the insert is a no-op and the existing task id is
+// returned with created=false. A retry therefore converges on the same task.
+func CreateTaskWithOrigin(pool *pgxpool.Pool, id, title, body string, priority int, projectID *string, metadata json.RawMessage, requiresApproval bool, origin *TaskOrigin) (taskID string, created bool, err error) {
+	if origin == nil {
+		origin = &TaskOrigin{}
+	}
+
+	err = pool.QueryRow(context.Background(), `
+		INSERT INTO tasks
+			(id, title, body, priority, project_id, metadata, requires_approval,
+			 origin_channel, origin_chat_id, origin_thread_id, origin_inbox_id,
+			 owner_agent_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7,
+		        NULLIF($8, ''), $9, NULLIF($10, ''), NULLIF($11, '')::uuid,
+		        NULLIF($12, ''))
+		ON CONFLICT (origin_inbox_id) WHERE origin_inbox_id IS NOT NULL DO NOTHING
+		RETURNING id
+	`, id, title, body, priority, projectID, metadata, requiresApproval,
+		origin.Channel, origin.ChatID, origin.ThreadID, origin.InboxID,
+		origin.OwnerAgentID).Scan(&taskID)
+	if err == nil {
+		return taskID, true, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return "", false, fmt.Errorf("creating task: %w", err)
+	}
+
+	// The origin-inbox unique index fired: this ask already has a task.
+	if origin.InboxID == nil || *origin.InboxID == "" {
+		return "", false, errors.New("creating task: no row returned")
+	}
+	if err := pool.QueryRow(context.Background(), `
+		SELECT id FROM tasks WHERE origin_inbox_id = NULLIF($1, '')::uuid
+	`, *origin.InboxID).Scan(&taskID); err != nil {
+		return "", false, fmt.Errorf("looking up task for origin inbox: %w", err)
+	}
+	return taskID, false, nil
+}
+
+// SetTaskOrigin stamps ADR-0027 origin/owner fields on an existing task.
+// A missing task is an error: callers must not report a successful stamp for
+// a row that does not exist. `maquinista add` now uses CreateTaskWithOrigin
+// (atomic insert + stamp); this remains for callers that stamp after insert.
+func SetTaskOrigin(pool *pgxpool.Pool, id, channel string, chatID *int64, threadID string, inboxID *string, ownerAgentID string) error {
+	tag, err := pool.Exec(context.Background(), `
+		UPDATE tasks
+		SET origin_channel   = NULLIF($2, ''),
+		    origin_chat_id   = $3,
+		    origin_thread_id = NULLIF($4, ''),
+		    origin_inbox_id  = NULLIF($5, '')::uuid,
+		    owner_agent_id   = NULLIF($6, '')
+		WHERE id = $1
+	`, id, channel, chatID, threadID, inboxID, ownerAgentID)
 	if err != nil {
-		return fmt.Errorf("creating task: %w", err)
+		return fmt.Errorf("setting task origin: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("setting task origin: no task %q", id)
 	}
 	return nil
 }
