@@ -83,6 +83,13 @@ origin delivery.
    row id in `ActiveInboxMap[agentID]`, sends the text to the agent's tmux
    window via `SendKeysWithDelay`, then acks the row.
 
+   The sidecar prefixes the **coordinator**'s turn with a one-line origin
+   header (`[origin: channel=… chat_id=… thread_id=… inbox_id=…]`), because
+   the intake contract (ADR-0027) stamps those exact values onto the task
+   row and an LLM cannot recover the inbox UUID from the text. Other agents
+   keep the historical text-only drive; routed A2A content is never
+   rewritten (ADR-0018 D1).
+
 3. **Respond** — Claude runs inside tmux, produces transcript output. The
    monitor's transcript tailer sees the assistant turn, calls
    `OutboxWriter`, which appends a row to `agent_outbox`. It reads

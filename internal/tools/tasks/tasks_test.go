@@ -642,3 +642,56 @@ func TestMarkMerged_CapturesRunLogExactlyOnce(t *testing.T) {
 		t.Error("MarkMerged on unknown task should fail")
 	}
 }
+
+// TestCreateTask_OriginAndOwner (MAQ-441): the typed task surface stores the
+// ADR-0027 origin fields and the durable owner edge, keeping claimed_by NULL.
+func TestCreateTask_OriginAndOwner(t *testing.T) {
+	pool := setup(t)
+	ctx := context.Background()
+
+	var inboxID string
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO agent_inbox (agent_id, from_kind, origin_channel, content)
+		VALUES ('coordinator', 'user', 'telegram', '{"type":"text","text":"ask"}')
+		RETURNING id::text
+	`).Scan(&inboxID); err != nil {
+		t.Fatalf("insert inbox: %v", err)
+	}
+
+	chatID := int64(-1001)
+	if err := CreateTask(ctx, pool, Task{
+		ID: "coord-task", Title: "ask", Status: "ready",
+		OriginChannel: "telegram", OriginChatID: &chatID,
+		OriginThreadID: "42", OriginInboxID: &inboxID,
+		OwnerAgentID: "coordinator",
+	}); err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+
+	var channel, thread, owner, status string
+	var chat int64
+	var inbox string
+	if err := pool.QueryRow(ctx, `
+		SELECT origin_channel, origin_chat_id, origin_thread_id,
+		       origin_inbox_id::text, owner_agent_id, status
+		FROM tasks WHERE id='coord-task'
+	`).Scan(&channel, &chat, &thread, &inbox, &owner, &status); err != nil {
+		t.Fatalf("select origin: %v", err)
+	}
+	if channel != "telegram" || chat != chatID || thread != "42" || inbox != inboxID {
+		t.Errorf("origin = (%q,%d,%q,%q)", channel, chat, thread, inbox)
+	}
+	if owner != "coordinator" {
+		t.Errorf("owner = %q, want coordinator", owner)
+	}
+	if status != "ready" {
+		t.Errorf("status = %q, want ready", status)
+	}
+	var claimed *string
+	if err := pool.QueryRow(ctx, `SELECT claimed_by FROM tasks WHERE id='coord-task'`).Scan(&claimed); err != nil {
+		t.Fatalf("select claimed_by: %v", err)
+	}
+	if claimed != nil {
+		t.Errorf("claimed_by = %q, want NULL (owner is not the execution lease)", *claimed)
+	}
+}

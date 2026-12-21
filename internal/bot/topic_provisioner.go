@@ -32,6 +32,14 @@ func (b *Bot) RunTopicProvisioner(ctx context.Context, pool *pgxpool.Pool) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			// Coordinator first: it is a role='user' agent, so
+			// provisionMissingTopics would otherwise win the race and name the
+			// topic after the lowercase handle. ensureCoordinatorTopic binds
+			// the display name "Coordinator" once; afterwards
+			// provisionMissingTopics sees a binding and skips.
+			if err := b.ensureCoordinatorTopic(ctx, pool); err != nil {
+				log.Printf("topic provisioner (coordinator): %v", err)
+			}
 			if err := b.provisionMissingTopics(ctx, pool); err != nil {
 				log.Printf("topic provisioner: %v", err)
 			}
@@ -56,6 +64,16 @@ func (b *Bot) RunTopicProvisioner(ctx context.Context, pool *pgxpool.Pool) {
 // reconcile/sidecar semantics of that role (EX-06).
 func (b *Bot) ensurePipelineTopic(ctx context.Context, pool *pgxpool.Pool) error {
 	return b.ensureNotifierTopic(ctx, pool, pipeline.NotifyAgentID, "Pipeline", "pipeline")
+}
+
+// ensureCoordinatorTopic provisions the ADR-0027 Option A "Coordinator"
+// topic for the persistent coordinator agent (migration 064). The agent is
+// role='user', so provisionMissingTopics would also qualify — this dedicated
+// leg runs first so the human-facing topic name stays "Coordinator" instead
+// of the lowercase handle. Same owner-binding shape and EX-06 safety: the
+// topic is only minted once and the row is never swept by pane liveness.
+func (b *Bot) ensureCoordinatorTopic(ctx context.Context, pool *pgxpool.Pool) error {
+	return b.ensureNotifierTopic(ctx, pool, "coordinator", "Coordinator", "coordinator")
 }
 
 // ensureOperatorQueueTopic provisions the ADR-0017 §2 Operator queue topic
@@ -128,10 +146,15 @@ func (b *Bot) provisionMissingTopics(ctx context.Context, pool *pgxpool.Pool) er
 	userID := fmt.Sprintf("%d", b.config.AllowedUsers[0])
 
 	// Agents that are active (not archived/dead) and have no owner binding.
+	// The coordinator is excluded: ensureCoordinatorTopic above owns its
+	// human-facing "Coordinator" topic. Without this, a transient failure
+	// creating that topic would let this pass mint a lowercase-handle topic
+	// in the same tick, and the dedicated leg would never rename it.
 	rows, err := pool.Query(ctx, `
 		SELECT a.id, COALESCE(NULLIF(a.handle,''), a.id)
 		FROM agents a
 		WHERE a.role = 'user'
+		  AND a.id <> 'coordinator'
 		  AND a.task_id IS NULL
 		  AND a.status NOT IN ('archived', 'dead')
 		  AND a.stop_requested = FALSE

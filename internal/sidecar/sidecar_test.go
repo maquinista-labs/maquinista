@@ -405,3 +405,29 @@ func mustExec(t *testing.T, pool *pgxpool.Pool, sql string, args ...any) {
 		t.Fatal(err)
 	}
 }
+
+// TestInboxPromptText_CoordinatorOriginEnvelope (MAQ-441): the coordinator
+// receives the inbox origin as a header; other agents keep text-only drives.
+func TestInboxPromptText_CoordinatorOriginEnvelope(t *testing.T) {
+	row := mailbox.InboxRow{
+		ID:             uuid.MustParse("11111111-1111-1111-1111-111111111111"),
+		AgentID:        "coordinator",
+		OriginChannel:  ptrString("telegram"),
+		OriginThreadID: ptrString("42"),
+		OriginChatID:   ptrInt64(-1001),
+		Content:        []byte(`{"type":"text","text":"please fix"}`),
+	}
+	got := inboxPromptText(row)
+	want := "[origin: channel=telegram chat_id=-1001 thread_id=42 inbox_id=11111111-1111-1111-1111-111111111111]\n\nplease fix"
+	if got != want {
+		t.Errorf("coordinator prompt = %q, want %q", got, want)
+	}
+
+	row.AgentID = "alpha"
+	if got := inboxPromptText(row); got != "please fix" {
+		t.Errorf("non-coordinator prompt = %q, want text only", got)
+	}
+}
+
+func ptrString(s string) *string { return &s }
+func ptrInt64(n int64) *int64   { return &n }

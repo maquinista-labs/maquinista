@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/maquinista-labs/maquinista/internal/routing"
 	"github.com/maquinista-labs/maquinista/internal/tools/tasks"
 	"github.com/spf13/cobra"
 )
@@ -12,7 +13,10 @@ var tasksCmd = &cobra.Command{Use: "tasks", Short: "Typed task DAG ops for skill
 
 var (
 	tasksCreateID, tasksCreateTitle, tasksCreateBody, tasksCreateRole, tasksCreateWorktree string
-	tasksDepChild, tasksDepParent                                                         string
+	tasksCreateOriginChannel, tasksCreateOriginThreadID, tasksCreateOriginInboxID          string
+	tasksCreateOwnerAgentID, tasksCreateStatus                                             string
+	tasksCreateOriginChatID                                                                int64
+	tasksDepChild, tasksDepParent                                                          string
 	tasksPRID, tasksPRURL                                                                  string
 	tasksMarkID                                                                            string
 )
@@ -24,12 +28,34 @@ var tasksCreateCmd = &cobra.Command{
 		if err := connectDB(); err != nil {
 			return err
 		}
+		// Owner is a durable agent id. Accept a handle too (the coordinator
+		// often knows the specialist by @handle) and resolve it before the FK.
+		owner := tasksCreateOwnerAgentID
+		if owner != "" {
+			canonical, err := routing.ResolveAgentByToken(context.Background(), pool, owner)
+			if err != nil {
+				return fmt.Errorf("resolve owner agent %q: %w", owner, err)
+			}
+			if canonical != "" {
+				owner = canonical
+			}
+		}
 		t := tasks.Task{
 			ID: tasksCreateID, Title: tasksCreateTitle, Body: tasksCreateBody,
 			Role: tasksCreateRole,
+			OriginChannel:  tasksCreateOriginChannel,
+			OriginThreadID: tasksCreateOriginThreadID,
+			OwnerAgentID:   owner,
+			Status:         tasksCreateStatus,
 		}
 		if tasksCreateWorktree != "" {
 			t.WorktreePath = &tasksCreateWorktree
+		}
+		if tasksCreateOriginChatID != 0 {
+			t.OriginChatID = &tasksCreateOriginChatID
+		}
+		if tasksCreateOriginInboxID != "" {
+			t.OriginInboxID = &tasksCreateOriginInboxID
 		}
 		return tasks.CreateTask(context.Background(), pool, t)
 	},
@@ -124,6 +150,12 @@ func init() {
 	tasksCreateCmd.Flags().StringVar(&tasksCreateBody, "body", "", "")
 	tasksCreateCmd.Flags().StringVar(&tasksCreateRole, "role", "executor", "")
 	tasksCreateCmd.Flags().StringVar(&tasksCreateWorktree, "worktree", "", "")
+	tasksCreateCmd.Flags().StringVar(&tasksCreateOriginChannel, "origin-channel", "", "origin channel (telegram | dashboard | …)")
+	tasksCreateCmd.Flags().Int64Var(&tasksCreateOriginChatID, "origin-chat-id", 0, "origin Telegram chat id")
+	tasksCreateCmd.Flags().StringVar(&tasksCreateOriginThreadID, "origin-thread-id", "", "origin Telegram thread id")
+	tasksCreateCmd.Flags().StringVar(&tasksCreateOriginInboxID, "origin-inbox-id", "", "origin agent_inbox row UUID")
+	tasksCreateCmd.Flags().StringVar(&tasksCreateOwnerAgentID, "owner-agent", "", "durable owner agent id (specialist the coordinator defers to)")
+	tasksCreateCmd.Flags().StringVar(&tasksCreateStatus, "status", "", "initial status (ready | draft | …); empty keeps pending")
 
 	tasksAddDepCmd.Flags().StringVar(&tasksDepChild, "child", "", "")
 	tasksAddDepCmd.Flags().StringVar(&tasksDepParent, "parent", "", "")

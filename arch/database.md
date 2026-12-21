@@ -35,7 +35,7 @@ All consumers use `LISTEN` + a poll fallback (10 s) so a missed `NOTIFY`
 
 | Table | Purpose |
 |-------|---------|
-| `agents` | One row per agent; status, tmux_window, runner_type, workspace, last_transcript_at (liveness, MAQ-9), last_turn_end_at + turn_end_nudged (ADR-0008 completion contract), owner_user_id (MAQ-383 canonical agent→owner edge, sticky across unbind/demotion) |
+| `agents` | One row per agent; status, tmux_window, runner_type, workspace, last_transcript_at (liveness, MAQ-9), last_turn_end_at + turn_end_nudged (ADR-0008 completion contract), owner_user_id (MAQ-383 canonical agent→owner edge, sticky across unbind/demotion). Migration 064 seeds the persistent `coordinator` intake agent (ADR-0027 Option A) as a normal role='user' row |
 | `users` | Membership identities (MAQ-383): Telegram users, the `owner` fallback, and dashboard operators (`dashboard:<username>` linked to `operator_credentials`). The `membership_agent_owner` trigger keeps `agents.owner_user_id` synced from owner bindings |
 | `agent_turn_costs` | Per-turn token usage from runner usage events (monitor `CaptureTurn`); usd_cents frozen at insert time from `model_rates` |
 | `model_rates` | USD-cents per million tokens per model, versioned by `effective_from`; `v_model_rates_current` exposes the latest row per model |

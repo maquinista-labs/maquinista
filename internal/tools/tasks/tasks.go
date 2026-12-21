@@ -26,10 +26,29 @@ type Task struct {
 	ProjectID    *string
 	Role         string // 'executor' | 'implementor' | 'planner' | …
 	WorktreePath *string
+
+	// Origin links the task back to the chat ask that produced it (ADR-0027).
+	// All fields are optional: ticket-bridge and CLI tasks have no chat
+	// origin. OriginInboxID references agent_inbox(id).
+	OriginChannel  string
+	OriginChatID   *int64
+	OriginThreadID string
+	OriginInboxID  *string
+
+	// OwnerAgentID is the durable owner (the specialist the coordinator
+	// defers to). It is distinct from claimed_by, the transient execution
+	// lease. Empty leaves the column NULL.
+	OwnerAgentID string
+
+	// Status is the initial task status. Empty leaves the DB default
+	// ('pending'); intake uses 'ready' so the task is claimable after the
+	// coordinator creates it.
+	Status string
 }
 
 // CreateTask inserts a task row. Role='implementor' requires WorktreePath
 // since the implementor spawn depends on it (§D.3). Title cannot be empty.
+// Origin/owner fields are nullable and stored first-class per ADR-0027.
 func CreateTask(ctx context.Context, pool *pgxpool.Pool, t Task) error {
 	if strings.TrimSpace(t.Title) == "" {
 		return errors.New("title required")
@@ -41,9 +60,17 @@ func CreateTask(ctx context.Context, pool *pgxpool.Pool, t Task) error {
 		return errors.New("worktree_path required when role=implementor")
 	}
 	_, err := pool.Exec(ctx, `
-		INSERT INTO tasks (id, title, body, priority, project_id, worktree_path, metadata)
-		VALUES ($1, $2, $3, COALESCE(NULLIF($4, 0), 5), $5, $6, jsonb_build_object('role', $7::text))
-	`, t.ID, t.Title, t.Body, t.Priority, t.ProjectID, t.WorktreePath, t.Role)
+		INSERT INTO tasks
+			(id, title, body, priority, project_id, worktree_path, metadata,
+			 origin_channel, origin_chat_id, origin_thread_id, origin_inbox_id,
+			 owner_agent_id, status)
+		VALUES ($1, $2, $3, COALESCE(NULLIF($4, 0), 5), $5, $6,
+		        jsonb_build_object('role', $7::text),
+		        NULLIF($8, ''), $9, NULLIF($10, ''), NULLIF($11, '')::uuid, NULLIF($12, ''),
+		        COALESCE(NULLIF($13, ''), 'pending'))
+	`, t.ID, t.Title, t.Body, t.Priority, t.ProjectID, t.WorktreePath, t.Role,
+		t.OriginChannel, t.OriginChatID, t.OriginThreadID, t.OriginInboxID,
+		t.OwnerAgentID, t.Status)
 	if err != nil {
 		return fmt.Errorf("insert task: %w", err)
 	}

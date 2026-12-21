@@ -148,6 +148,25 @@ func CreateTask(pool *pgxpool.Pool, id, title, body string, priority int, projec
 	return nil
 }
 
+// SetTaskOrigin stamps ADR-0027 origin/owner fields on an existing task.
+// Used by `maquinista add` (the typed CLI path that creates a ready task);
+// `maquinista tasks create` writes them in the insert itself.
+func SetTaskOrigin(pool *pgxpool.Pool, id, channel string, chatID *int64, threadID string, inboxID *string, ownerAgentID string) error {
+	_, err := pool.Exec(context.Background(), `
+		UPDATE tasks
+		SET origin_channel   = NULLIF($2, ''),
+		    origin_chat_id   = $3,
+		    origin_thread_id = NULLIF($4, ''),
+		    origin_inbox_id  = NULLIF($5, '')::uuid,
+		    owner_agent_id   = NULLIF($6, '')
+		WHERE id = $1
+	`, id, channel, chatID, threadID, inboxID, ownerAgentID)
+	if err != nil {
+		return fmt.Errorf("setting task origin: %w", err)
+	}
+	return nil
+}
+
 // SetTaskStatus sets a task's status directly.
 func SetTaskStatus(pool *pgxpool.Pool, id, status string) error {
 	_, err := pool.Exec(context.Background(), `

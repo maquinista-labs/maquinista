@@ -213,7 +213,7 @@ func (s *SidecarRunner) processOneInbox(ctx context.Context) (bool, error) {
 		s.cfg.OnClaim(s.cfg.AgentID, row.ID.String())
 	}
 
-	text := extractInboxText(row.Content)
+	text := inboxPromptText(row)
 	// MAQ-324: capture the transcript watermark BEFORE the drive, so the
 	// first-token watch can tell "the model responded" (any watermark
 	// advance — including one racing the drive) from "hung before the first
@@ -341,4 +341,37 @@ func extractInboxText(content []byte) string {
 		}
 	}
 	return string(content)
+}
+
+// CoordinatorAgentID is the one persistent intake agent seeded by migration
+// 064. Its prompt contract reads the origin header below to stamp tasks:
+// the LLM cannot reconstruct a Telegram chat/thread or inbox UUID from the
+// message text alone.
+const CoordinatorAgentID = "coordinator"
+
+// inboxPromptText prefixes the origin envelope for the coordinator only.
+// Other agents keep the historical text-only drive (the envelope is intake
+// metadata, not an A2A protocol directive — ADR-0018 D1 still governs
+// routed content).
+func inboxPromptText(row mailbox.InboxRow) string {
+	text := extractInboxText(row.Content)
+	if row.AgentID != CoordinatorAgentID {
+		return text
+	}
+	channel := ""
+	if row.OriginChannel != nil {
+		channel = *row.OriginChannel
+	}
+	threadID := ""
+	if row.OriginThreadID != nil {
+		threadID = *row.OriginThreadID
+	}
+	chatID := ""
+	if row.OriginChatID != nil {
+		chatID = fmt.Sprintf("%d", *row.OriginChatID)
+	}
+	envelope := fmt.Sprintf(
+		"[origin: channel=%s chat_id=%s thread_id=%s inbox_id=%s]",
+		channel, chatID, threadID, row.ID.String())
+	return envelope + "\n\n" + text
 }

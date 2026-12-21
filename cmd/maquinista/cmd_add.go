@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"unicode"
 
 	"github.com/maquinista-labs/maquinista/internal/db"
+	"github.com/maquinista-labs/maquinista/internal/routing"
 	"github.com/spf13/cobra"
 )
 
@@ -21,6 +23,11 @@ var (
 	addBody             string
 	addStatus           string
 	addRequiresApproval bool
+	addOriginChannel    string
+	addOriginThreadID   string
+	addOriginInboxID    string
+	addOwnerAgentID     string
+	addOriginChatID     int64
 )
 
 var addCmd = &cobra.Command{
@@ -57,6 +64,34 @@ var addCmd = &cobra.Command{
 
 		if err := db.CreateTask(pool, id, title, addBody, addPriority, projPtr, metadata, addRequiresApproval); err != nil {
 			return err
+		}
+
+		// ADR-0027 origin/owner stamps on the typed `add` path. Owner accepts
+		// a handle and resolves to the canonical agent id before the FK.
+		if addOriginChannel != "" || addOriginChatID != 0 || addOriginThreadID != "" ||
+			addOriginInboxID != "" || addOwnerAgentID != "" {
+			owner := addOwnerAgentID
+			if owner != "" {
+				canonical, err := routing.ResolveAgentByToken(context.Background(), pool, owner)
+				if err != nil {
+					return fmt.Errorf("resolve owner agent %q: %w", owner, err)
+				}
+				if canonical != "" {
+					owner = canonical
+				}
+			}
+			var chatID *int64
+			if addOriginChatID != 0 {
+				chatID = &addOriginChatID
+			}
+			var inboxID *string
+			if addOriginInboxID != "" {
+				inboxID = &addOriginInboxID
+			}
+			if err := db.SetTaskOrigin(pool, id, addOriginChannel, chatID,
+				addOriginThreadID, inboxID, owner); err != nil {
+				return err
+			}
 		}
 
 		// Add dependencies.
@@ -106,6 +141,11 @@ func init() {
 	addCmd.Flags().StringVar(&addBody, "body", "", "task body/specification")
 	addCmd.Flags().StringVar(&addStatus, "status", "ready", "initial task status: ready, draft")
 	addCmd.Flags().BoolVar(&addRequiresApproval, "requires-approval", false, "require human approval before execution")
+	addCmd.Flags().StringVar(&addOriginChannel, "origin-channel", "", "origin channel (telegram | dashboard | …)")
+	addCmd.Flags().Int64Var(&addOriginChatID, "origin-chat-id", 0, "origin Telegram chat id")
+	addCmd.Flags().StringVar(&addOriginThreadID, "origin-thread-id", "", "origin Telegram thread id")
+	addCmd.Flags().StringVar(&addOriginInboxID, "origin-inbox-id", "", "origin agent_inbox row UUID")
+	addCmd.Flags().StringVar(&addOwnerAgentID, "owner-agent", "", "durable owner agent id (specialist the coordinator defers to)")
 	rootCmd.AddCommand(addCmd)
 }
 
