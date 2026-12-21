@@ -215,7 +215,7 @@ func ExecuteOperatorAction(ctx context.Context, pool *pgxpool.Pool, deps Operato
 			log.Printf("pipeline: operator action %s/%s: burst probe: %v", req.TaskID, verb, rerr)
 		} else if recent != nil {
 			recent.Result = "duplicate"
-			return recent, nil
+			return *recent, nil
 		}
 	}
 
