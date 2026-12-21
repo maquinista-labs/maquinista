@@ -123,6 +123,15 @@ func TestDetectConnectionErrors_FiresOncePerRun(t *testing.T) {
 	if journal != 1 {
 		t.Fatalf("task_context connection-error rows = %d, want 1", journal)
 	}
+	var cause string
+	if err := pool.QueryRow(context.Background(), `
+		SELECT cause FROM task_context
+		WHERE task_id='task-conn-1' AND content LIKE 'connection-error:%'`).Scan(&cause); err != nil {
+		t.Fatalf("read journal cause: %v", err)
+	}
+	if cause != "egress_loss" {
+		t.Fatalf("connection-error cause = %q, want egress_loss (MAQ-427 hand-off)", cause)
+	}
 	if err := pool.QueryRow(context.Background(), `
 		SELECT count(*) FROM agent_outbox WHERE agent_id='pipeline' AND content->>'text' LIKE '%Connection error%'`).Scan(&outbox); err != nil {
 		t.Fatalf("count pipeline outbox: %v", err)

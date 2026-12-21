@@ -172,6 +172,18 @@ func releaseMergerLock(ctx context.Context, pool *pgxpool.Pool, taskID, agentID 
 	}
 }
 
+// releaseMergerLockTx is the transaction-scoped form used by retire cleanup:
+// the egress re-drive must free the dead merger's lock in the SAME tx as the
+// guarded retire, so a fresh merger can acquire it on the next dispatch tick.
+func releaseMergerLockTx(ctx context.Context, tx pgx.Tx, taskID, agentID string) error {
+	if agentID == "" {
+		_, err := tx.Exec(ctx, `DELETE FROM merger_locks WHERE task_id = $1`, taskID)
+		return err
+	}
+	_, err := tx.Exec(ctx, `DELETE FROM merger_locks WHERE task_id = $1 AND agent_id = $2`, taskID, agentID)
+	return err
+}
+
 // mergerLockActive reports whether a merger leg still owns the task with a
 // heartbeat inside the stale bound. The merge processor treats this like a
 // live merger episode: it must not touch the worktree underneath it.

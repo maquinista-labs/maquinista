@@ -156,6 +156,16 @@ const (
 	// known at drive time, not after a transcript window, so the sidecar
 	// writes the observation immediately and the inbox row owns the retry.
 	CausePromptParked = "prompt_parked"
+	// CauseEgressLoss: the monitor observed a sustained assistant
+	// connection-error run in the transcript tail (MAQ-357/MAQ-427) — the
+	// guest's upstream LLM egress is unreachable and the leg is burning
+	// retries without progress. Unlike first_token_stall this is known WHILE
+	// the leg is still alive, so the egress pass retires it immediately
+	// instead of waiting out the freeze bound. The first egress retire
+	// re-drives the leg once (same round/episode); a second loss in the same
+	// episode stops the task as an explicit infrastructure failure. Egress
+	// retires never consume the true-freeze respawn budget.
+	CauseEgressLoss = "egress_loss"
 )
 
 // FreezeCauseOf classifies a frozen agent from its monitor-written
@@ -322,21 +332,51 @@ func CountStallRetries(ctx context.Context, pool *pgxpool.Pool, taskID, prefix s
 	return n, err
 }
 
+// EgressRetryCap bounds the egress-loss re-drive: one fresh leg gets one
+// chance to recover; a second egress loss in the same episode is a terminal
+// infrastructure failure. One is enough because the loss is per-leg and
+// intermittent (other legs on the same host kept completing verdicts), so a
+// re-drive exercises a new leg while a second identical loss names a
+// persistent leg/route failure rather than a transient slice.
+const EgressRetryCap = 1
+
+// CountEgressRetries counts prior egress-loss watchdog retires for one arm
+// episode (round-scoped prefix for reviewer/fixer, task for implementor).
+// The cap is separate from both the true-freeze budget and the first-token
+// stall budget: an egress loss is neither lost work nor a silent model.
+func CountEgressRetries(ctx context.Context, pool *pgxpool.Pool, taskID, prefix string) (int, error) {
+	var n int
+	err := pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM task_context
+		WHERE task_id = $1 AND kind = 'observation'
+		  AND content LIKE $2 || '%' AND cause = $3
+	`, taskID, prefix, CauseEgressLoss).Scan(&n)
+	return n, err
+}
+
 // StopInfraTx terminates a task for an exhausted infrastructure retry budget
 // inside a freeze retire's tx (MAQ-361): status failed (never pending_approval
 // / Needs Human), the explicit infra reason in task_context, and metadata
 // stop_reason=infra so the board mirror does not fabricate Needs Human. The
 // task stopped without a VERDICT — the verdict row says so explicitly.
 func StopInfraTx(ctx context.Context, tx pgx.Tx, taskID, fromStatus, why string) error {
+	return StopInfraCauseTx(ctx, tx, taskID, fromStatus, CauseFirstTokenStall, why)
+}
+
+// StopInfraCauseTx is StopInfraTx with the infrastructure class named in
+// metadata (egress_loss vs first_token_stall), so the board mirror and
+// diagnostics can tell an upstream-egress failure from a model-boundary
+// hang. The stop is still status failed, never a reviewer verdict.
+func StopInfraCauseTx(ctx context.Context, tx pgx.Tx, taskID, fromStatus, cause, why string) error {
 	tag, err := tx.Exec(ctx, `
 		UPDATE tasks
 		SET status = 'failed',
 		    claimed_by = NULL,
 		    claimed_at = NULL,
 		    metadata = COALESCE(metadata, '{}'::jsonb) ||
-		               '{"stop_reason":"infra","infra_cause":"first_token_stall"}'::jsonb
+		               jsonb_build_object('stop_reason', 'infra', 'infra_cause', $3::text)
 		WHERE id = $1 AND status = $2
-	`, taskID, fromStatus)
+	`, taskID, fromStatus, cause)
 	if err != nil {
 		return err
 	}

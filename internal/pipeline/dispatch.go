@@ -327,6 +327,13 @@ func RunDispatch(ctx context.Context, pool *pgxpool.Pool, cfg DispatchConfig, sp
 		if err := mergerVerdictPass(ctx, pool, cfg.SessionName, killWindow, fan); err != nil {
 			log.Printf("pipeline: dispatch: merger verdict pass: %v", err)
 		}
+		// MAQ-427: turn the monitor's fresh egress-loss signal into a leg
+		// transition before the freeze watchdog can burn the respawn budget.
+		// Runs after the verdict passes so a verdict that landed before the
+		// loss is still counted.
+		if err := egressPass(ctx, pool, cfg.SessionName, killWindow); err != nil {
+			log.Printf("pipeline: dispatch: egress pass: %v", err)
+		}
 		if err := mergerWatchdogPass(ctx, pool, cfg.IdleAfter, cfg.SpawnGrace, cfg.SessionName, killWindow, fan); err != nil {
 			log.Printf("pipeline: dispatch: merger watchdog pass: %v", err)
 		}
@@ -937,9 +944,9 @@ func dispatchReviewerRound(ctx context.Context, pool *pgxpool.Pool, g GhRunner, 
 			return round, err
 		}
 		notifyTaskf(ctx, pool, taskID,
-			"👀 Review re-dispatched — %s: code review round %d — the previous leg hung before the model responded; no new round burned.",
+			"👀 Review re-dispatched — %s: code review round %d — the previous leg failed before delivering a verdict (LLM boundary/egress); no new round burned.",
 			TaskTitle(ctx, pool, taskID), round)
-		log.Printf("pipeline: dispatch: re-issued reviewer %s for task %s round %d (first-token-stall respawn — review_rounds untouched)", agentID, taskID, round)
+		log.Printf("pipeline: dispatch: re-issued reviewer %s for task %s round %d (infrastructure respawn — review_rounds untouched)", agentID, taskID, round)
 		return round, nil
 	}
 	return recordReviewRound(ctx, pool, g, agentID, taskID)
@@ -949,9 +956,11 @@ func dispatchReviewerRound(ctx context.Context, pool *pgxpool.Pool, g GhRunner, 
 // re-issue the CURRENT round (reuse=true, round=tasks.review_rounds) instead
 // of bumping it. Reuse requires ALL of:
 //
-//  1. the task's NEWEST reviewer-freeze observation is a first-token stall
-//     (cause first_token_stall — the watchdog only classifies never-streamed
-//     legs this way), and
+//  1. the task's NEWEST reviewer-freeze observation is an infrastructure
+//     failure that did no review work: a first-token stall or an egress loss
+//     (cause first_token_stall / egress_loss — the watchdog classifies
+//     never-streamed legs this way, and the egress pass retires a leg that
+//     never delivered a verdict), and
 //  2. no verdict row landed after that retire — a verdict means the round
 //     COMPLETED after the stall (fixer loop, reround), so the task re-entered
 //     review through the genuine path and the spawn is a real new round, and
@@ -975,7 +984,7 @@ func reviewerStallReuseRound(ctx context.Context, pool *pgxpool.Pool, taskID str
 	if err != nil {
 		return 0, false, err
 	}
-	if cause == nil || *cause != CauseFirstTokenStall {
+	if cause == nil || (*cause != CauseFirstTokenStall && *cause != CauseEgressLoss) {
 		return 0, false, nil // a freeze with output (true_freeze) = genuine progress lost; new round is real
 	}
 	var newerVerdict bool
