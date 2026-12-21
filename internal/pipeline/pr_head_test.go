@@ -61,10 +61,10 @@ func seedStalePRRepo(t *testing.T) (worktree, headSHA string) {
 	}
 	gitOut(t, seed, "add", ".")
 	gitOut(t, seed, "commit", "-m", "pushed head")
-	headSHA := gitOut(t, seed, "rev-parse", "HEAD")
+	headSHA = gitOut(t, seed, "rev-parse", "HEAD")
 	gitOut(t, seed, "push", "origin", "task")
 
-	worktree := filepath.Join(root, "wt")
+	worktree = filepath.Join(root, "wt")
 	gitOut(t, root, "clone", "--branch", "main", origin, worktree)
 	gitOut(t, worktree, "checkout", "task")
 	gitOut(t, worktree, "reset", "--hard", baseSHA)
