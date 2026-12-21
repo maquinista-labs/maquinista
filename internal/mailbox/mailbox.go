@@ -258,6 +258,7 @@ type OutboxMessage struct {
 	AgentID        string
 	ConversationID *uuid.UUID
 	InReplyTo      *uuid.UUID
+	ChannelID      *uuid.UUID
 	Content        []byte // JSON-encoded {parts:[...]}
 	Mentions       []byte // JSON-encoded array; nil → '[]'
 }
@@ -275,9 +276,13 @@ func AppendOutbox(ctx context.Context, tx pgx.Tx, m OutboxMessage) (uuid.UUID, e
 	}
 	id := uuid.New()
 	_, err := tx.Exec(ctx, `
-		INSERT INTO agent_outbox (id, agent_id, conversation_id, in_reply_to, content, mentions)
-		VALUES ($1, $2, $3, $4, $5, $6)
-	`, id, m.AgentID, m.ConversationID, m.InReplyTo, m.Content, m.Mentions)
+		INSERT INTO agent_outbox
+			(id, agent_id, conversation_id, in_reply_to, content, mentions, channel_id)
+		VALUES (
+			$1, $2, $3, $4, $5, $6,
+			COALESCE($7::uuid, (SELECT channel_id FROM agent_inbox WHERE id = $4::uuid))
+		)
+	`, id, m.AgentID, m.ConversationID, m.InReplyTo, m.Content, m.Mentions, m.ChannelID)
 	if err != nil {
 		return uuid.Nil, fmt.Errorf("append outbox: %w", err)
 	}

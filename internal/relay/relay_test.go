@@ -102,6 +102,50 @@ func TestProcessOne_FanoutAndMentions(t *testing.T) {
 	}
 }
 
+// TestProcessOne_ChannelOutboxSkipsTelegramFanout pins the web-channel
+// delivery rule: a channel-stamped reply is read by the dashboard directly and
+// must not be mirrored to Telegram through the agent's topic bindings.
+func TestProcessOne_ChannelOutboxSkipsTelegramFanout(t *testing.T) {
+	pool := setup(t)
+	ctx := context.Background()
+
+	mustExec(t, pool, `
+		INSERT INTO topic_agent_bindings (topic_id, agent_id, binding_type, user_id, thread_id, chat_id)
+		VALUES (100, 'alpha', 'owner', 'u1', '100', -1001)
+	`)
+	var channelID string
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO channels (slug, name, kind, created_by)
+		VALUES ('relay-room', 'Relay Room', 'channel', 'operator')
+		RETURNING id::text
+	`).Scan(&channelID); err != nil {
+		t.Fatalf("insert channel: %v", err)
+	}
+
+	outboxID := uuid.New()
+	mustExec(t, pool, `
+		INSERT INTO agent_outbox (id, agent_id, channel_id, content)
+		VALUES ($1, 'alpha', $2, '{"text":"web only"}'::jsonb)
+	`, outboxID, channelID)
+
+	if ok, err := ProcessOne(ctx, pool, "w1"); err != nil || !ok {
+		t.Fatalf("ProcessOne: ok=%v err=%v", ok, err)
+	}
+
+	var count int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM channel_deliveries WHERE outbox_id=$1`, outboxID).Scan(&count); err != nil {
+		t.Fatalf("count deliveries: %v", err)
+	}
+	if count != 0 {
+		t.Errorf("channel outbox delivery rows=%d, want 0 (web-only)", count)
+	}
+	var status string
+	pool.QueryRow(ctx, `SELECT status FROM agent_outbox WHERE id=$1`, outboxID).Scan(&status)
+	if status != "routed" {
+		t.Errorf("outbox status=%q, want routed", status)
+	}
+}
+
 // TestProcessOne_CrashMidTx_PreservesPending simulates a mid-TX crash by
 // starting a transaction that does the work then rolls back. The outbox row
 // should still be 'pending' and the next call processes it exactly once.

@@ -624,24 +624,39 @@ func (s *Server) handleDashAgentOutboxList(w http.ResponseWriter, r *http.Reques
 }
 
 type dashConversationItem struct {
-	Kind    string  `json:"kind"`
-	ID      string  `json:"id"`
-	AgentID string  `json:"agent_id"`
-	FromKind *string `json:"from_kind"`
-	Excerpt any     `json:"excerpt"`
-	At      string  `json:"at"`
+	Kind          string  `json:"kind"`
+	ID            string  `json:"id"`
+	// MessageID is the logical message behind a fan-out. Channel posts write
+	// one inbox row per member agent, all sharing external_msg_id
+	// "channel:<message>:<agent>"; the timeline strips the agent suffix and
+	// collapses those rows so one operator post renders once.
+	MessageID     string  `json:"message_id,omitempty"`
+	AgentID       string  `json:"agent_id"`
+	AgentHandle   *string `json:"agent_handle,omitempty"`
+	AgentRole     *string `json:"agent_role,omitempty"`
+	FromKind      *string `json:"from_kind,omitempty"`
+	FromID        *string `json:"from_id,omitempty"`
+	OriginChannel *string `json:"origin_channel,omitempty"`
+	Status        string  `json:"status,omitempty"`
+	Excerpt       any     `json:"excerpt"`
+	At            string  `json:"at"`
 }
 
 func (s *Server) conversationItems(ctx context.Context, conversationID any, limit int) ([]dashConversationItem, error) {
 	rows, err := s.pool.Query(ctx, `
 		(
-			SELECT 'inbox' AS kind, id, agent_id, from_kind, content, enqueued_at AS at
-			FROM agent_inbox WHERE conversation_id = $1
+			SELECT 'inbox' AS kind, i.id, i.agent_id, a.handle AS agent_handle,
+			       a.role AS agent_role, i.from_kind, i.from_id, i.origin_channel,
+			       i.status, i.content, i.enqueued_at AS at
+			FROM agent_inbox i LEFT JOIN agents a ON a.id = i.agent_id
+			WHERE i.conversation_id = $1
 		)
 		UNION ALL
 		(
-			SELECT 'outbox', id, agent_id, NULL, content, created_at
-			FROM agent_outbox WHERE conversation_id = $1
+			SELECT 'outbox', o.id, o.agent_id, a.handle, a.role,
+			       NULL::text, NULL::text, NULL::text, o.status, o.content, o.created_at
+			FROM agent_outbox o LEFT JOIN agents a ON a.id = o.agent_id
+			WHERE o.conversation_id = $1
 		)
 		ORDER BY at ASC LIMIT $2`, conversationID, limit)
 	if err != nil {
@@ -653,7 +668,8 @@ func (s *Server) conversationItems(ctx context.Context, conversationID any, limi
 		var x dashConversationItem
 		var content []byte
 		var at time.Time
-		if err := rows.Scan(&x.Kind, &x.ID, &x.AgentID, &x.FromKind, &content, &at); err != nil {
+		if err := rows.Scan(&x.Kind, &x.ID, &x.AgentID, &x.AgentHandle, &x.AgentRole,
+			&x.FromKind, &x.FromID, &x.OriginChannel, &x.Status, &content, &at); err != nil {
 			return nil, err
 		}
 		x.Excerpt = dashExcerpt(content, 20000)
@@ -666,15 +682,20 @@ func (s *Server) conversationItems(ctx context.Context, conversationID any, limi
 func (s *Server) dashAgentTimeline(ctx context.Context, agentID string, limit int) ([]dashConversationItem, error) {
 	rows, err := s.pool.Query(ctx, `
 		(
-			SELECT 'inbox' AS kind, id, agent_id, from_kind, content, enqueued_at AS at
-			FROM agent_inbox WHERE agent_id = $1
-			ORDER BY enqueued_at DESC LIMIT $2
+			SELECT 'inbox' AS kind, i.id, i.agent_id, a.handle AS agent_handle,
+			       a.role AS agent_role, i.from_kind, i.from_id, i.origin_channel,
+			       i.status, i.content, i.enqueued_at AS at
+			FROM agent_inbox i LEFT JOIN agents a ON a.id = i.agent_id
+			WHERE i.agent_id = $1
+			ORDER BY i.enqueued_at DESC LIMIT $2
 		)
 		UNION ALL
 		(
-			SELECT 'outbox', id, agent_id, NULL, content, created_at
-			FROM agent_outbox WHERE agent_id = $1
-			ORDER BY created_at DESC LIMIT $2
+			SELECT 'outbox', o.id, o.agent_id, a.handle, a.role,
+			       NULL::text, NULL::text, NULL::text, o.status, o.content, o.created_at
+			FROM agent_outbox o LEFT JOIN agents a ON a.id = o.agent_id
+			WHERE o.agent_id = $1
+			ORDER BY o.created_at DESC LIMIT $2
 		)
 		ORDER BY at ASC`, agentID, limit)
 	if err != nil {
@@ -686,7 +707,8 @@ func (s *Server) dashAgentTimeline(ctx context.Context, agentID string, limit in
 		var x dashConversationItem
 		var content []byte
 		var at time.Time
-		if err := rows.Scan(&x.Kind, &x.ID, &x.AgentID, &x.FromKind, &content, &at); err != nil {
+		if err := rows.Scan(&x.Kind, &x.ID, &x.AgentID, &x.AgentHandle, &x.AgentRole,
+			&x.FromKind, &x.FromID, &x.OriginChannel, &x.Status, &content, &at); err != nil {
 			return nil, err
 		}
 		x.Excerpt = dashExcerpt(content, 20000)
@@ -1334,7 +1356,7 @@ func (s *Server) handleDashLegacyKPIs(w http.ResponseWriter, r *http.Request, _ 
 	}
 	writeNoStore(w, http.StatusOK, map[string]any{
 		"active_agents": active, "total_agents": total, "messages": inFlight,
-		"tokens_today": map[string]int64{"input": inputToday, "output": outputToday},
+		"tokens_today":     map[string]int64{"input": inputToday, "output": outputToday},
 		"cost_today_cents": centsToday, "cost_month_projected_cents": projection,
 		"cost_by_model": outModels,
 	})
@@ -1442,18 +1464,18 @@ func (s *Server) handleDashSoulTemplateCreate(w http.ResponseWriter, r *http.Req
 		return nil
 	}
 	var b struct {
-		ID             string  `json:"id"`
-		Name           string  `json:"name"`
-		Tagline        *string `json:"tagline"`
-		Role           string  `json:"role"`
-		Goal           string  `json:"goal"`
-		CoreTruths     string  `json:"core_truths"`
-		Boundaries     string  `json:"boundaries"`
-		A2AEnvelope    string  `json:"a2a_envelope"`
-		Vibe           string  `json:"vibe"`
-		Continuity     string  `json:"continuity"`
-		AllowDelegation bool   `json:"allow_delegation"`
-		MaxIter        int     `json:"max_iter"`
+		ID              string  `json:"id"`
+		Name            string  `json:"name"`
+		Tagline         *string `json:"tagline"`
+		Role            string  `json:"role"`
+		Goal            string  `json:"goal"`
+		CoreTruths      string  `json:"core_truths"`
+		Boundaries      string  `json:"boundaries"`
+		A2AEnvelope     string  `json:"a2a_envelope"`
+		Vibe            string  `json:"vibe"`
+		Continuity      string  `json:"continuity"`
+		AllowDelegation bool    `json:"allow_delegation"`
+		MaxIter         int     `json:"max_iter"`
 	}
 	if err := json.Unmarshal(body, &b); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
