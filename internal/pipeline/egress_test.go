@@ -21,7 +21,7 @@ func TestEgressPass_RedrivesOnceThenStopsInfra(t *testing.T) {
 	execOK(t, pool, `
 		INSERT INTO task_context (task_id, agent_id, kind, content, cause, created_at)
 		VALUES ('eg', 'reviewer-eg', 'observation',
-		        'connection-error: reviewer accumulated 3 consecutive assistant `Connection error` entries with zero tokens; guest egress upstream unreachable',
+		        'connection-error: reviewer accumulated 3 consecutive assistant "Connection error" entries with zero tokens; guest egress upstream unreachable',
 		        $1, NOW())
 	`, CauseEgressLoss)
 
@@ -58,7 +58,7 @@ func TestEgressPass_RedrivesOnceThenStopsInfra(t *testing.T) {
 	execOK(t, pool, `
 		INSERT INTO task_context (task_id, agent_id, kind, content, cause, created_at)
 		VALUES ('eg', 'reviewer-eg-r2', 'observation',
-		        'connection-error: reviewer accumulated 4 consecutive assistant `Connection error` entries with zero tokens; guest egress upstream unreachable',
+		        'connection-error: reviewer accumulated 4 consecutive assistant "Connection error" entries with zero tokens; guest egress upstream unreachable',
 		        $1, NOW())
 	`, CauseEgressLoss)
 
@@ -114,7 +114,7 @@ func TestEgressPass_ImplementorRequeuesThenStops(t *testing.T) {
 	execOK(t, pool, `
 		INSERT INTO task_context (task_id, agent_id, kind, content, cause, created_at)
 		VALUES ('ei', 'implementor-ei', 'observation',
-		        'connection-error: implementor accumulated 3 consecutive assistant `Connection error` entries with zero tokens',
+		        'connection-error: implementor accumulated 3 consecutive assistant "Connection error" entries with zero tokens',
 		        $1, NOW())
 	`, CauseEgressLoss)
 
@@ -141,7 +141,7 @@ func TestEgressPass_ImplementorRequeuesThenStops(t *testing.T) {
 	execOK(t, pool, `
 		INSERT INTO task_context (task_id, agent_id, kind, content, cause, created_at)
 		VALUES ('ei', 'implementor-ei-r2', 'observation',
-		        'connection-error: implementor accumulated 5 consecutive assistant `Connection error` entries with zero tokens',
+		        'connection-error: implementor accumulated 5 consecutive assistant "Connection error" entries with zero tokens',
 		        $1, NOW())
 	`, CauseEgressLoss)
 
@@ -180,7 +180,7 @@ func TestEgressPass_SupersededFixerRequeuesReady(t *testing.T) {
 	execOK(t, pool, `
 		INSERT INTO task_context (task_id, agent_id, kind, content, cause, created_at)
 		VALUES ('ef', 'fixer-ef', 'observation',
-		        'connection-error: fixer accumulated 3 consecutive assistant `Connection error` entries with zero tokens',
+		        'connection-error: fixer accumulated 3 consecutive assistant "Connection error" entries with zero tokens',
 		        $1, NOW())
 	`, CauseEgressLoss)
 
