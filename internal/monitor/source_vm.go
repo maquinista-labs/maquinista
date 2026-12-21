@@ -100,23 +100,47 @@ func (v *VMSource) DiscoverSessions() []ActiveSession {
 	return sessions
 }
 
-// ReadNewEntries parses new JSONL lines from the agent's newest mirror file,
-// in the runner's own format (claude or pi — sniffed from the file header),
+// ReadNewEntries parses new JSONL lines from the agent's mirror, in the
+// runner's own format (claude or pi — sniffed from the file header),
 // resetting the offset on rotation (newest file changed) or truncation.
+//
+// Rotation is drained, not skipped: the tracked file may still hold bytes
+// that were read before a crash but never committed. Only after that old
+// tail is fully persisted does the next read switch to the new mirror.
 func (v *VMSource) ReadNewEntries(session ActiveSession, lastOffset int64) ([]ParsedEntry, int64, error) {
-	path, ok := v.newestMirror(session.WindowID)
+	newest, ok := v.newestMirror(session.WindowID)
 	if !ok {
 		return nil, lastOffset, nil
 	}
 
-	// Rotation reset: the mirror now points at a different guest file.
+	path := newest
 	offset := lastOffset
-	if tracked, ok := v.monitorState.GetTracked(session.Key); ok && tracked.FilePath != path {
-		offset = 0
+	if tracked, ok := v.monitorState.GetTracked(session.Key); ok {
+		switch {
+		case tracked.FilePath != "" && tracked.FilePath != newest:
+			// Rotation: finish the tracked old mirror first when it still has
+			// bytes past the committed watermark (or was truncated).
+			if info, err := os.Stat(tracked.FilePath); err == nil && tracked.LastByteOffset != info.Size() {
+				path = tracked.FilePath
+				offset = tracked.LastByteOffset
+			} else {
+				// Old mirror fully committed or gone: start the new one.
+				offset = 0
+			}
+		case tracked.FilePath != path:
+			offset = 0
+		}
 	}
+	return v.readMirror(session, path, offset, true)
+}
+
+// readMirror parses path from offset using the mirror's runner format. When
+// trackPending is true it records the read for CommitOffset; reconciliation
+// parses a throwaway source without touching the live watermark/pending map.
+func (v *VMSource) readMirror(session ActiveSession, path string, offset int64, trackPending bool) ([]ParsedEntry, int64, error) {
 	info, err := os.Stat(path)
 	if err != nil {
-		return nil, lastOffset, nil
+		return nil, offset, nil
 	}
 	if offset > info.Size() {
 		offset = 0 // truncated / replayed mirror
@@ -124,12 +148,12 @@ func (v *VMSource) ReadNewEntries(session ActiveSession, lastOffset int64) ([]Pa
 
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, lastOffset, nil
+		return nil, offset, nil
 	}
 	defer f.Close()
 	if offset > 0 {
 		if _, err := f.Seek(offset, 0); err != nil {
-			return nil, lastOffset, nil
+			return nil, offset, nil
 		}
 	}
 
@@ -178,7 +202,7 @@ func (v *VMSource) ReadNewEntries(session ActiveSession, lastOffset int64) ([]Pa
 	}
 	if err := scanner.Err(); err != nil {
 		log.Printf("vm source: read error for %s at %d: %v (not advancing offset)", path, offset+bytesRead, err)
-		return nil, lastOffset, nil
+		return nil, offset, nil
 	}
 
 	newOffset := offset + bytesRead
@@ -194,18 +218,24 @@ func (v *VMSource) ReadNewEntries(session ActiveSession, lastOffset int64) ([]Pa
 				entries = entries[:len(entries)-1]
 			}
 		}
-		v.pending[session.Key] = vmPendingRead{path: path, offset: newOffset}
+		if trackPending {
+			v.pending[session.Key] = vmPendingRead{path: path, offset: newOffset}
+		}
 		return entries, newOffset, nil
 	}
 
 	if len(claudeEntries) == 0 {
 		// The monitor will ack this metadata-only advance; nothing to persist.
-		v.pending[session.Key] = vmPendingRead{path: path, offset: newOffset}
+		if trackPending {
+			v.pending[session.Key] = vmPendingRead{path: path, offset: newOffset}
+		}
 		return nil, newOffset, nil
 	}
 
 	parsed := ParseEntries(claudeEntries, v.pendingTools)
-	v.pending[session.Key] = vmPendingRead{path: path, offset: newOffset}
+	if trackPending {
+		v.pending[session.Key] = vmPendingRead{path: path, offset: newOffset}
+	}
 	return parsed, newOffset, nil
 }
 

@@ -3,6 +3,7 @@ package monitor
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -10,6 +11,46 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/config"
 	"github.com/maquinista-labs/maquinista/internal/state"
 )
+
+// writeNamedMirror lays down one mirror file under the agent's transcript dir,
+// with every line newline-terminated and an optional modification time (used
+// to make rotation/newest-mirror ordering deterministic).
+func writeNamedMirror(t *testing.T, dir, agentID, name string, lines []string, modTime time.Time) string {
+	t.Helper()
+	mdir := filepath.Join(dir, agentID, "transcript")
+	if err := os.MkdirAll(mdir, 0o755); err != nil {
+		t.Fatalf("mkdir mirror: %v", err)
+	}
+	p := filepath.Join(mdir, name)
+	if err := os.WriteFile(p, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatalf("write mirror: %v", err)
+	}
+	if !modTime.IsZero() {
+		if err := os.Chtimes(p, modTime, modTime); err != nil {
+			t.Fatalf("chtimes mirror: %v", err)
+		}
+	}
+	return p
+}
+
+func TestCountDelimitedOccurrences(t *testing.T) {
+	cases := []struct {
+		haystack, needle string
+		want             int
+	}{
+		{"resposta 1\n\nresposta 10", "resposta 1", 1},
+		{"resposta 10", "resposta 1", 0},
+		{"ok\n\nokay", "ok", 1},
+		{"ok\n\nok", "ok", 2},
+		{"prefix resposta 1", "resposta 1", 0},
+		{"resposta 1\n\nsuffix", "resposta 1", 1},
+	}
+	for _, tc := range cases {
+		if got := countDelimitedOccurrences(tc.haystack, tc.needle); got != tc.want {
+			t.Errorf("countDelimitedOccurrences(%q, %q) = %d, want %d", tc.haystack, tc.needle, got, tc.want)
+		}
+	}
+}
 
 // TestVMSource_DefersWatermarkUntilCommit pins the persist-before-advance
 // invariant: reading a mirror never moves the watermark; only the monitor's
@@ -164,8 +205,8 @@ func TestReconcileVMHistory_ReplaysLostMirrorWithoutDuplicates(t *testing.T) {
 
 // TestReconcileVMHistory_PartialLegacyRowsAreAdopted covers the r2 case from
 // MAQ-443: a restart persisted only a tail row, then consumed the mirror to
-// EOF. Reconciliation must replay the gap while adopting the existing row so
-// the tail is not duplicated.
+// EOF. Reconciliation drops that partial row and replays the whole mirror so
+// the recovered history is chronological and each message appears once.
 func TestReconcileVMHistory_PartialLegacyRowsAreAdopted(t *testing.T) {
 	pool := migratedPool(t)
 	ctx := context.Background()
@@ -222,9 +263,10 @@ func TestReconcileVMHistory_PartialLegacyRowsAreAdopted(t *testing.T) {
 		`SELECT COUNT(*) FROM agent_outbox WHERE agent_id=$1`, agentID).Scan(&count); err != nil {
 		t.Fatal(err)
 	}
-	// The legacy tail row stays; the replay gap lands as one batched row.
-	if count != 2 {
-		t.Fatalf("outbox rows = %d, want 2 (legacy tail + one replay batch)", count)
+	// The legacy tail row is dropped and the whole mirror is replayed as one
+	// chronological batch, so no message is duplicated or reordered.
+	if count != 1 {
+		t.Fatalf("outbox rows = %d, want 1 (full chronological replay)", count)
 	}
 	var ledger int
 	if err := pool.QueryRow(ctx,
@@ -232,15 +274,204 @@ func TestReconcileVMHistory_PartialLegacyRowsAreAdopted(t *testing.T) {
 		t.Fatal(err)
 	}
 	if ledger != 4 {
-		t.Fatalf("ledger rows = %d, want one per assistant message including the adopted tail", ledger)
+		t.Fatalf("ledger rows = %d, want one per assistant message", ledger)
 	}
 	text, err := existingOutboxText(ctx, pool, agentID)
 	if err != nil {
 		t.Fatal(err)
 	}
+	last := -1
 	for _, want := range []string{"resposta 1", "resposta 2", "resposta 3", "resposta 4"} {
 		if strings.Count(text, want) != 1 {
 			t.Errorf("history entry %q count=%d, want exactly once: %q", want, strings.Count(text, want), text)
 		}
+		idx := strings.Index(text, want)
+		if idx <= last {
+			t.Errorf("history entry %q at %d, want after %d (chronological order): %q", want, idx, last, text)
+		}
+		last = idx
+	}
+}
+
+// TestReconcileVMHistory_SubstringTextIsNotAdopted guards the legacy-adoption
+// matcher: "resposta 1" must not count as present because a row contains
+// "resposta 10". The missing prefix is replayed and the history is ordered.
+func TestReconcileVMHistory_SubstringTextIsNotAdopted(t *testing.T) {
+	pool := migratedPool(t)
+	ctx := context.Background()
+	const agentID = "vm-substring-agent"
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO agents (id, tmux_session, tmux_window, status, runner_type, role)
+		VALUES ($1, 's', $1, 'stopped', 'vm', 'implementor')
+	`, agentID); err != nil {
+		t.Fatalf("seed agent: %v", err)
+	}
+
+	dir := t.TempDir()
+	lines := []string{
+		`{"type":"session","version":3,"id":"s1","timestamp":"t","cwd":"/work"}`,
+		`{"type":"message","id":"a1","parentId":null,"timestamp":"t","message":{"role":"assistant","content":[{"type":"text","text":"resposta 1"}]}}`,
+		`{"type":"message","id":"a2","parentId":"a1","timestamp":"t","message":{"role":"assistant","content":[{"type":"text","text":"resposta 10"}]}}`,
+	}
+	path := writeMirror(t, dir, agentID, lines, true)
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Only the longer message survived the old buggy restart. The shorter one
+	// is a substring of it and must still be detected as missing.
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO agent_outbox (agent_id, content)
+		VALUES ($1, $2)
+	`, agentID, []byte(`{"type":"text","text":"resposta 10","role":"assistant"}`)); err != nil {
+		t.Fatalf("seed legacy outbox: %v", err)
+	}
+
+	ms := state.NewMonitorState()
+	ms.UpdateOffset("vm:"+agentID, "", path, fi.Size())
+	if err := ReconcileVMHistory(ctx, pool, dir, ms); err != nil {
+		t.Fatalf("ReconcileVMHistory: %v", err)
+	}
+	if tr, _ := ms.GetTracked("vm:" + agentID); tr.LastByteOffset != 0 {
+		t.Fatalf("watermark=%d, want 0 after detecting the substring gap", tr.LastByteOffset)
+	}
+
+	st := state.NewState()
+	st.SetPool(pool)
+	sink := NewMultiSink()
+	sink.Add(NewOutboxSink(pool, nil))
+	cfg := &config.Config{MaquinistaDir: t.TempDir(), MonitorPollInterval: 0.01}
+	mon := New(cfg, st, ms, sink, pool)
+	mon.AddSource(NewVMSource(dir, ms))
+	mon.poll()
+
+	text, err := existingOutboxText(ctx, pool, agentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"resposta 1", "resposta 10"} {
+		if got := countDelimitedOccurrences(text, want); got != 1 {
+			t.Errorf("history entry %q count=%d, want exactly once: %q", want, got, text)
+		}
+	}
+	if strings.Index(text, "resposta 1") >= strings.Index(text, "resposta 10") {
+		t.Fatalf("history is not chronological: %q", text)
+	}
+}
+
+// TestVMSource_RotationDrainsTrackedOldTail pins explicit recovery of the
+// tracked old mirror: when the newest file changes, uncommitted bytes in the
+// old file are read (and committed) before the source switches to the new one.
+func TestVMSource_RotationDrainsTrackedOldTail(t *testing.T) {
+	dir := t.TempDir()
+	header := `{"type":"session","version":3,"id":"s1","timestamp":"t","cwd":"/work"}`
+	a1 := `{"type":"message","id":"a1","parentId":null,"timestamp":"t","message":{"role":"assistant","content":[{"type":"text","text":"old committed"}]}}`
+	a2 := `{"type":"message","id":"a2","parentId":"a1","timestamp":"t","message":{"role":"assistant","content":[{"type":"text","text":"old unpersisted tail"}]}}`
+	b1 := `{"type":"message","id":"b1","parentId":null,"timestamp":"t","message":{"role":"assistant","content":[{"type":"text","text":"new mirror"}]}}`
+
+	oldPath := writeNamedMirror(t, dir, "rot-agent", "old.jsonl", []string{header, a1, a2}, time.Now().Add(-2*time.Hour))
+	oldInfo, err := os.Stat(oldPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newPath := writeNamedMirror(t, dir, "rot-agent", "new.jsonl", []string{header, b1}, time.Time{})
+	newInfo, err := os.Stat(newPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	offsetAfterA1 := int64(len(header) + 1 + len(a1) + 1)
+	ms := state.NewMonitorState()
+	ms.UpdateOffset("vm:rot-agent", "", oldPath, offsetAfterA1)
+	src := NewVMSource(dir, ms)
+	sess := ActiveSession{Key: "vm:rot-agent", WindowID: "rot-agent"}
+
+	entries, off, err := src.ReadNewEntries(sess, offsetAfterA1)
+	if err != nil {
+		t.Fatalf("ReadNewEntries old tail: %v", err)
+	}
+	if len(entries) != 1 || !strings.Contains(entries[0].Text, "old unpersisted tail") {
+		t.Fatalf("old-tail entries = %+v, want only the uncommitted old tail", entries)
+	}
+	if off != oldInfo.Size() {
+		t.Fatalf("old-tail offset = %d, want old EOF %d", off, oldInfo.Size())
+	}
+	src.CommitOffset(sess, off)
+
+	entries, off, err = src.ReadNewEntries(sess, off)
+	if err != nil {
+		t.Fatalf("ReadNewEntries new mirror: %v", err)
+	}
+	if len(entries) != 1 || !strings.Contains(entries[0].Text, "new mirror") {
+		t.Fatalf("new-mirror entries = %+v, want the new mirror after draining old", entries)
+	}
+	if off != newInfo.Size() {
+		t.Fatalf("new-mirror offset = %d, want new EOF %d", off, newInfo.Size())
+	}
+}
+
+// TestReconcileVMHistory_RotationRecoversTrackedOldMirror covers the boot
+// case where the watermark points at an old mirror that rotated away with a
+// lost tail. Reconciliation parses that tracked file, not the newest one,
+// resets it, and the monitor replays old then new history in order.
+func TestReconcileVMHistory_RotationRecoversTrackedOldMirror(t *testing.T) {
+	pool := migratedPool(t)
+	ctx := context.Background()
+	const agentID = "vm-rotation-agent"
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO agents (id, tmux_session, tmux_window, status, runner_type, role)
+		VALUES ($1, 's', $1, 'stopped', 'vm', 'implementor')
+	`, agentID); err != nil {
+		t.Fatalf("seed agent: %v", err)
+	}
+
+	dir := t.TempDir()
+	header := `{"type":"session","version":3,"id":"s1","timestamp":"t","cwd":"/work"}`
+	a1 := `{"type":"message","id":"a1","parentId":null,"timestamp":"t","message":{"role":"assistant","content":[{"type":"text","text":"old history 1"}]}}`
+	a2 := `{"type":"message","id":"a2","parentId":"a1","timestamp":"t","message":{"role":"assistant","content":[{"type":"text","text":"old history 2"}]}}`
+	b1 := `{"type":"message","id":"b1","parentId":null,"timestamp":"t","message":{"role":"assistant","content":[{"type":"text","text":"new history 1"}]}}`
+
+	oldPath := writeNamedMirror(t, dir, agentID, "old.jsonl", []string{header, a1, a2}, time.Now().Add(-2*time.Hour))
+	oldInfo, err := os.Stat(oldPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeNamedMirror(t, dir, agentID, "new.jsonl", []string{header, b1}, time.Time{})
+
+	ms := state.NewMonitorState()
+	ms.UpdateOffset("vm:"+agentID, "", oldPath, oldInfo.Size())
+	if err := ReconcileVMHistory(ctx, pool, dir, ms); err != nil {
+		t.Fatalf("ReconcileVMHistory: %v", err)
+	}
+	tr, _ := ms.GetTracked("vm:" + agentID)
+	if tr.FilePath != oldPath || tr.LastByteOffset != 0 {
+		t.Fatalf("tracked=%+v, want old mirror reset to 0", tr)
+	}
+
+	st := state.NewState()
+	st.SetPool(pool)
+	sink := NewMultiSink()
+	sink.Add(NewOutboxSink(pool, nil))
+	cfg := &config.Config{MaquinistaDir: t.TempDir(), MonitorPollInterval: 0.01}
+	mon := New(cfg, st, ms, sink, pool)
+	mon.AddSource(NewVMSource(dir, ms))
+	mon.poll() // replay old mirror
+	mon.poll() // switch to new mirror
+
+	text, err := existingOutboxText(ctx, pool, agentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := -1
+	for _, want := range []string{"old history 1", "old history 2", "new history 1"} {
+		if strings.Count(text, want) != 1 {
+			t.Errorf("history entry %q count=%d, want exactly once: %q", want, strings.Count(text, want), text)
+		}
+		idx := strings.Index(text, want)
+		if idx <= last {
+			t.Errorf("history entry %q at %d, want after %d (chronological order): %q", want, idx, last, text)
+		}
+		last = idx
 	}
 }
