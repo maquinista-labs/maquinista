@@ -137,9 +137,10 @@ func TestClaim_Idempotent(t *testing.T) {
 	}
 }
 
-// TestValidateIntakeIssue pins MAQ-366's validator: a promotable card needs
-// BOTH a defined board priority and a machine queue label. The error names
-// every missing field so the intake log is actionable.
+// TestValidateIntakeIssue pins the MAQ-366/MAQ-434 validator: a card may be
+// claimed when it carries a machine queue label. A missing board priority is
+// self-healed by intake, not rejected — rejecting it stranded the card in
+// Todo with no task (the ops-validator's bridge-stall shape).
 func TestValidateIntakeIssue(t *testing.T) {
 	valid := seedIssue(80)
 	if err := ValidateIntakeIssue(valid); err != nil {
@@ -152,67 +153,111 @@ func TestValidateIntakeIssue(t *testing.T) {
 		t.Fatalf("heal card rejected: %v", err)
 	}
 
-	cases := []struct {
+	// A machine card with no priority is still promotable: intake defaults it
+	// and records the self-heal on the task.
+	noPriority := seedIssue(82)
+	noPriority.Priority = 0
+	if err := ValidateIntakeIssue(noPriority); err != nil {
+		t.Fatalf("priority-less machine card rejected: %v (intake must self-heal it)", err)
+	}
+
+	for _, tc := range []struct {
 		name string
 		card Issue
-		want []string
 	}{
-		{"missing priority", Issue{Key: "MAQ-1", Labels: []string{PipelineLabelName}}, []string{"priority"}},
-		{"missing queue label", Issue{Key: "MAQ-2", Priority: 2}, []string{"pipeline"}},
-		{"missing both", Issue{Key: "MAQ-3"}, []string{"priority", "pipeline"}},
-	}
-	for _, tc := range cases {
+		{"missing queue label", Issue{Key: "MAQ-2", Priority: 2}},
+		{"missing queue label and priority", Issue{Key: "MAQ-3"}},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := ValidateIntakeIssue(tc.card)
 			if err == nil {
-				t.Fatal("invalid card accepted")
+				t.Fatal("card without a machine queue label accepted")
 			}
-			for _, want := range tc.want {
-				if !strings.Contains(err.Error(), want) {
-					t.Errorf("error %q missing %q", err, want)
-				}
+			if !strings.Contains(err.Error(), "pipeline") {
+				t.Errorf("error %q must name the missing queue label", err)
 			}
 		})
 	}
 }
 
 // TestClaim_RejectsUnpromotableCard pins the claim primitive guard: even a
-// direct caller cannot mint a task for a Todo card with no priority or no
-// machine queue label.
+// direct caller cannot mint a task for a card with no machine queue label.
+// A priority-less machine card is NOT rejected — it is self-healed (see
+// TestClaim_DefaultsMissingPriority).
 func TestClaim_RejectsUnpromotableCard(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
 
-	for i, iss := range []Issue{
-		{ID: "uuid-invalid-priority", Key: "MAQ-201", Labels: []string{PipelineLabelName}},
-		{ID: "uuid-invalid-label", Key: "MAQ-202", Priority: 2},
-	} {
-		created, err := ClaimIssue(ctx, pool, iss, "team-maq", "brisa", nil)
-		if err == nil {
-			t.Fatalf("case %d: ClaimIssue accepted an unpromotable card (created=%v)", i, created)
-		}
-		if created {
-			t.Errorf("case %d: created = true, want false", i)
-		}
-		var tasks int
-		if qerr := pool.QueryRow(ctx, `SELECT count(*) FROM tasks WHERE metadata->>'ticket_issue_id' = $1`, iss.ID).Scan(&tasks); qerr != nil {
-			t.Fatalf("case %d: task count: %v", i, qerr)
-		}
-		if tasks != 0 {
-			t.Errorf("case %d: task rows = %d, want 0", i, tasks)
-		}
+	iss := Issue{ID: "uuid-invalid-label", Key: "MAQ-202", Priority: 2}
+	created, err := ClaimIssue(ctx, pool, iss, "team-maq", "brisa", nil)
+	if err == nil {
+		t.Fatalf("ClaimIssue accepted a card without a machine queue label (created=%v)", created)
+	}
+	if created {
+		t.Errorf("created = true, want false")
+	}
+	var tasks int
+	if qerr := pool.QueryRow(ctx, `SELECT count(*) FROM tasks WHERE metadata->>'ticket_issue_id' = $1`, iss.ID).Scan(&tasks); qerr != nil {
+		t.Fatalf("task count: %v", qerr)
+	}
+	if tasks != 0 {
+		t.Errorf("task rows = %d, want 0", tasks)
 	}
 }
 
-// TestClaimReady_RejectsUnpromotableCard pins the intake tick: invalid cards
-// are skipped (seen but never claimed) and leave no task or map row behind.
-func TestClaimReady_RejectsUnpromotableCard(t *testing.T) {
+// TestClaim_DefaultsMissingPriority pins the MAQ-434 self-heal: a Todo
+// machine card whose Linear priority is 0/No priority claims at the default
+// priority instead of being rejected and stranded with no task row.
+func TestClaim_DefaultsMissingPriority(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
 
-	noPriority := seedIssue(82)
+	iss := seedIssue(84)
+	iss.Priority = 0
+	created, err := ClaimIssue(ctx, pool, iss, "team-maq", "brisa", nil)
+	if err != nil || !created {
+		t.Fatalf("ClaimIssue: created=%v err=%v, want a self-healed claim", created, err)
+	}
+
+	var priority int
+	var defaulted bool
+	if err := pool.QueryRow(ctx, `
+		SELECT priority, COALESCE((metadata->>'priority_defaulted')::boolean, false)
+		FROM tasks WHERE metadata->>'ticket_issue_id' = $1`, iss.ID,
+	).Scan(&priority, &defaulted); err != nil {
+		t.Fatalf("task row: %v", err)
+	}
+	if priority != DefaultClaimPriority {
+		t.Errorf("priority = %d, want the default %d", priority, DefaultClaimPriority)
+	}
+	if !defaulted {
+		t.Error("metadata.priority_defaulted = false, want true (self-heal must be queryable)")
+	}
+	var note string
+	if err := pool.QueryRow(ctx, `
+		SELECT content FROM task_context
+		WHERE task_id = (SELECT id FROM tasks WHERE metadata->>'ticket_issue_id' = $1)
+		  AND kind = 'observation'
+		ORDER BY created_at DESC LIMIT 1`, iss.ID,
+	).Scan(&note); err != nil {
+		t.Fatalf("self-heal observation: %v", err)
+	}
+	if !strings.Contains(note, "priority was missing") || !strings.Contains(note, "self-healed") {
+		t.Errorf("observation %q must name the missing priority and the self-heal", note)
+	}
+}
+
+// TestClaimReady_SelfHealsMissingPriority pins the intake tick: a
+// priority-less machine card is claimed (not skipped), so it can never sit in
+// Todo with no task and look like a stalled bridge. A card with no machine
+// queue label is still rejected.
+func TestClaimReady_SelfHealsMissingPriority(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+
+	noPriority := seedIssue(85)
 	noPriority.Priority = 0
-	noLabel := seedIssue(83)
+	noLabel := seedIssue(86)
 	noLabel.Labels = nil
 	prov := &fakeTickets{todo: []Issue{noPriority, noLabel}}
 	cfg := TicketsConfig{TeamID: "team-maq", Project: "brisa"}
@@ -221,20 +266,31 @@ func TestClaimReady_RejectsUnpromotableCard(t *testing.T) {
 	if err != nil {
 		t.Fatalf("claimReady: %v", err)
 	}
-	if seen != 2 || claimed != 0 {
-		t.Fatalf("seen/claimed = %d/%d, want 2/0", seen, claimed)
+	if seen != 2 || claimed != 1 {
+		t.Fatalf("seen/claimed = %d/%d, want 2/1 (only the unlabeled card is rejected)", seen, claimed)
 	}
-	for _, iss := range []Issue{noPriority, noLabel} {
-		var tasks, maps int
-		if err := pool.QueryRow(ctx, `SELECT count(*) FROM tasks WHERE metadata->>'ticket_issue_id' = $1`, iss.ID).Scan(&tasks); err != nil {
-			t.Fatalf("task count %s: %v", iss.Key, err)
-		}
-		if err := pool.QueryRow(ctx, `SELECT count(*) FROM ticket_issue_map WHERE issue_id = $1`, iss.ID).Scan(&maps); err != nil {
-			t.Fatalf("map count %s: %v", iss.Key, err)
-		}
-		if tasks != 0 || maps != 0 {
-			t.Errorf("%s: tasks/maps = %d/%d, want 0/0 (rejected before claim)", iss.Key, tasks, maps)
-		}
+
+	var status string
+	var priority int
+	if err := pool.QueryRow(ctx, `
+		SELECT t.status, t.priority
+		FROM tasks t WHERE t.metadata->>'ticket_issue_id' = $1`, noPriority.ID,
+	).Scan(&status, &priority); err != nil {
+		t.Fatalf("priority-less card task: %v", err)
+	}
+	if status != "ready" || priority != DefaultClaimPriority {
+		t.Errorf("task status/priority = %q/%d, want ready/%d", status, priority, DefaultClaimPriority)
+	}
+
+	var tasks, maps int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM tasks WHERE metadata->>'ticket_issue_id' = $1`, noLabel.ID).Scan(&tasks); err != nil {
+		t.Fatalf("unlabeled task count: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM ticket_issue_map WHERE issue_id = $1`, noLabel.ID).Scan(&maps); err != nil {
+		t.Fatalf("unlabeled map count: %v", err)
+	}
+	if tasks != 0 || maps != 0 {
+		t.Errorf("unlabeled card: tasks/maps = %d/%d, want 0/0 (rejected before claim)", tasks, maps)
 	}
 }
 

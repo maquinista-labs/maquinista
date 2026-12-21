@@ -11,7 +11,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 )
 
@@ -70,9 +69,9 @@ type Issue struct {
 	Description string
 	URL         string
 	// Priority is the board priority (Linear: 1..4; 0 means "No priority").
-	// Machine intake requires a defined priority: a priority-less Todo card is
-	// not promotable and would otherwise sit in the column pretending to be
-	// queue work (MAQ-366).
+	// Intake self-heals a missing priority by claiming at the default and
+	// recording that fact on the task (MAQ-434): rejecting the card instead
+	// stranded it in Todo with no task, indistinguishable from a dead bridge.
 	Priority int
 	// UpdatedAt is the provider's last-update stamp for the card. Intake
 	// uses it to distinguish a deliberate board move back to Todo (stamped
@@ -115,20 +114,18 @@ func (i Issue) MachineQueue() bool {
 	return i.HasLabel(PipelineLabelName) || i.HasLabel(HealLabelName)
 }
 
-// ValidateIntakeIssue is the intake validator (MAQ-366): a card may only be
-// claimed when it is promotable — it carries a machine queue label and a
-// defined priority. The error names every missing field so the validator log
-// is actionable; the caller rejects the card without creating a task row.
+// ValidateIntakeIssue is the intake validator (MAQ-366/MAQ-434): a card may
+// only be claimed when it carries a machine queue label. A missing board
+// priority (Linear priority 0/"No priority") is NOT a rejection reason:
+// silently refusing those cards left them in Todo with no task forever, the
+// exact "Todo + pipeline label, no task" bridge-stall the ops validator
+// reports. Intake self-heals the missing priority by claiming at the default
+// (claimIssue records an observation + metadata flag), so the card can never
+// masquerade as a dead bridge. The error names the missing queue label so the
+// intake log is actionable.
 func ValidateIntakeIssue(iss Issue) error {
-	var missing []string
-	if iss.Priority <= 0 {
-		missing = append(missing, "priority is not set (Linear priority 0/No priority)")
-	}
 	if !iss.MachineQueue() {
-		missing = append(missing, fmt.Sprintf("missing the `%s` queue label (or `%s`)", PipelineLabelName, HealLabelName))
-	}
-	if len(missing) > 0 {
-		return fmt.Errorf("card %s is not promotable: %s", iss.Key, strings.Join(missing, "; "))
+		return fmt.Errorf("card %s is not promotable: missing the `%s` queue label (or `%s`)", iss.Key, PipelineLabelName, HealLabelName)
 	}
 	return nil
 }

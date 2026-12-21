@@ -130,6 +130,13 @@ func durationEnv(name string, def time.Duration) time.Duration {
 // monopolizing the scheduler.
 const HealTaskPriority = 7
 
+// DefaultClaimPriority is the task priority used when the board card carries
+// no priority (Linear 0/"No priority"). Intake self-heals such a card by
+// claiming it at this default instead of rejecting it: a silent rejection
+// leaves the card in Todo with no task, which is indistinguishable from a
+// dead bridge (MAQ-434, the ops-validator's root cause D).
+const DefaultClaimPriority = 5
+
 // ClaimIssue inserts, in one transaction, the task row (status "ready",
 // worktree_path = worktree when non-nil) and the ticket_issue_map row
 // (pending_state canonical "In Progress"). The map row's PK makes the INSERT
@@ -196,9 +203,10 @@ func taskStatusOwnsPipeline(status string) bool {
 // claims and "pending_approval" for a refused claim; observation is written
 // to task_context (kind observation) only when non-empty.
 func claimIssue(ctx context.Context, pool *pgxpool.Pool, iss Issue, teamID, project string, worktree *string, status, observation string, reclaimStale bool) (bool, error) {
-	// MAQ-366: the claim primitive is a guard too, not just the intake loop.
-	// A card with no priority or no machine queue label is not promotable;
-	// creating a task for it would make Todo lie about the queue.
+	// MAQ-366/MAQ-434: the claim primitive is a guard too, not just the
+	// intake loop. A card without a machine queue label is not promotable.
+	// A missing priority is self-healed below (default + observation) rather
+	// than rejected, so a Todo card can never be left without a task.
 	if err := ValidateIntakeIssue(iss); err != nil {
 		return false, fmt.Errorf("pipeline: intake rejected: %w", err)
 	}
@@ -268,8 +276,13 @@ func claimIssue(ctx context.Context, pool *pgxpool.Pool, iss Issue, teamID, proj
 	}
 
 	taskID := uuid.NewString()
-	priority := 5
+	priority := DefaultClaimPriority
 	meta := map[string]any{"ticket_issue_id": iss.ID, "ticket_url": iss.URL, "issue_key": iss.Key}
+	if iss.Priority <= 0 {
+		// Make the self-heal queryable: a defaulted priority is a board
+		// hygiene fact, not a normal claim.
+		meta["priority_defaulted"] = true
+	}
 	// ADR-0016 R-03 recovery: a claim refused for a registry problem parks
 	// before any worktree exists, so the task row is the only place the
 	// requeue path can learn which repo to provision. Record the label's
@@ -301,6 +314,15 @@ func claimIssue(ctx context.Context, pool *pgxpool.Pool, iss Issue, teamID, proj
 			VALUES ($1, 'bridge', 'observation', $2)`, taskID, observation,
 		); err != nil {
 			return false, fmt.Errorf("pipeline: insert claim observation: %w", err)
+		}
+	}
+	if iss.Priority <= 0 {
+		note := fmt.Sprintf("board priority was missing (Linear priority 0/No priority) — intake self-healed by claiming at the default priority %d (MAQ-434); set a real priority on the card so future ordering is intentional", priority)
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO task_context (task_id, agent_id, kind, content)
+			VALUES ($1, 'bridge', 'observation', $2)`, taskID, note,
+		); err != nil {
+			return false, fmt.Errorf("pipeline: insert default-priority observation: %w", err)
 		}
 	}
 	if reclaiming {
@@ -488,11 +510,12 @@ func claimReady(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider, cf
 	}
 	claimed := 0
 	for _, iss := range issues {
-		// MAQ-366: reject invalid cards before provisioning anything. The
-		// intake query already filters on the queue label, but the validator
-		// is the deterministic boundary for every provider and for cards
-		// whose priority is still 0 (Linear "No priority"): no priority or no
-		// machine label means no task row, with an explicit reason in the log.
+		// MAQ-366/MAQ-434: reject cards without a machine queue label before
+		// provisioning anything. The intake query already filters on the queue
+		// label, but the validator is the deterministic boundary for every
+		// provider. A missing priority is NOT rejected: claimIssue self-heals
+		// it at the default and records the fact on the task, so the card can
+		// never sit in Todo with no task (the ops-validator's stall shape).
 		if err := ValidateIntakeIssue(iss); err != nil {
 			log.Printf("pipeline: intake validator rejected %s (%s): %v", iss.Key, iss.Title, err)
 			continue
