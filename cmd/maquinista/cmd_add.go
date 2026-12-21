@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -11,7 +10,6 @@ import (
 	"unicode"
 
 	"github.com/maquinista-labs/maquinista/internal/db"
-	"github.com/maquinista-labs/maquinista/internal/routing"
 	"github.com/spf13/cobra"
 )
 
@@ -62,23 +60,16 @@ var addCmd = &cobra.Command{
 			metadata, _ = json.Marshal(m)
 		}
 
-		if err := db.CreateTask(pool, id, title, addBody, addPriority, projPtr, metadata, addRequiresApproval); err != nil {
-			return err
-		}
-
-		// ADR-0027 origin/owner stamps on the typed `add` path. Owner accepts
-		// a handle and resolves to the canonical agent id before the FK.
+		// ADR-0027 origin/owner stamps are written in the insert itself, so an
+		// invalid stamp cannot leave a half-created ready task behind. A
+		// non-empty --origin-inbox-id is an idempotency key: retrying the same
+		// ask returns the existing task instead of creating a duplicate.
+		var origin *db.TaskOrigin
 		if addOriginChannel != "" || addOriginChatID != 0 || addOriginThreadID != "" ||
 			addOriginInboxID != "" || addOwnerAgentID != "" {
-			owner := addOwnerAgentID
-			if owner != "" {
-				canonical, err := routing.ResolveAgentByToken(context.Background(), pool, owner)
-				if err != nil {
-					return fmt.Errorf("resolve owner agent %q: %w", owner, err)
-				}
-				if canonical != "" {
-					owner = canonical
-				}
+			owner, err := resolveOwnerAgentToken(addOwnerAgentID)
+			if err != nil {
+				return err
 			}
 			var chatID *int64
 			if addOriginChatID != 0 {
@@ -88,10 +79,25 @@ var addCmd = &cobra.Command{
 			if addOriginInboxID != "" {
 				inboxID = &addOriginInboxID
 			}
-			if err := db.SetTaskOrigin(pool, id, addOriginChannel, chatID,
-				addOriginThreadID, inboxID, owner); err != nil {
-				return err
+			origin = &db.TaskOrigin{
+				Channel:      addOriginChannel,
+				ChatID:       chatID,
+				ThreadID:     addOriginThreadID,
+				InboxID:      inboxID,
+				OwnerAgentID: owner,
 			}
+		}
+
+		id, created, err := db.CreateTaskWithOrigin(pool, id, title, addBody, addPriority,
+			projPtr, metadata, addRequiresApproval, origin)
+		if err != nil {
+			return err
+		}
+		if !created {
+			// The origin inbox already owns a task (intake retry): report the
+			// existing id so the caller defers to the same task.
+			fmt.Printf("Task already exists for this ask: %s\n", id)
+			return nil
 		}
 
 		// Add dependencies.

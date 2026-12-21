@@ -60,20 +60,28 @@ WHERE t.id = 'coordinator'
 -- Seed the one persistent coordinator agent.  `status='stopped'` + an empty
 -- tmux_window is the same parked shape `agent add` uses: the start reconcile
 -- loop brings the pane up, and the topic provisioner binds a topic without
--- fighting a live spawn.  `ON CONFLICT DO NOTHING` makes this a no-op if an
--- operator already created the row.
+-- fighting a live spawn.  Guard on both the id and the handle: `agents` has
+-- the unique `uq_agents_handle_lower` index in addition to its primary key,
+-- so an operator-created `coordinator` under a different id would otherwise
+-- fail the migration.  When either row exists this is a no-op.
 INSERT INTO agents
     (id, handle, tmux_session, tmux_window, role, status, runner_type,
      window_name, started_at, last_seen, stop_requested, workspace_scope)
-VALUES
+SELECT
     -- runner_type='' means "daemon default" (pi unless explicitly
     -- configured), matching the reconcile loop's empty-row fallback.
-    ('coordinator', 'coordinator', 'maquinista', '', 'user', 'stopped', '',
-     'coordinator', NOW(), NOW(), FALSE, 'shared')
-ON CONFLICT (id) DO NOTHING;
+    'coordinator', 'coordinator', 'maquinista', '', 'user', 'stopped', '',
+    'coordinator', NOW(), NOW(), FALSE, 'shared'
+WHERE NOT EXISTS (
+    SELECT 1 FROM agents
+    WHERE id = 'coordinator' OR LOWER(handle) = LOWER('coordinator')
+)
+ON CONFLICT DO NOTHING;
 
 -- Clone the soul template for the seeded agent.  Same shape as
 -- soul.CreateFromTemplate so a later spawn does not rewrite the contract.
+-- Guarded on the agent row so a handle-only conflict above (operator already
+-- owns the coordinator handle under another id) leaves no dangling FK.
 INSERT INTO agent_souls
     (agent_id, template_id, name, tagline, role, goal,
      core_truths, boundaries, a2a_envelope, vibe, continuity, extras,
@@ -84,12 +92,14 @@ SELECT
     t.allow_delegation, t.max_iter, TRUE, 1, t.vcpus, t.mem_mib
 FROM soul_templates t
 WHERE t.id = 'coordinator'
+  AND EXISTS (SELECT 1 FROM agents WHERE id = 'coordinator')
 ON CONFLICT (agent_id) DO NOTHING;
 
 -- Every agent has a default workspace row (028); seed the same for the new
 -- row so the active-workspace invariant holds without a reconcile-only edge.
 INSERT INTO agent_workspaces (id, agent_id, scope, repo_root)
-VALUES ('coordinator@default', 'coordinator', 'shared', '')
+SELECT 'coordinator@default', 'coordinator', 'shared', ''
+WHERE EXISTS (SELECT 1 FROM agents WHERE id = 'coordinator')
 ON CONFLICT (id) DO NOTHING;
 
 UPDATE agents

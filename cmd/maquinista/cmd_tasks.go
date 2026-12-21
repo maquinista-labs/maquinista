@@ -11,6 +11,23 @@ import (
 
 var tasksCmd = &cobra.Command{Use: "tasks", Short: "Typed task DAG ops for skills"}
 
+// resolveOwnerAgentToken resolves --owner-agent (id or handle) to the
+// canonical agent id. An unknown non-empty token is an intake error here, not
+// an opaque FK violation at insert time.
+func resolveOwnerAgentToken(owner string) (string, error) {
+	if owner == "" {
+		return "", nil
+	}
+	canonical, err := routing.ResolveAgentByToken(context.Background(), pool, owner)
+	if err != nil {
+		return "", fmt.Errorf("resolve owner agent %q: %w", owner, err)
+	}
+	if canonical == "" {
+		return "", fmt.Errorf("no such owner agent %q", owner)
+	}
+	return canonical, nil
+}
+
 var (
 	tasksCreateID, tasksCreateTitle, tasksCreateBody, tasksCreateRole, tasksCreateWorktree string
 	tasksCreateOriginChannel, tasksCreateOriginThreadID, tasksCreateOriginInboxID          string
@@ -30,15 +47,9 @@ var tasksCreateCmd = &cobra.Command{
 		}
 		// Owner is a durable agent id. Accept a handle too (the coordinator
 		// often knows the specialist by @handle) and resolve it before the FK.
-		owner := tasksCreateOwnerAgentID
-		if owner != "" {
-			canonical, err := routing.ResolveAgentByToken(context.Background(), pool, owner)
-			if err != nil {
-				return fmt.Errorf("resolve owner agent %q: %w", owner, err)
-			}
-			if canonical != "" {
-				owner = canonical
-			}
+		owner, err := resolveOwnerAgentToken(tasksCreateOwnerAgentID)
+		if err != nil {
+			return err
 		}
 		t := tasks.Task{
 			ID: tasksCreateID, Title: tasksCreateTitle, Body: tasksCreateBody,

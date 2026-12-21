@@ -113,3 +113,59 @@ func TestMigration064_CoordinatorCore(t *testing.T) {
 		t.Fatalf("insert task without origin: %v", err)
 	}
 }
+
+// TestMigration064_ExistingCoordinatorHandle covers the non-blocking review
+// finding: the seed is guarded by the unique handle index as well as the id,
+// so an operator-created `coordinator` under a different id does not make the
+// migration fail on uq_agents_handle_lower.
+func TestMigration064_ExistingCoordinatorHandle(t *testing.T) {
+	pool, _ := dbtest.PgContainer(t)
+	if _, err := RunMigrations(pool); err != nil {
+		t.Fatalf("RunMigrations: %v", err)
+	}
+	ctx := context.Background()
+
+	// Replace the seeded coordinator with an operator row that owns the same
+	// handle under a different id.
+	if _, err := pool.Exec(ctx, `UPDATE agents SET active_workspace_id = NULL WHERE id = 'coordinator'`); err != nil {
+		t.Fatalf("clear active workspace: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM agents WHERE id = 'coordinator'`); err != nil {
+		t.Fatalf("delete seeded coordinator: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO agents (id, handle, tmux_session, tmux_window)
+		VALUES ('operator-coord', 'coordinator', 'maquinista', 'operator-coord')
+	`); err != nil {
+		t.Fatalf("insert operator coordinator: %v", err)
+	}
+
+	sql, err := migrationsFS.ReadFile("migrations/064_coordinator_core.sql")
+	if err != nil {
+		t.Fatalf("read migration 064: %v", err)
+	}
+	if _, err := pool.Exec(ctx, string(sql)); err != nil {
+		t.Fatalf("re-apply migration 064 with a conflicting handle: %v", err)
+	}
+
+	// The seed must not shadow the operator row, nor leave dangling soul or
+	// workspace rows for the absent `coordinator` id.
+	var seeded bool
+	if err := pool.QueryRow(ctx,
+		`SELECT EXISTS (SELECT 1 FROM agents WHERE id = 'coordinator')`).Scan(&seeded); err != nil {
+		t.Fatalf("coordinator lookup: %v", err)
+	}
+	if seeded {
+		t.Fatal("migration created a coordinator row despite the existing handle")
+	}
+	var orphanSouls, orphanWorkspaces int
+	if err := pool.QueryRow(ctx, `
+		SELECT (SELECT count(*) FROM agent_souls WHERE agent_id = 'coordinator'),
+		       (SELECT count(*) FROM agent_workspaces WHERE agent_id = 'coordinator')
+	`).Scan(&orphanSouls, &orphanWorkspaces); err != nil {
+		t.Fatalf("orphan lookup: %v", err)
+	}
+	if orphanSouls != 0 || orphanWorkspaces != 0 {
+		t.Fatalf("orphans = souls:%d workspaces:%d, want 0/0", orphanSouls, orphanWorkspaces)
+	}
+}
