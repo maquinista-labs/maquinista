@@ -178,9 +178,9 @@ func (s *Server) handleDashTaskActionPost(w http.ResponseWriter, r *http.Request
 	}
 
 	res, err := pipeline.ExecuteOperatorAction(r.Context(), s.pool, pipeline.OperatorActionDeps{}, pipeline.OperatorActionRequest{
-		TaskID:  id,
-		Verb:    verb,
-		Actor:   actor,
+		TaskID:         id,
+		Verb:           verb,
+		Actor:          actor,
 		Source:         "dashboard",
 		Confirm:        req.Confirm,
 		ExpectedStatus: req.ExpectedStatus,

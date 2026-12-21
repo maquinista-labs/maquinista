@@ -50,12 +50,12 @@ func DefaultOriginProjectorConfig() OriginProjectorConfig {
 // the origin thread hears about work, review, human gates, and terminal
 // outcomes, not every internal step.
 var originProjectedStatuses = map[string]bool{
-	"claimed":          true,
-	"review":           true,
+	"claimed":           true,
+	"review":            true,
 	"pending_approval":  true,
 	"changes_requested": true,
 	"done":              true,
-	"failed":           true,
+	"failed":            true,
 }
 
 // RunOriginProjector runs the projector until ctx is cancelled. It subscribes

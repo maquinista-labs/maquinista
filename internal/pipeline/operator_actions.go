@@ -451,9 +451,6 @@ func operatorHumanActionable(status string) bool {
 	}
 }
 
-// claimOperatorAction inserts the decision-log row. (task_id, verb, key) is
-// the burst guard; the insert itself is the claim, so two concurrent taps
-// cannot both execute.
 // recentOperatorAction is the short-burst guard. It deliberately ignores
 // failed rows so a retry after an infrastructure error still runs.
 func recentOperatorAction(ctx context.Context, pool *pgxpool.Pool, taskID, verb, status string) (*OperatorActionResult, error) {
@@ -479,6 +476,9 @@ func recentOperatorAction(ctx context.Context, pool *pgxpool.Pool, taskID, verb,
 	}, nil
 }
 
+// claimOperatorAction inserts the decision-log row. (task_id, verb, key) is
+// the burst guard; the insert itself is the claim, so two concurrent taps
+// cannot both execute.
 func claimOperatorAction(ctx context.Context, pool *pgxpool.Pool, taskID, verb, actor, source, key string) (int64, bool, error) {
 	var id int64
 	err := pool.QueryRow(ctx, `
