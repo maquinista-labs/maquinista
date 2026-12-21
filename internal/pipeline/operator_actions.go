@@ -47,9 +47,10 @@ const (
 	OperatorSnoozeDuration     = 24 * time.Hour
 	// operatorActionBurstWindow collapses sequential double taps even when the
 	// first click already changed the status (so the key derived from the NEW
-	// status would otherwise look like a fresh episode). Telegram callbacks
-	// additionally carry the rendered status token; this window covers callers
-	// that do not (dashboard forms, direct API use).
+	// status would otherwise look like a fresh episode). Telegram callbacks and
+	// the dashboard carry the rendered status token and are protected by the
+	// stale-card check + the per-episode idempotency key; this window covers
+	// callers that do not (direct API use without expected_status).
 	operatorActionBurstWindow  = 10 * time.Second
 	operatorActionSourceButton = "card"
 )
@@ -204,11 +205,18 @@ func ExecuteOperatorAction(ctx context.Context, pool *pgxpool.Pool, deps Operato
 		}, nil
 	}
 
-	if recent, rerr := recentOperatorAction(ctx, pool, req.TaskID, verb, status); rerr != nil {
-		log.Printf("pipeline: operator action %s/%s: burst probe: %v", req.TaskID, verb, rerr)
-	} else if recent != nil {
-		recent.Result = "duplicate"
-		return recent, nil
+	// A caller that names the rendered status has already been checked above:
+	// a stale card is a no-op and a matching card is a genuine decision for
+	// THIS episode. Let the status_since idempotency key collapse an exact
+	// double tap, so a fast new episode (same status, fresh status_since) is
+	// not mistaken for the previous episode's burst.
+	if req.ExpectedStatus == "" {
+		if recent, rerr := recentOperatorAction(ctx, pool, req.TaskID, verb, status); rerr != nil {
+			log.Printf("pipeline: operator action %s/%s: burst probe: %v", req.TaskID, verb, rerr)
+		} else if recent != nil {
+			recent.Result = "duplicate"
+			return recent, nil
+		}
 	}
 
 	key := status + "@" + statusSince.UTC().Format(time.RFC3339Nano)
