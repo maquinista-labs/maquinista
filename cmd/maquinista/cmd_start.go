@@ -30,6 +30,7 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/listener"
 	"github.com/maquinista-labs/maquinista/internal/mailbox"
 	"github.com/maquinista-labs/maquinista/internal/monitor"
+	"github.com/maquinista-labs/maquinista/internal/nativejobs"
 	"github.com/maquinista-labs/maquinista/internal/orchestrator"
 	"github.com/maquinista-labs/maquinista/internal/pipeline"
 	"github.com/maquinista-labs/maquinista/internal/relay"
@@ -186,6 +187,10 @@ func runOrchestratorSupervised(ctx context.Context) error {
 	// capture the sandbox one under its own name before any of that.
 	sandboxProv := prov
 
+	// MAQ-432: daemon-owned recurring jobs (primary cadence). External crons
+	// become graceful fallback via the native_job_heartbeat table.
+	var daemonJobs []nativejobs.Job
+
 	liveBindings := b.ReconcileState()
 	log.Printf("Startup: %d live bindings recovered", liveBindings)
 
@@ -271,7 +276,18 @@ func runOrchestratorSupervised(ctx context.Context) error {
 		if _, err := doctor.SweepOnce(ctx, pool, dcfg); err != nil {
 			log.Printf("doctor: boot sweep: %v", err)
 		}
-		go doctor.Run(ctx, pool, dcfg)
+		// MAQ-432: the doctor's stalled-task watchdog is a daemon-owned native
+		// job (one heartbeat row + one goroutine), absorbing the external
+		// vigia crons. The boot sweep above still runs synchronously before
+		// the job's first tick.
+		daemonJobs = append(daemonJobs, nativejobs.Job{
+			Name:     nativejobs.StalledWatchdogJobName,
+			Interval: dcfg.Interval,
+			Run: func(runCtx context.Context) error {
+				_, err := doctor.SweepOnce(runCtx, pool, dcfg)
+				return err
+			},
+		})
 		log.Printf("doctor: started (sweep every %s, spawn grace %s, orphan grace %s, no-pr grace %s, stall grace %s, tier-1 registry %s, budget %d)",
 			dcfg.Interval, dcfg.Grace, dcfg.EffectiveOrphanGrace(), dcfg.EffectiveReadyNoPRGrace(), dcfg.EffectiveStallGrace(), heal.RegistryOn(dcfg.Registry), dcfg.EffectiveMaxAutoHeals())
 	}
@@ -618,6 +634,15 @@ func runOrchestratorSupervised(ctx context.Context) error {
 		b.SetApproveFunc(func(ctx context.Context, taskRef, actor string) (bool, string, error) {
 			return approveFn(ctx, taskRef, actor, "")
 		})
+		// MAQ-432: Telegram /reject + in-topic reject route into the same
+		// guarded pipeline.RejectRef arm (pending_approval → rejected).
+		b.SetRejectFunc(func(ctx context.Context, taskRef, actor, reason string) (bool, string, error) {
+			out, err := pipeline.RejectRef(ctx, pool, taskRef, reason, actor)
+			if err != nil {
+				return false, "", err
+			}
+			return out.Rejected, out.Status, nil
+		})
 
 		// MAQ-24 reply comments: a plain reply to a pipeline notification in
 		// the Pipeline topic lands as a PR comment on the task's open PR.
@@ -631,7 +656,14 @@ func runOrchestratorSupervised(ctx context.Context) error {
 			return pipeline.PostPRComment(ctx, pool, gh.NewAmbient(), taskID, text)
 		})
 	}
-	if tCfg := pipeline.FromEnv(); tCfg.Enabled() && pool != nil {
+	// MAQ-432: the decision loop (comment polling + pending-approval aging
+	// reminder) is daemon-native even on ticket-less deployments — the aging
+	// reminder only needs the pool, and gh merge mode also parks tasks in
+	// pending_approval. Register it outside the bridge block; the ticket
+	// provider is optional (nil skips the comment leg).
+	tCfg := pipeline.FromEnv()
+	var decisionProv pipeline.TicketProvider
+	if tCfg.Enabled() && pool != nil {
 		// Ticket provider (ADR-0006): board sync, comment approvals and the
 		// MAQ-34 park fan-out share one instance (client construction only —
 		// no I/O here). A failed NewProvider degrades those surfaces, never
@@ -641,6 +673,7 @@ func runOrchestratorSupervised(ctx context.Context) error {
 			log.Printf("pipeline: %v", perr)
 			prov = nil
 		}
+		decisionProv = prov
 		// Review dispatch (EX-03): spawn zero-author reviewers for pipeline
 		// tasks in 'review', parse verdicts, transition tasks. Needs no
 		// provider — runs even if NewProvider failed above (the MAQ-34
@@ -718,26 +751,6 @@ func runOrchestratorSupervised(ctx context.Context) error {
 					log.Printf("pipeline: sync: %v", err)
 				}
 			}()
-			// Comment approvals (MAQ-11): ticket-system `approve` comments on
-			// ready_to_merge tasks run the merge — same 10 s pass family as
-			// sync, exactly-once via ticket_comment_log.
-			go func() {
-				ca := pipeline.CommentApprover{
-					Approvers: tCfg.Approvers,
-					Approve: func(ctx context.Context, taskID, actor string) (*pipeline.ApproveOutcome, error) {
-						mCfg := pipeline.MergeConfigFromEnv()
-						mCfg.Gh = gh.New()
-						return pipeline.ApproveRefWithOptions(ctx, pool, mCfg, prov, tCfg.TeamID, taskID,
-							fmt.Sprintf("approved via ticket comment by %s", actor), pipeline.ApproveOptions{
-								Action: pipeline.ApproveAcceptHead,
-								Actor:  actor,
-							})
-					},
-				}
-				if err := pipeline.RunCommentApprovals(ctx, pool, prov, tCfg.TeamID, 10*time.Second, ca); err != nil && ctx.Err() == nil {
-					log.Printf("pipeline: comment approvals: %v", err)
-				}
-			}()
 			log.Printf("pipeline: ticket bridge started (%s)", tCfg.Provider)
 		}
 
@@ -782,6 +795,83 @@ func runOrchestratorSupervised(ctx context.Context) error {
 				},
 			})
 			log.Println("pipeline: merge drain + GitHub comment commands started (gh mode)")
+		}
+	}
+
+	if pool != nil {
+		// Human-decision loop (MAQ-432, absorbing the playa maq-decisao-humana
+		// cron): poll ticket comments for approve/reject/reround decisions,
+		// then remind pending_approval tasks that wait past the aging window.
+		// Runs as a native job with its own heartbeat; the external cron is
+		// fallback only. decisionProv may be nil (ticket-less deployment or a
+		// failed provider): DecisionPollOnce then skips the comment leg and
+		// still runs the aging reminder, so this duty never depends on the
+		// ticket bridge being enabled.
+		decisionCfg := pipeline.CommentApprover{
+			Approvers: tCfg.Approvers,
+			Approve: func(ctx context.Context, taskID, actor string) (*pipeline.ApproveOutcome, error) {
+				mCfg := pipeline.MergeConfigFromEnv()
+				mCfg.Gh = gh.New()
+				return pipeline.ApproveRefWithOptions(ctx, pool, mCfg, decisionProv, tCfg.TeamID, taskID,
+					fmt.Sprintf("approved via ticket comment by %s", actor), pipeline.ApproveOptions{
+						Action: pipeline.ApproveAcceptHead,
+						Actor:  actor,
+					})
+			},
+			ApproveDecision: func(ctx context.Context, taskID, actor, decision string) (*pipeline.ApproveOutcome, error) {
+				mCfg := pipeline.MergeConfigFromEnv()
+				mCfg.Gh = gh.New()
+				action := pipeline.ApproveAcceptHead
+				if decision == "reround" {
+					action = pipeline.ApproveAnotherRound
+				}
+				return pipeline.ApproveRefWithOptions(ctx, pool, mCfg, decisionProv, tCfg.TeamID, taskID,
+					fmt.Sprintf("%s via ticket comment by %s", decision, actor), pipeline.ApproveOptions{
+						Action: action,
+						Actor:  actor,
+					})
+			},
+			Reject: func(ctx context.Context, taskID, actor, reason string) (*pipeline.RejectOutcome, error) {
+				return pipeline.RejectRef(ctx, pool, taskID, reason, actor)
+			},
+		}
+		decisionAging := pipeline.DecisionAgingFromEnv()
+		daemonJobs = append(daemonJobs, nativejobs.Job{
+			Name:     nativejobs.DecisionJobName,
+			Interval: pipeline.DecisionPollIntervalFromEnv(),
+			Run: func(runCtx context.Context) error {
+				res, err := pipeline.DecisionPollOnce(runCtx, pool, decisionProv, tCfg.TeamID, decisionCfg, decisionAging)
+				if err != nil {
+					return err
+				}
+				if res.Processed > 0 || res.Reminded > 0 {
+					log.Printf("pipeline: decision poll: processed %d decision comment(s), reminded %d waiting task(s)",
+						res.Processed, res.Reminded)
+				}
+				return nil
+			},
+		})
+		if decisionProv != nil {
+			log.Printf("pipeline: decision poll started (ticket provider %s)", tCfg.Provider)
+		} else {
+			log.Printf("pipeline: decision poll started (no ticket provider — aging reminder only)")
+		}
+	}
+
+	// MAQ-432: start the daemon-owned recurring jobs (human-decision poll +
+	// stalled-task watchdog). Native is the primary cadence; with
+	// MAQUINISTA_NATIVE_CRONS=off the external fallback crons can take over,
+	// and ShouldFallback/ heartbeat staleness tells them when to act.
+	if pool != nil && len(daemonJobs) > 0 {
+		if !nativejobs.Enabled() {
+			log.Printf("nativejobs: disabled via %s=off — external fallback crons own cadence", nativejobs.NativeCronsEnv)
+		} else {
+			go func() {
+				if err := nativejobs.Run(ctx, pool, daemonJobs); err != nil && ctx.Err() == nil {
+					log.Printf("nativejobs: %v", err)
+				}
+			}()
+			log.Printf("nativejobs: started %d daemon-owned recurring job(s) (primary cadence; external crons are fallback via heartbeat)", len(daemonJobs))
 		}
 	}
 

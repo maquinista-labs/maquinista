@@ -83,6 +83,19 @@ monitor) inside the same transaction as the upsert, so every boot
 converges instead of dying on the FK. Spawning a real agent with the same
 id later replaces the placeholder through the normal spawn path.
 
+## Daemon-native recurring jobs (MAQ-432)
+
+Besides the DB-driven `scheduler` (`scheduled_jobs` → agent inbox) and the
+pipeline loops, the orchestrator runs a small fixed set of in-process
+recurring jobs through `internal/nativejobs`: `maq-decisao-humana` (human
+approve/reject polling + pending-approval aging reminder) and
+`maq-vigia-stalled` (the doctor's stalled-task/state-vs-artifact sweep). Each
+job has one goroutine and one `native_job_heartbeat` row; the old external
+crons on playa are fallback only (run when `MAQUINISTA_NATIVE_CRONS=off` or
+the heartbeat is stale past `max(3× interval, 10m)`). See
+[pipeline.md](pipeline.md) for the decision-job contract and
+[database.md](database.md) for the heartbeat table.
+
 ## TODO
 
 - [ ] Document task status machine in full

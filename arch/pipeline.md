@@ -1837,15 +1837,16 @@ consumed fix row and an orphaned live fixer. It is available as
   PR (`internal/bot/pipeline_reply.go` intercept, after the verb arm;
   `internal/pipeline/telegram_comment.go` for resolution/claim/post). See
   "Telegram reply → PR comment" below.
-- **Ticket comments** — `RunCommentApprovals` polls at the sync cadence
-  (10 s, same pass family). Each pass: ready_to_merge / pending_approval
-  tasks with a `ticket_issue_map` row → `CommentFetcher.RecentComments` (optional
-  provider extension; Linear implements it, providers without comments are
-  a logged no-op) → verb parse (whole body must be `approve` or
-  `maquinista approve`, punctuation-tolerant — prose mentioning the word
-  never merges) → approver gate (`MAQUINISTA_TICKETS_APPROVERS`, email or
-  display name, case-insensitive, empty = fail-closed) → consume →
-  approve. Linear's GraphQL is strict about variable types (MAQ-27): the
+- **Ticket comments** — the daemon-native decision job (`maq-decisao-humana`,
+  MAQ-432) polls at `MAQUINISTA_DECISION_POLL` (default 10s). Each pass:
+  `ready_to_merge` / `pending_approval` tasks with a `ticket_issue_map` row →
+  `CommentFetcher.RecentComments` (optional provider extension; Linear
+  implements it, providers without comments are a logged no-op) → verb parse
+  (whole body must be `approve`/`approve head`, `approve reround`, or
+  `reject [reason]` / `maquinista reject ...`, punctuation-tolerant — prose
+  mentioning the words never applies a decision) → approver gate
+  (`MAQUINISTA_TICKETS_APPROVERS`, email or display name, case-insensitive,
+  empty = fail-closed) → consume → approve/reround/reject. Linear's GraphQL is strict about variable types (MAQ-27): the
   comments query must declare `$ids: [ID!]` and `$since:
   DateTimeOrDuration` — `[UUID!]`/`DateTime!` are type errors that 400
   every poll tick, and the poller logs the error without crashing (which
@@ -2009,6 +2010,45 @@ the obligation through exactly the machinery every other approved task
 uses. Runs before the belt so repair precedes the alert; the minted
 intent's `created_at` becomes the belt's stint anchor, giving the healed
 attempt its own fresh window.
+
+### Daemon-native decision jobs (MAQ-432)
+
+The human-decision crons that used to run on playa (`maq-decisao-humana` and
+its vigia siblings) are now goroutines inside the orchestrator daemon, run
+through `internal/nativejobs` with one `native_job_heartbeat` row each. Native
+is the primary cadence; external crons are graceful fallback only (check
+`nativejobs.ShouldFallback` / `maquinista native-jobs status --fallback
+<name>`, or `MAQUINISTA_NATIVE_CRONS=off` to hand cadence back to them).
+
+- **`maq-decisao-humana`** (`internal/pipeline/decision_loops.go`) — polls
+  ticket comments on `ready_to_merge`/`pending_approval` tasks for the full
+  human decision vocabulary (`approve`/`approve head`, `approve reround`,
+  `reject [reason]`) via the existing exactly-once `ticket_comment_log`
+  claim. The job is registered whenever the pool exists, independent of the
+  ticket bridge; on a ticket-less deployment (or when the provider fails) the
+  comment leg is skipped and the aging reminder still runs. Also runs
+  `PendingApprovalAgingPass`: one ⏳ reminder per waiting episode (anchored on
+  `status_since` with a `decisionreminder` task_context marker, made atomic
+  by the partial unique index `uq_context_decisionreminder`) when a parked
+  task waits past `MAQUINISTA_DECISION_AGING` (default 24h) with no decision —
+  the in-daemon replacement for the external vigia. `MAQUINISTA_DECISION_POLL`
+  (default 10s, same pass family as sync/dispatch) sets the cadence. Reject
+  uses the shared `pipeline.RejectRef` guarded
+  `pending_approval → rejected` transition; Telegram `/reject` +
+  in-topic `reject <ref> [reason]` and GitHub PR `reject` / `maquinista
+  reject` route through the same arm. (The gateway decision verbs live in
+  the separate `internal/pipeline/decision.go`, MAQ-433.)
+- **`maq-vigia-stalled`** (`internal/doctor`) — the doctor's state-vs-artifact
+  and stalled-task sweep (MAQ-321/MAQ-429), registered as a native job instead
+  of a separate external cron. The boot sweep still runs synchronously before
+  the job's first tick; the sweep itself remains card/notify-only and
+  idempotent per finding.
+
+Every job runs under panic recovery and records attempt + outcome
+(`last_ok_at` / `last_error` / `runs_total`). A job that ticks but keeps
+failing is stale from its last success, not healthy. All transitions stay
+guarded single-writer transitions, so an overlapping fallback tick is
+idempotent.
 
 ### Ready-to-merge silence belt (MAQ-318)
 

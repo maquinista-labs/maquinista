@@ -36,6 +36,12 @@ func (b *Bot) handleTextMessage(msg *tgbotapi.Message) {
 	if b.handlePipelineApproveText(msg) {
 		return
 	}
+	// Pipeline-topic reject verb (MAQ-432): the terminal human decision on a
+	// pending_approval task, without going through the synthetic pipeline
+	// agent (which has no sidecar).
+	if b.handlePipelineRejectText(msg) {
+		return
+	}
 	// Pipeline-topic reply comments (MAQ-24): a plain reply to a pipeline
 	// notification lands as a PR comment. Same placement constraints as the
 	// verb arm; non-replies fall through to the ladder untouched.
