@@ -25,34 +25,39 @@ type dashOperatorCard struct {
 
 func (s *Server) handleDashOperator(w http.ResponseWriter, r *http.Request, _ *Client) error {
 	rows, err := s.pool.Query(r.Context(), `
-		SELECT issue_id, issue_key, title, url, board_state,
-		       operator_label, pipeline_label,
-		       COALESCE(queued_at, entry_announced_at, last_seen_at) AS queued_at,
+		SELECT q.issue_id, q.issue_key, q.title, q.url, q.board_state,
+		       q.operator_label, q.pipeline_label,
+		       COALESCE(q.queued_at, q.entry_announced_at, q.last_seen_at) AS queued_at,
 		       GREATEST(
-		         COALESCE(queued_at, entry_announced_at, last_seen_at),
-		         COALESCE(entry_announced_at, queued_at, last_seen_at),
-		         COALESCE(last_ping_at, queued_at, entry_announced_at, last_seen_at)
+		         COALESCE(q.queued_at, q.entry_announced_at, q.last_seen_at),
+		         COALESCE(q.entry_announced_at, q.queued_at, q.last_seen_at),
+		         COALESCE(q.last_ping_at, q.queued_at, q.entry_announced_at, q.last_seen_at)
 		       ) AS last_event_at,
 		       CASE
-		         WHEN last_ping_at IS NOT NULL
-		          AND last_ping_at >= COALESCE(
-		                GREATEST(queued_at, entry_announced_at),
-		                last_ping_at
+		         WHEN q.last_ping_at IS NOT NULL
+		          AND q.last_ping_at >= COALESCE(
+		                GREATEST(q.queued_at, q.entry_announced_at),
+		                q.last_ping_at
 		              )
 		         THEN 'aging re-ping'
-		         WHEN entry_announced_at IS NOT NULL
-		          AND (queued_at IS NULL OR entry_announced_at >= queued_at)
+		         WHEN q.entry_announced_at IS NOT NULL
+		          AND (q.queued_at IS NULL OR q.entry_announced_at >= q.queued_at)
 		         THEN 'queue-entry'
-		         WHEN queued_at IS NOT NULL
+		         WHEN q.queued_at IS NOT NULL
 		         THEN 'queue-entry'
 		         ELSE 'observed'
 		       END AS last_event
-		FROM operator_queue_state
-		WHERE operator_label = TRUE
-		  AND active = TRUE
-		  AND closed_at IS NULL
-		ORDER BY COALESCE(queued_at, entry_announced_at, last_seen_at) ASC,
-		         issue_key ASC`)
+		FROM operator_queue_state q
+		LEFT JOIN ticket_issue_map m ON m.issue_id = q.issue_id
+		LEFT JOIN tasks t ON t.id = m.task_id
+		WHERE q.operator_label = TRUE
+		  AND q.active = TRUE
+		  AND q.closed_at IS NULL
+		  -- MAQ-445 snooze: a deferred decision disappears from the operator
+		  -- queue until its fixed-24h timestamp passes.
+		  AND (t.operator_snoozed_until IS NULL OR t.operator_snoozed_until <= NOW())
+		ORDER BY COALESCE(q.queued_at, q.entry_announced_at, q.last_seen_at) ASC,
+		         q.issue_key ASC`)
 	if err != nil {
 		writeNoStore(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return err

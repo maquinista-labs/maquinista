@@ -22,7 +22,13 @@ func TestDashboardOperatorQueue(t *testing.T) {
 			 operator_label, pipeline_label, active, queued_at, last_seen_at)
 		VALUES
 			('id-1', 'MAQ-1', 'Review this', 'https://example.test/MAQ-1', 'In Review',
-			 TRUE, TRUE, TRUE, NOW() - INTERVAL '2 hours', NOW())
+			 TRUE, TRUE, TRUE, NOW() - INTERVAL '2 hours', NOW()),
+			('id-snoozed', 'MAQ-445', 'Deferred decision', 'https://example.test/MAQ-445', 'In Review',
+			 TRUE, FALSE, TRUE, NOW() - INTERVAL '1 hour', NOW());
+		INSERT INTO tasks (id, title, status, operator_snoozed_until)
+		VALUES ('task-snoozed', 'Deferred decision', 'pending_approval', NOW() + INTERVAL '24 hours');
+		INSERT INTO ticket_issue_map (issue_id, issue_key, team_id, task_id)
+		VALUES ('id-snoozed', 'MAQ-445', 'team-maq', 'task-snoozed');
 	`)
 
 	token, _, srv := harness(t, pool, []string{ScopeDashboardRead})
@@ -37,6 +43,10 @@ func TestDashboardOperatorQueue(t *testing.T) {
 	card, _ := cards[0].(map[string]any)
 	if card["issue_key"] != "MAQ-1" || card["last_event"] != "queue-entry" {
 		t.Fatalf("card = %v; want MAQ-1/queue-entry", card)
+	}
+	// MAQ-445: a snoozed task is deferred out of the operator queue.
+	if seen, ok := card["issue_key"].(string); ok && seen == "MAQ-445" {
+		t.Fatalf("snoozed card leaked into operator queue: %v", cards)
 	}
 	labels, _ := card["labels"].([]any)
 	if len(labels) != 2 || labels[0] != "operator" || labels[1] != "pipeline/heal" {

@@ -44,10 +44,15 @@ func TestDashboardTaskRoutes_ScopesAndAudit(t *testing.T) {
 			}
 		}
 	}
-	for _, want := range []string{pipeline.OperatorActionApprove, pipeline.OperatorActionSnooze, pipeline.OperatorActionForceMerge} {
+	for _, want := range []string{pipeline.OperatorActionApprove, pipeline.OperatorActionSnooze} {
 		if !verbs[want] {
 			t.Errorf("task actions = %v; missing %q", verbs, want)
 		}
+	}
+	// A pending_approval force only accepts the head; it cannot merge until
+	// ready_to_merge, so the dashboard must not label it "Force merge".
+	if verbs[pipeline.OperatorActionForceMerge] {
+		t.Errorf("pending_approval actions = %v; force_merge is misleading here", verbs)
 	}
 
 	// A read-only task token cannot execute a verb; the denial is audited.
@@ -113,6 +118,15 @@ func TestDashboardTaskRoutes_ScopesAndAudit(t *testing.T) {
 	decision, _ := decisions[0].(map[string]any)
 	if decision["verb"] != pipeline.OperatorActionSnooze || decision["source"] != "dashboard" || decision["actor"] != "hermes" {
 		t.Fatalf("decision = %v; want snooze/dashboard/hermes", decision)
+	}
+	// The snooze defers the decision: the card keeps its data but the action
+	// verbs disappear until the timestamp passes.
+	task, _ = body["task"].(map[string]any)
+	if task["snoozed_until"] == nil {
+		t.Fatalf("task after snooze = %v; want snoozed_until", task)
+	}
+	if actions, ok := body["actions"].([]any); !ok || len(actions) != 0 {
+		t.Fatalf("actions after snooze = %v; want none while deferred", body["actions"])
 	}
 
 	// Confirm-only force merge refuses an unconfirmed call (409) and the

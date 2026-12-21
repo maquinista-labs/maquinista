@@ -81,29 +81,36 @@ func (s *Server) handleDashTaskGet(w http.ResponseWriter, r *http.Request, _ *Cl
 		link = *prURL
 	}
 	actions := []map[string]any{}
-	for _, d := range pipeline.OperatorActionsForStatus(status) {
-		item := map[string]any{
-			"verb": d.Verb, "label": d.Label, "description": d.Description,
-		}
-		if d.Verb == pipeline.OperatorActionLink {
-			if link == "" {
-				continue
+	// Snooze is a deferral. While the timestamp is in the future the decision
+	// verbs stay hidden; the task itself remains readable. The operator queue
+	// and origin projector apply the same filter.
+	snoozed := snoozedUntil != nil && snoozedUntil.After(time.Now())
+	if !snoozed {
+		for _, d := range pipeline.OperatorActionsForStatus(status) {
+			item := map[string]any{
+				"verb": d.Verb, "label": d.Label, "description": d.Description,
 			}
-			item["url"] = link
+			if d.Verb == pipeline.OperatorActionLink {
+				if link == "" {
+					continue
+				}
+				item["url"] = link
+			}
+			actions = append(actions, item)
 		}
-		actions = append(actions, item)
-	}
-	// Force merge is the one explicit-confirm action: offered by this UI
-	// only, never by the Telegram keyboard (MAQ-445 constraint). Mirror the
-	// executor's applicability so a failed (or already accepted) task never
-	// shows a button that can only no-op.
-	switch status {
-	case "pending_approval", "changes_requested":
-		actions = append(actions, map[string]any{
-			"verb": pipeline.OperatorActionForceMerge, "label": "Force merge…",
-			"description": "Lift changes_requested / merge the current head. Requires confirmation.",
-			"confirm":     true,
-		})
+		// Force merge is the one explicit-confirm action: offered by this UI
+		// only, never by the Telegram keyboard (MAQ-445 constraint). A
+		// pending_approval force only accepts the head (it cannot merge until
+		// the task reaches ready_to_merge), so do not offer a merge-labelled
+		// button for that state. changes_requested really lifts + merges.
+		switch status {
+		case "changes_requested", "ready_to_merge":
+			actions = append(actions, map[string]any{
+				"verb": pipeline.OperatorActionForceMerge, "label": "Force merge…",
+				"description": "Lift changes_requested / merge the current head. Requires confirmation.",
+				"confirm":     true,
+			})
+		}
 	}
 
 	decisions := []dashTaskDecision{}

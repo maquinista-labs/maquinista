@@ -122,6 +122,10 @@ WHERE  t.origin_chat_id IS NOT NULL
   AND  t.origin_thread_id IS NOT NULL
   AND  t.origin_thread_id <> ''
   AND  COALESCE(NULLIF(t.origin_channel, ''), 'telegram') = 'telegram'
+  -- MAQ-445 snooze: a deferred decision is not projected while its fixed-24h
+  -- timestamp is in the future. The event stays owed in the ledger, so the
+  -- next tick after expiry delivers the transition instead of dropping it.
+  AND (t.operator_snoozed_until IS NULL OR t.operator_snoozed_until <= NOW())
   AND (
         NOT EXISTS (
             SELECT 1 FROM task_progress_events e

@@ -104,7 +104,9 @@ is part of this substrate slice.
 table through the gateway and never calls the Linear API.
 
 - **Rows** — `operator_label = TRUE AND active = TRUE AND closed_at IS NULL`,
-  sorted by `queued_at` ascending (longest-waiting debt first).
+  sorted by `queued_at` ascending (longest-waiting debt first). A task with an
+  active MAQ-445 `operator_snoozed_until` is joined out until the deferral
+  expires; snooze never mutates the board card.
 - **Fields** — board ID (`issue_key`), title, Linear link, age from the queue
   anchor, and the last watcher-ledger event.
 - **Empty state** — explicit **"no human action pending"**; an empty queue is

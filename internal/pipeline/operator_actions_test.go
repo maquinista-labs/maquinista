@@ -107,6 +107,17 @@ func TestOperatorActionSnoozeFixed24h(t *testing.T) {
 	if d < 23*time.Hour || d > 25*time.Hour {
 		t.Fatalf("snooze remaining=%s, want ~24h", d)
 	}
+
+	// The deferral belongs to this parked episode, not the task. A status
+	// change must clear it so the next decision is not silently hidden.
+	execOK(t, pool, `UPDATE tasks SET status='pending_approval' WHERE id='oa-snooze'`)
+	var cleared *time.Time
+	if err := pool.QueryRow(ctx, `SELECT operator_snoozed_until FROM tasks WHERE id='oa-snooze'`).Scan(&cleared); err != nil {
+		t.Fatal(err)
+	}
+	if cleared != nil {
+		t.Fatalf("operator_snoozed_until = %v after transition, want NULL", cleared)
+	}
 }
 
 func TestOperatorActionInvestigateAsksOwner(t *testing.T) {
