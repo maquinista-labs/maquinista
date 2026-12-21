@@ -106,6 +106,8 @@ func (b *Bot) handleCommand(msg *tgbotapi.Message) {
 		b.handleDashboardUser(msg)
 	case "approve":
 		b.handleApproveCommand(msg)
+	case "reject":
+		b.handleRejectCommand(msg)
 	default:
 		b.reply(msg.Chat.ID, getThreadID(msg), "Unknown command: /"+msg.Command())
 	}

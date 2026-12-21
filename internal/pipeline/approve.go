@@ -339,6 +339,63 @@ func forceChangesRequestedToReady(ctx context.Context, pool *pgxpool.Pool, mCfg 
 	return true, nil
 }
 
+// RejectOutcome reports what RejectRef observed and did.
+type RejectOutcome struct {
+	TaskID   string // resolved (full) task id
+	Status   string // task status observed before acting
+	Rejected bool   // true when pending_approval -> rejected
+	Reason   string
+}
+
+// RejectRef is the shared reject-verb arm (MAQ-432): the explicit terminal
+// exit from pending_approval, reachable from the CLI, ticket comments, PR
+// comments and Telegram. Only pending_approval rejects; any other status is a
+// clean no-op (mirroring ApproveRef's no-op contract). The guarded UPDATE in
+// db.RejectTask is the single-winner transition; a race out of
+// pending_approval is reported as the observed status with no error.
+func RejectRef(ctx context.Context, pool *pgxpool.Pool, taskRef, reason, actor string) (*RejectOutcome, error) {
+	taskID, err := db.ResolvePartialID(pool, taskRef)
+	if err != nil {
+		return nil, err
+	}
+	t, err := db.GetTask(pool, taskID)
+	if err != nil {
+		return nil, err
+	}
+	out := &RejectOutcome{TaskID: taskID, Status: t.Status, Reason: strings.TrimSpace(reason)}
+	if t.Status != "pending_approval" {
+		return out, nil
+	}
+	actor = strings.TrimSpace(actor)
+	if actor == "" {
+		actor = "reject"
+	}
+	if err := db.RejectTask(pool, taskID, out.Reason); err != nil {
+		// Raced out of pending_approval (another decision won): report the
+		// state the winner left instead of erroring on a no-op.
+		if fresh, ferr := db.GetTask(pool, taskID); ferr == nil && fresh.Status != "pending_approval" {
+			out.Status = fresh.Status
+			return out, nil
+		}
+		return out, err
+	}
+	out.Rejected = true
+	msg := fmt.Sprintf("reject decision by %s: pending_approval→rejected", actor)
+	if out.Reason != "" {
+		msg += " — " + out.Reason
+	}
+	if err := db.AddObservation(pool, taskID, actor, msg); err != nil {
+		log.Printf("pipeline: reject %s: observation: %v", taskID, err)
+	}
+	suffix := ""
+	if out.Reason != "" {
+		suffix = " Reason: " + out.Reason
+	}
+	notifyTaskf(ctx, pool, taskID, "⛔ Rejected — %s: rejected by %s.%s",
+		taskTitle(ctx, pool, taskID), actor, suffix)
+	return out, nil
+}
+
 // shortTaskID is the display form used in approve hints: long enough to
 // resolve unambiguously in practice, short enough to type on a phone.
 func shortTaskID(id string) string {
@@ -377,6 +434,54 @@ func IsAllowedApprover(author string, approvers []string) bool {
 	return false
 }
 
+// DecisionComment is a parsed human decision on a pending_approval task
+// (MAQ-432): approve/head, approve/reround, or reject with optional reason.
+type DecisionComment struct {
+	Action string // "approve", "reround", or "reject"
+	Reason string
+}
+
+var (
+	approveDecisionRe  = regexp.MustCompile(`(?i)^(?:(?:/?maquinista\s+)?approve)(?:\s+(head|reround))?[.!]?$`)
+	explicitRejectRe   = regexp.MustCompile(`(?i)^(?:/?maquinista\s+)?reject\s*[:\-]\s*(.+?)[.!]?$`)
+	maquinistaRejectRe = regexp.MustCompile(`(?i)^/?maquinista\s+reject(?:\s+(.+))?$`)
+)
+
+// ParseDecisionComment parses the human-decision comment vocabulary from a
+// ticket/PR comment body. It is intentionally anchored to the WHOLE body (or
+// the explicit maquinista verb) so prose mentioning approve/reject never
+// applies a decision. approve/head is Action "approve"; approve/reround is
+// Action "reround"; reject carries the optional reason text.
+func ParseDecisionComment(body string) (DecisionComment, bool) {
+	s := strings.TrimSpace(body)
+	if s == "" {
+		return DecisionComment{}, false
+	}
+	if m := approveDecisionRe.FindStringSubmatch(s); m != nil {
+		action := "approve"
+		if strings.EqualFold(m[1], "reround") {
+			action = "reround"
+		}
+		return DecisionComment{Action: action}, true
+	}
+	if bareRejectRe.MatchString(s) {
+		return DecisionComment{Action: "reject"}, true
+	}
+	if m := explicitRejectRe.FindStringSubmatch(s); m != nil {
+		return DecisionComment{Action: "reject", Reason: strings.TrimSpace(m[1])}, true
+	}
+	if m := maquinistaRejectRe.FindStringSubmatch(s); m != nil {
+		return DecisionComment{Action: "reject", Reason: strings.TrimSpace(m[1])}, true
+	}
+	return DecisionComment{}, false
+}
+
+// IsRejectComment reports whether body is a reject decision comment.
+func IsRejectComment(body string) bool {
+	dec, ok := ParseDecisionComment(body)
+	return ok && dec.Action == "reject"
+}
+
 // commentApproveWindow is how far back each pass looks for comments. The
 // consumed-comment ledger makes re-reads harmless; the window only bounds
 // the provider query and covers a restart or API outage of this length
@@ -389,9 +494,14 @@ type CommentApprover struct {
 	// Approvers: ticket-system identities allowed to approve (empty =
 	// fail-closed).
 	Approvers []string
-	// Approve runs the verb for a resolved task id. May be nil in tests
-	// that only exercise parsing/filtering (consumption still happens).
+	// Approve runs the approve verb for a resolved task id. May be nil in
+	// tests that only exercise parsing/filtering (consumption still happens).
 	Approve func(ctx context.Context, taskID, actor string) (*ApproveOutcome, error)
+	// ApproveDecision is the decision-aware form (head vs reround). When set
+	// it takes precedence over Approve for approve/reround comments.
+	ApproveDecision func(ctx context.Context, taskID, actor, decision string) (*ApproveOutcome, error)
+	// Reject runs the terminal reject verb for pending_approval tasks.
+	Reject func(ctx context.Context, taskID, actor, reason string) (*RejectOutcome, error)
 }
 
 // CommentApprovalsOnce is one comment-approve pass: for every pipeline task
@@ -448,7 +558,8 @@ func CommentApprovalsOnce(ctx context.Context, pool *pgxpool.Pool, prov TicketPr
 
 	processed := 0
 	for _, c := range comments {
-		if !IsApproveComment(c.Body) {
+		dec, ok := ParseDecisionComment(c.Body)
+		if !ok {
 			continue
 		}
 		taskID, ok := candidates[c.IssueID]
@@ -463,32 +574,56 @@ func CommentApprovalsOnce(ctx context.Context, pool *pgxpool.Pool, prov TicketPr
 		var claimed string
 		err := pool.QueryRow(ctx, `
 			INSERT INTO ticket_comment_log (comment_id, task_id, action, actor)
-			VALUES ($1, $2, 'approve', $3)
+			VALUES ($1, $2, $3, $4)
 			ON CONFLICT (comment_id) DO NOTHING
 			RETURNING comment_id
-		`, c.ID, taskID, c.Author).Scan(&claimed)
+		`, c.ID, taskID, dec.Action, c.Author).Scan(&claimed)
 		if errors.Is(err, pgx.ErrNoRows) {
-			continue // already consumed — never double-merge
+			continue // already consumed — never double-apply
 		}
 		if err != nil {
 			return processed, fmt.Errorf("pipeline: consuming comment %s: %w", c.ID, err)
 		}
-		if ca.Approve == nil {
+		if dec.Action == "reject" {
+			if ca.Reject == nil {
+				processed++
+				continue
+			}
+			out, err := ca.Reject(ctx, taskID, c.Author, dec.Reason)
+			if err != nil {
+				log.Printf("pipeline: comment reject %s (task %s by %s) failed: %v", c.ID, taskID, c.Author, err)
+				continue
+			}
+			processed++
+			log.Printf("pipeline: comment reject %s → task %s (status was %s, rejected=%v, by %s)",
+				c.ID, taskID, out.Status, out.Rejected, c.Author)
+			continue
+		}
+		if ca.ApproveDecision == nil && ca.Approve == nil {
 			processed++
 			continue
 		}
-		out, err := ca.Approve(ctx, taskID, c.Author)
+		var out *ApproveOutcome
+		if ca.ApproveDecision != nil {
+			decision := "head"
+			if dec.Action == "reround" {
+				decision = "reround"
+			}
+			out, err = ca.ApproveDecision(ctx, taskID, c.Author, decision)
+		} else {
+			out, err = ca.Approve(ctx, taskID, c.Author)
+		}
 		if err != nil {
 			// The comment stays consumed: the attempt happened, and the
 			// operator can approve again (new comment or CLI). Logging the
 			// failure here; the merge flow itself already notified when it
 			// recorded its own outcome.
-			log.Printf("pipeline: comment approve %s (task %s by %s) failed: %v", c.ID, taskID, c.Author, err)
+			log.Printf("pipeline: comment %s %s (task %s by %s) failed: %v", dec.Action, c.ID, taskID, c.Author, err)
 			continue
 		}
 		processed++
-		log.Printf("pipeline: comment approve %s → task %s (status was %s, ran=%v, by %s)",
-			c.ID, taskID, out.Status, out.Ran, c.Author)
+		log.Printf("pipeline: comment %s %s → task %s (status was %s, ran=%v, by %s)",
+			dec.Action, c.ID, taskID, out.Status, out.Ran, c.Author)
 	}
 	return processed, nil
 }

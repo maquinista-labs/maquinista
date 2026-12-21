@@ -96,6 +96,7 @@ var approveCmd = &cobra.Command{
 }
 
 var rejectReason string
+var rejectBy string
 
 var rejectCmd = &cobra.Command{
 	Use:   "reject <task-id>",
@@ -111,10 +112,21 @@ var rejectCmd = &cobra.Command{
 			return err
 		}
 
-		if err := db.RejectTask(pool, resolvedID, rejectReason); err != nil {
+		actor := rejectBy
+		if actor == "" {
+			actor = os.Getenv("APPROVER_ID")
+		}
+		if actor == "" {
+			actor = "cli"
+		}
+		out, err := pipeline.RejectRef(context.Background(), pool, resolvedID, rejectReason, actor)
+		if err != nil {
 			return err
 		}
-
+		if !out.Rejected {
+			fmt.Printf("No action: %s is %s (reject only applies to pending_approval)\n", resolvedID, out.Status)
+			return nil
+		}
 		msg := fmt.Sprintf("Rejected: %s", resolvedID)
 		if rejectReason != "" {
 			msg += fmt.Sprintf(" (%s)", rejectReason)
@@ -180,6 +192,7 @@ func init() {
 	rootCmd.AddCommand(approveCmd)
 
 	rejectCmd.Flags().StringVar(&rejectReason, "reason", "", "rejection reason")
+	rejectCmd.Flags().StringVar(&rejectBy, "by", "", "rejecting actor identity")
 	rootCmd.AddCommand(rejectCmd)
 
 	draftReleaseCmd.Flags().BoolVar(&draftReleaseAll, "all", false, "release all draft tasks in the project")

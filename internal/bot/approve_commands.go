@@ -168,6 +168,81 @@ func (b *Bot) runApprove(msg *tgbotapi.Message, taskRef, decision string) {
 	}()
 }
 
+// RejectFunc runs the shared reject verb for a task reference (full uuid or
+// prefix); done=false with a nil error is the documented no-op. actor is the
+// display identity recorded in the task observation; reason is optional.
+// Injected by cmd_start, which owns the pipeline wiring.
+type RejectFunc func(ctx context.Context, taskRef, actor, reason string) (done bool, status string, err error)
+
+// SetRejectFunc injects the reject backend. Call before Run; nil (never set)
+// makes the verb reply "not wired" instead of acting.
+func (b *Bot) SetRejectFunc(fn RejectFunc) {
+	b.rejectFn = fn
+}
+
+// rejectTextRe matches the in-topic verb: `reject <task-ref> [reason]`.
+// Case insensitive, optional slash. The reason captures the rest of the line.
+var rejectTextRe = regexp.MustCompile(`(?i)^/?reject\s+(\S+)(?:\s+(.+))?$`)
+
+// handlePipelineRejectText intercepts `reject <ref> [reason]` typed into the
+// Pipeline topic. Same fail-closed topic gate as the approve verb; returns
+// false when the text isn't the verb or the thread isn't the Pipeline topic.
+func (b *Bot) handlePipelineRejectText(msg *tgbotapi.Message) bool {
+	if msg == nil || strings.TrimSpace(msg.Text) == "" {
+		return false
+	}
+	m := rejectTextRe.FindStringSubmatch(strings.TrimSpace(msg.Text))
+	if m == nil {
+		return false
+	}
+	if !b.isPipelineTopic(b.getPool(), strconv.Itoa(getThreadID(msg))) {
+		return false
+	}
+	b.runReject(msg, m[1], strings.TrimSpace(m[2]))
+	return true
+}
+
+// handleRejectCommand is the /reject form: explicit, allowed-user gated,
+// usable from any topic. `<task-ref> [reason...]`.
+func (b *Bot) handleRejectCommand(msg *tgbotapi.Message) {
+	fields := strings.Fields(strings.TrimSpace(msg.CommandArguments()))
+	if len(fields) == 0 {
+		b.reply(msg.Chat.ID, getThreadID(msg), "Usage: /reject <task-id-prefix> [reason]")
+		return
+	}
+	reason := ""
+	if len(fields) > 1 {
+		reason = strings.Join(fields[1:], " ")
+	}
+	b.runReject(msg, fields[0], reason)
+}
+
+// runReject acks immediately and runs the verb async (the same pattern as
+// runApprove): the transition's own notifyf carries the outcome.
+func (b *Bot) runReject(msg *tgbotapi.Message, taskRef, reason string) {
+	chatID := msg.Chat.ID
+	threadID := getThreadID(msg)
+	if b.rejectFn == nil {
+		b.reply(chatID, threadID, "Reject is not wired (no pipeline backend in this process).")
+		return
+	}
+	b.reply(chatID, threadID, fmt.Sprintf("⛔ Reject received for %s — rejecting…", taskRef))
+	actor := actorName(msg.From)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		done, status, err := b.rejectFn(ctx, taskRef, actor, reason)
+		if err != nil {
+			log.Printf("reject %s (by %s): %v", taskRef, actor, err)
+			b.reply(chatID, threadID, fmt.Sprintf("⚠️ Reject for %s failed: %v", taskRef, err))
+			return
+		}
+		if !done {
+			b.reply(chatID, threadID, fmt.Sprintf("ℹ️ %s is in status %q — reject was a no-op (only pending_approval rejects).", taskRef, status))
+		}
+	}()
+}
+
 // actorName renders a Telegram user as an audit identity: @username, else
 // the display name, else the numeric id.
 func actorName(u *tgbotapi.User) string {

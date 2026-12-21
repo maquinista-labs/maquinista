@@ -151,6 +151,12 @@ var commentCmdRe = regexp.MustCompile(`(?i)^[ \t]*/?[ \t]*maquinista[ \t]+(\S+)(
 // comment that merely mentions the word must never approve.
 var bareApproveRe = regexp.MustCompile(`(?i)^/?approve[.!]?$`)
 
+// bareRejectRe matches a first line that is EXACTLY the reject verb — the
+// terminal human decision advertised by the park fan-out ("reply approve or
+// reject here"). Longer prose and "rejected" stay prose; `maquinista reject
+// <reason>` carries an optional rejection reason (MAQ-432).
+var bareRejectRe = regexp.MustCompile(`(?i)^/?reject[.!]?$`)
+
 // ParseCommentCommand parses `maquinista <verb> [args...]` out of a comment
 // body — case-insensitive, tolerant of leading `/` and whitespace, first
 // non-empty line only. A first line that is exactly `approve` also parses
@@ -166,6 +172,9 @@ func ParseCommentCommand(body string) (verb string, args []string, ok bool) {
 		if m == nil {
 			if bareApproveRe.MatchString(trimmed) {
 				return "approve", nil, true
+			}
+			if bareRejectRe.MatchString(trimmed) {
+				return "reject", nil, true
 			}
 			return "", nil, false
 		}
@@ -237,6 +246,7 @@ func commentVerbHandler(verb string) CommentVerbHandler {
 
 func init() {
 	RegisterCommentVerb("approve", approveCommentHandler)
+	RegisterCommentVerb("reject", rejectCommentHandler)
 	RegisterCommentVerb("resolve", resolveCommentHandler)
 }
 
@@ -330,6 +340,27 @@ func approveCommentHandler(ctx context.Context, hc CommentContext) error {
 		return fmt.Errorf("%w: task %s is %s, want ready_to_merge (merge) or pending_approval (head/reround decision)",
 			ErrNotApplicable, hc.TaskID, status)
 	}
+}
+
+// rejectCommentHandler is the explicit terminal human decision on a parked
+// task (MAQ-432): pending_approval -> rejected via the shared RejectRef arm.
+// Any other status is a clean no-op (ErrNotApplicable). Optional args carry
+// the rejection reason text.
+func rejectCommentHandler(ctx context.Context, hc CommentContext) error {
+	var status string
+	if err := hc.Pool.QueryRow(ctx,
+		`SELECT status FROM tasks WHERE id = $1`, hc.TaskID).Scan(&status); err != nil {
+		return fmt.Errorf("pipeline: reject comment: loading task %s: %w", hc.TaskID, err)
+	}
+	if status != "pending_approval" {
+		return fmt.Errorf("%w: task %s is %s, want pending_approval", ErrNotApplicable, hc.TaskID, status)
+	}
+	reason := strings.TrimSpace(strings.Join(hc.Args, " "))
+	if _, err := RejectRef(ctx, hc.Pool, hc.TaskID, reason, hc.Actor); err != nil {
+		return fmt.Errorf("pipeline: reject comment: task %s: %w", hc.TaskID, err)
+	}
+	hc.ack(ctx)
+	return nil
 }
 
 // ack reacts +1 to the command comment — a cheap visible "accepted"
