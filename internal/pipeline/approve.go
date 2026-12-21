@@ -49,7 +49,7 @@ type ApproveOptions struct {
 // ApproveOutcome reports what ApproveRef saw and did.
 type ApproveOutcome struct {
 	TaskID string // resolved (full) task id
-	Status string // latest task status after acting (fresh read after a transition/merge)
+	Status string // latest task status AFTER acting (fresh read; never pre-action)
 	Ran    bool   // true when the gh merge flow ran for this task
 	Forced bool   // true when --force lifted changes_requested to ready_to_merge
 	// Accepted is true when a pending_approval task took the accept-head
@@ -638,7 +638,7 @@ func CommentApprovalsOnce(ctx context.Context, pool *pgxpool.Pool, prov TicketPr
 			continue
 		}
 		processed++
-		log.Printf("pipeline: comment %s %s → task %s (status was %s, ran=%v, by %s)",
+		log.Printf("pipeline: comment %s %s → task %s (status now %s, ran=%v, by %s)",
 			dec.Action, c.ID, taskID, out.Status, out.Ran, c.Author)
 	}
 	return processed, nil
