@@ -27,9 +27,12 @@ ENV NODE_ENV=production \
     HOSTNAME=0.0.0.0
 
 # Next's standalone output carries its own node_modules, static assets and
-# server.js. `.next/static` is not copied by Next and must ride along.
+# server.js. `.next/static` is not copied by Next and must ride along —
+# and neither is `public/`, which carries the PWA assets (manifest icons,
+# sw.js) since MAQ-446.
 COPY --from=build --chown=node:node /app/.next/standalone ./
 COPY --from=build --chown=node:node /app/.next/static ./.next/static
+COPY --from=build --chown=node:node /app/public ./public
 
 USER node
 EXPOSE 3000

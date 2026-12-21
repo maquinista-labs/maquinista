@@ -2,6 +2,7 @@ import type { Metadata, Viewport } from "next";
 import { Inter, JetBrains_Mono } from "next/font/google";
 import { DashQueryClientProvider } from "@/lib/query-client";
 import { ThemeProvider } from "@/components/theme-provider";
+import { PwaRegister } from "@/components/pwa-register";
 import { Toaster } from "@/components/ui/sonner";
 import "./globals.css";
 
@@ -18,6 +19,20 @@ const jetbrainsMono = JetBrains_Mono({
 export const metadata: Metadata = {
   title: "maquinista",
   description: "Maquinista agent-fleet dashboard",
+  // PWA install surface (brisar recipe): manifest + icons + iOS web-app meta.
+  manifest: "/manifest.webmanifest",
+  appleWebApp: {
+    capable: true,
+    title: "maquinista",
+    statusBarStyle: "black",
+  },
+  icons: {
+    icon: [
+      { url: "/icon-192.png", sizes: "192x192", type: "image/png" },
+      { url: "/icon-512.png", sizes: "512x512", type: "image/png" },
+    ],
+    apple: [{ url: "/apple-touch-icon.png", sizes: "180x180", type: "image/png" }],
+  },
 };
 
 // viewport-fit=cover so the bottom nav can reach the notched edge.
@@ -54,6 +69,7 @@ export default function RootLayout({
           <DashQueryClientProvider>
             {children}
             <Toaster position="top-center" richColors />
+            <PwaRegister />
           </DashQueryClientProvider>
         </ThemeProvider>
       </body>

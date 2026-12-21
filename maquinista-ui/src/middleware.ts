@@ -16,7 +16,7 @@ const SESSION_COOKIE = "maquinista_dash_session";
 
 export const config = {
   matcher: [
-    "/((?!_next/|favicon|robots|sitemap|manifest|auth|api/auth).*)",
+    "/((?!_next/|favicon|robots|sitemap|manifest|sw\\.js|icon-|apple-touch-icon|auth|api/auth).*)",
   ],
 };
 
