@@ -49,17 +49,25 @@ type Task struct {
 // CreateTask inserts a task row. Role='implementor' requires WorktreePath
 // since the implementor spawn depends on it (§D.3). Title cannot be empty.
 // Origin/owner fields are nullable and stored first-class per ADR-0027.
-func CreateTask(ctx context.Context, pool *pgxpool.Pool, t Task) error {
+//
+// A non-NULL OriginInboxID is an intake idempotency key (unique index
+// uq_tasks_origin_inbox): if the asking inbox row already produced a task,
+// the insert is a no-op and the existing task id is returned. A redelivered
+// inbox row therefore converges on the same task instead of creating a
+// second one.
+func CreateTask(ctx context.Context, pool *pgxpool.Pool, t Task) (string, error) {
 	if strings.TrimSpace(t.Title) == "" {
-		return errors.New("title required")
+		return "", errors.New("title required")
 	}
 	if strings.TrimSpace(t.ID) == "" {
-		return errors.New("id required")
+		return "", errors.New("id required")
 	}
 	if t.Role == "implementor" && (t.WorktreePath == nil || *t.WorktreePath == "") {
-		return errors.New("worktree_path required when role=implementor")
+		return "", errors.New("worktree_path required when role=implementor")
 	}
-	_, err := pool.Exec(ctx, `
+
+	var id string
+	err := pool.QueryRow(ctx, `
 		INSERT INTO tasks
 			(id, title, body, priority, project_id, worktree_path, metadata,
 			 origin_channel, origin_chat_id, origin_thread_id, origin_inbox_id,
@@ -68,13 +76,28 @@ func CreateTask(ctx context.Context, pool *pgxpool.Pool, t Task) error {
 		        jsonb_build_object('role', $7::text),
 		        NULLIF($8, ''), $9, NULLIF($10, ''), NULLIF($11, '')::uuid, NULLIF($12, ''),
 		        COALESCE(NULLIF($13, ''), 'pending'))
+		ON CONFLICT (origin_inbox_id) WHERE origin_inbox_id IS NOT NULL DO NOTHING
+		RETURNING id
 	`, t.ID, t.Title, t.Body, t.Priority, t.ProjectID, t.WorktreePath, t.Role,
 		t.OriginChannel, t.OriginChatID, t.OriginThreadID, t.OriginInboxID,
-		t.OwnerAgentID, t.Status)
-	if err != nil {
-		return fmt.Errorf("insert task: %w", err)
+		t.OwnerAgentID, t.Status).Scan(&id)
+	if err == nil {
+		return id, nil
 	}
-	return nil
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return "", fmt.Errorf("insert task: %w", err)
+	}
+
+	// The origin-inbox unique index fired: this ask already has a task.
+	if t.OriginInboxID == nil || *t.OriginInboxID == "" {
+		return "", errors.New("insert task: no row returned")
+	}
+	if err := pool.QueryRow(ctx, `
+		SELECT id FROM tasks WHERE origin_inbox_id = NULLIF($1, '')::uuid
+	`, *t.OriginInboxID).Scan(&id); err != nil {
+		return "", fmt.Errorf("lookup task for origin inbox: %w", err)
+	}
+	return id, nil
 }
 
 // AddDep adds a dependency edge: `taskID` depends on `dependsOn`. The

@@ -219,8 +219,16 @@ func (b *Bot) provisionMissingTopics(ctx context.Context, pool *pgxpool.Pool) er
 // pipeline notification (2026-10-06 incident). Task panes
 // (implementor/reviewer/fixer) hold no owner bindings at all. role='user'
 // mirrors provisionMissingTopics.
+//
+// The persistent coordinator is exempt even though it is role='user': a
+// spawn readiness failure can mark it 'dead', and closing its topic would
+// permanently remove the intake surface (ensureCoordinatorTopic refuses to
+// recreate a topic for a dead row, and pane reconcile does not resurrect
+// dead rows). The coordinator is the one agent whose topic must outlive its
+// transient pane state.
 func (b *Bot) closeOrphanedTopics(ctx context.Context, pool *pgxpool.Pool) error {
-	// Bindings whose agent is archived, dead, or deleted (LEFT JOIN → NULL).
+	// Bindings whose agent is archived, dead, or deleted (LEFT JOIN → NULL),
+	// except the coordinator (existing row) — see above.
 	rows, err := pool.Query(ctx, `
 		SELECT b.chat_id, b.thread_id::bigint, b.agent_id
 		FROM topic_agent_bindings b
@@ -228,7 +236,12 @@ func (b *Bot) closeOrphanedTopics(ctx context.Context, pool *pgxpool.Pool) error
 		WHERE b.binding_type = 'owner'
 		  AND b.chat_id IS NOT NULL
 		  AND b.thread_id IS NOT NULL
-		  AND (a.id IS NULL OR (a.role = 'user' AND a.status IN ('archived', 'dead')))
+		  AND (
+		        a.id IS NULL
+		     OR (a.id <> 'coordinator'
+		         AND a.role = 'user'
+		         AND a.status IN ('archived', 'dead'))
+		      )
 	`)
 	if err != nil {
 		return fmt.Errorf("query orphaned bindings: %w", err)

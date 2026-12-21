@@ -56,14 +56,17 @@ func TestCloseOrphanedTopics_SparesNotifierAndTaskRoles(t *testing.T) {
 	ctx := context.Background()
 
 	// pipeline notifier swept dead (the incident's precondition), a retired
-	// user agent (genuinely orphanable), and a live user agent (must keep
-	// its topic).
+	// user agent (genuinely orphanable), a live user agent (must keep its
+	// topic), and the coordinator swept dead by a spawn-readiness failure
+	// (the intake topic must survive its transient pane state).
 	seedAgent(t, pool, "pipeline", "notifier", "dead")
 	seedAgent(t, pool, "user-old", "user", "archived")
 	seedAgent(t, pool, "user-live", "user", "working")
+	seedAgent(t, pool, "coordinator", "user", "dead")
 	seedBinding(t, pool, 11228, "pipeline")
 	seedBinding(t, pool, 200, "user-old")
 	seedBinding(t, pool, 300, "user-live")
+	seedBinding(t, pool, 400, "coordinator")
 
 	// Fake Telegram API: record closeForumTopic calls, succeed at everything.
 	// getMe (fired by NewBotAPIWithClient) must return a User object.
@@ -113,6 +116,17 @@ func TestCloseOrphanedTopics_SparesNotifierAndTaskRoles(t *testing.T) {
 	}
 	if n != 1 {
 		t.Fatalf("live user binding count = %d, want 1", n)
+	}
+
+	// A dead coordinator is not orphaned: closing its topic would permanently
+	// remove the intake surface (ensureCoordinatorTopic refuses to recreate it
+	// for a dead row, and reconcile does not resurrect dead rows).
+	if err := pool.QueryRow(ctx,
+		`SELECT count(*) FROM topic_agent_bindings WHERE agent_id = 'coordinator' AND binding_type = 'owner'`).Scan(&n); err != nil {
+		t.Fatalf("coordinator binding query: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("dead coordinator binding count = %d, want 1 (intake topic must survive pane liveness)", n)
 	}
 
 	// The retired user agent loses binding and topic — the only close.

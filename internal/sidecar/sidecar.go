@@ -349,23 +349,24 @@ func extractInboxText(content []byte) string {
 // message text alone.
 const CoordinatorAgentID = "coordinator"
 
-// inboxPromptText prefixes the origin envelope for the coordinator only.
-// Other agents keep the historical text-only drive (the envelope is intake
-// metadata, not an A2A protocol directive — ADR-0018 D1 still governs
-// routed content).
+// inboxPromptText prefixes the origin envelope for the coordinator only, and
+// only for a real user ask carrying an origin channel + thread. Other agents
+// keep the historical text-only drive (the envelope is intake metadata, not
+// an A2A protocol directive — ADR-0018 D1 still governs routed content).
+// System/catch-up rows (resume, task scheduler) and relayed A2A messages must
+// not look like asks: their content is already the prompt, not a chat ask to
+// classify.
 func inboxPromptText(row mailbox.InboxRow) string {
 	text := extractInboxText(row.Content)
-	if row.AgentID != CoordinatorAgentID {
+	if row.AgentID != CoordinatorAgentID || row.FromKind != "user" {
 		return text
 	}
-	channel := ""
-	if row.OriginChannel != nil {
-		channel = *row.OriginChannel
+	if row.OriginChannel == nil || *row.OriginChannel == "" ||
+		row.OriginThreadID == nil || *row.OriginThreadID == "" {
+		return text
 	}
-	threadID := ""
-	if row.OriginThreadID != nil {
-		threadID = *row.OriginThreadID
-	}
+	channel := *row.OriginChannel
+	threadID := *row.OriginThreadID
 	chatID := ""
 	if row.OriginChatID != nil {
 		chatID = fmt.Sprintf("%d", *row.OriginChatID)

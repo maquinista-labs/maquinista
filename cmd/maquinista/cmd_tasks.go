@@ -57,7 +57,18 @@ var tasksCreateCmd = &cobra.Command{
 		if tasksCreateOriginInboxID != "" {
 			t.OriginInboxID = &tasksCreateOriginInboxID
 		}
-		return tasks.CreateTask(context.Background(), pool, t)
+		id, err := tasks.CreateTask(context.Background(), pool, t)
+		if err != nil {
+			return err
+		}
+		if id != t.ID {
+			// The origin inbox already owns a task (intake retry): report the
+			// existing id so the coordinator defers to the same task.
+			fmt.Printf("Task already exists for this ask: %s\n", id)
+			return nil
+		}
+		fmt.Printf("Created: %s\n", id)
+		return nil
 	},
 }
 

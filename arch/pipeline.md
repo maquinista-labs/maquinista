@@ -1528,7 +1528,12 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
 - **Origin-thread projector (ADR-0027 Option A, MAQ-442)** — a task born in
   a chat thread (the Coordinator topic) carries `origin_channel`,
   `origin_chat_id`, `origin_thread_id`, optional `origin_inbox_id`, and a
-  durable `owner_agent_id` distinct from `claimed_by` (migration `063`).
+  durable `owner_agent_id` distinct from `claimed_by` (migration `063`). A
+  non-NULL `origin_inbox_id` is unique per task (migration `065`), so a
+  redelivered ask converges on the existing task instead of minting a
+  second one; the coordinator's sidecar prompt carries the origin header
+  only for `from_kind='user'` rows with a real channel + thread, never for
+  system catch-up or relayed A2A input.
   `RunOriginProjector` wakes on `task_events` with a 10 s fallback and reads
   `tasks` only. It projects created, claimed, review, pending_approval,
   done, and failed transitions as **explicit** `channel_deliveries` rows to

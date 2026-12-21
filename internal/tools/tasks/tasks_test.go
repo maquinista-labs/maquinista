@@ -71,11 +71,11 @@ func seedDeliveryWorktree(t *testing.T, ctx context.Context, pool *pgxpool.Pool,
 
 func TestCreateTask_RequiresTitleAndID(t *testing.T) {
 	pool := setup(t)
-	err := CreateTask(context.Background(), pool, Task{Title: "x"})
+	_, err := CreateTask(context.Background(), pool, Task{Title: "x"})
 	if err == nil {
 		t.Error("should reject missing id")
 	}
-	err = CreateTask(context.Background(), pool, Task{ID: "t1"})
+	_, err = CreateTask(context.Background(), pool, Task{ID: "t1"})
 	if err == nil {
 		t.Error("should reject missing title")
 	}
@@ -83,7 +83,7 @@ func TestCreateTask_RequiresTitleAndID(t *testing.T) {
 
 func TestCreateTask_ImplementorRequiresWorktree(t *testing.T) {
 	pool := setup(t)
-	err := CreateTask(context.Background(), pool, Task{
+	_, err := CreateTask(context.Background(), pool, Task{
 		ID: "t1", Title: "impl", Role: "implementor",
 	})
 	if err == nil || !strings.Contains(err.Error(), "worktree_path") {
@@ -91,7 +91,7 @@ func TestCreateTask_ImplementorRequiresWorktree(t *testing.T) {
 	}
 
 	wt := "/tmp/wt"
-	err = CreateTask(context.Background(), pool, Task{
+	_, err = CreateTask(context.Background(), pool, Task{
 		ID: "t2", Title: "impl", Role: "implementor", WorktreePath: &wt,
 	})
 	if err != nil {
@@ -103,7 +103,7 @@ func TestValidateDAG_DetectsCycle(t *testing.T) {
 	pool := setup(t)
 	ctx := context.Background()
 	for _, id := range []string{"A", "B", "C"} {
-		if err := CreateTask(ctx, pool, Task{ID: id, Title: id}); err != nil {
+		if _, err := CreateTask(ctx, pool, Task{ID: id, Title: id}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -132,10 +132,10 @@ func TestMarkMerged_UnblocksDependents(t *testing.T) {
 	pool := setup(t)
 	ctx := context.Background()
 
-	if err := CreateTask(ctx, pool, Task{ID: "A", Title: "A"}); err != nil {
+	if _, err := CreateTask(ctx, pool, Task{ID: "A", Title: "A"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := CreateTask(ctx, pool, Task{ID: "B", Title: "B"}); err != nil {
+	if _, err := CreateTask(ctx, pool, Task{ID: "B", Title: "B"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := AddDep(ctx, pool, "B", "A"); err != nil {
@@ -169,7 +169,7 @@ func TestMarkMerged_UnblocksDependents(t *testing.T) {
 func TestSetPRUrl_NotifyOncePerTransition(t *testing.T) {
 	pool := setup(t)
 	ctx := context.Background()
-	if err := CreateTask(ctx, pool, Task{ID: "PR1", Title: "pr opener"}); err != nil {
+	if _, err := CreateTask(ctx, pool, Task{ID: "PR1", Title: "pr opener"}); err != nil {
 		t.Fatal(err)
 	}
 	seedDeliveryWorktree(t, ctx, pool, "PR1", true)
@@ -241,7 +241,7 @@ func TestSetPRUrl_NotifyOncePerTransition(t *testing.T) {
 func TestSetPRUrl_RefusesNothingDelivered(t *testing.T) {
 	pool := setup(t)
 	ctx := context.Background()
-	if err := CreateTask(ctx, pool, Task{ID: "EMPTY", Title: "empty delivery"}); err != nil {
+	if _, err := CreateTask(ctx, pool, Task{ID: "EMPTY", Title: "empty delivery"}); err != nil {
 		t.Fatal(err)
 	}
 	seedDeliveryWorktree(t, ctx, pool, "EMPTY", false)
@@ -287,7 +287,7 @@ func TestSetPRUrl_RefusesNothingDelivered(t *testing.T) {
 func TestSetPRUrl_ReadyToMergeStaysPut(t *testing.T) {
 	pool := setup(t)
 	ctx := context.Background()
-	if err := CreateTask(ctx, pool, Task{ID: "RM", Title: "rm task"}); err != nil {
+	if _, err := CreateTask(ctx, pool, Task{ID: "RM", Title: "rm task"}); err != nil {
 		t.Fatal(err)
 	}
 	seedDeliveryWorktree(t, ctx, pool, "RM", true)
@@ -374,7 +374,7 @@ func TestSetPRUrl_ReadyToMergeStaysPut(t *testing.T) {
 
 	// And the never-stamped arm: an approved task with NO pr_url linked
 	// for the first time keeps ready_to_merge and announces the link.
-	if err := CreateTask(ctx, pool, Task{ID: "RM2", Title: "approved, pr later"}); err != nil {
+	if _, err := CreateTask(ctx, pool, Task{ID: "RM2", Title: "approved, pr later"}); err != nil {
 		t.Fatal(err)
 	}
 	seedDeliveryWorktree(t, ctx, pool, "RM2", true)
@@ -400,7 +400,7 @@ func TestSetPRUrl_ReadyToMergeStaysPut(t *testing.T) {
 func TestTaskByPR_LookupAndMiss(t *testing.T) {
 	pool := setup(t)
 	ctx := context.Background()
-	if err := CreateTask(ctx, pool, Task{ID: "A", Title: "A"}); err != nil {
+	if _, err := CreateTask(ctx, pool, Task{ID: "A", Title: "A"}); err != nil {
 		t.Fatal(err)
 	}
 	seedDeliveryWorktree(t, ctx, pool, "A", true)
@@ -419,7 +419,7 @@ func TestTaskByPR_LookupAndMiss(t *testing.T) {
 func TestMarkClosed_FailsTask(t *testing.T) {
 	pool := setup(t)
 	ctx := context.Background()
-	if err := CreateTask(ctx, pool, Task{ID: "A", Title: "A"}); err != nil {
+	if _, err := CreateTask(ctx, pool, Task{ID: "A", Title: "A"}); err != nil {
 		t.Fatal(err)
 	}
 	seedDeliveryWorktree(t, ctx, pool, "A", true)
@@ -452,7 +452,7 @@ func TestTerminalDoors_RetireTaskAgents(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			pool := setup(t)
 			ctx := context.Background()
-			if err := CreateTask(ctx, pool, Task{ID: "A", Title: "A"}); err != nil {
+			if _, err := CreateTask(ctx, pool, Task{ID: "A", Title: "A"}); err != nil {
 				t.Fatal(err)
 			}
 			seedDeliveryWorktree(t, ctx, pool, "A", true)
@@ -498,7 +498,7 @@ func TestTerminalDoors_RetireTaskAgents(t *testing.T) {
 func TestRelease_RetiresImplementorRow(t *testing.T) {
 	pool := setup(t)
 	ctx := context.Background()
-	if err := CreateTask(ctx, pool, Task{ID: "R", Title: "R"}); err != nil {
+	if _, err := CreateTask(ctx, pool, Task{ID: "R", Title: "R"}); err != nil {
 		t.Fatal(err)
 	}
 	seedAgent := func(id, role, status, taskID string) {
@@ -513,7 +513,7 @@ func TestRelease_RetiresImplementorRow(t *testing.T) {
 		}
 	}
 	// uq_agents_task_live is per-task: the decoy reviewer lives on its own task.
-	if err := CreateTask(ctx, pool, Task{ID: "R2", Title: "R2"}); err != nil {
+	if _, err := CreateTask(ctx, pool, Task{ID: "R2", Title: "R2"}); err != nil {
 		t.Fatal(err)
 	}
 	seedAgent("implementor-R", "implementor", "running", "R")
@@ -552,7 +552,7 @@ func TestRelease_RetiresImplementorRow(t *testing.T) {
 func TestRelease_RetiresHealerRow(t *testing.T) {
 	pool := setup(t)
 	ctx := context.Background()
-	if err := CreateTask(ctx, pool, Task{ID: "H", Title: "H"}); err != nil {
+	if _, err := CreateTask(ctx, pool, Task{ID: "H", Title: "H"}); err != nil {
 		t.Fatal(err)
 	}
 	_, err := pool.Exec(ctx, `
@@ -588,7 +588,7 @@ func TestRelease_RetiresHealerRow(t *testing.T) {
 func TestMarkMerged_CapturesRunLogExactlyOnce(t *testing.T) {
 	pool := setup(t)
 	ctx := context.Background()
-	if err := CreateTask(ctx, pool, Task{ID: "F1", Title: "foreign deliverable"}); err != nil {
+	if _, err := CreateTask(ctx, pool, Task{ID: "F1", Title: "foreign deliverable"}); err != nil {
 		t.Fatal(err)
 	}
 	// Foreign shape: the PR URL points at the target repo; no maquinista
@@ -659,7 +659,7 @@ func TestCreateTask_OriginAndOwner(t *testing.T) {
 	}
 
 	chatID := int64(-1001)
-	if err := CreateTask(ctx, pool, Task{
+	if _, err := CreateTask(ctx, pool, Task{
 		ID: "coord-task", Title: "ask", Status: "ready",
 		OriginChannel: "telegram", OriginChatID: &chatID,
 		OriginThreadID: "42", OriginInboxID: &inboxID,
@@ -693,5 +693,60 @@ func TestCreateTask_OriginAndOwner(t *testing.T) {
 	}
 	if claimed != nil {
 		t.Errorf("claimed_by = %q, want NULL (owner is not the execution lease)", *claimed)
+	}
+}
+
+// TestCreateTask_OriginInboxIdempotent (MAQ-441): an inbox row is the intake
+// idempotency key. A redelivered ask (the sidecar drove but the ack failed)
+// must converge on the already-created task instead of inserting a second one.
+func TestCreateTask_OriginInboxIdempotent(t *testing.T) {
+	pool := setup(t)
+	ctx := context.Background()
+
+	var inboxID string
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO agent_inbox (agent_id, from_kind, origin_channel, content)
+		VALUES ('coordinator', 'user', 'telegram', '{"type":"text","text":"ask"}')
+		RETURNING id::text
+	`).Scan(&inboxID); err != nil {
+		t.Fatalf("insert inbox: %v", err)
+	}
+
+	firstID, err := CreateTask(ctx, pool, Task{
+		ID: "ask-first", Title: "ask", Status: "ready", OriginInboxID: &inboxID,
+	})
+	if err != nil {
+		t.Fatalf("first CreateTask: %v", err)
+	}
+	if firstID != "ask-first" {
+		t.Fatalf("first task id = %q, want ask-first", firstID)
+	}
+
+	// Same inbox row, a different generated task id (the coordinator retry).
+	secondID, err := CreateTask(ctx, pool, Task{
+		ID: "ask-retry", Title: "ask retry", Status: "ready", OriginInboxID: &inboxID,
+	})
+	if err != nil {
+		t.Fatalf("retry CreateTask: %v", err)
+	}
+	if secondID != "ask-first" {
+		t.Fatalf("retry task id = %q, want the existing ask-first", secondID)
+	}
+
+	var n int
+	if err := pool.QueryRow(ctx,
+		`SELECT count(*) FROM tasks WHERE origin_inbox_id = $1::uuid`, inboxID).Scan(&n); err != nil {
+		t.Fatalf("count tasks: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("tasks for inbox = %d, want exactly 1", n)
+	}
+	var retryExists bool
+	if err := pool.QueryRow(ctx,
+		`SELECT EXISTS (SELECT 1 FROM tasks WHERE id = 'ask-retry')`).Scan(&retryExists); err != nil {
+		t.Fatalf("retry row lookup: %v", err)
+	}
+	if retryExists {
+		t.Fatal("retry inserted a second task row")
 	}
 }
