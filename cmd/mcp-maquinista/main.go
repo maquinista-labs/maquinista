@@ -1,8 +1,8 @@
 // mcp-maquinista — thin MCP stdio shim over the maquinista gateway
 // (ADR-0015 Option B, shape (a)). Hermes (or any MCP client) gets
 // typed tools (mq_ask_agent, mq_send_message, mq_conversation_get,
-// mq_conversation_events) that are 1:1 wrappers over the gateway's
-// REST surface; maquinista stays protocol-pure.
+// mq_conversation_events, mq_decide_task) that are 1:1 wrappers over the
+// gateway's REST surface; maquinista stays protocol-pure.
 //
 // Configuration comes from the environment, never flags, so nothing
 // sensitive shows in process listings or shell history:

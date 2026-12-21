@@ -97,7 +97,7 @@ func TestToolsList(t *testing.T) {
 			t.Fatalf("tool %v missing inputSchema", tm["name"])
 		}
 	}
-	for _, want := range []string{"mq_ask_agent", "mq_send_message", "mq_conversation_get", "mq_conversation_events"} {
+	for _, want := range []string{"mq_ask_agent", "mq_send_message", "mq_conversation_get", "mq_conversation_events", "mq_decide_task", "mq_task_decision"} {
 		if !names[want] {
 			t.Fatalf("tool %s missing from tools/list", want)
 		}
@@ -274,5 +274,37 @@ func TestRunLoop(t *testing.T) {
 	}
 	if !strings.Contains(lines[0], `"protocolVersion"`) || !strings.Contains(lines[1], `"tools"`) {
 		t.Fatalf("responses out of order: %q", out.String())
+	}
+}
+
+func TestToolCall_mqDecideTask(t *testing.T) {
+	gw := &fakeGateway{}
+	ts := httptest.NewServer(gw)
+	defer ts.Close()
+	c := newShim(ts)
+
+	resp := rpc(t, c, 9, "tools/call", map[string]any{
+		"name": "mq_decide_task",
+		"arguments": map[string]any{
+			"task_id": "6200b07e", "verb": "approve", "reason": "looks good",
+		},
+	})
+	result := resp["result"].(map[string]any)
+	if result["isError"] != false {
+		t.Fatalf("isError: %v", result)
+	}
+	if gw.lastMethod != http.MethodPost || gw.lastPath != "/decision" {
+		t.Fatalf("call went to %s %s", gw.lastMethod, gw.lastPath)
+	}
+	if gw.lastBody["task_id"] != "6200b07e" || gw.lastBody["verb"] != "approve" || gw.lastBody["reason"] != "looks good" {
+		t.Fatalf("body: %v", gw.lastBody)
+	}
+
+	// Missing required args surface as an isError result.
+	resp = rpc(t, c, 10, "tools/call", map[string]any{
+		"name": "mq_decide_task", "arguments": map[string]any{"task_id": "6200b07e"},
+	})
+	if resp["result"].(map[string]any)["isError"] != true {
+		t.Fatal("missing verb not flagged as tool error")
 	}
 }

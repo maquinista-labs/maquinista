@@ -22,11 +22,11 @@ var gatewayCmd = &cobra.Command{
 	Use:   "gateway",
 	Short: "HTTP gateway for external clients (ADR-0015)",
 	Long: `Thin HTTP surface over the conveyor (agent_inbox/agent_outbox/a2a):
-POST /inbox, GET /conversations/{id}[/events], POST /a2a/ask and
-/webhooks registration. Auth is per-client mqn_ Bearer tokens with
-scopes; every request is audited into gateway_audit. Zero business
-logic — decisions live in the maquinista or in the client (ADR-0013
-decision 8).`,
+POST /inbox, GET /conversations/{id}[/events], POST /a2a/ask,
+POST /decision and /webhooks registration. Auth is per-client mqn_
+Bearer tokens with scopes; every request is audited into gateway_audit.
+Zero business logic — decisions route into the maquinista's existing
+transition arms (ADR-0013 decision 8).`,
 }
 
 var gatewayServeAddr string
@@ -78,6 +78,7 @@ var gatewayTokenAddCmd = &cobra.Command{
 				switch s {
 				case gateway.ScopeInboxWrite, gateway.ScopeEventsRead,
 					gateway.ScopeAskRun, gateway.ScopeWebhooksManage,
+					gateway.ScopeDecisionsWrite,
 					gateway.ScopeDashboardRead, gateway.ScopeDashboardAct:
 					scopes = append(scopes, s)
 				default:
@@ -195,6 +196,6 @@ func init() {
 	gatewayServeCmd.Flags().StringVar(&gatewayServeAddr, "addr", ":8901", "listen address")
 	gatewayTokenAddCmd.Flags().StringVar(&gatewayTokenScopes, "scopes",
 		"inbox:write,events:read,ask:run", "comma-separated scopes")
-	gatewayTokenAddCmd.Flags().BoolVar(&gatewayTokenAll, "all", false, "grant all scopes (incl. webhooks:manage and dashboard:read/act)")
+	gatewayTokenAddCmd.Flags().BoolVar(&gatewayTokenAll, "all", false, "grant all scopes (incl. webhooks:manage, decisions:write and dashboard:read/act)")
 	rootCmd.AddCommand(gatewayCmd)
 }
