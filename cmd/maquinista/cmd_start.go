@@ -328,6 +328,9 @@ func runOrchestratorSupervised(ctx context.Context) error {
 	// host session files; the VM source parses them in the runner's own
 	// format (claude or pi — sniffed from the file header).
 	if cfg.SandboxBackend == "firecracker" {
+		// MAQ-443 boot reconciliation runs inside Monitor.Run before the first
+		// poll (the VM source triggers it), so the watermark is repaired before
+		// any further mirror bytes are consumed.
 		mon.AddSource(monitor.NewVMSource(cfg.SandboxRunDir, ms))
 	}
 	mon.PlanHandler = b.HandlePlanFromMonitor

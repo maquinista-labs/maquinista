@@ -237,6 +237,7 @@ func parseBridgeLine(line []byte) []ParsedEntry {
 		return nil
 	}
 	ts, _ := time.Parse(time.RFC3339Nano, m.Timestamp)
+	id := m.Timestamp + ":" + fmt.Sprintf("%d", m.Seq)
 	switch m.Role {
 	case "assistant":
 		var out []ParsedEntry
@@ -244,6 +245,7 @@ func parseBridgeLine(line []byte) []ParsedEntry {
 			out = append(out, ParsedEntry{
 				Role:        "assistant",
 				ContentType: "usage",
+				MessageID:   id,
 				Usage: &UsageData{
 					Model:        firstNonZero(m.Model, "brisar-brain"),
 					InputTokens:  m.Usage.InputTokens,
@@ -257,6 +259,7 @@ func parseBridgeLine(line []byte) []ParsedEntry {
 			out = append(out, ParsedEntry{
 				Role:        "assistant",
 				ContentType: "text",
+				MessageID:   id,
 				Text:        text,
 				IsError:     m.Error,
 				Timestamp:   ts,
@@ -268,7 +271,13 @@ func parseBridgeLine(line []byte) []ParsedEntry {
 		if text == "" {
 			return nil
 		}
-		return []ParsedEntry{{Role: "user", ContentType: "text", Text: text, Timestamp: ts}}
+		return []ParsedEntry{{
+			Role:        "user",
+			ContentType: "text",
+			MessageID:   id,
+			Text:        text,
+			Timestamp:   ts,
+		}}
 	default: // system and anything unknown: audit-only
 		return nil
 	}

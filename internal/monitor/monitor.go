@@ -61,6 +61,10 @@ type Monitor struct {
 	// Pipeline note. A non-error tail clears it, so a later outage fires
 	// fresh; the agent_outbox/freeze path stays untouched.
 	connErrorRuns sync.Map // windowID → true (run already reported)
+
+	// MAQ-443: the startup VM reconciliation runs once, whether the monitor
+	// is driven by Run or a test calls poll directly.
+	reconcileOnce sync.Once
 }
 
 // New creates a new Monitor.
@@ -142,6 +146,7 @@ func (m *Monitor) recordTurnEnd(agentID string) {
 // Run starts the monitor poll loop. Blocks until ctx is cancelled.
 func (m *Monitor) Run(ctx context.Context) {
 	log.Println("Session monitor starting...")
+	m.reconcileVMHistory(ctx)
 	ticker := time.NewTicker(m.pollInterval)
 	defer ticker.Stop()
 
@@ -158,6 +163,7 @@ func (m *Monitor) Run(ctx context.Context) {
 }
 
 func (m *Monitor) poll() {
+	m.reconcileVMHistory(context.Background())
 	m.pollCount++
 	logSummary := m.pollCount%30 == 0 // ~1 min at 2s interval
 
@@ -186,10 +192,11 @@ func (m *Monitor) poll() {
 				continue
 			}
 
-			// Sources self-track their read offsets internally; the returned
-			// offset is the transcript-growth signal (MAQ-9): any advance is
-			// liveness, even with zero displayable entries (tool events
-			// mid-command, metadata lines).
+			// The returned offset is the transcript-growth signal (MAQ-9): any
+			// advance is liveness, even with zero displayable entries (tool
+			// events mid-command, metadata lines). Sources with a destructive
+			// read (VM mirrors) defer their watermark to commitSourceOffset
+			// below; the others self-track inside ReadNewEntries.
 			if newOffset > offset {
 				m.touchTranscriptLiveness(sess.WindowID)
 				// Growth is also the trigger to re-inspect the transcript
@@ -204,6 +211,9 @@ func (m *Monitor) poll() {
 			}
 
 			if len(parsed) == 0 {
+				// Metadata-only growth has no conversation payload to persist;
+				// sources that defer their watermark (VM) may still commit it.
+				m.commitSourceOffset(src, sess, newOffset, offset)
 				continue
 			}
 
@@ -272,7 +282,9 @@ func (m *Monitor) poll() {
 					}
 
 					if m.sink != nil {
-						m.sink.Emit(buildAgentEvent(sess.WindowID, agentID, userID, threadID, chatID, pe))
+						ev := buildAgentEvent(sess.WindowID, agentID, userID, threadID, chatID, pe)
+						ev.SourceKey = sess.Key
+						m.sink.Emit(ev)
 					}
 				}
 			}
@@ -283,7 +295,9 @@ func (m *Monitor) poll() {
 				for _, obs := range observers {
 					for _, pe := range parsed {
 						if m.sink != nil {
-							m.sink.Emit(buildAgentEvent(sess.WindowID, agentID, obs.UserID, int(obs.TopicID), obs.ChatID, pe))
+							ev := buildAgentEvent(sess.WindowID, agentID, obs.UserID, int(obs.TopicID), obs.ChatID, pe)
+							ev.SourceKey = sess.Key
+							m.sink.Emit(ev)
 						}
 					}
 				}
@@ -291,19 +305,78 @@ func (m *Monitor) poll() {
 
 			// Pass 2: DB-only — chatID=0. TelegramSink skips; OutboxSink and
 			// ToolEventSink fire once per entry per session regardless of binding.
+			// Without an agent row the outbox cannot persist this batch; do not
+			// consume a destructive (VM) source's bytes until it can.
+			persisted := agentID != ""
 			if m.sink != nil {
 				log.Printf("monitor: pass2 window=%s entries=%d", sess.WindowID, len(parsed))
 				for _, pe := range parsed {
-					m.sink.Emit(buildAgentEvent(sess.WindowID, agentID, 0, 0, 0, pe))
+					ev := buildAgentEvent(sess.WindowID, agentID, 0, 0, 0, pe)
+					ev.SourceKey = sess.Key
+					m.sink.Emit(ev)
 				}
-				// Flush buffers (e.g. OutboxSink) after all entries for this session.
-				m.sink.FlushSession(sess.WindowID)
+				// Flush buffers (e.g. OutboxSink) after all entries for this
+				// session. The VM source only advances its watermark when every
+				// persistence sink acked the write, making the transcript
+				// consumed-on-persist rather than consumed-on-read.
+				persisted = m.sink.FlushSessionAcked(sess.WindowID) && persisted
+			}
+			if persisted {
+				m.commitSourceOffset(src, sess, newOffset, offset)
 			}
 		}
 	}
 
 	monitorStatePath := filepath.Join(m.config.MaquinistaDir, "monitor_state.json")
 	m.monitorState.SaveIfDirty(monitorStatePath)
+}
+
+// reconcileVMHistory is the MAQ-443 boot sweep. It repairs VM watermarks that
+// ran ahead of agent_outbox before the first poll consumes more mirror bytes,
+// and is idempotent/no-op for tmux-only runs.
+func (m *Monitor) reconcileVMHistory(ctx context.Context) {
+	m.reconcileOnce.Do(func() {
+		if m.pool == nil {
+			return
+		}
+		runDir := m.config.SandboxRunDir
+		found := false
+		for _, src := range m.sources {
+			if src.Name() != "vm" {
+				continue
+			}
+			found = true
+			if runDir == "" {
+				if r, ok := src.(interface{ MirrorRoot() string }); ok {
+					runDir = r.MirrorRoot()
+				}
+			}
+			break
+		}
+		if !found || runDir == "" {
+			return
+		}
+		if err := ReconcileVMHistory(ctx, m.pool, runDir, m.monitorState); err != nil {
+			log.Printf("Monitor: VM history reconciliation: %v", err)
+		}
+	})
+}
+
+// sourceOffsetCommitter is implemented by sources whose watermark must only
+// advance after the sink persisted the batch (VM mirrors are consumed
+// destructively-by-offset; tmux/transcript sources keep their self-tracking).
+type sourceOffsetCommitter interface {
+	CommitOffset(session ActiveSession, offset int64)
+}
+
+// commitSourceOffset advances a deferred source watermark after persistence.
+// Other sources self-track inside ReadNewEntries and ignore this seam.
+func (m *Monitor) commitSourceOffset(src TranscriptSource, session ActiveSession, newOffset, oldOffset int64) {
+	// newOffset may be smaller than oldOffset on rotation/truncation; the source
+	// still owns the reset, so let CommitOffset decide from its pending read.
+	if c, ok := src.(sourceOffsetCommitter); ok {
+		c.CommitOffset(session, newOffset)
+	}
 }
 
 // captureAndStripUsage processes usage-typed ParsedEntries, fires CaptureTurn

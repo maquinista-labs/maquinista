@@ -21,10 +21,11 @@ type UsageData struct {
 // Entry represents a parsed JSONL transcript entry.
 type Entry struct {
 	Type      string         // "user", "assistant", "summary"
+	ID        string         // stable source id ("uuid"/"id"); replay dedupe key
 	Blocks    []ContentBlock // parsed content blocks
 	RawData   json.RawMessage
-	Usage     *UsageData     // non-nil for assistant entries that carry usage
-	Timestamp time.Time      // from the JSONL "timestamp" field; zero if absent
+	Usage     *UsageData // non-nil for assistant entries that carry usage
+	Timestamp time.Time  // from the JSONL "timestamp" field; zero if absent
 }
 
 // ContentBlock represents a single content block within an entry.
@@ -135,6 +136,7 @@ func parseMessageEntry(entryType string, raw map[string]json.RawMessage) (*Entry
 	rawData, _ := json.Marshal(raw)
 	return &Entry{
 		Type:      entryType,
+		ID:        transcriptEntryID(raw),
 		Blocks:    blocks,
 		RawData:   rawData,
 		Usage:     usage,
@@ -142,10 +144,26 @@ func parseMessageEntry(entryType string, raw map[string]json.RawMessage) (*Entry
 	}, nil
 }
 
+// transcriptEntryID extracts the runner's stable per-line id. Claude/OpenClaude
+// carry "uuid"; some runners use "id". An empty result means the source must
+// supply a content-derived key if it needs replay dedupe.
+func transcriptEntryID(raw map[string]json.RawMessage) string {
+	for _, key := range []string{"uuid", "id"} {
+		if b, ok := raw[key]; ok {
+			var v string
+			if json.Unmarshal(b, &v) == nil && v != "" {
+				return v
+			}
+		}
+	}
+	return ""
+}
+
 func parseSummaryEntry(raw map[string]json.RawMessage) (*Entry, error) {
 	rawData, _ := json.Marshal(raw)
 	return &Entry{
 		Type:    "summary",
+		ID:      transcriptEntryID(raw),
 		RawData: rawData,
 	}, nil
 }
@@ -225,8 +243,8 @@ func parseToolUseBlock(data json.RawMessage) ContentBlock {
 
 func parseToolResultBlock(data json.RawMessage) ContentBlock {
 	var block struct {
-		ToolUseID string `json:"tool_use_id"`
-		IsError   bool   `json:"is_error"`
+		ToolUseID string          `json:"tool_use_id"`
+		IsError   bool            `json:"is_error"`
 		Content   json.RawMessage `json:"content"`
 	}
 	json.Unmarshal(data, &block)
@@ -308,6 +326,7 @@ func ParseEntries(entries []*Entry, pending map[string]PendingTool) []ParsedEntr
 			result = append(result, ParsedEntry{
 				Role:        "assistant",
 				ContentType: "usage",
+				MessageID:   entry.ID,
 				Usage:       entry.Usage,
 			})
 		}
@@ -320,6 +339,7 @@ func ParseEntries(entries []*Entry, pending map[string]PendingTool) []ParsedEntr
 					result = append(result, ParsedEntry{
 						Role:        entry.Type,
 						ContentType: "text",
+						MessageID:   entry.ID,
 						Text:        text,
 						Timestamp:   entry.Timestamp,
 					})
@@ -337,6 +357,7 @@ func ParseEntries(entries []*Entry, pending map[string]PendingTool) []ParsedEntr
 				result = append(result, ParsedEntry{
 					Role:        "assistant",
 					ContentType: "tool_use",
+					MessageID:   entry.ID,
 					Text:        summary,
 					ToolUseID:   block.ToolUseID,
 					ToolName:    block.ToolName,
@@ -348,6 +369,7 @@ func ParseEntries(entries []*Entry, pending map[string]PendingTool) []ParsedEntr
 				pe := ParsedEntry{
 					Role:        "user",
 					ContentType: "tool_result",
+					MessageID:   entry.ID,
 					ToolUseID:   block.ToolUseID,
 					Timestamp:   entry.Timestamp,
 				}
@@ -378,6 +400,7 @@ func ParseEntries(entries []*Entry, pending map[string]PendingTool) []ParsedEntr
 					result = append(result, ParsedEntry{
 						Role:        "assistant",
 						ContentType: "thinking",
+						MessageID:   entry.ID,
 						Text:        block.Text,
 						Timestamp:   entry.Timestamp,
 					})
@@ -400,12 +423,13 @@ func ParseEntries(entries []*Entry, pending map[string]PendingTool) []ParsedEntr
 // ContentType "usage" is internal — monitor.poll() consumes it for cost
 // capture and strips it before Telegram / outbox routing.
 type ParsedEntry struct {
-	Role        string     // "user", "assistant"
-	ContentType string     // "text", "tool_use", "tool_result", "thinking", "usage"
+	Role        string // "user", "assistant"
+	ContentType string // "text", "tool_use", "tool_result", "thinking", "usage"
+	MessageID   string // stable transcript message id (replay dedupe key)
 	Text        string
 	ToolUseID   string
 	ToolName    string
-	ToolInput   string     // tool input summary (for tool_result combined display)
+	ToolInput   string // tool input summary (for tool_result combined display)
 	IsError     bool
 	Usage       *UsageData // set when ContentType == "usage"
 	Timestamp   time.Time  // from the JSONL entry; zero if unavailable

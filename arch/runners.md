@@ -88,6 +88,21 @@ JSONL output for its runner type:
 Transcript events with `role=assistant` and `contentType∈{text,thinking}`
 are passed to `OutboxWriter`, which appends them to `agent_outbox`.
 
+**VM mirrors are consumed on persist, not on read (MAQ-443).** A tmux pane's
+scrollback remains re-readable, but a VM mirror is only a byte offset away
+from being permanently skipped. `VMSource` therefore defers its watermark:
+`ReadNewEntries` returns the next offset, and `monitor.poll` advances the
+monitor-state offset only after `OutboxSink.FlushSessionAcked` commits the
+row. The outbox write and a `monitor_persisted_messages` ledger row (source
+session key + transcript message id) commit atomically; a failed write leaves
+the watermark put and the same bytes are re-read next poll. On every monitor
+boot `ReconcileVMHistory` walks all mirrored agents — discovery no longer
+uses the 15-minute freshness TTL as an index gate, so stopped/hibernated VMs
+stay in the sweep. It adopts pre-ledger outbox text, and resets a tracked
+watermark to zero whenever the mirror contains an assistant message absent
+from both the ledger and `agent_outbox`. Replay is idempotent via the ledger,
+so a crash, deploy or long VM pause cannot silently truncate chat history.
+
 ## brisar-bridge (ADR-0014 P1)
 
 The bridge is the only new moving part the Brisar integration adds:

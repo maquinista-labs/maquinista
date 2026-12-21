@@ -45,6 +45,7 @@ All consumers use `LISTEN` + a poll fallback (10 s) so a missed `NOTIFY`
 | `agent_memory` | Key/value memory blocks appended to soul render |
 | `agent_inbox` | Inbound messages to agents. Nullable `channel_id` (migration 059) stamps a web-channel destination; current Telegram/dashboard/A2A writers leave it NULL |
 | `agent_outbox` | Outbound responses from agents. Nullable `channel_id` mirrors the inbox stamp; relay/dispatcher ignore it until S-3a |
+| `monitor_persisted_messages` | MAQ-443 replay ledger for the VM monitor: `(source_key, message_id)` recorded in the same transaction as the `agent_outbox` row it was rendered into. The VM watermark advances only after that commit; boot reconciliation resets a lagging mirror and the ledger makes the re-read idempotent |
 | `channel_deliveries` | Per-channel delivery rows fanned out by relay |
 | `channels` | First-class channel object for the web chat surface (ADR-0012 F-1/S-1b): slug, name, `kind` (`channel`/`dm`), description, optional `archived_at`. Substrate only — Telegram topics keep routing; no rows are backfilled |
 | `channel_members` | Membership universe for `channels` (ADR-0012 F-1/F-5): `(channel_id, member_kind, member_id)` where kind is `user` or `agent`, plus `role` (`owner`/`member`). `member_id` is namespaced TEXT; F-5 `users` supplies the identity rows, and the primary key makes re-join an upsert |

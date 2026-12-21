@@ -19,13 +19,20 @@ const (
 )
 
 type AgentEvent struct {
-	WindowID  string
+	WindowID string
+	// SourceKey is the transcript source session key (e.g. "vm:<agentID>").
+	// It scopes the durable replay-dedupe ledger independently of the
+	// resolved agent row.
+	SourceKey string
 	AgentID   string
 	UserID    int64
 	ThreadID  int
 	ChatID    int64
 	Kind      AgentEventKind
 	Role      string
+	// MessageID is the transcript's stable message id, used by the outbox
+	// replay ledger; empty when the source has no id for the entry.
+	MessageID string
 	Text      string
 	ToolName  string
 	ToolUseID string
@@ -46,6 +53,7 @@ func buildAgentEvent(windowID, agentID string, userID int64, threadID int, chatI
 		ThreadID:  threadID,
 		ChatID:    chatID,
 		Role:      pe.Role,
+		MessageID: pe.MessageID,
 		Text:      pe.Text,
 		ToolName:  pe.ToolName,
 		ToolUseID: pe.ToolUseID,

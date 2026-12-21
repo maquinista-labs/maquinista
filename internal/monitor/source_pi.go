@@ -757,9 +757,27 @@ func parsePiLine(line []byte) *ParsedEntry {
 		if text == "" {
 			return nil
 		}
-		return &ParsedEntry{Role: m.Role, ContentType: "text", Text: text}
+		id := e.ID
+		if id == "" {
+			id = e.Timestamp
+		}
+		return &ParsedEntry{
+			Role:        m.Role,
+			ContentType: "text",
+			MessageID:   id,
+			Text:        text,
+		}
 	case "toolResult":
-		return &ParsedEntry{Role: "toolResult", ContentType: "tool_result", Text: piTextContent(m.Content)}
+		id := e.ID
+		if id == "" {
+			id = e.Timestamp
+		}
+		return &ParsedEntry{
+			Role:        "toolResult",
+			ContentType: "tool_result",
+			MessageID:   id,
+			Text:        piTextContent(m.Content),
+		}
 	default:
 		return nil
 	}
