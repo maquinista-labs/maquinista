@@ -103,10 +103,10 @@ func egressPass(ctx context.Context, pool *pgxpool.Pool, sessionName string, kil
 }
 
 // egressEpisodePrefix scopes the retry budget exactly like the freeze arms:
-// task+round for reviewer/fixer, task for implementor/healer, task for the
-// merger episode. "" means the role is outside this pass's remit (the freeze
-// watchdog still owns it).
-func egressEpisodePrefix(v egressVictim) (prefix, label, redrive string) {
+// task+round for reviewer/fixer, task for implementor/healer, and the merge
+// marker's entry/attempt for mergers. "" means the role is outside this
+// pass's remit (the freeze watchdog still owns it).
+func egressEpisodePrefix(v egressVictim, merger mergeConflictMarker) (prefix, label, redrive string) {
 	switch v.role {
 	case reviewerRole:
 		return fmt.Sprintf("watchdog: reviewer frozen (round %d)", v.round), "reviewer",
@@ -115,7 +115,13 @@ func egressEpisodePrefix(v egressVictim) (prefix, label, redrive string) {
 		return fmt.Sprintf("watchdog: fixer frozen (round %d)", v.round), "fixer",
 			"re-armed the same fix episode with a fresh fixer"
 	case mergerRole:
-		return "watchdog: merger", "merge agent",
+		// The marker is the episode identity (entry+attempt); a previous
+		// merge attempt's egress loss must not consume this one's budget.
+		episode := fmt.Sprintf("agent %s", v.agentID)
+		if merger.EntryID != 0 {
+			episode = fmt.Sprintf("entry %d attempt %d", merger.EntryID, merger.Attempt)
+		}
+		return fmt.Sprintf("watchdog: merger (%s)", episode), "merge agent",
 			"re-armed the same merge episode with a fresh merge agent"
 	case WorkerRole, HealerRole:
 		return "watchdog: implementor", "implementor",
@@ -126,7 +132,19 @@ func egressEpisodePrefix(v egressVictim) (prefix, label, redrive string) {
 }
 
 func disposeEgressVictim(ctx context.Context, pool *pgxpool.Pool, v egressVictim, sessionName string, killWindow func(session, windowID string) error) error {
-	prefix, label, redrive := egressEpisodePrefix(v)
+	var mergerMarker mergeConflictMarker
+	if v.role == mergerRole {
+		var ok bool
+		var err error
+		mergerMarker, ok, err = latestMergeConflict(ctx, pool, v.taskID)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			log.Printf("pipeline: egress: merger %s on task=%s has no conflict marker — scoping its budget to the agent id", v.agentID, v.taskID)
+		}
+	}
+	prefix, label, redrive := egressEpisodePrefix(v, mergerMarker)
 	if prefix == "" {
 		return nil // unknown role: leave it to the freeze watchdog
 	}
@@ -140,8 +158,14 @@ func disposeEgressVictim(ctx context.Context, pool *pgxpool.Pool, v egressVictim
 		human := fmt.Sprintf("the %s kept losing upstream LLM egress after %d re-drive(s) — stopped the task for an infrastructure failure (not a needs-human verdict). No VERDICT was delivered.",
 			label, spent)
 		applied, err := RetireFrozenAgentCause(ctx, pool, v.agentID, v.taskID, "retired; stopped as an infrastructure failure", note, human, CauseEgressLoss, func(tx pgx.Tx) error {
-			if v.role == fixerRole {
+			switch v.role {
+			case fixerRole:
 				if err := releaseFixEpisodeTx(ctx, tx, v.taskID); err != nil {
+					return err
+				}
+			case mergerRole:
+				if err := closeMergerEpisodeTx(ctx, tx, v.agentID, v.taskID, mergerMarker,
+					fmt.Sprintf("egress loss stopped the task as an infrastructure failure after %d re-drive(s) (cap %d) — no VERDICT landed", spent, EgressRetryCap)); err != nil {
 					return err
 				}
 			}
@@ -193,6 +217,11 @@ func disposeEgressVictim(ctx context.Context, pool *pgxpool.Pool, v egressVictim
 			return nil
 		case WorkerRole, HealerRole:
 			return requeueClaimedTx(ctx, tx, v.taskID)
+		case mergerRole:
+			// The retired leg still owns the task lock. Release it in this
+			// retire tx so mergerSpawnPass can acquire it on the next tick
+			// instead of waiting out MergerLockStaleAfter.
+			return releaseMergerLockTx(ctx, tx, v.taskID, v.agentID)
 		default:
 			return nil
 		}

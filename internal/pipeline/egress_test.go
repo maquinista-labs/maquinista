@@ -200,3 +200,117 @@ func TestEgressPass_SupersededFixerRequeuesReady(t *testing.T) {
 		t.Fatalf("fix rows after egress re-drive = %d, want 0 (episode released)", n)
 	}
 }
+
+// A merger egress loss re-drives the SAME merge episode immediately: the dead
+// leg's task lock is released in the retire tx (so mergerSpawnPass does not
+// wait out MergerLockStaleAfter), and the retry budget is scoped to the merge
+// marker's entry/attempt rather than the whole task. A second loss in that
+// episode stops the task as infra and consumes the episode (failed queue row +
+// merge_verdict marker) instead of leaving a pending entry to churn.
+func TestEgressPass_MergerReDrivesEpisodeThenCleansUpOnStop(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	taskID := "em"
+	execOK(t, pool, `
+		INSERT INTO tasks (id, title, status, worktree_path)
+		VALUES ($1, 'merger egress', 'ready_to_merge', '/tmp/wt-em')
+	`, taskID)
+	marker := mergeConflictMarker{
+		EntryID: 70, Attempt: 1, Base: "main", Branch: "t-em/feature",
+		Files: []string{"a.go"},
+	}
+	seedMergeConflictMarker(t, pool, taskID, marker, "0 seconds")
+	execOK(t, pool, `
+		INSERT INTO merge_queue (id, task_id, agent_id, branch, worktree_dir, base_branch, status)
+		VALUES (70, $1, 'merger', 't-em/feature', '/tmp/wt-em', 'main', 'pending')
+	`, taskID)
+
+	// A previous episode's egress loss must not consume this episode's one
+	// re-drive. The task-wide prefix this test replaces would have counted it.
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, agent_id, kind, content, cause)
+		VALUES ($1, 'merger', 'observation',
+		        'watchdog: merger (entry 69 attempt 1) — egress loss: prior episode', $2)
+	`, taskID, CauseEgressLoss)
+
+	seedMerger(t, pool, "merger-em-old", taskID, "")
+	execOK(t, pool, `UPDATE agents SET started_at = NOW() - interval '2 minutes' WHERE id = 'merger-em-old'`)
+	execOK(t, pool, `INSERT INTO merger_locks (task_id, agent_id) VALUES ($1, 'merger-em-old')`, taskID)
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, agent_id, kind, content, cause, created_at)
+		VALUES ($1, 'merger-em-old', 'observation',
+		        'connection-error: merger accumulated 3 consecutive assistant "Connection error" entries with zero tokens',
+		        $2, NOW())
+	`, taskID, CauseEgressLoss)
+
+	if err := egressPass(ctx, pool, "sess", nil); err != nil {
+		t.Fatalf("egressPass 1: %v", err)
+	}
+	if got := agentStatus(t, pool, "merger-em-old"); got != "dead" {
+		t.Fatalf("merger after first egress loss = %q, want dead", got)
+	}
+	if got := taskCol(t, pool, taskID, "status"); got != "ready_to_merge" {
+		t.Fatalf("task after first egress loss = %q, want ready_to_merge (same episode re-drive)", got)
+	}
+	if n := count(t, pool, `SELECT COUNT(*) FROM merger_locks WHERE task_id = $1`, taskID); n != 0 {
+		t.Fatalf("merger locks after re-drive retire = %d, want 0 (fresh leg must acquire immediately)", n)
+	}
+	if got := entryStatus(t, pool, 70); got != "pending" {
+		t.Fatalf("merge entry after re-drive = %q, want pending (same episode)", got)
+	}
+	if hasMergeVerdictRow(t, pool, taskID, "entry 70 attempt 1") {
+		t.Fatal("re-drive must not consume the episode marker")
+	}
+	if n, err := CountEgressRetries(ctx, pool, taskID, "watchdog: merger (entry 70 attempt 1)"); err != nil || n != 1 {
+		t.Fatalf("episode egress retries = %d (err %v), want 1", n, err)
+	}
+
+	// The lock release is what lets the dispatch pass spawn the fresh merger
+	// on this tick, not after the 15m stale sweep.
+	sp := &fakeSpawner{t: t, pool: pool, insertRow: true}
+	if err := mergerPass(ctx, pool, sp, parkFanout{}); err != nil {
+		t.Fatalf("mergerPass after egress re-drive: %v", err)
+	}
+	if len(sp.spawns) != 1 || sp.spawns[0].AgentID != "merger-"+taskID {
+		t.Fatalf("spawns after egress re-drive = %+v, want one fresh merger", sp.spawns)
+	}
+	if n := count(t, pool, `SELECT COUNT(*) FROM merger_locks WHERE task_id = $1 AND agent_id = $2`, taskID, "merger-"+taskID); n != 1 {
+		t.Fatalf("fresh merger lock rows = %d, want 1", n)
+	}
+
+	// Second loss in the same episode: terminal infra stop must consume the
+	// marker and fail the pending queue entry alongside retiring the leg.
+	execOK(t, pool, `UPDATE agents SET started_at = NOW() - interval '2 minutes' WHERE id = 'merger-em'`)
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, agent_id, kind, content, cause, created_at)
+		VALUES ($1, 'merger-em', 'observation',
+		        'connection-error: merger accumulated 4 consecutive assistant "Connection error" entries with zero tokens',
+		        $2, NOW())
+	`, taskID, CauseEgressLoss)
+
+	if err := egressPass(ctx, pool, "sess", nil); err != nil {
+		t.Fatalf("egressPass 2: %v", err)
+	}
+	if got := agentStatus(t, pool, "merger-em"); got != "dead" {
+		t.Fatalf("merger after second egress loss = %q, want dead", got)
+	}
+	if got := taskCol(t, pool, taskID, "status"); got != "failed" {
+		t.Fatalf("task after second egress loss = %q, want failed (infra stop)", got)
+	}
+	if n := count(t, pool, `SELECT COUNT(*) FROM merger_locks WHERE task_id = $1`, taskID); n != 0 {
+		t.Fatalf("merger locks after infra stop = %d, want 0", n)
+	}
+	if got := entryStatus(t, pool, 70); got != "failed" {
+		t.Fatalf("merge entry after infra stop = %q, want failed (episode closed)", got)
+	}
+	if !hasMergeVerdictRow(t, pool, taskID, "entry 70 attempt 1") {
+		t.Fatal("infra stop must consume the episode marker")
+	}
+	var infraCause string
+	if err := pool.QueryRow(ctx, `SELECT metadata->>'infra_cause' FROM tasks WHERE id = $1`, taskID).Scan(&infraCause); err != nil {
+		t.Fatal(err)
+	}
+	if infraCause != CauseEgressLoss {
+		t.Fatalf("metadata infra_cause = %q, want %q", infraCause, CauseEgressLoss)
+	}
+}

@@ -1101,14 +1101,20 @@ round verifies + delivers instead of re-reviewing from scratch.
   - the first loss in an episode retires the leg and re-drives it once on
     the same round/episode (reviewer re-issues the round, fixer re-arms the
     fix row, implementor/healer requeues the claim, merger re-arms the merge
-    episode). Egress retires never spend the true-freeze respawn budget.
+    episode). The merger retire also releases the task's `merger_locks` row
+    in the same tx, so the fresh leg can acquire it on the next dispatch
+    tick instead of waiting out `MAQUINISTA_MERGER_LOCK_STALE`. Egress retires
+    never spend the true-freeze respawn budget.
   - a second loss in the same episode (reviewer/fixer round prefix,
-    implementor task prefix, merger episode) stops the task as an explicit
-    infrastructure failure: status `failed`, metadata
+    implementor task prefix, merger entry/attempt) stops the task as an
+    explicit infrastructure failure: status `failed`, metadata
     `stop_reason=infra` / `infra_cause=egress_loss`, and a verdict row that
-    names the egress loss and says no VERDICT landed. This is deliberately
-    distinct from the round-cap `request_changes` park — an egress-frozen
-    reviewer never read the diff, so no review verdict may be fabricated.
+    names the egress loss and says no VERDICT landed. The merger arm also
+    consumes its episode marker and fails the pending `merge_queue` entry
+    (and drops the lock) so a terminal stop leaves nothing to re-spawn or
+    churn. This is deliberately distinct from the round-cap
+    `request_changes` park — an egress-frozen reviewer never read the diff,
+    so no review verdict may be fabricated.
   The signal is fresh-gated (5m) so a stale observation cannot retire a leg
   that recovered while the daemon was down.
 

@@ -744,6 +744,30 @@ func parkMergerConflict(ctx context.Context, pool *pgxpool.Pool, agentID, taskID
 	return true, nil
 }
 
+// closeMergerEpisodeTx is the terminal landing for an egress-stopped merger:
+// the task is going failed, so the episode must not leave a pending
+// merge_queue row to churn or an unconsumed marker that a later re-approval
+// could spawn. Consume the marker, fail the released entry, and drop the dead
+// leg's lock in the same tx as the retire.
+func closeMergerEpisodeTx(ctx context.Context, tx pgx.Tx, agentID, taskID string, marker mergeConflictMarker, reason string) error {
+	if _, err := tx.Exec(ctx, `
+		UPDATE merge_queue
+		SET    status = 'failed', error_msg = $2, completed_at = NOW()
+		WHERE  task_id = $1 AND status = 'pending'
+	`, taskID, reason); err != nil {
+		return err
+	}
+	if marker.EntryID != 0 {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO task_context (task_id, agent_id, kind, content)
+			VALUES ($1, $2, $3, $4)
+		`, taskID, agentID, mergeVerdictKind, marker.episodeLabel()); err != nil {
+			return err
+		}
+	}
+	return releaseMergerLockTx(ctx, tx, taskID, agentID)
+}
+
 func retireMerger(ctx context.Context, pool *pgxpool.Pool, agentID string) {
 	if _, err := pool.Exec(ctx, `UPDATE agents SET status='dead', last_seen=NOW() WHERE id=$1 AND status <> 'dead'`, agentID); err != nil {
 		log.Printf("pipeline: merger: retire %s: %v", agentID, err)
