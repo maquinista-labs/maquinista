@@ -446,6 +446,17 @@ func runOrchestratorSupervised(ctx context.Context) error {
 		}()
 		log.Println("dispatcher: started")
 
+		// Origin-thread projector (ADR-0027 decision 5 / MAQ-442): task
+		// lifecycle events also land in the chat thread that asked for the
+		// task. The Pipeline topic keeps its existing audit copy; this leg
+		// only writes explicit origin channel_deliveries.
+		go func() {
+			if err := pipeline.RunOriginProjector(ctx, pool, pipeline.DefaultOriginProjectorConfig()); err != nil && ctx.Err() == nil {
+				log.Printf("origin projector: %v", err)
+			}
+		}()
+		log.Println("origin projector: started")
+
 		// Work-plane outbox drainer (MAQ-320): executes the open_pr
 		// intents applyVerdict enqueues in the same tx as the
 		// ready_to_merge transition — adopt-first, at-least-once, so a
