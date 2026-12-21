@@ -374,7 +374,7 @@ func StopInfraCauseTx(ctx context.Context, tx pgx.Tx, taskID, fromStatus, cause,
 		    claimed_by = NULL,
 		    claimed_at = NULL,
 		    metadata = COALESCE(metadata, '{}'::jsonb) ||
-		               jsonb_build_object('stop_reason', 'infra', 'infra_cause', $3)
+		               jsonb_build_object('stop_reason', 'infra', 'infra_cause', $3::text)
 		WHERE id = $1 AND status = $2
 	`, taskID, fromStatus, cause)
 	if err != nil {
