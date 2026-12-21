@@ -3,11 +3,11 @@ package monitor
 import (
 	"bufio"
 	"encoding/json"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
 	"sort"
-	"time"
 
 	"github.com/maquinista-labs/maquinista/internal/state"
 )
@@ -39,11 +39,16 @@ type VMSource struct {
 	monitorState *state.MonitorState
 	pendingTools map[string]PendingTool
 	piFormat     map[string]bool // mirror path → pi-format (sniffed once per file)
+	pending      map[string]vmPendingRead
 }
 
-// vmMirrorTTL bounds discovery: a mirror file untouched for this long means
-// the VM session is over (killed or hibernated) and stops being reported.
-const vmMirrorTTL = 15 * time.Minute
+// vmPendingRead carries the file/offset a ReadNewEntries returned but the
+// monitor has not yet acked (outbox write committed). The watermark advances
+// only in CommitOffset — never on read.
+type vmPendingRead struct {
+	path   string
+	offset int64
+}
 
 // NewVMSource creates a VMSource over the provider's RunDir.
 func NewVMSource(runDir string, ms *state.MonitorState) *VMSource {
@@ -52,12 +57,20 @@ func NewVMSource(runDir string, ms *state.MonitorState) *VMSource {
 		monitorState: ms,
 		pendingTools: make(map[string]PendingTool),
 		piFormat:     make(map[string]bool),
+		pending:      make(map[string]vmPendingRead),
 	}
 }
 
 func (v *VMSource) Name() string { return "vm" }
 
-// DiscoverSessions reports one session per agent dir with a fresh mirror:
+// MirrorRoot exposes the provider RunDir so the monitor's boot reconciliation
+// can run even when config does not repeat the source's root.
+func (v *VMSource) MirrorRoot() string { return v.root }
+
+// DiscoverSessions reports one session per agent dir with a mirror. Listing
+// deliberately ignores file freshness: the 15-minute TTL is a liveness hint,
+// not an indexing gate. A VM that stops mid-turn keeps its mirror in the
+// sweep/replay set, which is exactly the history a TTL-only listing lost.
 // Key "vm:<agentID>", WindowID = agentID (VMs are per-agent, so the VM
 // instance id doubles as the window identity in monitor bookkeeping).
 func (v *VMSource) DiscoverSessions() []ActiveSession {
@@ -67,10 +80,9 @@ func (v *VMSource) DiscoverSessions() []ActiveSession {
 	}
 	fresh := make(map[string]bool)
 	var keys []string
-	cutoff := time.Now().Add(-vmMirrorTTL)
 	for _, m := range matches {
 		info, err := os.Stat(m)
-		if err != nil || info.IsDir() || info.ModTime().Before(cutoff) {
+		if err != nil || info.IsDir() {
 			continue
 		}
 		agentID := filepath.Base(filepath.Dir(filepath.Dir(m)))
@@ -88,23 +100,47 @@ func (v *VMSource) DiscoverSessions() []ActiveSession {
 	return sessions
 }
 
-// ReadNewEntries parses new JSONL lines from the agent's newest mirror file,
-// in the runner's own format (claude or pi — sniffed from the file header),
+// ReadNewEntries parses new JSONL lines from the agent's mirror, in the
+// runner's own format (claude or pi — sniffed from the file header),
 // resetting the offset on rotation (newest file changed) or truncation.
+//
+// Rotation is drained, not skipped: the tracked file may still hold bytes
+// that were read before a crash but never committed. Only after that old
+// tail is fully persisted does the next read switch to the new mirror.
 func (v *VMSource) ReadNewEntries(session ActiveSession, lastOffset int64) ([]ParsedEntry, int64, error) {
-	path, ok := v.newestMirror(session.WindowID)
+	newest, ok := v.newestMirror(session.WindowID)
 	if !ok {
 		return nil, lastOffset, nil
 	}
 
-	// Rotation reset: the mirror now points at a different guest file.
+	path := newest
 	offset := lastOffset
-	if tracked, ok := v.monitorState.GetTracked(session.Key); ok && tracked.FilePath != path {
-		offset = 0
+	if tracked, ok := v.monitorState.GetTracked(session.Key); ok {
+		switch {
+		case tracked.FilePath != "" && tracked.FilePath != newest:
+			// Rotation: finish the tracked old mirror first when it still has
+			// bytes past the committed watermark (or was truncated).
+			if info, err := os.Stat(tracked.FilePath); err == nil && tracked.LastByteOffset != info.Size() {
+				path = tracked.FilePath
+				offset = tracked.LastByteOffset
+			} else {
+				// Old mirror fully committed or gone: start the new one.
+				offset = 0
+			}
+		case tracked.FilePath != path:
+			offset = 0
+		}
 	}
+	return v.readMirror(session, path, offset, true)
+}
+
+// readMirror parses path from offset using the mirror's runner format. When
+// trackPending is true it records the read for CommitOffset; reconciliation
+// parses a throwaway source without touching the live watermark/pending map.
+func (v *VMSource) readMirror(session ActiveSession, path string, offset int64, trackPending bool) ([]ParsedEntry, int64, error) {
 	info, err := os.Stat(path)
 	if err != nil {
-		return nil, lastOffset, nil
+		return nil, offset, nil
 	}
 	if offset > info.Size() {
 		offset = 0 // truncated / replayed mirror
@@ -112,12 +148,12 @@ func (v *VMSource) ReadNewEntries(session ActiveSession, lastOffset int64) ([]Pa
 
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, lastOffset, nil
+		return nil, offset, nil
 	}
 	defer f.Close()
 	if offset > 0 {
 		if _, err := f.Seek(offset, 0); err != nil {
-			return nil, lastOffset, nil
+			return nil, offset, nil
 		}
 	}
 
@@ -133,6 +169,7 @@ func (v *VMSource) ReadNewEntries(session ActiveSession, lastOffset int64) ([]Pa
 	for scanner.Scan() {
 		line := scanner.Bytes()
 		lastLineLen = len(line)
+		lineStart := offset + bytesRead
 		bytesRead += int64(len(line)) + 1
 		if pi {
 			// pi format: parsePiLine yields the conversation entries
@@ -140,6 +177,9 @@ func (v *VMSource) ReadNewEntries(session ActiveSession, lastOffset int64) ([]Pa
 			// session-header and metadata lines parse to nil and are
 			// skipped.
 			if pe := parsePiLine(line); pe != nil {
+				if pe.MessageID == "" {
+					pe.MessageID = fmt.Sprintf("%s@%d", filepath.Base(path), lineStart)
+				}
 				entries = append(entries, *pe)
 				lastLineParsed = true
 			} else {
@@ -154,12 +194,15 @@ func (v *VMSource) ReadNewEntries(session ActiveSession, lastOffset int64) ([]Pa
 			continue
 		}
 		if e != nil {
+			if e.ID == "" {
+				e.ID = fmt.Sprintf("%s@%d", filepath.Base(path), lineStart)
+			}
 			claudeEntries = append(claudeEntries, e)
 		}
 	}
 	if err := scanner.Err(); err != nil {
 		log.Printf("vm source: read error for %s at %d: %v (not advancing offset)", path, offset+bytesRead, err)
-		return nil, lastOffset, nil
+		return nil, offset, nil
 	}
 
 	newOffset := offset + bytesRead
@@ -175,23 +218,36 @@ func (v *VMSource) ReadNewEntries(session ActiveSession, lastOffset int64) ([]Pa
 				entries = entries[:len(entries)-1]
 			}
 		}
-		if newOffset != lastOffset {
-			v.monitorState.UpdateOffset(session.Key, "", path, newOffset)
+		if trackPending {
+			v.pending[session.Key] = vmPendingRead{path: path, offset: newOffset}
 		}
 		return entries, newOffset, nil
 	}
 
 	if len(claudeEntries) == 0 {
-		// Advance past metadata/unknown lines.
-		if bytesRead > 0 {
-			v.monitorState.UpdateOffset(session.Key, "", path, newOffset)
+		// The monitor will ack this metadata-only advance; nothing to persist.
+		if trackPending {
+			v.pending[session.Key] = vmPendingRead{path: path, offset: newOffset}
 		}
 		return nil, newOffset, nil
 	}
 
 	parsed := ParseEntries(claudeEntries, v.pendingTools)
-	v.monitorState.UpdateOffset(session.Key, "", path, newOffset)
+	if trackPending {
+		v.pending[session.Key] = vmPendingRead{path: path, offset: newOffset}
+	}
 	return parsed, newOffset, nil
+}
+
+// CommitOffset advances the mirror watermark after the outbox sink acked the
+// batch. A stale ack (path/offset no longer the last read) is ignored.
+func (v *VMSource) CommitOffset(session ActiveSession, offset int64) {
+	p, ok := v.pending[session.Key]
+	if !ok || p.offset != offset {
+		return
+	}
+	v.monitorState.UpdateOffset(session.Key, "", p.path, offset)
+	delete(v.pending, session.Key)
 }
 
 // mirrorIsPI reports whether the mirror holds a pi session transcript:
