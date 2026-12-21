@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -144,5 +145,35 @@ func TestPendingApprovalAgingPass_OncePerWaitingEpisode(t *testing.T) {
 	}
 	if !strings.Contains(text, "approve") || !strings.Contains(text, "reject") {
 		t.Errorf("reminder %q must name both decisions", text)
+	}
+}
+
+func TestDecisionPollOnce_CommentFetchFailureStillReminds(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	execOK(t, pool, `
+		INSERT INTO tasks (id, title, status, status_since)
+		VALUES ('age-outage', 'forgotten during outage', 'pending_approval', NOW() - INTERVAL '25 hours')`)
+	// A ticket mapping makes the comment leg run and hit the failing fetcher.
+	execOK(t, pool, `
+		INSERT INTO ticket_issue_map (issue_id, issue_key, team_id, task_id, pending_state)
+		VALUES ('issue-age-outage', 'MAQ-903', 'team-1', 'age-outage', 'Needs Human')`)
+
+	prov := &fakeCommentProvider{err: errors.New("linear unavailable")}
+	res, err := DecisionPollOnce(ctx, pool, prov, "team-1", CommentApprover{}, 24*time.Hour)
+	if err == nil {
+		t.Fatal("want the comment fetch error aggregated into the tick result")
+	}
+	if res.Reminded != 1 {
+		t.Fatalf("reminded = %d, want 1 even when RecentComments fails", res.Reminded)
+	}
+	var notes int
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*) FROM agent_outbox
+		WHERE agent_id = $1 AND content->>'task_id' = 'age-outage'`, NotifyAgentID).Scan(&notes); err != nil {
+		t.Fatal(err)
+	}
+	if notes != 1 {
+		t.Fatalf("reminder notes = %d, want 1 during a ticket outage", notes)
 	}
 }

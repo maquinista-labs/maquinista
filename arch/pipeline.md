@@ -2020,19 +2020,24 @@ is the primary cadence; external crons are graceful fallback only (check
 `nativejobs.ShouldFallback` / `maquinista native-jobs status --fallback
 <name>`, or `MAQUINISTA_NATIVE_CRONS=off` to hand cadence back to them).
 
-- **`maq-decisao-humana`** (`internal/pipeline/decision.go`) — polls ticket
-  comments on `ready_to_merge`/`pending_approval` tasks for the full human
-  decision vocabulary (`approve`/`approve head`, `approve reround`,
+- **`maq-decisao-humana`** (`internal/pipeline/decision_loops.go`) — polls
+  ticket comments on `ready_to_merge`/`pending_approval` tasks for the full
+  human decision vocabulary (`approve`/`approve head`, `approve reround`,
   `reject [reason]`) via the existing exactly-once `ticket_comment_log`
-  claim. Also runs `PendingApprovalAgingPass`: one ⏳ reminder per waiting
-  episode (anchored on `status_since` with a `decisionreminder`
-  task_context marker) when a parked task waits past
-  `MAQUINISTA_DECISION_AGING` (default 24h) with no decision — the in-daemon
-  replacement for the external vigia. `MAQUINISTA_DECISION_POLL` (default
-  10s, same pass family as sync/dispatch) sets the cadence. Reject uses the shared `pipeline.RejectRef` guarded
+  claim. The job is registered whenever the pool exists, independent of the
+  ticket bridge; on a ticket-less deployment (or when the provider fails) the
+  comment leg is skipped and the aging reminder still runs. Also runs
+  `PendingApprovalAgingPass`: one ⏳ reminder per waiting episode (anchored on
+  `status_since` with a `decisionreminder` task_context marker, made atomic
+  by the partial unique index `uq_context_decisionreminder`) when a parked
+  task waits past `MAQUINISTA_DECISION_AGING` (default 24h) with no decision —
+  the in-daemon replacement for the external vigia. `MAQUINISTA_DECISION_POLL`
+  (default 10s, same pass family as sync/dispatch) sets the cadence. Reject
+  uses the shared `pipeline.RejectRef` guarded
   `pending_approval → rejected` transition; Telegram `/reject` +
   in-topic `reject <ref> [reason]` and GitHub PR `reject` / `maquinista
-  reject` route through the same arm.
+  reject` route through the same arm. (The gateway decision verbs live in
+  the separate `internal/pipeline/decision.go`, MAQ-433.)
 - **`maq-vigia-stalled`** (`internal/doctor`) — the doctor's state-vs-artifact
   and stalled-task sweep (MAQ-321/MAQ-429), registered as a native job instead
   of a separate external cron. The boot sweep still runs synchronously before

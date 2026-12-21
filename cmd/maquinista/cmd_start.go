@@ -656,7 +656,14 @@ func runOrchestratorSupervised(ctx context.Context) error {
 			return pipeline.PostPRComment(ctx, pool, gh.NewAmbient(), taskID, text)
 		})
 	}
-	if tCfg := pipeline.FromEnv(); tCfg.Enabled() && pool != nil {
+	// MAQ-432: the decision loop (comment polling + pending-approval aging
+	// reminder) is daemon-native even on ticket-less deployments — the aging
+	// reminder only needs the pool, and gh merge mode also parks tasks in
+	// pending_approval. Register it outside the bridge block; the ticket
+	// provider is optional (nil skips the comment leg).
+	tCfg := pipeline.FromEnv()
+	var decisionProv pipeline.TicketProvider
+	if tCfg.Enabled() && pool != nil {
 		// Ticket provider (ADR-0006): board sync, comment approvals and the
 		// MAQ-34 park fan-out share one instance (client construction only —
 		// no I/O here). A failed NewProvider degrades those surfaces, never
@@ -666,6 +673,7 @@ func runOrchestratorSupervised(ctx context.Context) error {
 			log.Printf("pipeline: %v", perr)
 			prov = nil
 		}
+		decisionProv = prov
 		// Review dispatch (EX-03): spawn zero-author reviewers for pipeline
 		// tasks in 'review', parse verdicts, transition tasks. Needs no
 		// provider — runs even if NewProvider failed above (the MAQ-34
@@ -743,55 +751,6 @@ func runOrchestratorSupervised(ctx context.Context) error {
 					log.Printf("pipeline: sync: %v", err)
 				}
 			}()
-			// Human-decision loop (MAQ-432, absorbing the playa
-			// maq-decisao-humana cron): poll ticket comments for
-			// approve/reject/reround decisions, then remind pending_approval
-			// tasks that wait past the aging window. Runs as a native job with
-			// its own heartbeat; the external cron is fallback only.
-			decisionCfg := pipeline.CommentApprover{
-				Approvers: tCfg.Approvers,
-				Approve: func(ctx context.Context, taskID, actor string) (*pipeline.ApproveOutcome, error) {
-					mCfg := pipeline.MergeConfigFromEnv()
-					mCfg.Gh = gh.New()
-					return pipeline.ApproveRefWithOptions(ctx, pool, mCfg, prov, tCfg.TeamID, taskID,
-						fmt.Sprintf("approved via ticket comment by %s", actor), pipeline.ApproveOptions{
-							Action: pipeline.ApproveAcceptHead,
-							Actor:  actor,
-						})
-				},
-				ApproveDecision: func(ctx context.Context, taskID, actor, decision string) (*pipeline.ApproveOutcome, error) {
-					mCfg := pipeline.MergeConfigFromEnv()
-					mCfg.Gh = gh.New()
-					action := pipeline.ApproveAcceptHead
-					if decision == "reround" {
-						action = pipeline.ApproveAnotherRound
-					}
-					return pipeline.ApproveRefWithOptions(ctx, pool, mCfg, prov, tCfg.TeamID, taskID,
-						fmt.Sprintf("%s via ticket comment by %s", decision, actor), pipeline.ApproveOptions{
-							Action: action,
-							Actor:  actor,
-						})
-				},
-				Reject: func(ctx context.Context, taskID, actor, reason string) (*pipeline.RejectOutcome, error) {
-					return pipeline.RejectRef(ctx, pool, taskID, reason, actor)
-				},
-			}
-			decisionAging := pipeline.DecisionAgingFromEnv()
-			daemonJobs = append(daemonJobs, nativejobs.Job{
-				Name:     nativejobs.DecisionJobName,
-				Interval: pipeline.DecisionPollIntervalFromEnv(),
-				Run: func(runCtx context.Context) error {
-					res, err := pipeline.DecisionPollOnce(runCtx, pool, prov, tCfg.TeamID, decisionCfg, decisionAging)
-					if err != nil {
-						return err
-					}
-					if res.Processed > 0 || res.Reminded > 0 {
-						log.Printf("pipeline: decision poll: processed %d decision comment(s), reminded %d waiting task(s)",
-							res.Processed, res.Reminded)
-					}
-					return nil
-				},
-			})
 			log.Printf("pipeline: ticket bridge started (%s)", tCfg.Provider)
 		}
 
@@ -836,6 +795,66 @@ func runOrchestratorSupervised(ctx context.Context) error {
 				},
 			})
 			log.Println("pipeline: merge drain + GitHub comment commands started (gh mode)")
+		}
+	}
+
+	if pool != nil {
+		// Human-decision loop (MAQ-432, absorbing the playa maq-decisao-humana
+		// cron): poll ticket comments for approve/reject/reround decisions,
+		// then remind pending_approval tasks that wait past the aging window.
+		// Runs as a native job with its own heartbeat; the external cron is
+		// fallback only. decisionProv may be nil (ticket-less deployment or a
+		// failed provider): DecisionPollOnce then skips the comment leg and
+		// still runs the aging reminder, so this duty never depends on the
+		// ticket bridge being enabled.
+		decisionCfg := pipeline.CommentApprover{
+			Approvers: tCfg.Approvers,
+			Approve: func(ctx context.Context, taskID, actor string) (*pipeline.ApproveOutcome, error) {
+				mCfg := pipeline.MergeConfigFromEnv()
+				mCfg.Gh = gh.New()
+				return pipeline.ApproveRefWithOptions(ctx, pool, mCfg, decisionProv, tCfg.TeamID, taskID,
+					fmt.Sprintf("approved via ticket comment by %s", actor), pipeline.ApproveOptions{
+						Action: pipeline.ApproveAcceptHead,
+						Actor:  actor,
+					})
+			},
+			ApproveDecision: func(ctx context.Context, taskID, actor, decision string) (*pipeline.ApproveOutcome, error) {
+				mCfg := pipeline.MergeConfigFromEnv()
+				mCfg.Gh = gh.New()
+				action := pipeline.ApproveAcceptHead
+				if decision == "reround" {
+					action = pipeline.ApproveAnotherRound
+				}
+				return pipeline.ApproveRefWithOptions(ctx, pool, mCfg, decisionProv, tCfg.TeamID, taskID,
+					fmt.Sprintf("%s via ticket comment by %s", decision, actor), pipeline.ApproveOptions{
+						Action: action,
+						Actor:  actor,
+					})
+			},
+			Reject: func(ctx context.Context, taskID, actor, reason string) (*pipeline.RejectOutcome, error) {
+				return pipeline.RejectRef(ctx, pool, taskID, reason, actor)
+			},
+		}
+		decisionAging := pipeline.DecisionAgingFromEnv()
+		daemonJobs = append(daemonJobs, nativejobs.Job{
+			Name:     nativejobs.DecisionJobName,
+			Interval: pipeline.DecisionPollIntervalFromEnv(),
+			Run: func(runCtx context.Context) error {
+				res, err := pipeline.DecisionPollOnce(runCtx, pool, decisionProv, tCfg.TeamID, decisionCfg, decisionAging)
+				if err != nil {
+					return err
+				}
+				if res.Processed > 0 || res.Reminded > 0 {
+					log.Printf("pipeline: decision poll: processed %d decision comment(s), reminded %d waiting task(s)",
+						res.Processed, res.Reminded)
+				}
+				return nil
+			},
+		})
+		if decisionProv != nil {
+			log.Printf("pipeline: decision poll started (ticket provider %s)", tCfg.Provider)
+		} else {
+			log.Printf("pipeline: decision poll started (no ticket provider — aging reminder only)")
 		}
 	}
 

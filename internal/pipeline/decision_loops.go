@@ -15,11 +15,13 @@ package pipeline
 // The external cron remains a graceful fallback only: the native job writes a
 // heartbeat row (internal/nativejobs) and the fallback should act only when
 // that heartbeat is stale or MAQUINISTA_NATIVE_CRONS=off. Every transition
-// here is still guarded by its own single-writer transaction, so an
-// overlapping fallback tick is idempotent.
+// here is still guarded by its own single-writer transaction. The aging
+// reminder's claim is additionally backed by a partial unique index, so
+// overlapping fallback ticks cannot both notify.
 
 import (
 	"context"
+	"errors"
 	"log"
 	"os"
 	"strings"
@@ -88,9 +90,10 @@ type DecisionPollResult struct {
 // PendingApprovalAgingPass emits exactly one reminder per pending_approval
 // waiting episode once the task has waited longer than aging without a human
 // decision. The anchor is the task's status_since (the wait episode start);
-// the marker INSERT of the anchor text is the exactly-once claim, matching the
-// ready-no-pr belt. Notify-only: the human decision itself is still recorded
-// via approve/reject.
+// the marker INSERT of the anchor text is the exactly-once claim, made atomic
+// by uq_context_decisionreminder (task_id, content) — matching the ready-no-pr
+// belt. Notify-only: the human decision itself is still recorded via
+// approve/reject.
 func PendingApprovalAgingPass(ctx context.Context, pool *pgxpool.Pool, aging time.Duration) (int, error) {
 	if aging <= 0 {
 		aging = DefaultDecisionAging
@@ -132,10 +135,8 @@ func PendingApprovalAgingPass(ctx context.Context, pool *pgxpool.Pool, aging tim
 	for _, c := range cands {
 		tag, err := pool.Exec(ctx, `
 			INSERT INTO task_context (task_id, kind, content)
-			SELECT $1, $2, $3
-			WHERE NOT EXISTS (
-				SELECT 1 FROM task_context
-				WHERE task_id = $1 AND kind = $2 AND content = $3)
+			VALUES ($1, $2, $3)
+			ON CONFLICT DO NOTHING
 		`, c.id, decisionReminderKind, c.anchor)
 		if err != nil {
 			return reminded, err
@@ -159,19 +160,20 @@ func PendingApprovalAgingPass(ctx context.Context, pool *pgxpool.Pool, aging tim
 // aging reminder still runs.
 func DecisionPollOnce(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider, teamID string, ca CommentApprover, aging time.Duration) (DecisionPollResult, error) {
 	var res DecisionPollResult
+	var commentErr error
 	if prov != nil {
 		n, err := CommentApprovalsOnce(ctx, pool, prov, teamID, ca)
 		if err != nil {
-			return res, err
+			// A ticket/comment outage must not silence the independent aging
+			// reminder: run it below, then return both outcomes to the caller.
+			commentErr = err
+		} else {
+			res.Processed = n
 		}
-		res.Processed = n
 	}
-	reminded, err := PendingApprovalAgingPass(ctx, pool, aging)
-	if err != nil {
-		return res, err
-	}
+	reminded, agingErr := PendingApprovalAgingPass(ctx, pool, aging)
 	res.Reminded = reminded
-	return res, nil
+	return res, errors.Join(commentErr, agingErr)
 }
 
 // RunDecisionPoll is the standalone loop form (kept for CLIs/tests and for
