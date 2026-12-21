@@ -86,9 +86,11 @@ origin delivery.
    The sidecar prefixes the **coordinator**'s turn with a one-line origin
    header (`[origin: channel=… chat_id=… thread_id=… inbox_id=…]`), because
    the intake contract (ADR-0027) stamps those exact values onto the task
-   row and an LLM cannot recover the inbox UUID from the text. Other agents
-   keep the historical text-only drive; routed A2A content is never
-   rewritten (ADR-0018 D1).
+   row and an LLM cannot recover the inbox UUID from the text. The header is
+   emitted for any user-authored ask with an origin channel; `thread_id`
+   (and `chat_id`) are empty for dashboard rows. Other agents keep the
+   historical text-only drive; routed A2A content is never rewritten
+   (ADR-0018 D1).
 
 3. **Respond** — Claude runs inside tmux, produces transcript output. The
    monitor's transcript tailer sees the assistant turn, calls

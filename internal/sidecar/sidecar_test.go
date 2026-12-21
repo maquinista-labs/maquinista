@@ -453,8 +453,20 @@ func TestInboxPromptText_CoordinatorOriginEnvelope(t *testing.T) {
 
 	row = ask()
 	row.OriginThreadID = nil
-	if got := inboxPromptText(row); got != plain {
-		t.Errorf("user ask without thread = %q, want text only", got)
+	want = "[origin: channel=telegram chat_id=-1001 thread_id= inbox_id=11111111-1111-1111-1111-111111111111]\n\nplease fix"
+	if got := inboxPromptText(row); got != want {
+		t.Errorf("user ask without thread = %q, want %q", got, want)
+	}
+
+	// Dashboard asks carry a channel but no Telegram chat/thread; the inbox id
+	// still travels so the typed task surface can converge on a retried ask.
+	row = ask()
+	row.OriginChannel = ptrString("dashboard")
+	row.OriginChatID = nil
+	row.OriginThreadID = nil
+	want = "[origin: channel=dashboard chat_id= thread_id= inbox_id=11111111-1111-1111-1111-111111111111]\n\nplease fix"
+	if got := inboxPromptText(row); got != want {
+		t.Errorf("dashboard ask = %q, want %q", got, want)
 	}
 
 	row = ask()
@@ -465,4 +477,4 @@ func TestInboxPromptText_CoordinatorOriginEnvelope(t *testing.T) {
 }
 
 func ptrString(s string) *string { return &s }
-func ptrInt64(n int64) *int64   { return &n }
+func ptrInt64(n int64) *int64    { return &n }

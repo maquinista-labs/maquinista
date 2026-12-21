@@ -1532,8 +1532,9 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
   non-NULL `origin_inbox_id` is unique per task (migration `065`), so a
   redelivered ask converges on the existing task instead of minting a
   second one; the coordinator's sidecar prompt carries the origin header
-  only for `from_kind='user'` rows with a real channel + thread, never for
-  system catch-up or relayed A2A input.
+  only for `from_kind='user'` rows with a real origin channel — the thread
+  is optional because dashboard asks have none — never for system catch-up
+  or relayed A2A input.
   `RunOriginProjector` wakes on `task_events` with a 10 s fallback and reads
   `tasks` only. It projects created, claimed, review, pending_approval,
   done, and failed transitions as **explicit** `channel_deliveries` rows to

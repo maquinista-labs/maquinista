@@ -350,23 +350,27 @@ func extractInboxText(content []byte) string {
 const CoordinatorAgentID = "coordinator"
 
 // inboxPromptText prefixes the origin envelope for the coordinator only, and
-// only for a real user ask carrying an origin channel + thread. Other agents
-// keep the historical text-only drive (the envelope is intake metadata, not
-// an A2A protocol directive — ADR-0018 D1 still governs routed content).
-// System/catch-up rows (resume, task scheduler) and relayed A2A messages must
-// not look like asks: their content is already the prompt, not a chat ask to
-// classify.
+// only for a real user ask carrying an origin channel. The thread is optional
+// because dashboard asks have no Telegram thread; the inbox id is still the
+// idempotency key, so dropping the envelope there would create duplicate
+// tasks on a retried ask. Other agents keep the historical text-only drive
+// (the envelope is intake metadata, not an A2A protocol directive — ADR-0018
+// D1 still governs routed content). System/catch-up rows (resume, task
+// scheduler) and relayed A2A messages must not look like asks: their content
+// is already the prompt, not a chat ask to classify.
 func inboxPromptText(row mailbox.InboxRow) string {
 	text := extractInboxText(row.Content)
 	if row.AgentID != CoordinatorAgentID || row.FromKind != "user" {
 		return text
 	}
-	if row.OriginChannel == nil || *row.OriginChannel == "" ||
-		row.OriginThreadID == nil || *row.OriginThreadID == "" {
+	if row.OriginChannel == nil || *row.OriginChannel == "" {
 		return text
 	}
 	channel := *row.OriginChannel
-	threadID := *row.OriginThreadID
+	threadID := ""
+	if row.OriginThreadID != nil {
+		threadID = *row.OriginThreadID
+	}
 	chatID := ""
 	if row.OriginChatID != nil {
 		chatID = fmt.Sprintf("%d", *row.OriginChatID)
