@@ -1525,6 +1525,21 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
   Cross-package arms use the exported `Notifyf` /
   `TaskTitle`; the dead-Telegram contract holds — a failed note is logged
   and never fails the transition it reports.
+- **Origin-thread projector (ADR-0027 Option A, MAQ-442)** — a task born in
+  a chat thread (the Coordinator topic) carries `origin_channel`,
+  `origin_chat_id`, `origin_thread_id`, optional `origin_inbox_id`, and a
+  durable `owner_agent_id` distinct from `claimed_by` (migration `063`).
+  `RunOriginProjector` wakes on `task_events` with a 10 s fallback and reads
+  `tasks` only. It projects created, claimed, review, pending_approval,
+  done, and failed transitions as **explicit** `channel_deliveries` rows to
+  `(origin_chat_id, origin_thread_id)` with `binding_type='origin'`; the
+  row's already-routed outbox carrier keeps the relay from re-fanning it.
+  `task_progress_events` is the idempotency ledger (`created` once per task,
+  `<status>@<status_since>` per transition), so replays and overlapping
+  projector instances never duplicate a delivery. Tasks with no origin are
+  skipped silently, and delivery retries stay on the stock
+  dispatcher machinery. The Pipeline topic keeps its separate EX-06 audit
+  copy — the projector is additive, never a replacement.
 - GitHub is behind `pipeline.GhRunner` (interface: `PRChecks`,
   `PRMergeSquash`, MAQ-16's `PRComments` + `PRPostComment`, and MAQ-26's
   `PRUpdateBranch` — the update-branch endpoint, whose 422/409 map to

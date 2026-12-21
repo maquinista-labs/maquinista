@@ -26,7 +26,7 @@ daemon startup.
 | `agent_outbox_new` | INSERT trigger on `agent_outbox` | relay |
 | `channel_delivery_new` | INSERT trigger on `channel_deliveries` | dispatcher |
 | `task_outbox_new` | INSERT trigger on `task_outbox` | outbox drainer (`internal/pipeline` `RunOutboxDrain`) |
-| `task_events` | various task status changes | orchestrator |
+| `task_events` | various task status changes | orchestrator, origin projector |
 
 All consumers use `LISTEN` + a poll fallback (10 s) so a missed `NOTIFY`
 (e.g. during reconnect) is caught on the next tick.
@@ -52,7 +52,8 @@ All consumers use `LISTEN` + a poll fallback (10 s) so a missed `NOTIFY`
 | `agent_workspaces` | Per-agent git worktrees / workspace records |
 | `artifacts` | Agent-published self-contained HTML bundles (MAQ-382 / ADR-0012 S-1a, migration 060): inline `bundle` for the viewer-first sandboxed dashboard panel, `(agent_id, slug)` stable update key, durable UUID id, `hosted_slug`/`url_stub` for the disabled-by-default hosting seam. `agent_id` is text with no FK so bundles outlive ephemeral agents |
 | `conversations` | Multi-turn conversation threads (A2A + human) |
-| `tasks` | Orchestrator task graph. `status_since` (migration 051) is the wall clock of the last status change — trigger `tasks_status_since` bumps it only on a real transition (no-op writes to the same value don't); the time-in-state signal the doctor's state-vs-artifact checks (MAQ-321) threshold on. Rows pre-dating the migration start their clock at the migration instant (conservative: stuck tasks wait one grace before carding). `spawn_failures` + `spawn_backoff_until` (migration 055, MAQ-339) are the scheduler's spawn ladder: the claim pass skips a `ready` task until its window closes, and 5 consecutive failures park the task instead of churning. `parked_mergeup_heals` (migration 058, MAQ-364) counts successful explicit approve-head rematerializations of a parked branch — observable per task in `maquinista show` / task JSON |
+| `tasks` | Orchestrator task graph. `status_since` (migration 051) is the wall clock of the last status change — trigger `tasks_status_since` bumps it only on a real transition (no-op writes to the same value don't); the time-in-state signal the doctor's state-vs-artifact checks (MAQ-321) threshold on. Rows pre-dating the migration start their clock at the migration instant (conservative: stuck tasks wait one grace before carding). `spawn_failures` + `spawn_backoff_until` (migration 055, MAQ-339) are the scheduler's spawn ladder: the claim pass skips a `ready` task until its window closes, and 5 consecutive failures park the task instead of churning. `parked_mergeup_heals` (migration 058, MAQ-364) counts successful explicit approve-head rematerializations of a parked branch — observable per task in `maquinista show` / task JSON. `origin_channel` / `origin_chat_id` / `origin_thread_id` / `origin_inbox_id` + durable `owner_agent_id` (migration 063, ADR-0027) link a chat-born task to its asking thread; `owner_agent_id` is explicitly assigned and never inferred from `claimed_by`. See [pipeline.md](pipeline.md) origin-thread projector |
+| `task_progress_events` | Idempotency ledger for the ADR-0027 origin-thread projector (migration 063, MAQ-442): one row per `(task_id, event_key)` already written as an origin `channel_deliveries` row. `created` is once per task; status transitions key on `<status>@<status_since>` so a repeated status (another review round) is a new event, never a duplicate. Cascades with the task |
 | `ticket_issue_map` | Ticket issue ↔ task mirror; the row is the bridge claim |
 | `ticket_comment_log` | Consumed ticket-comment ids (comment-verb exactly-once) |
 | `operator_cards` | Operator cards (ADR-0017) filed by the daemon doctor (ADR-0018 D5): live `agents` rows with empty `session_id` become one open card per agent until the session registers or the row goes non-live. Runner-aware (MAQ-274): hook runners card as env-injection failure; hookless runners (pi, transcript is lazy — created on the first prompt) card only with `agent_inbox` delivery evidence (`dead` row → undelivered-prompt card, `processed` row → runner-never-started card), else the sweep skips the row as healthy-waiting. Tmux-backed only — firecracker deployments skip the sweep (MAQ-284: session binding is the VM mirror's job there, and carding empty-session rows feeds the heal-card recursion). Task-state cards (MAQ-321, kinds `doctor_ready_no_pr` / `doctor_stalled_no_artifact`) use `task_id` as the subject and run for every backend: silent pipeline skips mirrored as cards — `ready_to_merge` without `pr_url` (the merge enqueue pass can never see it) and pipeline `review`/`pending_approval` stalls without a PR and without a live agent (MarkReview's designed PR-less park, no ticket mapping, is excluded). The open-only partial unique index on `(kind, dedup_key)` IS the dedup (session cards key on `COALESCE(handle, agent_id)`, task cards on task id); `issue_*` stamps the Linear copy carrying the `heal` label (MAQ-221 heal queue); `metadata` embeds the tier-1 auto-heal history on escalation cards (MAQ-273) |
@@ -84,8 +85,8 @@ slots reserved for superusers):
 ```
 3  superuser reserve
 +  MAQUINISTA_DB_MAX_CONNS          (orchestrator pool, default 20)
-+  6  singleton LISTEN connections  (relay, dispatcher, 2× inboxecho,
-                                     taskscheduler, task_outbox drainer)
++  7  singleton LISTEN connections  (relay, dispatcher, 2× inboxecho,
+                                     taskscheduler, task_outbox drainer, origin projector)
 +  N  sidecar LISTEN connections    (one per live agent)
 +  interactive psql / CLI probes
 <  100

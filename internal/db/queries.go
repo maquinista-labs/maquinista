@@ -34,6 +34,15 @@ type Task struct {
 	// ParkedMergeUpHeals counts successful explicit approve-head
 	// rematerializations of this task's parked branch (MAQ-364).
 	ParkedMergeUpHeals int `json:"parked_mergeup_heals"`
+	// Origin is the chat thread that asked for the task (ADR-0027). All
+	// fields are NULL for ticket-bridge and CLI tasks.
+	OriginChannel  *string `json:"origin_channel,omitempty"`
+	OriginChatID   *int64  `json:"origin_chat_id,omitempty"`
+	OriginThreadID *string `json:"origin_thread_id,omitempty"`
+	OriginInboxID  *string `json:"origin_inbox_id,omitempty"`
+	// OwnerAgentID is the durable responsible agent (ADR-0027), distinct
+	// from the transient claimed_by execution lease.
+	OwnerAgentID *string `json:"owner_agent_id,omitempty"`
 }
 
 // TaskContext represents a persistent context entry for a task.
@@ -104,7 +113,8 @@ func scanMergeEntry(row pgx.Row) (*MergeQueueEntry, error) {
 const taskColumns = `id, title, body, status, priority, claimed_by, claimed_at,
 		       done_at, created_at, attempt, max_attempts, project_id, metadata,
 		       requires_approval, approved_by, approved_at, rejection_reason,
-		       parked_mergeup_heals`
+		       parked_mergeup_heals, origin_channel, origin_chat_id,
+		       origin_thread_id, origin_inbox_id::text, owner_agent_id`
 
 // scanTask scans a single task row (must match taskColumns order).
 func scanTask(row pgx.Row) (Task, error) {
@@ -114,7 +124,8 @@ func scanTask(row pgx.Row) (Task, error) {
 		&t.ClaimedBy, &t.ClaimedAt, &t.DoneAt, &t.CreatedAt, &t.Attempt,
 		&t.MaxAttempts, &t.ProjectID, &t.Metadata,
 		&t.RequiresApproval, &t.ApprovedBy, &t.ApprovedAt, &t.RejectionReason,
-		&t.ParkedMergeUpHeals,
+		&t.ParkedMergeUpHeals, &t.OriginChannel, &t.OriginChatID,
+		&t.OriginThreadID, &t.OriginInboxID, &t.OwnerAgentID,
 	)
 	return t, err
 }
