@@ -50,7 +50,8 @@ mcp-maquinista shim ──1:1 tool→endpoint──► internal/gateway  (authn,
   403, and HTTP status codes are the whole error protocol
   (`{"error": "…"}` bodies).
 - Scopes: `inbox:write` (POST /inbox), `events:read` (conversation
-  reads), `ask:run` (POST /a2a/ask), `webhooks:manage`, plus the dashboard
+  reads), `ask:run` (POST /a2a/ask), `webhooks:manage`, `decisions:write`
+  (approve/reject/resume/cancel on a parked task), plus the dashboard
   surface's `dashboard:read` (GET) and `dashboard:act` (mutations). The
   router's token carries only the two dashboard scopes; `/stream` accepts
   either `events:read` or `dashboard:read`. The scope set is re-read on
@@ -72,6 +73,7 @@ mcp-maquinista shim ──1:1 tool→endpoint──► internal/gateway  (authn,
 | `POST /inbox` | `inbox:write` | `agent_inbox` (origin_channel=`gateway`, from_kind=`user`) |
 | `GET /conversations/{id}[/events]` | `events:read` | `agent_inbox` + `agent_outbox` merged read |
 | `POST /a2a/ask` | `ask:run` | `a2a.AskAgent` (synchronous, 1:1 wrapper) |
+| `POST /decision` | `decisions:write` | `pipeline.ApplyDecision` → the same approve/reject/requeue arms the Telegram card and CLI use |
 | `POST /webhooks`, `GET /webhooks`, `DELETE /webhooks/{id}` | `webhooks:manage` | `gateway_webhooks` registration only |
 | `GET /stream` | `events:read` or `dashboard:read` | SSE multiplexer over pg NOTIFY (ready frame, channel frames, health tick, keepalive) |
 | `GET /healthz` | — | unauthenticated |
@@ -124,6 +126,19 @@ All routes are thin SELECT/UPDATE wrappers; `dashboard:read` for GETs and
   and no duplicates. The payload also carries the conversation's
   `turn_end_at` (agents.last_turn_end_at, ADR-0008 contract) so the
   client can distinguish "still typing" from "turn ended".
+- **Decisions (MAQ-433).** `POST /decision` takes
+  `{"task_id": "<id|prefix>", "verb": "approve|reject|resume|cancel",
+  "reason": "optional", "decision": "head|reround"}` and returns the
+  task's fresh status. It is a thin transport wrapper: the handler calls
+  `pipeline.ApplyDecision`, which routes to the existing
+  `ApproveRefWithOptions` (approve / another-round resume) and
+  `db.RejectTask` (reject / terminal cancel) arms — no task-status write
+  lives in the gateway. `approve` accepts the current head by default;
+  `decision=reround` or `verb=resume` re-dispatches the implementor.
+  Aliases `POST /decisions`, `POST /decision/{verb}` and
+  `POST /tasks/{id}/{verb}` share the same handler. Every call is audited
+  with task id, verb, previous status and new status (never the reason
+  payload).
 - **Tasks live in Linear, not in the gateway** (decision 10): there is
   deliberately no task-creation endpoint or MCP tool. The client's own
   ticket skill writes the card; the intake bridge claims it (ADR-0005/0006).
@@ -144,7 +159,8 @@ Hand-rolled JSON-RPC 2.0 over stdin/stdout — the server-side surface it
 needs (`initialize`, `tools/list`, `tools/call`) is small and stable,
 and the shim must stay a one-purpose binary. Tools are 1:1 endpoint
 wrappers: `mq_ask_agent`, `mq_send_message`, `mq_conversation_get`,
-`mq_conversation_events`. Config: `MAQUINISTA_URL` + `MAQUINISTA_TOKEN`
+`mq_conversation_events`, `mq_decide_task` (`mq_task_decision` alias).
+Config: `MAQUINISTA_URL` + `MAQUINISTA_TOKEN`
 from env, never flags (nothing sensitive in process listings). Tool
 failures (gateway 4xx/5xx, network) surface as MCP `isError` results —
 the model reads and reacts, the session lives. At classe A the gateway
@@ -180,8 +196,10 @@ push receiver (P4); no dashboard changes.
 | `internal/gateway/server.go` | Router, Bearer auth middleware, scope re-check, audit writer |
 | `internal/gateway/token.go` | Token mint/hash/verify, client CRUD for the CLI |
 | `internal/gateway/handlers.go` | /inbox, /conversations/{id}[/events], /stream SSE, /a2a/ask, /webhooks |
+| `internal/gateway/decisions.go` | /decision (approve/reject/resume/cancel), decisions:write scope + audit |
 | `internal/gateway/dashboard*.go` | dashboard read/act surface (MAQ-87): agents, inbox/outbox/timeline, actions, workspaces, jobs, KPIs, VM/sandbox, artifacts (S-1a) |
 | `cmd/maquinista/cmd_gateway.go` | `gateway serve` + `gateway token` verbs, in-daemon wiring |
+| `internal/pipeline/decision.go` | Decision verbs routed into the existing ApproveRef / RejectTask transition arms |
 | `cmd/mcp-maquinista/main.go` | Stdio MCP binary (env config) |
 | `internal/mcpshim/mcp.go` | JSON-RPC layer + tool→endpoint mapping (testable core) |
 | `internal/db/migrations/044_gateway_clients.sql` | gateway_clients / gateway_audit / gateway_webhooks |

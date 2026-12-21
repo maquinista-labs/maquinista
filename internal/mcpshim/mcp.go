@@ -130,6 +130,33 @@ func toolDefs() []Tool {
 					"limit":           num("Max events per page (default 100, max 500)"),
 				}),
 		},
+		{
+			Name: "mq_decide_task",
+			Description: "Decide a parked (pending_approval) task through the same state-machine transitions the Telegram card uses. " +
+				"Verbs: approve (accept the current head → ready_to_merge; optional decision=head|reround), " +
+				"reject (terminal rejection), resume (another implementor round → ready), or cancel (terminal cancellation). " +
+				"Returns the task id and its new status. The task record itself remains the Linear issue.",
+			InputSchema: obj(
+				[]string{"task_id", "verb"},
+				map[string]any{
+					"task_id":  str("Task id or unique prefix"),
+					"verb":     map[string]any{"type": "string", "enum": []string{"approve", "reject", "resume", "cancel"}, "description": "Decision to apply"},
+					"reason":   str("Optional human reason recorded on the transition"),
+					"decision": map[string]any{"type": "string", "enum": []string{"head", "reround"}, "description": "Approve sub-decision: head (default) or another round"},
+				}),
+		},
+		{
+			Name:        "mq_task_decision",
+			Description: "Alias of mq_decide_task: approve/reject/resume/cancel a parked task and return its new status.",
+			InputSchema: obj(
+				[]string{"task_id", "verb"},
+				map[string]any{
+					"task_id":  str("Task id or unique prefix"),
+					"verb":     map[string]any{"type": "string", "enum": []string{"approve", "reject", "resume", "cancel"}, "description": "Decision to apply"},
+					"reason":   str("Optional human reason recorded on the transition"),
+					"decision": map[string]any{"type": "string", "enum": []string{"head", "reround"}, "description": "Approve sub-decision: head (default) or another round"},
+				}),
+		},
 	}
 }
 
@@ -289,6 +316,20 @@ func (c *Client) callTool(ctx context.Context, name string, args json.RawMessage
 			body["external_msg_id"] = v
 		}
 		return c.postJSON(ctx, "/inbox", body)
+
+	case "mq_decide_task", "mq_task_decision", "mq_decision":
+		taskID, verb := argStr("task_id"), argStr("verb")
+		if taskID == "" || verb == "" {
+			return name + " requires `task_id` and `verb`", true
+		}
+		body := map[string]any{"task_id": taskID, "verb": verb}
+		if v := argStr("reason"); v != "" {
+			body["reason"] = v
+		}
+		if v := argStr("decision"); v != "" {
+			body["decision"] = v
+		}
+		return c.postJSON(ctx, "/decision", body)
 
 	case "mq_conversation_get", "mq_conversation_events":
 		convID := argStr("conversation_id")

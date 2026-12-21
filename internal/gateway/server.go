@@ -53,6 +53,10 @@ type Server struct {
 	// ask is the internal/a2a.AskAgent seam (tests substitute a fake
 	// so the ask path never touches a live agent).
 	ask askFunc
+	// decide is the human-decision seam over pipeline.ApplyDecision
+	// (MAQ-433). New wires the production implementation; tests may
+	// substitute a fake.
+	decide DecisionFunc
 }
 
 // New constructs a Server.
@@ -66,7 +70,7 @@ func New(pool *pgxpool.Pool, cfg Config) *Server {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	return &Server{pool: pool, cfg: cfg, ask: a2a.AskAgent}
+	return &Server{pool: pool, cfg: cfg, ask: a2a.AskAgent, decide: defaultDecision(pool)}
 }
 
 // ServeHTTP routes the v1 surface. Everything unauthenticated except
@@ -107,6 +111,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	client, action := s.authenticate(w, r)
 	if client == nil {
 		return // authenticate already wrote 401 + audited
+	}
+
+	// Human decision surface (MAQ-433): approve/reject/resume/cancel on a
+	// parked task, with its own decisions:write scope. Thin wrapper over the
+	// same pipeline transition arms the Telegram card and CLI use.
+	if s.routeDecision(w, r, client, action) {
+		return
 	}
 
 	// Dashboard REST surface (MAQ-87). It mirrors the former Next.js

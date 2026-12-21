@@ -10,6 +10,7 @@
 //	GET  /conversations/{id}         scope events:read
 //	GET  /conversations/{id}/events  scope events:read
 //	POST /a2a/ask                    scope ask:run
+//	POST /decision                   scope decisions:write
 //	POST /webhooks                   scope webhooks:manage   (registration only —
 //	GET  /webhooks                   scope webhooks:manage    the signed push fires
 //	DELETE /webhooks/{id}            scope webhooks:manage    at P4, ADR-0015 §webhooks)
@@ -47,6 +48,11 @@ const (
 	ScopeAskRun         = "ask:run"
 	ScopeWebhooksManage = "webhooks:manage"
 
+	// ScopeDecisionsWrite gates the human decision surface (MAQ-433):
+	// approve/reject/resume/cancel on a parked task, routed through the same
+	// pipeline transition arms as the Telegram card and CLI.
+	ScopeDecisionsWrite = "decisions:write"
+
 	// Dashboard scopes (ADR-0019 / ADR-0020, MAQ-87). The router holds
 	// dashboard:read + dashboard:act and is the only intended holder of
 	// these UI-facing scopes.
@@ -57,7 +63,7 @@ const (
 // AllScopes is the full set; `gateway token add --all` expands to this.
 var AllScopes = []string{
 	ScopeInboxWrite, ScopeEventsRead, ScopeAskRun, ScopeWebhooksManage,
-	ScopeDashboardRead, ScopeDashboardAct,
+	ScopeDecisionsWrite, ScopeDashboardRead, ScopeDashboardAct,
 }
 
 // ErrUnknownToken is returned by Authenticate when the bearer token
