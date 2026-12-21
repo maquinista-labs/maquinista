@@ -218,7 +218,7 @@ func projectOriginEvent(ctx context.Context, pool *pgxpool.Pool, t originTask, e
 	// MAQ-445: human-actionable transitions carry the operator quick-action
 	// keyboard. The buttons are parameterless by contract; the executor
 	// re-reads task state, so any stale card remains safe to tap.
-	if buttons := originActionButtons(t.ID, ev.Status, t.TicketURL, t.PRURL); len(buttons) > 0 {
+	if buttons := originActionButtons(t.ID, ev.Status, ev.StatusSince, t.TicketURL, t.PRURL); len(buttons) > 0 {
 		payload["buttons"] = buttons
 	}
 	content, err := json.Marshal(payload)
@@ -324,10 +324,11 @@ func originProgressText(headline, status string) string {
 
 // originActionButtons renders the one-tap operator keyboard for a
 // human-actionable origin card (MAQ-445). The catalog is shared with the
-// dashboard task view; callback data is parameterless and carries the task id
-// so stale buttons can re-read current state before acting. The Linear/PR
-// link is a URL button (it never executes anything).
-func originActionButtons(taskID, status, ticketURL, prURL string) []map[string]string {
+// dashboard task view; callback data carries the task id, status token and a
+// short status_since episode token so the executor can reject a card from an
+// earlier episode with the same status. The Linear/PR link is a URL button (it
+// never executes anything).
+func originActionButtons(taskID, status string, statusSince time.Time, ticketURL, prURL string) []map[string]string {
 	defs := OperatorActionsForStatus(status)
 	if len(defs) == 0 {
 		return nil
@@ -347,7 +348,7 @@ func originActionButtons(taskID, status, ticketURL, prURL string) []map[string]s
 		}
 		callback := "opact:" + d.Verb + ":" + taskID
 		if token := operatorStatusToken(status); token != "" {
-			callback += ":" + token
+			callback += ":" + token + operatorActionEpisodeToken(statusSince)
 		}
 		out = append(out, map[string]string{
 			"text":          d.Label,

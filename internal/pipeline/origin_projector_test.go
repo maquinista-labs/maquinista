@@ -8,6 +8,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -232,7 +233,9 @@ func TestOriginProjector_SnoozeDeferral(t *testing.T) {
 // callback data carrying the task id + status token, a URL button with the
 // ticket→PR fallback, and no keyboard for non-actionable transitions.
 func TestOriginActionButtons(t *testing.T) {
-	buttons := originActionButtons("task-1", "pending_approval", "https://linear.test/1", "https://github.test/pr/1")
+	statusSince := time.Date(2026, 12, 21, 15, 4, 5, 123456000, time.UTC)
+	episode := operatorActionEpisodeToken(statusSince)
+	buttons := originActionButtons("task-1", "pending_approval", statusSince, "https://linear.test/1", "https://github.test/pr/1")
 	if len(buttons) != len(OperatorActionCatalog()) {
 		t.Fatalf("pending buttons = %v, want the full catalog", buttons)
 	}
@@ -240,11 +243,11 @@ func TestOriginActionButtons(t *testing.T) {
 	for _, b := range buttons {
 		byText[b["text"]] = b
 	}
-	if got := byText["Approve"]["callback_data"]; got != "opact:approve:task-1:p" {
-		t.Errorf("approve callback = %q, want opact:approve:task-1:p", got)
+	if got, want := byText["Approve"]["callback_data"], "opact:approve:task-1:p"+episode; got != want {
+		t.Errorf("approve callback = %q, want %q", got, want)
 	}
-	if got := byText["Snooze 24h"]["callback_data"]; got != "opact:snooze:task-1:p" {
-		t.Errorf("snooze callback = %q, want opact:snooze:task-1:p", got)
+	if got, want := byText["Snooze 24h"]["callback_data"], "opact:snooze:task-1:p"+episode; got != want {
+		t.Errorf("snooze callback = %q, want %q", got, want)
 	}
 	if got := byText["Linear"]["url"]; got != "https://linear.test/1" {
 		t.Errorf("link url = %q, want the ticket url", got)
@@ -252,7 +255,7 @@ func TestOriginActionButtons(t *testing.T) {
 
 	// A missing ticket falls back to the PR link, and a task with neither
 	// carries no URL button at all.
-	fallback := originActionButtons("task-1", "changes_requested", "", "https://github.test/pr/1")
+	fallback := originActionButtons("task-1", "changes_requested", statusSince, "", "https://github.test/pr/1")
 	if len(fallback) != len(OperatorActionCatalog()) {
 		t.Fatalf("fallback buttons = %v, want the full catalog", fallback)
 	}
@@ -261,7 +264,7 @@ func TestOriginActionButtons(t *testing.T) {
 			t.Errorf("link fallback = %q, want the PR url", b["url"])
 		}
 	}
-	noLink := originActionButtons("task-1", "failed", "", "")
+	noLink := originActionButtons("task-1", "failed", statusSince, "", "")
 	if len(noLink) != len(OperatorActionCatalog())-1 {
 		t.Fatalf("no-link buttons = %v, want catalog minus Linear", noLink)
 	}
@@ -271,19 +274,19 @@ func TestOriginActionButtons(t *testing.T) {
 		}
 	}
 
-	cToken := originActionButtons("task-2", "changes_requested", "", "")
+	cToken := originActionButtons("task-2", "changes_requested", statusSince, "", "")
 	for _, b := range cToken {
-		if b["text"] == "Approve" && b["callback_data"] != "opact:approve:task-2:c" {
-			t.Errorf("changes_requested token = %q, want :c", b["callback_data"])
+		if b["text"] == "Approve" && b["callback_data"] != "opact:approve:task-2:c"+episode {
+			t.Errorf("changes_requested token = %q, want :c%s", b["callback_data"], episode)
 		}
 	}
-	fToken := originActionButtons("task-3", "failed", "", "")
+	fToken := originActionButtons("task-3", "failed", statusSince, "", "")
 	for _, b := range fToken {
-		if b["text"] == "Approve" && b["callback_data"] != "opact:approve:task-3:f" {
-			t.Errorf("failed token = %q, want :f", b["callback_data"])
+		if b["text"] == "Approve" && b["callback_data"] != "opact:approve:task-3:f"+episode {
+			t.Errorf("failed token = %q, want :f%s", b["callback_data"], episode)
 		}
 	}
-	if got := originActionButtons("task-4", "review", "https://linear.test/4", ""); len(got) != 0 {
+	if got := originActionButtons("task-4", "review", statusSince, "https://linear.test/4", ""); len(got) != 0 {
 		t.Errorf("review keyboard = %v, want none", got)
 	}
 }

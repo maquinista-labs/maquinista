@@ -16,7 +16,11 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/pipeline"
 )
 
-// processOperatorActionCallback handles `opact:<verb>:<task-id>` callbacks.
+// processOperatorActionCallback handles
+// `opact:<verb>:<task-id>:<status-token><episode-token>` callbacks. The
+// episode token is a short fingerprint of the status_since the card rendered;
+// the pipeline executor rejects the callback when the task has moved to a new
+// episode, even if the status text is the same.
 func (b *Bot) processOperatorActionCallback(cq *tgbotapi.CallbackQuery) {
 	raw := strings.TrimPrefix(cq.Data, "opact:")
 	parts := strings.SplitN(raw, ":", 3)
@@ -25,15 +29,18 @@ func (b *Bot) processOperatorActionCallback(cq *tgbotapi.CallbackQuery) {
 		return
 	}
 	verb, taskID := parts[0], parts[1]
-	expected := ""
-	if len(parts) == 3 {
-		switch parts[2] {
-		case "p":
+	expected, expectedEpisode := "", ""
+	if len(parts) == 3 && parts[2] != "" {
+		switch parts[2][0] {
+		case 'p':
 			expected = "pending_approval"
-		case "c":
+		case 'c':
 			expected = "changes_requested"
-		case "f":
+		case 'f':
 			expected = "failed"
+		}
+		if expected != "" && len(parts[2]) > 1 {
+			expectedEpisode = parts[2][1:]
 		}
 	}
 	pool := b.getPool()
@@ -54,11 +61,12 @@ func (b *Bot) processOperatorActionCallback(cq *tgbotapi.CallbackQuery) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 	res, err := pipeline.ExecuteOperatorAction(ctx, pool, deps, pipeline.OperatorActionRequest{
-		TaskID:         taskID,
-		Verb:           verb,
-		Actor:          actorName(cq.From),
-		Source:         "telegram",
-		ExpectedStatus: expected,
+		TaskID:          taskID,
+		Verb:            verb,
+		Actor:           actorName(cq.From),
+		Source:          "telegram",
+		ExpectedStatus:  expected,
+		ExpectedEpisode: expectedEpisode,
 	})
 	if err != nil {
 		log.Printf("operator action %s/%s by %s: %v", taskID, verb, actorName(cq.From), err)

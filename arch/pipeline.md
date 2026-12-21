@@ -2159,7 +2159,10 @@ projector writes the Telegram inline keyboard into `agent_outbox.content`
 view reads `GET /tasks/{id}` and posts `POST /tasks/{id}/actions/{verb}`
 (gateway scopes `tasks:read` / `tasks:act`, audited like every dashboard
 call). Both channels call `pipeline.ExecuteOperatorAction`: it re-reads the
-task before acting (so stale buttons are safe no-ops), claims the
+task before acting, binds the rendered card to one episode (Telegram embeds a
+short `status_since` token in callback data; the dashboard sends
+`expected_status_since`), rejects a stale status/episode with
+`ErrOperatorActionStale` before claiming anything, claims the
 `task_operator_actions` decision key (identical bursts collapse), runs the
 guarded state-machine transition, and journals the actor/task/verb/result.
 `force_merge` is deliberately absent from the catalog: only the dashboard

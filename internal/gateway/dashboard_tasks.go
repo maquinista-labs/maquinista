@@ -153,10 +153,11 @@ func (s *Server) handleDashTaskActionsGet(w http.ResponseWriter, r *http.Request
 
 func (s *Server) handleDashTaskActionPost(w http.ResponseWriter, r *http.Request, client *Client, id, pathVerb string) error {
 	var req struct {
-		Verb           string `json:"verb"`
-		Actor          string `json:"actor"`
-		Confirm        bool   `json:"confirm"`
-		ExpectedStatus string `json:"expected_status"`
+		Verb                string `json:"verb"`
+		Actor               string `json:"actor"`
+		Confirm             bool   `json:"confirm"`
+		ExpectedStatus      string `json:"expected_status"`
+		ExpectedStatusSince string `json:"expected_status_since"`
 	}
 	body, ok := s.readBody(w, r)
 	if !ok {
@@ -184,19 +185,31 @@ func (s *Server) handleDashTaskActionPost(w http.ResponseWriter, r *http.Request
 		actor = client.Name
 	}
 
+	var expectedStatusSince *time.Time
+	if raw := strings.TrimSpace(req.ExpectedStatusSince); raw != "" {
+		since, parseErr := time.Parse(time.RFC3339Nano, raw)
+		if parseErr != nil {
+			writeNoStore(w, http.StatusBadRequest, map[string]string{"error": "invalid expected_status_since"})
+			return nil
+		}
+		expectedStatusSince = &since
+	}
+
 	res, err := pipeline.ExecuteOperatorAction(r.Context(), s.pool, s.cfg.OperatorActions, pipeline.OperatorActionRequest{
-		TaskID:         id,
-		Verb:           verb,
-		Actor:          actor,
-		Source:         "dashboard",
-		Confirm:        req.Confirm,
-		ExpectedStatus: req.ExpectedStatus,
+		TaskID:              id,
+		Verb:                verb,
+		Actor:               actor,
+		Source:              "dashboard",
+		Confirm:             req.Confirm,
+		ExpectedStatus:      req.ExpectedStatus,
+		ExpectedStatusSince: expectedStatusSince,
 	})
 	if err != nil {
 		status := http.StatusBadRequest
-		if errors.Is(err, pipeline.ErrOperatorActionConfirm) {
+		switch {
+		case errors.Is(err, pipeline.ErrOperatorActionConfirm), errors.Is(err, pipeline.ErrOperatorActionStale):
 			status = http.StatusConflict
-		} else if strings.Contains(err.Error(), "not found") {
+		case strings.Contains(err.Error(), "not found"):
 			status = http.StatusNotFound
 		}
 		writeNoStore(w, status, map[string]any{"error": err.Error(), "result": res})

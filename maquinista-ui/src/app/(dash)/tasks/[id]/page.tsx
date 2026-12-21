@@ -99,7 +99,12 @@ export default async function TaskDetailPage(props: {
             )}
           </p>
 
-          <TaskActions taskId={task.id} actions={actions} status={task.status} />
+          <TaskActions
+            taskId={task.id}
+            actions={actions}
+            status={task.status}
+            statusSince={task.status_since}
+          />
 
           {task.body && (
             <Card className="whitespace-pre-wrap p-3 text-sm">{task.body}</Card>

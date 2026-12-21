@@ -8,13 +8,16 @@ package pipeline
 // which re-reads the task before acting and journals the decision.
 //
 // Contract:
-//   - stale cards stay clickable. Every execution starts from a fresh task
-//     read, so a button rendered before the last transition is a clean no-op
-//     (never a second transition or a duplicate side effect).
-//   - identical bursts collapse. The decision-log insert is guarded by
-//     (task_id, verb, status+status_since); the first click wins, a double tap
-//     returns the recorded result. A later task transition gets a new key, so
-//     the same verb on a NEW episode still runs.
+//   - stale cards are rejected. Identity is status + status_since: Telegram
+//     callbacks carry a short episode token derived from status_since, and the
+//     dashboard sends the status_since it rendered. A card from a previous
+//     episode is ErrOperatorActionStale (no decision row, no quiet success),
+//     never a second transition or a duplicate side effect.
+//   - identical bursts collapse. The short burst probe always runs, and the
+//     decision-log insert is guarded by (task_id, verb, status+status_since);
+//     the first click wins, a double tap returns the recorded result. A later
+//     task transition gets a new key, so the same verb on a NEW episode still
+//     runs.
 //   - buttons carry no parameters. snooze is fixed at 24h; verbs that need a
 //     parameter (reject reason, reround note, force merge confirmation) fall
 //     back to the thread / UI form. snooze is one-per-episode: the idempotency
@@ -26,6 +29,8 @@ package pipeline
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -50,10 +55,9 @@ const (
 	OperatorSnoozeDuration     = 24 * time.Hour
 	// operatorActionBurstWindow collapses sequential double taps even when the
 	// first click already changed the status (so the key derived from the NEW
-	// status would otherwise look like a fresh episode). Telegram callbacks and
-	// the dashboard carry the rendered status token and are protected by the
-	// stale-card check + the per-episode idempotency key; this window covers
-	// callers that do not (direct API use without expected_status).
+	// status would otherwise look like a fresh episode). The probe always runs;
+	// episode-bound cards additionally reject stale status_since values before
+	// this point.
 	operatorActionBurstWindow  = 10 * time.Second
 	operatorActionSourceButton = "card"
 )
@@ -62,6 +66,12 @@ const (
 // is called without an explicit confirmation. The UI renders a dialog; the
 // API refuses the action instead of treating a stray tap as consent.
 var ErrOperatorActionConfirm = errors.New("operator action requires explicit confirmation")
+
+// ErrOperatorActionStale marks a button/card whose rendered episode no longer
+// matches the task's current episode. It is a refusal (no decision row), not a
+// silent no-op: a stale card must never execute against a newer episode that
+// happens to share the same status.
+var ErrOperatorActionStale = errors.New("stale action")
 
 // OperatorActionDefinition is the wire/button shape shared by Telegram and
 // the dashboard. Label is the human button text; Description is the hover /
@@ -118,14 +128,20 @@ type OperatorActionRequest struct {
 	// Confirm is required only for confirm-only verbs (force_merge).
 	Confirm bool
 	// ExpectedStatus is the status the rendered card showed (the compact token
-	// in Telegram callback data). A mismatch means the button is stale: the
-	// executor reports a clean no-op instead of acting on the new state.
+	// in Telegram callback data).
 	ExpectedStatus string
+	// ExpectedStatusSince is the exact transition timestamp the dashboard
+	// rendered. Together with ExpectedStatus it binds the button to one episode.
+	ExpectedStatusSince *time.Time
+	// ExpectedEpisode is the short status_since token embedded in Telegram
+	// callback data. Telegram cannot carry the full timestamp inside its
+	// 64-byte callback limit.
+	ExpectedEpisode string
 }
 
 // OperatorActionResult is the durable verb result. Result is one of
-// executed / noop / duplicate / error; Status is the state observed before
-// acting (stale buttons therefore report where the task actually is).
+// executed / noop / duplicate / stale / error; Status is the state observed
+// before acting (stale buttons therefore report where the task actually is).
 type OperatorActionResult struct {
 	TaskID    string `json:"task_id"`
 	Verb      string `json:"verb"`
@@ -201,25 +217,37 @@ func ExecuteOperatorAction(ctx context.Context, pool *pgxpool.Pool, deps Operato
 		return OperatorActionResult{TaskID: req.TaskID, Verb: verb, Result: "error"}, fmt.Errorf("loading task %q: %w", req.TaskID, err)
 	}
 
+	currentEpisode := operatorActionEpisodeToken(statusSince)
 	if req.ExpectedStatus != "" && req.ExpectedStatus != status {
-		return OperatorActionResult{
-			TaskID: req.TaskID, Verb: verb, Status: status, Result: "noop",
-			Message: fmt.Sprintf("card is stale: it showed %s but task is now %s", req.ExpectedStatus, status),
-		}, nil
+		return staleOperatorAction(req.TaskID, verb, status,
+			fmt.Sprintf("card showed %s but task is now %s@%s", req.ExpectedStatus, status, statusSince.UTC().Format(time.RFC3339Nano)))
+	}
+	// A card that names a status but carries no episode identity cannot be
+	// trusted: it may be an old callback from a previous episode with the same
+	// status. Reject it explicitly instead of letting it act on the new one.
+	if req.ExpectedStatus != "" && req.ExpectedStatusSince == nil && req.ExpectedEpisode == "" {
+		return staleOperatorAction(req.TaskID, verb, status,
+			fmt.Sprintf("card showed %s without an episode token; task is now %s@%s", req.ExpectedStatus, status, statusSince.UTC().Format(time.RFC3339Nano)))
+	}
+	if req.ExpectedStatusSince != nil && !req.ExpectedStatusSince.Equal(statusSince) {
+		return staleOperatorAction(req.TaskID, verb, status,
+			fmt.Sprintf("card showed %s@%s but task is now %s@%s", req.ExpectedStatus,
+				req.ExpectedStatusSince.UTC().Format(time.RFC3339Nano), status, statusSince.UTC().Format(time.RFC3339Nano)))
+	}
+	if req.ExpectedEpisode != "" && req.ExpectedEpisode != currentEpisode {
+		return staleOperatorAction(req.TaskID, verb, status,
+			fmt.Sprintf("card episode %s no longer matches %s", req.ExpectedEpisode, currentEpisode))
 	}
 
-	// A caller that names the rendered status has already been checked above:
-	// a stale card is a no-op and a matching card is a genuine decision for
-	// THIS episode. Let the status_since idempotency key collapse an exact
-	// double tap, so a fast new episode (same status, fresh status_since) is
-	// not mistaken for the previous episode's burst.
-	if req.ExpectedStatus == "" {
-		if recent, rerr := recentOperatorAction(ctx, pool, req.TaskID, verb, status); rerr != nil {
-			log.Printf("pipeline: operator action %s/%s: burst probe: %v", req.TaskID, verb, rerr)
-		} else if recent != nil {
-			recent.Result = "duplicate"
-			return *recent, nil
-		}
+	// The burst probe always runs, even for episode-bound cards: an exact
+	// double tap must collapse, while the status_since idempotency key keeps a
+	// fast new episode (same status, fresh status_since) from looking like the
+	// previous episode's burst.
+	if recent, rerr := recentOperatorAction(ctx, pool, req.TaskID, verb, status); rerr != nil {
+		log.Printf("pipeline: operator action %s/%s: burst probe: %v", req.TaskID, verb, rerr)
+	} else if recent != nil {
+		recent.Result = "duplicate"
+		return *recent, nil
 	}
 
 	key := status + "@" + statusSince.UTC().Format(time.RFC3339Nano)
@@ -430,6 +458,25 @@ func ExecuteOperatorAction(ctx context.Context, pool *pgxpool.Pool, deps Operato
 	}
 
 	return res, nil
+}
+
+// staleOperatorAction is the one refusal path for a card whose status or
+// episode no longer matches the live task. It runs before the decision claim,
+// so a replay leaves no new row behind.
+func staleOperatorAction(taskID, verb, status, detail string) (OperatorActionResult, error) {
+	msg := "stale action: " + detail
+	return OperatorActionResult{
+		TaskID: taskID, Verb: verb, Status: status, Result: "stale", Message: msg,
+	}, fmt.Errorf("%w: %s", ErrOperatorActionStale, detail)
+}
+
+// operatorActionEpisodeToken is a short (8 hex chars) fingerprint of the
+// trigger-maintained status_since. It fits Telegram's 64-byte callback_data
+// limit next to a UUID + verb, and it distinguishes two episodes that share a
+// status (for example pending_approval → failed → pending_approval).
+func operatorActionEpisodeToken(statusSince time.Time) string {
+	sum := sha256.Sum256([]byte(statusSince.UTC().Format(time.RFC3339Nano)))
+	return hex.EncodeToString(sum[:4])
 }
 
 // operatorStatusToken is the compact, callback-safe spelling of a status.

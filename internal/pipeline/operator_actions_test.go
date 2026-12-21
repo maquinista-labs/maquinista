@@ -5,6 +5,7 @@ package pipeline
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -63,7 +64,7 @@ func TestOperatorActionApproveAndBurstCollapse(t *testing.T) {
 	}
 }
 
-func TestOperatorActionStaleExpectedStatusIsNoOp(t *testing.T) {
+func TestOperatorActionStaleExpectedStatusIsRejected(t *testing.T) {
 	pool := seedOperatorActionTask(t, "oa-stale", "pending_approval")
 	ctx := context.Background()
 
@@ -71,11 +72,11 @@ func TestOperatorActionStaleExpectedStatusIsNoOp(t *testing.T) {
 		TaskID: "oa-stale", Verb: OperatorActionSnooze, Actor: "bob",
 		Source: "telegram", ExpectedStatus: "failed",
 	})
-	if err != nil {
-		t.Fatalf("stale action: %v", err)
+	if !errors.Is(err, ErrOperatorActionStale) {
+		t.Fatalf("stale action error = %v, want ErrOperatorActionStale", err)
 	}
-	if res.Result != "noop" || res.Changed {
-		t.Fatalf("stale result=%+v, want noop", res)
+	if res.Result != "stale" || res.Changed {
+		t.Fatalf("stale result=%+v, want stale/un-changed", res)
 	}
 	var n int
 	if err := pool.QueryRow(ctx, `SELECT count(*)::int FROM task_operator_actions WHERE task_id='oa-stale'`).Scan(&n); err != nil {
@@ -83,6 +84,104 @@ func TestOperatorActionStaleExpectedStatusIsNoOp(t *testing.T) {
 	}
 	if n != 0 {
 		t.Fatalf("stale action wrote %d decision rows, want 0", n)
+	}
+
+	// A status-only card with no episode identity is stale by construction:
+	// it could be an old callback from an earlier episode with this status.
+	res, err = ExecuteOperatorAction(ctx, pool, OperatorActionDeps{}, OperatorActionRequest{
+		TaskID: "oa-stale", Verb: OperatorActionSnooze, Actor: "bob",
+		Source: "telegram", ExpectedStatus: "pending_approval",
+	})
+	if !errors.Is(err, ErrOperatorActionStale) {
+		t.Fatalf("episode-less action error = %v, want ErrOperatorActionStale", err)
+	}
+	if res.Result != "stale" || res.Changed {
+		t.Fatalf("episode-less result=%+v, want stale/un-changed", res)
+	}
+}
+
+// TestOperatorActionSameStatusNewEpisodeIsStale is the round-4 regression:
+// an old pending_approval card must not execute when the task cycles through
+// another state and comes back to pending_approval.
+func TestOperatorActionSameStatusNewEpisodeIsStale(t *testing.T) {
+	pool := seedOperatorActionTask(t, "oa-episode", "pending_approval")
+	ctx := context.Background()
+
+	var s1 time.Time
+	if err := pool.QueryRow(ctx, `SELECT status_since FROM tasks WHERE id='oa-episode'`).Scan(&s1); err != nil {
+		t.Fatal(err)
+	}
+	req := OperatorActionRequest{
+		TaskID: "oa-episode", Verb: OperatorActionSnooze, Actor: "frank", Source: "telegram",
+		ExpectedStatus: "pending_approval", ExpectedStatusSince: &s1,
+	}
+	if res, err := ExecuteOperatorAction(ctx, pool, OperatorActionDeps{}, req); err != nil || !res.Changed {
+		t.Fatalf("first episode snooze = (%+v, %v), want executed", res, err)
+	}
+
+	// pending_approval(S1) -> failed -> pending_approval(S2).
+	execOK(t, pool, `UPDATE tasks SET status='failed' WHERE id='oa-episode'`)
+	execOK(t, pool, `UPDATE tasks SET status='pending_approval' WHERE id='oa-episode'`)
+	var s2 time.Time
+	if err := pool.QueryRow(ctx, `SELECT status_since FROM tasks WHERE id='oa-episode'`).Scan(&s2); err != nil {
+		t.Fatal(err)
+	}
+	if s2.Equal(s1) {
+		t.Fatalf("status cycle did not create a new episode: %s", s2)
+	}
+
+	// Replaying the S1 card (by timestamp and by Telegram episode token) is an
+	// explicit stale error, not a silent no-op and never a transition.
+	res, err := ExecuteOperatorAction(ctx, pool, OperatorActionDeps{}, req)
+	if !errors.Is(err, ErrOperatorActionStale) || res.Result != "stale" || res.Changed {
+		t.Fatalf("S1 timestamp replay = (%+v, %v), want stale refusal", res, err)
+	}
+	req.ExpectedStatusSince = nil
+	req.ExpectedEpisode = operatorActionEpisodeToken(s1)
+	res, err = ExecuteOperatorAction(ctx, pool, OperatorActionDeps{}, req)
+	if !errors.Is(err, ErrOperatorActionStale) || res.Result != "stale" || res.Changed {
+		t.Fatalf("S1 token replay = (%+v, %v), want stale refusal", res, err)
+	}
+
+	// The current episode's card still executes.
+	req.ExpectedEpisode = operatorActionEpisodeToken(s2)
+	res, err = ExecuteOperatorAction(ctx, pool, OperatorActionDeps{}, req)
+	if err != nil || !res.Changed || res.Result != "executed" {
+		t.Fatalf("S2 action = (%+v, %v), want executed", res, err)
+	}
+
+	var n int
+	if err := pool.QueryRow(ctx, `SELECT count(*)::int FROM task_operator_actions WHERE task_id='oa-episode'`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 2 {
+		t.Fatalf("decision rows=%d, want 2 (one per episode, stale replays wrote none)", n)
+	}
+}
+
+func TestOperatorActionBurstProbeRunsWithExpectedEpisode(t *testing.T) {
+	pool := seedOperatorActionTask(t, "oa-probe", "pending_approval")
+	ctx := context.Background()
+	var since time.Time
+	if err := pool.QueryRow(ctx, `SELECT status_since FROM tasks WHERE id='oa-probe'`).Scan(&since); err != nil {
+		t.Fatal(err)
+	}
+	// A recent decision for this verb with a different key proves the probe
+	// runs even when the caller names status + episode.
+	execOK(t, pool, `
+		INSERT INTO task_operator_actions (task_id, verb, actor, source, result, idempotency_key)
+		VALUES ('oa-probe', 'snooze', 'prior', 'dashboard', 'executed', 'prior-key')
+	`)
+
+	res, err := ExecuteOperatorAction(ctx, pool, OperatorActionDeps{}, OperatorActionRequest{
+		TaskID: "oa-probe", Verb: OperatorActionSnooze, Actor: "gina", Source: "dashboard",
+		ExpectedStatus: "pending_approval", ExpectedStatusSince: &since,
+	})
+	if err != nil {
+		t.Fatalf("burst probe action: %v", err)
+	}
+	if res.Result != "duplicate" || res.Changed {
+		t.Fatalf("burst probe result=%+v, want duplicate/no-op", res)
 	}
 }
 
@@ -150,10 +249,14 @@ func TestOperatorActionInvestigateAsksOwner(t *testing.T) {
 func TestOperatorActionForceMergeReportsPostTransitionStatus(t *testing.T) {
 	pool := seedOperatorActionTask(t, "oa-force", "changes_requested")
 	ctx := context.Background()
+	var since time.Time
+	if err := pool.QueryRow(ctx, `SELECT status_since FROM tasks WHERE id='oa-force'`).Scan(&since); err != nil {
+		t.Fatal(err)
+	}
 
 	res, err := ExecuteOperatorAction(ctx, pool, OperatorActionDeps{}, OperatorActionRequest{
 		TaskID: "oa-force", Verb: OperatorActionForceMerge, Actor: "erin",
-		Source: "dashboard", Confirm: true, ExpectedStatus: "changes_requested",
+		Source: "dashboard", Confirm: true, ExpectedStatus: "changes_requested", ExpectedStatusSince: &since,
 	})
 	if err != nil {
 		t.Fatalf("force merge: %v", err)

@@ -15,11 +15,14 @@ export function TaskActions({
   taskId,
   actions,
   status,
+  statusSince,
 }: {
   taskId: string;
   actions: TaskAction[];
-  /** Status rendered with these buttons; sent so a stale UI card is a no-op. */
+  /** Status rendered with these buttons; sent so a stale UI card is rejected. */
   status?: string;
+  /** Episode timestamp rendered with these buttons (tasks.status_since). */
+  statusSince?: string;
 }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [last, setLast] = useState<string | null>(null);
@@ -42,6 +45,7 @@ export function TaskActions({
           body: JSON.stringify({
             confirm: Boolean(action.confirm),
             expected_status: status,
+            expected_status_since: statusSince,
           }),
         },
       );

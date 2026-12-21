@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/maquinista-labs/maquinista/internal/pipeline"
 )
@@ -23,6 +24,11 @@ func TestDashboardTaskRoutes_ScopesAndAudit(t *testing.T) {
 		VALUES ('task-oa', 'Task quick actions', 'body text', 'pending_approval',
 		        '{"ticket_url":"https://linear.test/MAQ-445"}'::jsonb)
 	`)
+	var statusSince time.Time
+	if err := pool.QueryRow(context.Background(), `SELECT status_since FROM tasks WHERE id='task-oa'`).Scan(&statusSince); err != nil {
+		t.Fatalf("read status_since: %v", err)
+	}
+	episode := map[string]any{"expected_status": "pending_approval", "expected_status_since": iso(statusSince)}
 
 	readToken, readClient, readSrv := harness(t, pool, []string{ScopeTasksRead})
 
@@ -95,9 +101,7 @@ func TestDashboardTaskRoutes_ScopesAndAudit(t *testing.T) {
 		t.Fatalf("GET task with tasks:act = %d; want 403", resp.StatusCode)
 	}
 
-	resp, body = doJSON(t, http.MethodPost, actSrv.URL+"/api/tasks/task-oa/actions/snooze", actToken, map[string]any{
-		"expected_status": "pending_approval",
-	})
+	resp, body = doJSON(t, http.MethodPost, actSrv.URL+"/api/tasks/task-oa/actions/snooze", actToken, episode)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("POST snooze = %d (%v); want 200", resp.StatusCode, body)
 	}
@@ -164,6 +168,10 @@ func TestDashboardTaskForceMergeUsesWiredDeps(t *testing.T) {
 		INSERT INTO tasks (id, title, status)
 		VALUES ('task-fm', 'Force merge me', 'changes_requested')
 	`)
+	var statusSince time.Time
+	if err := pool.QueryRow(context.Background(), `SELECT status_since FROM tasks WHERE id='task-fm'`).Scan(&statusSince); err != nil {
+		t.Fatalf("read status_since: %v", err)
+	}
 
 	called := false
 	cfg := DefaultConfig("")
@@ -183,8 +191,9 @@ func TestDashboardTaskForceMergeUsesWiredDeps(t *testing.T) {
 	defer srv.Close()
 
 	resp, body := doJSON(t, http.MethodPost, srv.URL+"/api/tasks/task-fm/force-merge", token, map[string]any{
-		"confirm":         true,
-		"expected_status": "changes_requested",
+		"confirm":               true,
+		"expected_status":       "changes_requested",
+		"expected_status_since": iso(statusSince),
 	})
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("POST force-merge = %d (%v); want 200", resp.StatusCode, body)
