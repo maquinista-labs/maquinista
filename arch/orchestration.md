@@ -66,8 +66,14 @@ contract is soul-level (migration 073), with typed surfaces behind it:
 3. **Dispatch** — `maquinista delegate --to <handle> --task <task-id>` sends
    one A2A message (`internal/a2a.DelegateTask` → `SendToAgent`) that carries the
    task id, makes the target the durable owner, and records a `delegation`
-   `task_context` row. The relay's `[@handle: …]` mention fanout remains the
-   fallback for conversational replies; a task is dispatched once, not twice.
+   `task_context` row. Ownership, delivery, and the audit row commit in one
+   transaction: a failed send leaves the task unowned and undelivered, a
+   concurrent delegation loses on the row lock and returns `ErrTaskOwned`, and
+   terminal tasks are refused instead of being reopened. The relay's
+   `[@handle: …]` mention fanout remains the fallback for conversational
+   replies; a task is dispatched once, not twice. The task scheduler skips
+   owner-addressed `ready` rows, so the A2A hand-off is the single dispatch
+   path instead of racing a fresh implementor.
 4. **Report** — progress is not polled by the coordinator. The
    origin-thread projector (`pipeline.RunOriginProjector`) writes created,
    claimed, review, pending-approval, done, and failed transitions back to the

@@ -64,6 +64,9 @@ WITH cand AS (
     FROM tasks t
     WHERE t.metadata->>'ticket_issue_id' IS NOT NULL
       AND t.status IN ('ready', 'claimed', 'review', 'changes_requested')
+      -- A ready row with a durable owner is reserved for its A2A delegate
+      -- hand-off (MAQ-449); it legitimately has no task-scoped agent.
+      AND NOT (t.status = 'ready' AND NULLIF(t.owner_agent_id, '') IS NOT NULL)
       AND NOT EXISTS (
             SELECT 1 FROM agents a
             WHERE a.task_id = t.id AND a.status <> 'dead')

@@ -67,20 +67,42 @@ func SendToAgent(ctx context.Context, pool *pgxpool.Pool, from, to, text, extern
 	}
 	defer tx.Rollback(ctx)
 
-	convoID, err := ensureA2AConversation(ctx, tx, from, canonical)
+	sent, tripped, err := sendToAgentTx(ctx, tx, from, canonical, text, externalMsgID)
 	if err != nil {
 		return nil, err
 	}
-
-	tripped, err := GuardDelivery(ctx, tx, "a2a", externalMsgID, from, canonical, convoID)
-	if err != nil {
-		return nil, fmt.Errorf("loop guard: %w", err)
-	}
 	if tripped {
+		// Keep the loop-guard system event: it is the visible record that
+		// blocked the delivery. There is no delivery row to keep.
 		if err := tx.Commit(ctx); err != nil {
 			return nil, fmt.Errorf("commit loop guard: %w", err)
 		}
 		return nil, fmt.Errorf("%w: %s -> %s consecutive cap reached", ErrLoopGuardTripped, from, canonical)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit: %w", err)
+	}
+	return sent, nil
+}
+
+// sendToAgentTx performs the idempotent A2A delivery inside an existing
+// transaction. It never commits: the caller decides whether the surrounding
+// outcome (for example a task-owner claim plus its audit row) may land.
+//
+// A true return means GuardDelivery blocked the delivery and wrote its system
+// event; the caller must not insert an inbox row.
+func sendToAgentTx(ctx context.Context, tx pgx.Tx, from, canonical, text, externalMsgID string) (*SentMessage, bool, error) {
+	convoID, err := ensureA2AConversation(ctx, tx, from, canonical)
+	if err != nil {
+		return nil, false, err
+	}
+
+	tripped, err := GuardDelivery(ctx, tx, "a2a", externalMsgID, from, canonical, convoID)
+	if err != nil {
+		return nil, false, fmt.Errorf("loop guard: %w", err)
+	}
+	if tripped {
+		return nil, true, nil
 	}
 
 	content, _ := json.Marshal(map[string]string{"type": "text", "text": text})
@@ -99,18 +121,15 @@ func SendToAgent(ctx context.Context, pool *pgxpool.Pool, from, to, text, extern
 			SELECT id FROM agent_inbox
 			WHERE origin_channel = 'a2a' AND external_msg_id = $1
 		`, externalMsgID).Scan(&inboxID); err != nil {
-			return nil, fmt.Errorf("lookup replay inbox: %w", err)
+			return nil, false, fmt.Errorf("lookup replay inbox: %w", err)
 		}
 	} else if err != nil {
-		return nil, fmt.Errorf("insert inbox: %w", err)
+		return nil, false, fmt.Errorf("insert inbox: %w", err)
 	} else if _, err := tx.Exec(ctx, `
 		UPDATE conversations SET pending_count = pending_count + 1 WHERE id = $1
 	`, convoID); err != nil {
-		return nil, fmt.Errorf("conversation bump: %w", err)
+		return nil, false, fmt.Errorf("conversation bump: %w", err)
 	}
 
-	if err := tx.Commit(ctx); err != nil {
-		return nil, fmt.Errorf("commit: %w", err)
-	}
-	return &SentMessage{InboxID: inboxID, ConversationID: convoID}, nil
+	return &SentMessage{InboxID: inboxID, ConversationID: convoID}, false, nil
 }

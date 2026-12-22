@@ -163,7 +163,17 @@ can dispatch immediately through two typed surfaces:
   requires the sender's `allow_delegation=true`, makes the target the task's
   durable `owner_agent_id` (refusing a different existing owner), sends the
   task id in the A2A text, and records a `delegation` `task_context` row. The
-  coordinator discovers candidates with `maquinista agents --json`.
+  owner claim, inbox delivery, and audit row are one transaction: a failed
+  send rolls the claim back (no owner without a delivered hand-off), and the
+  task row's `FOR UPDATE` lock makes concurrent claims converge on one
+  winner (`ErrTaskOwned` for the loser). Terminal tasks and tasks whose PR is
+  already merged/closed are refused (`ErrTaskTerminal`) rather than reopened
+  through delegation. The coordinator discovers candidates with `maquinista
+  agents --json`.
+
+Owner-addressed `ready` tasks are reserved for this hand-off: the task
+scheduler's claim pass skips them (and journals the skip), so the specialist
+that received the A2A message is not raced by an autonomous implementor.
 
 Task progress is not an A2A message loop: the origin projector writes the
 lifecycle transitions back to the task's origin thread (see

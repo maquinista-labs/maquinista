@@ -10,6 +10,7 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/db"
 	"github.com/maquinista-labs/maquinista/internal/dbtest"
 	"github.com/maquinista-labs/maquinista/internal/soul"
+	"github.com/maquinista-labs/maquinista/internal/taskscheduler"
 )
 
 func delegationSetup(t *testing.T) *pgxpool.Pool {
@@ -200,5 +201,203 @@ func TestDelegateTask_RejectsDifferentOwner(t *testing.T) {
 	})
 	if !errors.Is(err, ErrTaskOwned) {
 		t.Fatalf("want ErrTaskOwned, got %v", err)
+	}
+}
+
+func TestDelegateTask_ConcurrentClaimsHaveOneWinner(t *testing.T) {
+	pool := delegationSetup(t)
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO agents (id, tmux_session, tmux_window, handle, role)
+		VALUES ('coder','s','wc','coder','user')
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO tasks (id, title, status) VALUES ('t-race', 'Race', 'ready')
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	type result struct {
+		target string
+		d      *Delegation
+		err    error
+	}
+	start := make(chan struct{})
+	results := make(chan result, 2)
+	for _, target := range []string{"planner", "coder"} {
+		target := target
+		go func() {
+			<-start
+			d, err := DelegateTask(ctx, pool, DelegationRequest{
+				From: "coordinator", To: target, TaskID: "t-race",
+			})
+			results <- result{target: target, d: d, err: err}
+		}()
+	}
+	close(start)
+
+	var winner string
+	successes, owned := 0, 0
+	for i := 0; i < 2; i++ {
+		r := <-results
+		switch {
+		case r.err == nil:
+			successes++
+			winner = r.target
+		case errors.Is(r.err, ErrTaskOwned):
+			owned++
+		default:
+			t.Fatalf("unexpected delegate error for %s: %v", r.target, r.err)
+		}
+	}
+	if successes != 1 || owned != 1 {
+		t.Fatalf("successes=%d ErrTaskOwned=%d, want exactly one of each", successes, owned)
+	}
+
+	var owner string
+	if err := pool.QueryRow(ctx,
+		`SELECT COALESCE(owner_agent_id,'') FROM tasks WHERE id='t-race'`).Scan(&owner); err != nil {
+		t.Fatal(err)
+	}
+	if owner != winner {
+		t.Errorf("task owner = %q, want race winner %q", owner, winner)
+	}
+	var deliveries, notes int
+	if err := pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM agent_inbox
+		WHERE origin_channel='a2a' AND external_msg_id LIKE 'delegate:t-race:%'
+	`).Scan(&deliveries); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM task_context
+		WHERE task_id='t-race' AND kind='delegation'
+	`).Scan(&notes); err != nil {
+		t.Fatal(err)
+	}
+	if deliveries != 1 || notes != 1 {
+		t.Errorf("deliveries=%d audit notes=%d, want 1/1", deliveries, notes)
+	}
+}
+
+func TestDelegateTask_SendFailureRollsBackOwnership(t *testing.T) {
+	t.Setenv(LoopGuardEnv, "on")
+	t.Setenv(LoopMaxEnv, "1")
+	pool := delegationSetup(t)
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO tasks (id, title, status) VALUES ('t-send-fail', 'No send', 'ready')
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := DelegateTask(ctx, pool, DelegationRequest{
+		From: "coordinator", To: "planner", TaskID: "t-send-fail",
+	})
+	if !errors.Is(err, ErrLoopGuardTripped) {
+		t.Fatalf("want ErrLoopGuardTripped, got %v", err)
+	}
+
+	var owner string
+	if err := pool.QueryRow(ctx,
+		`SELECT COALESCE(owner_agent_id,'') FROM tasks WHERE id='t-send-fail'`).Scan(&owner); err != nil {
+		t.Fatal(err)
+	}
+	if owner != "" {
+		t.Errorf("task owner = %q after failed send, want unowned", owner)
+	}
+	var deliveries, notes int
+	if err := pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM agent_inbox
+		WHERE origin_channel='a2a' AND external_msg_id LIKE 'delegate:t-send-fail:%'
+	`).Scan(&deliveries); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM task_context
+		WHERE task_id='t-send-fail' AND kind='delegation'
+	`).Scan(&notes); err != nil {
+		t.Fatal(err)
+	}
+	if deliveries != 0 || notes != 0 {
+		t.Errorf("deliveries=%d audit notes=%d after failed send, want 0/0", deliveries, notes)
+	}
+}
+
+func TestDelegateTask_RejectsTerminalTasks(t *testing.T) {
+	pool := delegationSetup(t)
+	ctx := context.Background()
+	cases := []struct {
+		id, status, prState string
+	}{
+		{"t-done", "done", ""},
+		{"t-failed", "failed", ""},
+		{"t-merged", "review", "merged"},
+		{"t-closed", "review", "closed"},
+	}
+	for _, tc := range cases {
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO tasks (id, title, status, pr_state)
+			VALUES ($1, 'Terminal', $2, NULLIF($3, ''))
+		`, tc.id, tc.status, tc.prState); err != nil {
+			t.Fatalf("insert %s: %v", tc.id, err)
+		}
+		_, err := DelegateTask(ctx, pool, DelegationRequest{
+			From: "coordinator", To: "planner", TaskID: tc.id,
+		})
+		if !errors.Is(err, ErrTaskTerminal) {
+			t.Errorf("%s (%s/%s): want ErrTaskTerminal, got %v", tc.id, tc.status, tc.prState, err)
+		}
+		var owner string
+		if err := pool.QueryRow(ctx,
+			`SELECT COALESCE(owner_agent_id,'') FROM tasks WHERE id=$1`, tc.id).Scan(&owner); err != nil {
+			t.Fatal(err)
+		}
+		if owner != "" {
+			t.Errorf("%s owner = %q after refused delegation, want unowned", tc.id, owner)
+		}
+	}
+}
+
+func TestDelegateTask_OwnerAddressedTaskIsNotSchedulerClaimed(t *testing.T) {
+	pool := delegationSetup(t)
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO tasks (id, title, status, worktree_path)
+		VALUES ('t-delegated', 'Delegated', 'ready', '/tmp/delegated-worktree')
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DelegateTask(ctx, pool, DelegationRequest{
+		From: "coordinator", To: "planner", TaskID: "t-delegated",
+	}); err != nil {
+		t.Fatalf("DelegateTask: %v", err)
+	}
+
+	spawned := false
+	ok, err := taskscheduler.DispatchOne(ctx, pool, taskscheduler.Config{
+		EnsureAgent: func(_ context.Context, _, taskID string) (string, error) {
+			spawned = true
+			return "impl-" + taskID, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("DispatchOne: %v", err)
+	}
+	if ok || spawned {
+		t.Fatalf("scheduler claimed owner-addressed task: dispatched=%v spawned=%v", ok, spawned)
+	}
+
+	var status, owner, claimedBy string
+	if err := pool.QueryRow(ctx, `
+		SELECT status, COALESCE(owner_agent_id,''), COALESCE(claimed_by,'')
+		FROM tasks WHERE id='t-delegated'
+	`).Scan(&status, &owner, &claimedBy); err != nil {
+		t.Fatal(err)
+	}
+	if status != "ready" || owner != "planner" || claimedBy != "" {
+		t.Errorf("task = status:%q owner:%q claimed_by:%q, want ready/planner/empty", status, owner, claimedBy)
 	}
 }

@@ -28,6 +28,11 @@ var ErrTaskNotFound = errors.New("a2a: task not found")
 // a delegation retry.
 var ErrTaskOwned = errors.New("a2a: task already has a different owner")
 
+// ErrTaskTerminal is returned when a delegation names a task whose lifecycle
+// is already over. Reopening is an explicit task/operator transition, never a
+// side effect of a hand-off.
+var ErrTaskTerminal = errors.New("a2a: task is in a terminal status")
+
 // DelegationRequest is one coordinator -> specialist hand-off.
 type DelegationRequest struct {
 	From          string
@@ -50,8 +55,15 @@ type Delegation struct {
 // It requires the sender's soul to have allow_delegation=true (the coordinator
 // template does). An unowned task becomes owned by the target; a task already
 // owned by a different agent is refused so two specialists cannot silently
-// contend for one ask. The A2A text always carries the task id, and a
+// contend for one ask. Terminal tasks are refused instead of being reopened
+// through this side channel. The A2A text always carries the task id, and a
 // task_context row records the hand-off for the task's audit trail.
+//
+// Ownership, delivery, and audit are one transaction: a failed send (loop
+// guard, insert, commit) rolls the owner claim back, so a task can never be
+// stamped as owned by an agent that never received the hand-off. The task row
+// is locked FOR UPDATE, which serializes concurrent delegations; the loser
+// re-reads the committed owner and returns ErrTaskOwned.
 func DelegateTask(ctx context.Context, pool *pgxpool.Pool, req DelegationRequest) (*Delegation, error) {
 	if pool == nil {
 		return nil, errors.New("a2a: nil pool")
@@ -82,14 +94,22 @@ func DelegateTask(ctx context.Context, pool *pgxpool.Pool, req DelegationRequest
 		return nil, ErrDelegationDenied
 	}
 
-	var title, body, status, owner, originChannel, originThread string
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	var title, body, status, owner, prState, originChannel, originThread string
 	var originChat *int64
-	err = pool.QueryRow(ctx, `
+	err = tx.QueryRow(ctx, `
 		SELECT title, body, status, COALESCE(owner_agent_id, ''),
+		       COALESCE(pr_state, ''),
 		       COALESCE(origin_channel, ''), origin_chat_id,
 		       COALESCE(origin_thread_id, '')
 		FROM tasks WHERE id = $1
-	`, req.TaskID).Scan(&title, &body, &status, &owner,
+		FOR UPDATE
+	`, req.TaskID).Scan(&title, &body, &status, &owner, &prState,
 		&originChannel, &originChat, &originThread)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, fmt.Errorf("%w: %q", ErrTaskNotFound, req.TaskID)
@@ -97,14 +117,32 @@ func DelegateTask(ctx context.Context, pool *pgxpool.Pool, req DelegationRequest
 	if err != nil {
 		return nil, fmt.Errorf("read task: %w", err)
 	}
+	if isTerminalTaskStatus(status, prState) {
+		return nil, fmt.Errorf("%w: %s is %s", ErrTaskTerminal, req.TaskID, status)
+	}
 	if owner != "" && owner != canonical {
 		return nil, fmt.Errorf("%w: %s is owned by %s", ErrTaskOwned, req.TaskID, owner)
 	}
 	if owner == "" {
-		if _, err := pool.Exec(ctx, `
+		var claimedOwner string
+		err = tx.QueryRow(ctx, `
 			UPDATE tasks SET owner_agent_id = $2
 			WHERE id = $1 AND (owner_agent_id IS NULL OR owner_agent_id = '')
-		`, req.TaskID, canonical); err != nil {
+			RETURNING owner_agent_id
+		`, req.TaskID, canonical).Scan(&claimedOwner)
+		if errors.Is(err, pgx.ErrNoRows) {
+			// The row lock should make this unreachable, but a write from an
+			// older/foreign path must still lose cleanly rather than claim.
+			var current string
+			if qerr := tx.QueryRow(ctx,
+				`SELECT COALESCE(owner_agent_id, '') FROM tasks WHERE id = $1`,
+				req.TaskID).Scan(&current); qerr != nil {
+				return nil, fmt.Errorf("re-read task owner: %w", qerr)
+			}
+			if current != canonical {
+				return nil, fmt.Errorf("%w: %s is owned by %s", ErrTaskOwned, req.TaskID, current)
+			}
+		} else if err != nil {
 			return nil, fmt.Errorf("stamp task owner: %w", err)
 		}
 	}
@@ -136,14 +174,21 @@ func DelegateTask(ctx context.Context, pool *pgxpool.Pool, req DelegationRequest
 		// A retry of the same task -> specialist hand-off is idempotent.
 		msgID = "delegate:" + req.TaskID + ":" + canonical
 	}
-	sent, err := SendToAgent(ctx, pool, req.From, canonical, text, msgID)
+	sent, tripped, err := sendToAgentTx(ctx, tx, req.From, canonical, text, msgID)
 	if err != nil {
 		return nil, err
+	}
+	if tripped {
+		// Returning here rolls the owner stamp back with the delivery. The
+		// loop-guard system event is rolled back too: there is no hand-off
+		// to keep visible, and the task remains exactly as it was.
+		return nil, fmt.Errorf("%w: %s -> %s consecutive cap reached",
+			ErrLoopGuardTripped, req.From, canonical)
 	}
 
 	note := fmt.Sprintf("delegated to %s over A2A (conversation %s, inbox %s)",
 		canonical, sent.ConversationID, sent.InboxID)
-	if _, err := pool.Exec(ctx, `
+	if _, err := tx.Exec(ctx, `
 		INSERT INTO task_context (task_id, agent_id, kind, content)
 		SELECT $1, $2, 'delegation', $3
 		WHERE NOT EXISTS (
@@ -151,14 +196,31 @@ func DelegateTask(ctx context.Context, pool *pgxpool.Pool, req DelegationRequest
 		    WHERE task_id = $1 AND kind = 'delegation' AND content = $3
 		)
 	`, req.TaskID, req.From, note); err != nil {
-		// The hand-off already landed; the audit note is best-effort.
-		_ = err
+		return nil, fmt.Errorf("record delegation audit: %w", err)
 	}
 
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit delegation: %w", err)
+	}
 	return &Delegation{
 		TaskID:         req.TaskID,
 		AgentID:        canonical,
 		ConversationID: sent.ConversationID,
 		InboxID:        sent.InboxID,
 	}, nil
+}
+
+// isTerminalTaskStatus reports whether a task is past the point where a
+// delegation may reopen it. pr_state is checked too because a merged or
+// closed PR is terminal even if a caller has not flipped the task status yet.
+func isTerminalTaskStatus(status, prState string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "done", "failed", "cancelled", "canceled", "closed", "merged", "archived":
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(prState)) {
+	case "merged", "closed":
+		return true
+	}
+	return false
 }

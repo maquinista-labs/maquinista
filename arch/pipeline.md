@@ -301,7 +301,11 @@ LOCKED`, `uq_agents_task_live` keeps replicas honest), releases stale
 `stopped`/`archived` rows of previous attempts to `dead` inside the claim
 TX (freeing the unique-live slot for the fresh spawn), flips the task to
 `claimed`, then the cmd-side `ensureTaskWorker` adapter spawns the
-implementor:
+implementor. Owner-addressed `ready` rows (`owner_agent_id` non-empty) are
+skipped by the claim pass and journaled: they are reserved for the
+coordinator's `a2a.DelegateTask` hand-off, so an autonomous implementor can
+never double-dispatch the same ask while the specialist is working it
+(MAQ-449).
 
 - worktree guard: the task must have a usable `worktree_path` — SpawnFresh
   does not stat; a bad path fails the spawn with a readable error and
@@ -1177,7 +1181,9 @@ Notify-only by design — the auto-recovery is the transitions' job (MAQ-54
 made the silent-success re-arm one); the belt exists so a dropped dispatch
 is loud, not so it becomes a second dispatcher. `ready_to_merge` and the
 terminal/parked states are excluded: waiting for the approve verb there is
-the designed resting state.
+the designed resting state. A `ready` row with a durable `owner_agent_id`
+is also excluded: it is reserved for the coordinator's A2A delegation and
+legitimately has no task-scoped agent (MAQ-449).
 
 ## State machine first (recovery flows through transitions)
 

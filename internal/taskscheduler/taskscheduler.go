@@ -267,10 +267,10 @@ func drain(ctx context.Context, pool *pgxpool.Pool, cfg Config) error {
 }
 
 // LogBlockedReadyTasks journals every 'ready' task that is being skipped
-// because a live agent row still holds it, one log line per blocking
-// agent. Returns the number of blocked tasks reported. This is the
-// visible counterpart of the claim filter: before MAQ-18 a 'stopped'
-// agent row silenced a task with zero trace in the logs.
+// because a live agent row still holds it or because it is owner-addressed
+// (delegated over A2A), one log line per reason. Returns the number of blocked
+// tasks reported. This is the visible counterpart of the claim filter: before
+// MAQ-18 a 'stopped' agent row silenced a task with zero trace in the logs.
 func LogBlockedReadyTasks(ctx context.Context, pool *pgxpool.Pool) (int, error) {
 	rows, err := pool.Query(ctx, `
 		SELECT t.id, a.id, a.status
@@ -297,11 +297,43 @@ func LogBlockedReadyTasks(ctx context.Context, pool *pgxpool.Pool) (int, error) 
 	if err := rows.Err(); err != nil {
 		return 0, err
 	}
+	rows.Close()
 	for _, b := range found {
 		log.Printf("taskscheduler: ready task %s skipped: held by live agent %s (status=%s)",
 			b.taskID, b.agentID, b.status)
 	}
-	return len(found), nil
+
+	// Owner-addressed ready tasks are reserved for their A2A delegate hand-off:
+	// spawning an implementor here would double-dispatch the same ask. Journal
+	// the skip instead of leaving it silent.
+	ownerRows, err := pool.Query(ctx, `
+		SELECT id, owner_agent_id
+		FROM tasks
+		WHERE status = 'ready' AND NULLIF(owner_agent_id, '') IS NOT NULL
+		ORDER BY priority DESC, created_at
+	`)
+	if err != nil {
+		return len(found), fmt.Errorf("query owner-addressed ready tasks: %w", err)
+	}
+	defer ownerRows.Close()
+	type ownerAddressed struct{ taskID, ownerID string }
+	var owned []ownerAddressed
+	for ownerRows.Next() {
+		var o ownerAddressed
+		if err := ownerRows.Scan(&o.taskID, &o.ownerID); err != nil {
+			return len(found), err
+		}
+		owned = append(owned, o)
+	}
+	if err := ownerRows.Err(); err != nil {
+		return len(found), err
+	}
+	ownerRows.Close()
+	for _, o := range owned {
+		log.Printf("taskscheduler: ready task %s skipped: owner-addressed to %s — delegation is the dispatch path",
+			o.taskID, o.ownerID)
+	}
+	return len(found) + len(owned), nil
 }
 
 // ReapStaleClaims releases 'claimed' tasks whose task-scoped agent rows
@@ -401,6 +433,7 @@ func DispatchOne(ctx context.Context, pool *pgxpool.Pool, cfg Config) (bool, err
 		         WHERE q.task_id = t.id AND q.status IN ('pending','merging'))
 		FROM tasks t
 		WHERE status = 'ready'
+		  AND (t.owner_agent_id IS NULL OR t.owner_agent_id = '')
 		  AND (t.spawn_backoff_until IS NULL OR t.spawn_backoff_until <= NOW())
 		  AND NOT EXISTS (
 		        SELECT 1 FROM agents a
