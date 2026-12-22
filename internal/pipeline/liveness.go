@@ -54,7 +54,11 @@ const livenessKind = "liveness"
 // creation, and — for an owner-addressed row — the recorded A2A delegation
 // delivery (enqueued, claimed, or processed). A dropped dispatch begins when
 // activity stops; a delegated hand-off that never lands therefore stalls on
-// its own delivery timestamp rather than being excluded from the belt.
+// its own delivery timestamp rather than being excluded from the belt. The
+// delivery key is the one DelegateTask recorded in
+// tasks.metadata->>'delegation_msg_id' (a caller-supplied --external-msg-id is
+// not derivable from task id + owner); the derived default remains the
+// fallback for rows delegated before that stamp existed.
 const livenessScanSQL = `
 WITH cand AS (
     SELECT t.id, t.status, COALESCE(t.owner_agent_id, '') AS owner,
@@ -70,13 +74,15 @@ WITH cand AS (
                        WHERE NULLIF(t.owner_agent_id, '') IS NOT NULL
                          AND ai.agent_id = t.owner_agent_id
                          AND ai.origin_channel = 'a2a'
-                         AND ai.external_msg_id = 'delegate:' || t.id || ':' || t.owner_agent_id), t.created_at)
+                         AND ai.external_msg_id = COALESCE(NULLIF(t.metadata->>'delegation_msg_id', ''),
+                                                          'delegate:' || t.id || ':' || t.owner_agent_id)), t.created_at)
            ) AS anchor,
            (SELECT ai.status FROM agent_inbox ai
              WHERE NULLIF(t.owner_agent_id, '') IS NOT NULL
                AND ai.agent_id = t.owner_agent_id
                AND ai.origin_channel = 'a2a'
-               AND ai.external_msg_id = 'delegate:' || t.id || ':' || t.owner_agent_id
+               AND ai.external_msg_id = COALESCE(NULLIF(t.metadata->>'delegation_msg_id', ''),
+                                                 'delegate:' || t.id || ':' || t.owner_agent_id)
              ORDER BY ai.enqueued_at DESC, ai.id DESC
              LIMIT 1) AS delegation_status
     FROM tasks t

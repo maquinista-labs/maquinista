@@ -1174,8 +1174,9 @@ for exactly that: a pipeline task sitting in `ready`/`claimed`/`review`/
 `changes_requested` with NO live agent row and no spawn attempt since the
 last piece of leg activity (anchor = newest of last agent-row start, last
 non-marker `task_context` write, task creation, and — for an owner-addressed
-row — the recorded A2A delegation delivery's enqueue/claim/process time),
-past the spawn grace (`MAQUINISTA_WATCHDOG_SPAWN` — the same window a newborn
+row — the recorded A2A delegation delivery's enqueue/claim/process time,
+resolved by `metadata->>'delegation_msg_id'` with the derived
+`delegate:<task>:<owner>` fallback), past the spawn grace (`MAQUINISTA_WATCHDOG_SPAWN` — the same window a newborn
 may legitimately take to boot), fires ONE needs-human note on the Pipeline
 topic. Exactly-once per drop episode rides the claimParkFanout anchor-and-marker
 pattern: the single-statement claim inserts a `liveness` marker only when no

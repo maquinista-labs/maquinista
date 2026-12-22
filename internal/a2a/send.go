@@ -26,6 +26,12 @@ type SentMessage struct {
 	ConversationID uuid.UUID
 }
 
+// ErrExternalMsgIDConflict means the idempotency key is already bound to a
+// different target. Reusing it would replay another agent's delivery while the
+// caller stamps ownership/audit state for the new target, so the send is
+// refused instead of silently converging on the wrong inbox row.
+var ErrExternalMsgIDConflict = errors.New("a2a: external message id already bound to a different target")
+
 // SendToAgent enqueues one fire-and-forget A2A message from `from` to `to`
 // (agent id or handle). The delivery is an agent_inbox row on a kind='a2a'
 // conversation with origin_channel='a2a', so the sidecar drives it and the
@@ -33,7 +39,9 @@ type SentMessage struct {
 //
 // externalMsgID is the idempotency key. Empty generates a fresh one; callers
 // that retry a logical delegation should pass a stable value (for example
-// "delegate:<task-id>:<target>") so a replay converges on one inbox row.
+// "delegate:<task-id>:<target>") so a replay converges on one inbox row. The
+// key is global per origin channel, so reusing one for a different target is
+// refused with ErrExternalMsgIDConflict rather than replaying that row.
 func SendToAgent(ctx context.Context, pool *pgxpool.Pool, from, to, text, externalMsgID string) (*SentMessage, error) {
 	if pool == nil {
 		return nil, errors.New("a2a: nil pool")
@@ -125,11 +133,16 @@ func sendToAgentTx(ctx context.Context, tx pgx.Tx, from, canonical, text, extern
 		RETURNING id
 	`, canonical, convoID, from, externalMsgID, content).Scan(&inboxID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		// Idempotent replay: return the row the first attempt created.
+		// Idempotent replay: return the row the first attempt created, but
+		// only when that row targeted this same agent. The UNIQUE key is
+		// global per origin channel, so a caller-supplied key can collide
+		// with another target's delivery.
 		if err := tx.QueryRow(ctx, `
-			SELECT id FROM agent_inbox
-			WHERE origin_channel = 'a2a' AND external_msg_id = $1
-		`, externalMsgID).Scan(&inboxID); err != nil {
+			SELECT id, conversation_id FROM agent_inbox
+			WHERE origin_channel = 'a2a' AND external_msg_id = $1 AND agent_id = $2
+		`, externalMsgID, canonical).Scan(&inboxID, &convoID); errors.Is(err, pgx.ErrNoRows) {
+			return nil, false, fmt.Errorf("%w: %q", ErrExternalMsgIDConflict, externalMsgID)
+		} else if err != nil {
 			return nil, false, fmt.Errorf("lookup replay inbox: %w", err)
 		}
 	} else if err != nil {

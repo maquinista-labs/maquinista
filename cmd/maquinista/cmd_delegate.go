@@ -64,6 +64,6 @@ func init() {
 	delegateCmd.Flags().StringVar(&delegateTo, "to", "", "specialist agent id or handle")
 	delegateCmd.Flags().StringVar(&delegateTask, "task", "", "existing task id to delegate")
 	delegateCmd.Flags().StringVar(&delegateInstruction, "instruction", "", "goal/instruction for the specialist (default: task body)")
-	delegateCmd.Flags().StringVar(&delegateMsgID, "external-msg-id", "", "idempotency key (default: delegate:<task>:<target>)")
+	delegateCmd.Flags().StringVar(&delegateMsgID, "external-msg-id", "", "idempotency key, unique per target (default: delegate:<task>:<target>)")
 	rootCmd.AddCommand(delegateCmd)
 }

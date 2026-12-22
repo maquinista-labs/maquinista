@@ -86,6 +86,48 @@ func TestSendToAgent_DeliversAndIsIdempotent(t *testing.T) {
 	}
 }
 
+func TestSendToAgent_RejectsKeyBoundToDifferentTarget(t *testing.T) {
+	pool := setup(t)
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO agents (id, tmux_session, tmux_window) VALUES ('gamma','s','wg')
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	first, err := SendToAgent(ctx, pool, "alpha", "beta", "hello beta", "send:shared-key")
+	if err != nil {
+		t.Fatalf("SendToAgent first: %v", err)
+	}
+
+	// The idempotency key is global per origin channel. Reusing it for another
+	// target must not replay beta's row (the caller would stamp the new target
+	// as owner/audit around a delivery that never went there).
+	if _, err := SendToAgent(ctx, pool, "alpha", "gamma", "hello gamma", "send:shared-key"); !errors.Is(err, ErrExternalMsgIDConflict) {
+		t.Fatalf("SendToAgent different target = %v, want ErrExternalMsgIDConflict", err)
+	}
+
+	var n int
+	if err := pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM agent_inbox
+		WHERE origin_channel='a2a' AND external_msg_id='send:shared-key'
+	`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Errorf("delivery rows = %d, want 1", n)
+	}
+
+	// The same target still replays the original row.
+	replay, err := SendToAgent(ctx, pool, "alpha", "beta", "hello beta", "send:shared-key")
+	if err != nil {
+		t.Fatalf("SendToAgent same-target replay: %v", err)
+	}
+	if replay.InboxID != first.InboxID || replay.ConversationID != first.ConversationID {
+		t.Errorf("replay ids = %+v, want %+v", replay, first)
+	}
+}
+
 func TestDelegateTask_StampsOwnerAndCarriesTaskID(t *testing.T) {
 	pool := delegationSetup(t)
 	ctx := context.Background()
@@ -165,6 +207,89 @@ func TestDelegateTask_StampsOwnerAndCarriesTaskID(t *testing.T) {
 	}
 	if notes != 1 {
 		t.Errorf("delegation context rows = %d, want 1 after replay", notes)
+	}
+}
+
+func TestDelegateTask_RecordsCustomKeyAndRejectsOtherTarget(t *testing.T) {
+	pool := delegationSetup(t)
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO agents (id, tmux_session, tmux_window, handle, role)
+		VALUES ('coder','s','wc','coder','user')
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO tasks (id, title, status) VALUES
+			('t-custom-key', 'Custom key', 'ready'),
+			('t-other-target', 'Other target', 'ready')
+	`); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-stamp target B's owner so the conflicting hand-off also proves the
+	// failed-send release is scoped to the actual target.
+	if _, err := pool.Exec(ctx, `
+		UPDATE tasks SET owner_agent_id='coder' WHERE id='t-other-target'
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	d, err := DelegateTask(ctx, pool, DelegationRequest{
+		From: "coordinator", To: "planner", TaskID: "t-custom-key",
+		ExternalMsgID: "custom:delegation-key",
+	})
+	if err != nil {
+		t.Fatalf("DelegateTask custom key: %v", err)
+	}
+
+	var key string
+	if err := pool.QueryRow(ctx, `
+		SELECT COALESCE(metadata->>'delegation_msg_id', '') FROM tasks WHERE id='t-custom-key'
+	`).Scan(&key); err != nil {
+		t.Fatal(err)
+	}
+	if key != "custom:delegation-key" {
+		t.Errorf("recorded delegation key = %q, want custom:delegation-key", key)
+	}
+
+	// The same key bound to planner must not be replayed for coder. The failed
+	// hand-off releases coder's pre-set owner so the scheduler can reclaim it.
+	if _, err := DelegateTask(ctx, pool, DelegationRequest{
+		From: "coordinator", To: "coder", TaskID: "t-other-target",
+		ExternalMsgID: "custom:delegation-key",
+	}); !errors.Is(err, ErrExternalMsgIDConflict) {
+		t.Fatalf("DelegateTask other target = %v, want ErrExternalMsgIDConflict", err)
+	}
+	var owner string
+	if err := pool.QueryRow(ctx, `
+		SELECT COALESCE(owner_agent_id, '') FROM tasks WHERE id='t-other-target'
+	`).Scan(&owner); err != nil {
+		t.Fatal(err)
+	}
+	if owner != "" {
+		t.Errorf("other target owner = %q after refused hand-off, want released", owner)
+	}
+
+	// A same-target replay converges on the original delivery and keeps the key.
+	replay, err := DelegateTask(ctx, pool, DelegationRequest{
+		From: "coordinator", To: "planner", TaskID: "t-custom-key",
+		ExternalMsgID: "custom:delegation-key",
+	})
+	if err != nil {
+		t.Fatalf("DelegateTask custom-key replay: %v", err)
+	}
+	if replay.InboxID != d.InboxID {
+		t.Errorf("replay inbox = %s, want %s", replay.InboxID, d.InboxID)
+	}
+	var deliveries int
+	if err := pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM agent_inbox
+		WHERE origin_channel='a2a' AND external_msg_id='custom:delegation-key'
+	`).Scan(&deliveries); err != nil {
+		t.Fatal(err)
+	}
+	if deliveries != 1 {
+		t.Errorf("delivery rows = %d, want 1", deliveries)
 	}
 }
 

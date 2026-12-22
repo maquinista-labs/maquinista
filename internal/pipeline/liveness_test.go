@@ -360,6 +360,42 @@ func TestLiveness_DelegationStallIsNotExcluded(t *testing.T) {
 		        'pending', NOW() - interval '2 hours')
 	`)
 
+	// Caller-supplied idempotency key: the delivery is recorded under a key
+	// that task id + owner cannot derive. DelegateTask stamps the actual key in
+	// task metadata, so the belt must resolve it instead of reporting "never
+	// recorded" and firing on a fresh hand-off.
+	seedLivenessTask(t, pool, "lv-own-custom-fresh", "uuid-lv-own-custom-fresh", "ready", "2 hours")
+	execOK(t, pool, `
+		UPDATE tasks
+		SET owner_agent_id='stall-owner',
+		    metadata = COALESCE(metadata, '{}'::jsonb) ||
+		               '{"delegation_msg_id":"custom:lv-own-custom-fresh"}'::jsonb
+		WHERE id='lv-own-custom-fresh'
+	`)
+	execOK(t, pool, `
+		INSERT INTO agent_inbox
+			(agent_id, from_kind, from_id, origin_channel, external_msg_id, content, status)
+		VALUES ('stall-owner', 'agent', 'coordinator', 'a2a',
+		        'custom:lv-own-custom-fresh', '{"type":"text","text":"work"}'::jsonb, 'pending')
+	`)
+
+	// The same custom key, but the delivery is old and unconsumed: loud.
+	seedLivenessTask(t, pool, "lv-own-custom-stale", "uuid-lv-own-custom-stale", "ready", "2 hours")
+	execOK(t, pool, `
+		UPDATE tasks
+		SET owner_agent_id='stall-owner',
+		    metadata = COALESCE(metadata, '{}'::jsonb) ||
+		               '{"delegation_msg_id":"custom:lv-own-custom-stale"}'::jsonb
+		WHERE id='lv-own-custom-stale'
+	`)
+	execOK(t, pool, `
+		INSERT INTO agent_inbox
+			(agent_id, from_kind, from_id, origin_channel, external_msg_id, content, status, enqueued_at)
+		VALUES ('stall-owner', 'agent', 'coordinator', 'a2a',
+		        'custom:lv-own-custom-stale', '{"type":"text","text":"work"}'::jsonb,
+		        'pending', NOW() - interval '2 hours')
+	`)
+
 	// A live task-scoped agent means the owner is working: silent.
 	seedLivenessTask(t, pool, "lv-own-live", "uuid-lv-own-live", "ready", "2 hours")
 	execOK(t, pool, `UPDATE tasks SET owner_agent_id='stall-owner' WHERE id='lv-own-live'`)
@@ -369,10 +405,12 @@ func TestLiveness_DelegationStallIsNotExcluded(t *testing.T) {
 		t.Fatalf("liveness pass: %v", err)
 	}
 	for id, want := range map[string]int{
-		"lv-own-nodel": 1,
-		"lv-own-fresh": 0,
-		"lv-own-stale": 1,
-		"lv-own-live":  0,
+		"lv-own-nodel":        1,
+		"lv-own-fresh":        0,
+		"lv-own-stale":        1,
+		"lv-own-custom-fresh": 0,
+		"lv-own-custom-stale": 1,
+		"lv-own-live":         0,
 	} {
 		if got := livenessAlerts(t, pool, id); got != want {
 			t.Errorf("%s alerts = %d, want %d", id, got, want)

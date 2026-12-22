@@ -181,7 +181,7 @@ func DelegateTask(ctx context.Context, pool *pgxpool.Pool, req DelegationRequest
 		// delivery for this key exists (the scheduler must be able to reach
 		// a hand-off that never happened).
 		_ = tx.Rollback(ctx)
-		if rerr := releaseOwnerIfNoDelivery(ctx, pool, req.TaskID, owner, msgID); rerr != nil {
+		if rerr := releaseOwnerIfNoDelivery(ctx, pool, req.TaskID, owner, msgID, canonical); rerr != nil {
 			return nil, fmt.Errorf("%w (release pre-set owner: %v)", err, rerr)
 		}
 		return nil, err
@@ -194,7 +194,7 @@ func DelegateTask(ctx context.Context, pool *pgxpool.Pool, req DelegationRequest
 		if cerr := tx.Commit(ctx); cerr != nil {
 			return nil, fmt.Errorf("commit loop guard: %w", cerr)
 		}
-		if rerr := releaseOwnerIfNoDelivery(ctx, pool, req.TaskID, owner, msgID); rerr != nil {
+		if rerr := releaseOwnerIfNoDelivery(ctx, pool, req.TaskID, owner, msgID, canonical); rerr != nil {
 			return nil, fmt.Errorf("%w: %s -> %s consecutive cap reached (release pre-set owner: %v)",
 				ErrLoopGuardTripped, from, canonical, rerr)
 		}
@@ -229,6 +229,23 @@ func DelegateTask(ctx context.Context, pool *pgxpool.Pool, req DelegationRequest
 		}
 	}
 
+	// Record the actual delivery key on the task. The default key is derivable
+	// from task id + owner, but a caller-supplied --external-msg-id is not:
+	// without this stamp the liveness belt would look up the derived key, find
+	// nothing, and misreport a real hand-off as "never recorded".
+	if _, err := tx.Exec(ctx, `
+		UPDATE tasks
+		SET metadata = COALESCE(metadata, '{}'::jsonb) ||
+		               jsonb_build_object('delegation_msg_id', $2::text)
+		WHERE id = $1
+	`, req.TaskID, msgID); err != nil {
+		_ = tx.Rollback(ctx)
+		if rerr := releaseOwnerIfNoDelivery(ctx, pool, req.TaskID, owner, msgID, canonical); rerr != nil {
+			return nil, fmt.Errorf("record delegation key: %w (release pre-set owner: %v)", err, rerr)
+		}
+		return nil, fmt.Errorf("record delegation key: %w", err)
+	}
+
 	note := fmt.Sprintf("delegated to %s over A2A (conversation %s, inbox %s)",
 		canonical, sent.ConversationID, sent.InboxID)
 	if _, err := tx.Exec(ctx, `
@@ -240,7 +257,7 @@ func DelegateTask(ctx context.Context, pool *pgxpool.Pool, req DelegationRequest
 		)
 	`, req.TaskID, from, note); err != nil {
 		_ = tx.Rollback(ctx)
-		if rerr := releaseOwnerIfNoDelivery(ctx, pool, req.TaskID, owner, msgID); rerr != nil {
+		if rerr := releaseOwnerIfNoDelivery(ctx, pool, req.TaskID, owner, msgID, canonical); rerr != nil {
 			return nil, fmt.Errorf("record delegation audit: %w (release pre-set owner: %v)", err, rerr)
 		}
 		return nil, fmt.Errorf("record delegation audit: %w", err)
@@ -248,7 +265,7 @@ func DelegateTask(ctx context.Context, pool *pgxpool.Pool, req DelegationRequest
 
 	if err := tx.Commit(ctx); err != nil {
 		_ = tx.Rollback(ctx)
-		if rerr := releaseOwnerIfNoDelivery(ctx, pool, req.TaskID, owner, msgID); rerr != nil {
+		if rerr := releaseOwnerIfNoDelivery(ctx, pool, req.TaskID, owner, msgID, canonical); rerr != nil {
 			return nil, fmt.Errorf("commit delegation: %w (release pre-set owner: %v)", err, rerr)
 		}
 		return nil, fmt.Errorf("commit delegation: %w", err)
@@ -262,11 +279,12 @@ func DelegateTask(ctx context.Context, pool *pgxpool.Pool, req DelegationRequest
 }
 
 // releaseOwnerIfNoDelivery releases a pre-existing owner after a failed
-// hand-off, but only when no A2A delivery with this idempotency key exists.
-// A prior successful delegation keeps its owner; a create-time `--owner-agent`
-// stamp whose first send never landed must be released so the scheduler can
+// hand-off, but only when no A2A delivery with this idempotency key targeted
+// this agent. A prior successful delegation keeps its owner; a create-time
+// `--owner-agent` stamp whose first send never landed (or whose key collided
+// with another target's delivery) must be released so the scheduler can
 // recover it instead of silently skipping a reserved task forever.
-func releaseOwnerIfNoDelivery(ctx context.Context, pool *pgxpool.Pool, taskID, owner, msgID string) error {
+func releaseOwnerIfNoDelivery(ctx context.Context, pool *pgxpool.Pool, taskID, owner, msgID, target string) error {
 	if owner == "" {
 		return nil
 	}
@@ -274,9 +292,9 @@ func releaseOwnerIfNoDelivery(ctx context.Context, pool *pgxpool.Pool, taskID, o
 	if err := pool.QueryRow(ctx, `
 		SELECT EXISTS(
 			SELECT 1 FROM agent_inbox
-			WHERE origin_channel = 'a2a' AND external_msg_id = $1
+			WHERE origin_channel = 'a2a' AND external_msg_id = $1 AND agent_id = $2
 		)
-	`, msgID).Scan(&delivered); err != nil {
+	`, msgID, target).Scan(&delivered); err != nil {
 		return err
 	}
 	if delivered {
