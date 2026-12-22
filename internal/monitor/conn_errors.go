@@ -160,7 +160,7 @@ func piTailAgentErrors(path string) (count int, lastID string, at time.Time, mes
 	} else {
 		return 0, "", time.Time{}, "", false
 	}
-	allConnection := true
+	allConnection = true
 	for len(buf) > 0 {
 		start := bytes.LastIndexByte(buf, '\n') + 1
 		line := buf[start:]
