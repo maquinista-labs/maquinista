@@ -321,9 +321,6 @@ func dashHandlerAudits(r *http.Request) bool {
 	return v
 }
 
-// requireDashboard enforces one dashboard scope, executes the handler and
-// records exactly one audit row per request (success or failure). Handlers
-// must not write their own audit row.
 // requireDashboardAny accepts any one of the scopes (the dedicated tasks:*
 // family or the legacy dashboard:* family). Same audit/handler contract as
 // requireDashboard.
@@ -354,6 +351,9 @@ func (s *Server) requireDashboardAny(w http.ResponseWriter, r *http.Request, cli
 	s.audit(r, client, action, errText, status, nil)
 }
 
+// requireDashboard enforces one dashboard scope, executes the handler and
+// records exactly one audit row per request (success or failure). Handlers
+// must not write their own audit row.
 func (s *Server) requireDashboard(w http.ResponseWriter, r *http.Request, client *Client, action, scope string, h func(http.ResponseWriter, *http.Request, *Client) error) {
 	if !clientHasScope(r.Context(), s.pool, client.ID, scope) {
 		s.audit(r, client, action, "scope_denied:"+scope, http.StatusForbidden, nil)

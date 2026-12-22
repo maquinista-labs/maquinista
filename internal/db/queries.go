@@ -1486,8 +1486,10 @@ func RequeueTaskProvisioned(pool *pgxpool.Pool, taskID, requeuedBy, worktree, no
 // state (MAQ-445 quick actions). It is guarded on status='failed' so a stale
 // card racing a newer transition is a clean no-op. Worktree, branch and PR
 // are preserved: the next round continues the same artifact instead of
-// starting a duplicate. The spawn-failure ladder is reset, exactly like a
-// sanctioned requeue.
+// starting a duplicate. The attempt budget and spawn-failure ladder are
+// reset, exactly like a sanctioned requeue: a reopen gives the task another
+// full life, so a task that failed at attempt >= max_attempts is not marked
+// failed again on its next test failure.
 func ReopenFailedTask(pool *pgxpool.Pool, taskID, reopenedBy, note string) (bool, error) {
 	tag, err := pool.Exec(context.Background(), `
 		UPDATE tasks
@@ -1495,6 +1497,7 @@ func ReopenFailedTask(pool *pgxpool.Pool, taskID, reopenedBy, note string) (bool
 		       claimed_by          = NULL,
 		       claimed_at          = NULL,
 		       done_at             = NULL,
+		       attempt             = 0,
 		       spawn_failures      = 0,
 		       spawn_backoff_until = NULL
 		WHERE  id = $1
