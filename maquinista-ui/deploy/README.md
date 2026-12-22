@@ -28,7 +28,7 @@ The image is built with no DSN and `ROUTER_URL` is always set, so every request
 goes through the router: the UI keeps a single catch-all `/api/[...path]` proxy
 (MAQ-87) and no direct-Postgres route handlers at all.
 
-The router strips the browser `/api` prefix. `/api/agents`, `/api/kpis`,
+The router strips the browser `/api` prefix. `/api/agents`, `/api/fleet`,
 `/api/jobs`, `/api/inbox` and `/api/operator` therefore reach their matching
 gateway dashboard endpoints. `/api/healthz` is the UI pod's own probe and never
 leaves the pod; the router owns `/healthz` and `/readyz` at the edge.
@@ -85,7 +85,7 @@ maquinista-ui/deploy/gate.sh
 
 The script proves (a) unauthenticated pages redirect (307) and APIs 401, (b) login
 through the router sets the shared session cookie, (c) `/`, `/agents`, `/inbox`,
-`/jobs` and `/operator` render, (d) agents/KPIs/jobs/inbox/operator data arrives
+`/jobs` and `/operator` render, (d) agents/fleet/jobs/inbox/operator data arrives
 via router → tunnel → gateway while `/api/healthz` stays the UI pod's own probe,
 (e) SSE delivers frames through tunnel + ingress + router, and (f) neither the
 manifests nor the live Deployment carry a DSN.

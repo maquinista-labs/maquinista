@@ -46,7 +46,8 @@ maquinista-ui (Next.js)          maquinista-router (operator cookie)
 | Method | Route | What it does |
 |--------|-------|--------------|
 | GET | `/api/health` | Process + pool health, plus the freeze-watchdog bounds in force (`idle_ms` / `spawn_ms` / `respawn_cap`) shown on the agents page (MAQ-343) |
-| GET | `/api/agents` | List agents, server-paged by `(last_seen, id)`; `limit` (default 30, max 100), `cursor`/`before`, `state=`, `role=`, `q=` filters, `seen_since=` active window (`7d`/`24h`/RFC3339); returns `agents`, `next_cursor`, filtered `total` (ADR-0029 / MAQ-457, UI window MAQ-459) |
+| GET | `/api/agents` | List agents, server-paged by `(last_seen, id)`; `limit` (default 30, max 100), `cursor`/`before`, `state=`, `role=`, `q=`, `task_status=` filters, `seen_since=` active window (`7d`/`24h`/RFC3339); returns `agents`, `next_cursor`, filtered `total` (ADR-0029 / MAQ-457, UI window MAQ-459, task-centric tiles MAQ-458) |
+| GET | `/api/fleet` | Fleet Pulse work-state counts (running, needs human, in review, merge queue, failed 24h); no cost aggregates (ADR-0029 D1 / MAQ-458) |
 | POST | `/api/agents` | Spawn new agent |
 | GET | `/api/agents/:id` | Single agent detail |
 | POST | `/api/agents/:id/inbox` | Send message to agent |
@@ -80,7 +81,11 @@ The `/agents` list opens on the **last 7 days of non-stopped sessions**
 render cap is 600 cards; at the cap the list stops fetching and shows
 `showing X of Y — refine filters` plus a back-to-top affordance. Selecting a
 state/role or typing a search drops the default time window; search spans all
-states (archived included) so a terminated session is one query away. SSE
+states (archived included) so a terminated session is one query away. Filters
+live in the URL, so the Fleet Pulse tiles are real deep-links: Running opens
+`state=running,idle` (the same live set the tile counts), Failed 24h opens
+`state=failed,frozen`, and In review / Merge queue open
+`task_status=review|ready_to_merge`, which joins through `agents.task_id`. SSE
 invalidations refetch only the pages currently in the query cache.
 
 ## Web channels (substrate, ADR-0012 F-1 / S-1b)

@@ -1,6 +1,11 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  usePathname,
+  useRouter,
+  useSearchParams,
+} from "next/navigation";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { AgentCard } from "@/components/dash/agent-card";
 import { Button } from "@/components/ui/button";
@@ -9,11 +14,17 @@ import {
   AGENT_ROLE_FILTERS,
   AGENT_STATE_FILTERS,
   DEFAULT_AGENT_FILTERS,
+  agentFiltersKey,
   isDefaultAgentView,
+  normalizeAgentFilters,
 } from "@/lib/agents-query";
 import { useAgentsInfinite } from "@/lib/infinite";
 import { useDashStream } from "@/lib/sse";
-import type { AgentListItem, AgentListPage } from "@/lib/types";
+import type {
+  AgentListFilters,
+  AgentListItem,
+  AgentListPage,
+} from "@/lib/types";
 
 function scrollToTop() {
   if (typeof window !== "undefined") {
@@ -22,33 +33,75 @@ function scrollToTop() {
 }
 
 // Client-side wrapper around the Server-Component-rendered first page.
-// The SSR payload is page 1 only; the rest arrives through the same keyset
-// endpoint as the operator scrolls. SSE invalidation refetches the pages
-// currently in the cache, never the whole fleet.
-export function AgentsListClient({ initial }: { initial: AgentListPage }) {
+// Filters live in the URL so Fleet Pulse tiles deep-link to a real filtered
+// view; the SSR payload is page 1 only and the rest arrives through the same
+// keyset endpoint as the operator scrolls. SSE invalidation refetches the
+// pages currently in the cache, never the whole fleet.
+export function AgentsListClient({
+  initial,
+  initialFilters,
+}: {
+  initial: AgentListPage;
+  initialFilters: AgentListFilters;
+}) {
   const status = useDashStream();
+  const router = useRouter();
+  const pathname = usePathname();
+  const searchParams = useSearchParams();
 
-  const [stateFilter, setStateFilter] = useState(DEFAULT_AGENT_FILTERS.state ?? "");
-  const [roleFilter, setRoleFilter] = useState(DEFAULT_AGENT_FILTERS.role ?? "");
-  const [search, setSearch] = useState("");
-  const [debouncedSearch, setDebouncedSearch] = useState("");
+  const filters = useMemo(
+    () =>
+      normalizeAgentFilters({
+        state: searchParams.get("state") ?? "",
+        role: searchParams.get("role") ?? "",
+        q: searchParams.get("q") ?? "",
+        task_status: searchParams.get("task_status") ?? "",
+      }),
+    [searchParams],
+  );
+
+  const [search, setSearch] = useState(filters.q ?? "");
+
+  // Keep the input in step with back/forward navigation and tile deep-links.
+  useEffect(() => {
+    setSearch(filters.q ?? "");
+  }, [filters.q]);
+
+  const replaceFilters = useCallback(
+    (next: AgentListFilters) => {
+      const f = normalizeAgentFilters(next);
+      const params = new URLSearchParams();
+      if (f.state) params.set("state", f.state);
+      if (f.role) params.set("role", f.role);
+      if (f.q) params.set("q", f.q);
+      if (f.task_status) params.set("task_status", f.task_status);
+      const query = params.toString();
+      router.replace(query ? `${pathname}?${query}` : pathname, {
+        scroll: false,
+      });
+    },
+    [pathname, router],
+  );
 
   // Keep typing responsive while coalescing the gateway search term.
   useEffect(() => {
-    const timer = setTimeout(() => setDebouncedSearch(search.trim()), 250);
+    const term = search.trim();
+    if (term === filters.q) return;
+    const timer = setTimeout(
+      () => replaceFilters({ ...filters, q: term }),
+      250,
+    );
     return () => clearTimeout(timer);
-  }, [search]);
+  }, [search, filters, replaceFilters]);
 
-  const filters = useMemo(
-    () => ({
-      state: stateFilter,
-      role: roleFilter,
-      q: debouncedSearch,
-    }),
-    [stateFilter, roleFilter, debouncedSearch],
-  );
   const defaultView = isDefaultAgentView(filters);
-  const q = useAgentsInfinite(filters, defaultView ? initial : undefined);
+  // Only hand the SSR payload to TanStack Query when it was fetched for the
+  // current URL; a tile deep-link gets a fresh query instead of stale rows.
+  const initialForView =
+    agentFiltersKey(filters) === agentFiltersKey(initialFilters)
+      ? initial
+      : undefined;
+  const q = useAgentsInfinite(filters, initialForView);
 
   const rows = useMemo(() => {
     const seen = new Set<string>();
@@ -93,18 +146,22 @@ export function AgentsListClient({ initial }: { initial: AgentListPage }) {
   }, [hasNext, q.isFetchingNextPage, q.fetchNextPage]);
 
   function clearFilters() {
-    setStateFilter("");
-    setRoleFilter("");
     setSearch("");
-    setDebouncedSearch("");
+    replaceFilters(DEFAULT_AGENT_FILTERS);
   }
 
   function toggleState(value: string) {
-    setStateFilter((current) => (current === value ? "" : value));
+    replaceFilters({
+      ...filters,
+      state: filters.state === value ? "" : value,
+    });
   }
 
   function toggleRole(value: string) {
-    setRoleFilter((current) => (current === value ? "" : value));
+    replaceFilters({
+      ...filters,
+      role: filters.role === value ? "" : value,
+    });
   }
 
   return (
@@ -123,7 +180,7 @@ export function AgentsListClient({ initial }: { initial: AgentListPage }) {
           className="flex items-center gap-2"
           onSubmit={(e) => {
             e.preventDefault();
-            setDebouncedSearch(search.trim());
+            replaceFilters({ ...filters, q: search.trim() });
           }}
         >
           <label htmlFor="agents-search" className="sr-only">
@@ -164,8 +221,8 @@ export function AgentsListClient({ initial }: { initial: AgentListPage }) {
               key={option.value}
               type="button"
               size="xs"
-              variant={stateFilter === option.value ? "secondary" : "outline"}
-              aria-pressed={stateFilter === option.value}
+              variant={filters.state === option.value ? "secondary" : "outline"}
+              aria-pressed={filters.state === option.value}
               onClick={() => toggleState(option.value)}
             >
               {option.label}
@@ -185,14 +242,23 @@ export function AgentsListClient({ initial }: { initial: AgentListPage }) {
               key={option.value}
               type="button"
               size="xs"
-              variant={roleFilter === option.value ? "secondary" : "outline"}
-              aria-pressed={roleFilter === option.value}
+              variant={filters.role === option.value ? "secondary" : "outline"}
+              aria-pressed={filters.role === option.value}
               onClick={() => toggleRole(option.value)}
             >
               {option.label}
             </Button>
           ))}
         </div>
+
+        {filters.task_status && (
+          <p
+            data-testid="agents-task-status-filter"
+            className="text-xs text-muted-foreground"
+          >
+            Task status: {filters.task_status.split("_").join(" ")}
+          </p>
+        )}
 
         {defaultView && (
           <p

@@ -355,7 +355,7 @@ test.describe("visual evidence — discrimination sensor", () => {
     expect(diffPNGs(decodePNG(before), decodePNG(again)).ratio).toBe(0);
 
     const style = await page.addStyleTag({
-      content: `[data-testid="kpi-strip"] { transform: translateY(2px) !important; }`,
+      content: `[data-testid="fleet-pulse"] { transform: translateY(2px) !important; }`,
     });
     await page.waitForTimeout(100);
     const shifted = await shoot();
