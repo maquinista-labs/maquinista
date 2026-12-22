@@ -78,9 +78,9 @@ func TestDashboardRoutes_ReadActAndAudit(t *testing.T) {
 	}
 
 	// /dashboard/* is the explicit UI alias for the same canonical surface.
-	resp, body = doJSON(t, http.MethodGet, readSrv.URL+"/dashboard/kpis", readToken, nil)
+	resp, body = doJSON(t, http.MethodGet, readSrv.URL+"/dashboard/fleet", readToken, nil)
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /dashboard/kpis = %d (%v); want 200", resp.StatusCode, body)
+		t.Fatalf("GET /dashboard/fleet = %d (%v); want 200", resp.StatusCode, body)
 	}
 	if _, ok := body["running"]; !ok {
 		t.Fatalf("fleet-pulse payload missing running: %v", body)
@@ -146,9 +146,9 @@ func TestDashboardRoutes_ReadActAndAudit(t *testing.T) {
 	}
 }
 
-// TestDashboardFleetPulse pins ADR-0029 D1: one endpoint (both /fleet and the
-// legacy /kpis alias) returns exactly the five work-state counts, with no
-// cost/token aggregates in the payload.
+// TestDashboardFleetPulse pins ADR-0029 D1: /fleet returns exactly the five
+// work-state counts, with no cost/token aggregates in the payload. /kpis
+// stays on the pre-ADR-0029 cost shape until OS-3 switches the UI.
 func TestDashboardFleetPulse(t *testing.T) {
 	pool := setup(t)
 	defer pool.Close()
@@ -182,6 +182,12 @@ func TestDashboardFleetPulse(t *testing.T) {
 			(issue_id, issue_key, title, url, board_state, operator_label, active)
 		VALUES ('queue-card', 'MAQ-1', 'gate', 'https://example.test/MAQ-1', 'Todo', TRUE, TRUE)
 	`)
+	// The parked task and the operator-queue row are the same ticket: the
+	// fleet pulse must count one human decision, not two.
+	mustExec(t, pool, `
+		INSERT INTO ticket_issue_map (issue_id, issue_key, team_id, task_id)
+		VALUES ('queue-card', 'MAQ-1', 'team-1', 'parked')
+	`)
 	mustExec(t, pool, `
 		INSERT INTO task_context (task_id, kind, content, created_at) VALUES
 			('retired', 'observation', 'watchdog: reviewer frozen (round 1) — auto-retired', NOW()),
@@ -190,14 +196,14 @@ func TestDashboardFleetPulse(t *testing.T) {
 	`)
 
 	token, _, srv := harness(t, pool, []string{ScopeDashboardRead})
-	for _, path := range []string{"/api/fleet", "/api/kpis", "/dashboard/fleet"} {
+	for _, path := range []string{"/api/fleet", "/dashboard/fleet"} {
 		resp, body := doJSON(t, http.MethodGet, srv.URL+path, token, nil)
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("GET %s = %d (%v); want 200", path, resp.StatusCode, body)
 		}
 		want := map[string]float64{
 			"running":     1,
-			"needs_human": 4, // 1 parked task + 2 open doctor cards + 1 operator-queue card
+			"needs_human": 3, // parked task/queue ticket deduped + 2 open doctor cards
 			"in_review":   1,
 			"merge_queue": 1,
 			"failed_24h":  3, // 1 failed task + 2 recent watchdog retirements
@@ -214,6 +220,25 @@ func TestDashboardFleetPulse(t *testing.T) {
 			if _, ok := body[retired]; ok {
 				t.Errorf("%s: payload still carries retired field %q: %v", path, retired, body)
 			}
+		}
+	}
+
+	// Legacy /kpis keeps the old cost shape for the one-release UI overlap.
+	for _, path := range []string{"/api/kpis", "/dashboard/kpis"} {
+		resp, body := doJSON(t, http.MethodGet, srv.URL+path, token, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s = %d (%v); want 200", path, resp.StatusCode, body)
+		}
+		for _, field := range []string{
+			"active_agents", "total_agents", "messages", "tokens_today",
+			"cost_today_cents", "cost_month_projected_cents", "cost_by_model",
+		} {
+			if _, ok := body[field]; !ok {
+				t.Errorf("%s: legacy payload missing %q: %v", path, field, body)
+			}
+		}
+		if _, ok := body["running"]; ok {
+			t.Errorf("%s: legacy payload unexpectedly carries fleet field running: %v", path, body)
 		}
 	}
 

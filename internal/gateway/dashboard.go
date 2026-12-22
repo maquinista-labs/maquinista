@@ -44,10 +44,13 @@ func (s *Server) routeDashboard(w http.ResponseWriter, r *http.Request, client *
 	case method == http.MethodGet && path == "/agents/new-catalog":
 		read(s.handleDashNewCatalog)
 		return true
-	case method == http.MethodGet && (path == "/fleet" || path == "/kpis"):
-		// /kpis is the pre-ADR-0029 name; it now carries the same slimmed
-		// fleet-pulse payload (no cost aggregates) so either client name works.
-		read(s.handleDashKPIs)
+	case method == http.MethodGet && path == "/fleet":
+		read(s.handleDashFleet)
+		return true
+	case method == http.MethodGet && path == "/kpis":
+		// Pre-ADR-0029 compatibility: keep the cost payload until OS-3
+		// switches the UI to /fleet. New consumers use /fleet.
+		read(s.handleDashLegacyKPIs)
 		return true
 	case method == http.MethodGet && path == "/operator":
 		read(s.handleDashOperator)

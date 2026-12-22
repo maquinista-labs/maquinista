@@ -102,7 +102,8 @@ All routes are thin SELECT/UPDATE wrappers; `dashboard:read` for GETs and
 | GET | `/sandbox/egress` | egress audit tail |
 | GET | `/inbox`, `/inbox/count` | global inbox feed / badge |
 | GET | `/conversations/{id}` | conversation items (also returns the events envelope) |
-| GET | `/fleet` (alias `/kpis`) | fleet-pulse work-state counts (ADR-0029 D1); no cost aggregates |
+| GET | `/fleet` | fleet-pulse work-state counts (ADR-0029 D1); no cost aggregates |
+| GET | `/kpis` | legacy cost KPIs, kept one release for the pre-OS-3 UI |
 | GET | `/operator` | operator queue mirror (ADR-0017 OC-3) |
 | GET | `/agents/{id}/artifacts`, `/artifacts/{id}[/html]` | artifact store + inline sandboxed bundle (ADR-0012 S-1a) |
 | GET/POST | `/jobs` | list / create scheduled job |
@@ -111,15 +112,22 @@ All routes are thin SELECT/UPDATE wrappers; `dashboard:read` for GETs and
 | POST | `/jobs/{id}/run` | queue now |
 | GET/POST | `/soul-templates` | list / create soul template |
 
-- **Fleet pulse (ADR-0029 D1).** `GET /fleet` (and the legacy `/kpis`
-  alias) returns only the five work-state counts the `/agents` top band
-  needs — `running`, `needs_human`, `in_review`, `merge_queue`,
-  `failed_24h` — computed in one SQL round trip from `agents`,
-  `tasks`, `operator_cards`, `operator_queue_state` and the watchdog
-  `task_context` ledger.
-  Cost/token aggregates are gone from the payload; the raw
+- **Fleet pulse (ADR-0029 D1).** `GET /fleet` returns only the five
+  work-state counts the `/agents` top band needs — `running`,
+  `needs_human`, `in_review`, `merge_queue`, `failed_24h` — computed in
+  one SQL round trip from `agents`, `tasks`, `operator_cards`,
+  `operator_queue_state` and the watchdog `task_context` ledger.
+  `needs_human` deduplicates sources by ticket identity, and the watchdog
+  subquery is backed by a partial `(created_at)` index (migration 070).
+  Cost/token aggregates are gone from the fleet payload; the raw
   `agent_turn_costs` columns stay untouched in the DB. SSE
   `agent_status`/`task_events` events refresh the counts.
+
+- **Legacy `/kpis`.** Until OS-3 switches the UI to `/fleet`, `GET /kpis`
+  keeps returning the old cost payload (`active_agents`, `tokens_today`,
+  `cost_today_cents`, `cost_by_model`, …) so the gateway can deploy ahead
+  of the UI (ADR-0029 Consequences). New consumers use `/fleet`; the
+  legacy handler is deleted once the UI switch lands.
 
 - **`POST /inbox`** returns `202 {inbox_id, conversation_id, inserted}`.
   The `conversation_id` is the client's durable handle (find-or-create
