@@ -854,27 +854,14 @@ func finishMergeGH(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfig, fan
 		return fmt.Errorf("pipeline: recording gated sha for %d: %w", entry.ID, err)
 	}
 
-	// 3.45 Visual evidence gate (MAQ-376): a branch touching the UI slice
-	// must carry a reviewable manifest in its PR body, and no captured route
-	// may be changed/new above the 0.10% pixel budget. The manifest is
-	// produced by `make e2e-visual` and embedded by `make e2e-visual-report`.
-	// This is checked before the expensive Go gate so a missing manifest
-	// fails fast with an actionable payload.
-	if touchesUI, err := branchTouchesVisualUI(wt, gatedSHA, "origin/"+base); err != nil {
-		return failMerge(ctx, pool, fan, entry.ID, taskID, fmt.Sprintf("visual evidence check: %v", err))
-	} else if touchesUI {
-		gatedTree, err := visualUITree(wt, gatedSHA)
-		if err != nil {
-			return failMerge(ctx, pool, fan, entry.ID, taskID, fmt.Sprintf("visual evidence check: %v", err))
-		}
-		ok, step, cmd, out, err := visualEvidenceGate(ctx, cfg.Gh, pr, gatedTree)
-		if err != nil {
-			return failMerge(ctx, pool, fan, entry.ID, taskID, fmt.Sprintf("%s gate could not run: %v", step, err))
-		}
-		if !ok {
-			return parkGateFailure(ctx, pool, fan, taskID, entry, step, cmd, out)
-		}
-	}
+	// 3.45 Visual evidence gate (MAQ-376) — DISABLED 2026-12-22 (ADR-0030
+	// interim). The blocking check is removed because the capture step it
+	// depends on does not work end-to-end (no browser in guest rootfs per the
+	// ADR-0021 credential wall) and it produced the MAQ-389 escape instead of
+	// reviewable evidence, parking UI PRs indefinitely. Until the
+	// pipeline-owned capture stage ships (ADR-0030, VE cards), UI-slice PRs
+	// merge on the quality gate alone; `make e2e-visual*` stay usable as
+	// manual tooling. Re-introduction of the gate (hardened) is part of VE-04.
 
 	// 3.5 Quality gate (MAQ-20 build + MAQ-21 tests): compile the branch,
 	// then run the test suite on the packages it touches, before the squash.
