@@ -4,8 +4,9 @@ import {
   cleanTables,
   insertAgent,
   insertInbox,
+  insertOutbox,
   insertScheduledJob,
-  insertTurnCost,
+  insertTask,
   insertWebhookHandler,
   pgUrlFromState,
 } from "./support/db";
@@ -13,63 +14,127 @@ import {
 const dbRequired = () =>
   test.skip(!pgUrlFromState(), "Postgres fixture unavailable; skipping");
 
-test.describe("KPIs on /agents", () => {
+test.describe("Fleet Pulse on /agents", () => {
   test.beforeEach(async () => {
     dbRequired();
     await cleanTables();
   });
 
-  test("KPI cost tile updates within 2 s of a turn insertion via SSE", async ({ page }) => {
-    await insertAgent({ id: "cost-live" });
+  test("running tile updates within 2 s of a new live agent via SSE", async ({ page }) => {
+    await insertAgent({ id: "fleet-one" });
     await page.goto("/agents");
 
-    // Confirm the tile starts at $0.
-    const tile = page.getByTestId("kpi-cost-today");
+    const tile = page.getByTestId("fleet-running");
     await expect(tile).toBeVisible();
-    await expect(tile).toContainText("$0");
+    await expect(tile).toContainText("1");
 
-    // Insert a turn cost AFTER the page is open — SSE should push the invalidation.
-    await insertTurnCost({
-      agentId: "cost-live",
-      model: "claude-sonnet-4-6",
-      inputUsdCents: 100,
-      outputUsdCents: 200,
-    });
+    // Insert a second live agent and fire an outbox event — SSE should
+    // invalidate both the list and the fleet counts.
+    await insertAgent({ id: "fleet-two" });
+    await insertOutbox("fleet-two", "hello fleet");
 
-    // $3.00 = (100 + 200) / 100 — tile should tick within 2 s via SSE.
-    await expect(tile).toContainText("$3", { timeout: 2000 });
+    await expect(tile).toContainText("2", { timeout: 2000 });
   });
 
-  test("tiles reflect the seeded fleet + cost", async ({ page }) => {
+  test("tiles reflect the seeded fleet and render zero state muted", async ({ page }) => {
     await insertAgent({ id: "alpha" });
     await insertAgent({ id: "beta" });
     await insertInbox("alpha", "hi");
     await insertInbox("alpha", "still there?");
-    // Two turns, total 1500 + 2500 + 500 + 200 = 4700 cents = $47.00.
-    await insertTurnCost({
-      agentId: "alpha",
-      model: "claude-sonnet-4-6",
-      inputTokens: 1000,
-      outputTokens: 500,
-      inputUsdCents: 1500,
-      outputUsdCents: 2500,
+
+    await page.goto("/agents");
+    const strip = page.getByTestId("fleet-pulse");
+    await expect(strip).toBeVisible();
+    await expect(page.getByTestId("fleet-running")).toContainText("2");
+    await expect(page.getByTestId("fleet-needs-human")).toContainText("0");
+    await expect(page.getByTestId("fleet-in-review")).toContainText("0");
+    await expect(page.getByTestId("fleet-merge-queue")).toContainText("0");
+    await expect(page.getByTestId("fleet-failed-24h")).toContainText("0");
+    await expect(page.getByTestId("fleet-needs-human")).toHaveAttribute(
+      "data-zero",
+      "true",
+    );
+    // No cost surface remains on /agents.
+    await expect(page.getByText(/Tokens|Today \$|Month proj|cost/i)).toHaveCount(0);
+  });
+
+  test("running tile filters the list to the live sessions it counted", async ({ page }) => {
+    await insertAgent({ id: "live-running" });
+    await insertAgent({ id: "live-idle", status: "idle" });
+    await insertAgent({ id: "failed-other", status: "failed" });
+    await page.goto("/agents");
+
+    // The Running count includes idle panes; the tile must deep-link to the
+    // same state set or the count and the filtered list disagree.
+    await expect(page.getByTestId("fleet-running")).toContainText("2");
+    await page.getByTestId("fleet-running").click();
+    await expect(page).toHaveURL(/\/agents\?state=running(,|%2C)idle$/);
+    await expect(page.getByTestId("agent-card-live-running")).toBeVisible();
+    await expect(page.getByTestId("agent-card-live-idle")).toBeVisible();
+    await expect(page.getByTestId("agent-card-failed-other")).toHaveCount(0);
+  });
+
+  test("task-centric tiles filter the list through each agent's task", async ({ page }) => {
+    await insertTask({ id: "task-review", status: "review" });
+    await insertTask({ id: "task-merge", status: "ready_to_merge" });
+    await insertTask({ id: "task-done", status: "done" });
+    await insertAgent({
+      id: "review-agent",
+      handle: "reviewer-maq458",
+      taskId: "task-review",
     });
-    await insertTurnCost({
-      agentId: "beta",
-      model: "claude-opus-4-6",
-      inputTokens: 200,
-      outputTokens: 300,
-      inputUsdCents: 500,
-      outputUsdCents: 200,
+    await insertAgent({
+      id: "merge-agent",
+      handle: "merger-maq458",
+      taskId: "task-merge",
+    });
+    await insertAgent({
+      id: "done-agent",
+      handle: "implementer-maq458",
+      taskId: "task-done",
     });
 
     await page.goto("/agents");
-    const strip = page.getByTestId("kpi-strip");
-    await expect(strip).toBeVisible();
-    await expect(page.getByTestId("kpi-active")).toContainText("2/2");
-    await expect(page.getByTestId("kpi-inbox")).toContainText("2");
-    await expect(page.getByTestId("kpi-cost-today")).toContainText("$47");
-    await expect(page.getByTestId("cost-donut")).toBeVisible();
+    await expect(page.getByTestId("fleet-in-review")).toContainText("1");
+    await page.getByTestId("fleet-in-review").click();
+    await expect(page).toHaveURL(/task_status=review/);
+    await expect(page.getByTestId("agents-task-status-filter")).toContainText(
+      "review",
+    );
+    await expect(page.getByTestId("agent-card-review-agent")).toBeVisible();
+    await expect(page.getByTestId("agent-card-merge-agent")).toHaveCount(0);
+    await expect(page.getByTestId("agent-card-done-agent")).toHaveCount(0);
+
+    await page.getByTestId("agents-reset-filters").click();
+    await expect(page.getByTestId("agent-card-merge-agent")).toBeVisible();
+    await page.getByTestId("fleet-merge-queue").click();
+    await expect(page).toHaveURL(/task_status=ready_to_merge/);
+    await expect(page.getByTestId("agent-card-merge-agent")).toBeVisible();
+    await expect(page.getByTestId("agent-card-review-agent")).toHaveCount(0);
+  });
+
+  test("Needs human deep-links to the Operator queue", async ({ page }) => {
+    await insertAgent({ id: "nav-agent" });
+    await page.goto("/agents");
+
+    await page.getByTestId("fleet-running").click();
+    await expect(page).toHaveURL(/state=running(,|%2C)idle/);
+
+    await page.goto("/agents");
+    await page.getByTestId("fleet-needs-human").click();
+    await expect(page).toHaveURL(/\/operator$/);
+
+    await page.goto("/agents");
+    await page.getByTestId("fleet-in-review").click();
+    await expect(page).toHaveURL(/\/agents\?task_status=review$/);
+
+    await page.goto("/agents");
+    await page.getByTestId("fleet-merge-queue").click();
+    await expect(page).toHaveURL(/\/agents\?task_status=ready_to_merge$/);
+
+    await page.goto("/agents");
+    await page.getByTestId("fleet-failed-24h").click();
+    await expect(page).toHaveURL(/\/agents\?state=failed(,|%2C)frozen$/);
   });
 
   test("system health card reports pool stats", async ({ page }) => {

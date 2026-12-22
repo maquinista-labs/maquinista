@@ -47,7 +47,7 @@ describe("stateless deployment manifests", () => {
     expect(gate).toMatch(/for path in [^;]*\/api\/operator; do/);
     for (const path of [
       "/api/agents",
-      "/api/kpis",
+      "/api/fleet",
       "/api/jobs",
       "/api/inbox",
       "/api/operator",

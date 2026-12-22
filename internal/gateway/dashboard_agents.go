@@ -108,15 +108,17 @@ type dashAgentCursor struct {
 
 // dashAgentQuery is the filtered, keyset-paged read behind GET /agents.
 // statuses/roles are already normalized to the SQL vocabulary (state labels
-// map to one or more agents.status values); q is a raw ILIKE term.
+// map to one or more agents.status values); taskStatuses filter through the
+// agent's task; q is a raw ILIKE term.
 type dashAgentQuery struct {
-	id       string
-	statuses []string
-	roles    []string
-	q        string
-	since    *time.Time
-	limit    int
-	cursor   *dashAgentCursor
+	id           string
+	statuses     []string
+	roles        []string
+	taskStatuses []string
+	q            string
+	since        *time.Time
+	limit        int
+	cursor       *dashAgentCursor
 }
 
 // state labels the UI/filter surface speaks, mapped onto the status
@@ -277,6 +279,13 @@ func dashAgentWhere(q dashAgentQuery) (string, []any) {
 	if len(q.roles) > 0 {
 		args = append(args, q.roles)
 		conds = append(conds, fmt.Sprintf("%s = ANY($%d::text[])", dashAgentRoleSQL, len(args)))
+	}
+	if len(q.taskStatuses) > 0 {
+		// Fleet Pulse's In review / Merge queue tiles filter through the
+		// task attached to the agent (agents.task_id). EXISTS keeps the page
+		// and total queries one-row-per-agent.
+		args = append(args, q.taskStatuses)
+		conds = append(conds, fmt.Sprintf("EXISTS (SELECT 1 FROM tasks tt WHERE tt.id = a.task_id AND tt.status = ANY($%d::text[]))", len(args)))
 	}
 	if q.q != "" {
 		args = append(args, "%"+q.q+"%")
@@ -445,12 +454,13 @@ func (s *Server) handleDashAgentsList(w http.ResponseWriter, r *http.Request, _ 
 		return nil
 	}
 	agents, total, nextCursor, err := s.dashListAgents(r.Context(), dashAgentQuery{
-		statuses: states,
-		roles:    roles,
-		q:        strings.TrimSpace(r.URL.Query().Get("q")),
-		since:    since,
-		limit:    parseLimit(r.URL.Query().Get("limit"), 30, 100),
-		cursor:   cursor,
+		statuses:     states,
+		roles:        roles,
+		taskStatuses: splitDashFilter(r.URL.Query().Get("task_status")),
+		q:            strings.TrimSpace(r.URL.Query().Get("q")),
+		since:        since,
+		limit:        parseLimit(r.URL.Query().Get("limit"), 30, 100),
+		cursor:       cursor,
 	})
 	if err != nil {
 		writeNoStore(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})

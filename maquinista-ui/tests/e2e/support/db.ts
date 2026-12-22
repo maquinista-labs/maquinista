@@ -62,6 +62,10 @@ export async function cleanTables(): Promise<void> {
     await c.query("TRUNCATE TABLE scheduled_jobs CASCADE");
     await c.query("TRUNCATE TABLE webhook_handlers CASCADE");
     await c.query("TRUNCATE TABLE operator_queue_state");
+    await c.query("TRUNCATE TABLE operator_cards CASCADE");
+    // Fleet-pulse specs seed task/operator rows; clear them so counts from
+    // one spec never leak into the next.
+    await c.query("TRUNCATE TABLE tasks CASCADE");
     await c.query("TRUNCATE TABLE agent_settings CASCADE");
     // artifacts.agent_id has no FK (durable bundle outlives agents) so the
     // agent cascade does not cover this table; truncate it explicitly.
@@ -74,6 +78,24 @@ export async function cleanTables(): Promise<void> {
     // cover it; truncate explicitly.
     await c.query("TRUNCATE TABLE sandbox_egress_audit");
   });
+}
+
+/** insertTask writes one tasks row (the Fleet Pulse task-centric filter). */
+export async function insertTask(params: {
+  id: string;
+  status: string;
+  title?: string;
+}): Promise<string> {
+  const { id, status, title = id } = params;
+  await withDb(async (c) => {
+    await c.query(
+      `INSERT INTO tasks (id, title, status)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (id) DO UPDATE SET title=EXCLUDED.title, status=EXCLUDED.status`,
+      [id, title, status],
+    );
+  });
+  return id;
 }
 
 /**
@@ -100,6 +122,7 @@ export async function insertAgent(params: {
   stopRequested?: boolean;
   persona?: string | null;
   handle?: string | null;
+  taskId?: string | null;
 }): Promise<string> {
   const {
     id,
@@ -111,17 +134,19 @@ export async function insertAgent(params: {
     stopRequested = false,
     persona = null,
     handle = null,
+    taskId = null,
   } = params;
   await withDb(async (c) => {
     await c.query(
       `INSERT INTO agents
          (id, tmux_session, tmux_window, status, runner_type, role,
-          last_seen, stop_requested, handle)
-       VALUES ($1,'maquinista',$2,$3,$4,$5,$6,$7,$8)
+          last_seen, stop_requested, handle, task_id)
+       VALUES ($1,'maquinista',$2,$3,$4,$5,$6,$7,$8,$9)
        ON CONFLICT (id) DO UPDATE SET
          status=EXCLUDED.status, last_seen=EXCLUDED.last_seen,
          tmux_window=EXCLUDED.tmux_window,
-         stop_requested=EXCLUDED.stop_requested`,
+         stop_requested=EXCLUDED.stop_requested,
+         task_id=EXCLUDED.task_id`,
       [
         id,
         tmuxWindow ?? "",
@@ -131,6 +156,7 @@ export async function insertAgent(params: {
         lastSeen,
         stopRequested,
         handle,
+        taskId,
       ],
     );
     await c.query(

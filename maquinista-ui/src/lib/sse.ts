@@ -15,7 +15,7 @@ type SSEEvent = {
     | "agent_stop"
     | "tool_event"
     | "agent_status"
-    | "agent_turn_cost_new"
+    | "task_events"
     | "scheduled_jobs_change"
     | "webhook_handlers_change"
     | "dash.health_tick"
@@ -80,11 +80,13 @@ export function useDashStream() {
         switch (type) {
           case "agent_inbox_new":
             queryClient.invalidateQueries({ queryKey: ["agents"] });
+            queryClient.invalidateQueries({ queryKey: ["fleet"] });
             queryClient.invalidateQueries({ queryKey: ["inbox"] });
             queryClient.invalidateQueries({ queryKey: ["conversation"] });
             break;
           case "agent_outbox_new":
             queryClient.invalidateQueries({ queryKey: ["agents"] });
+            queryClient.invalidateQueries({ queryKey: ["fleet"] });
             queryClient.invalidateQueries({ queryKey: ["outbox"] });
             queryClient.invalidateQueries({ queryKey: ["conversation"] });
             break;
@@ -93,9 +95,10 @@ export function useDashStream() {
             break;
           case "agent_stop":
             queryClient.invalidateQueries({ queryKey: ["agents"] });
+            queryClient.invalidateQueries({ queryKey: ["fleet"] });
             break;
-          case "agent_turn_cost_new":
-            queryClient.invalidateQueries({ queryKey: ["kpis"] });
+          case "task_events":
+            queryClient.invalidateQueries({ queryKey: ["fleet"] });
             break;
           case "scheduled_jobs_change":
           case "webhook_handlers_change":
@@ -124,7 +127,7 @@ export function useDashStream() {
         bump("channel_delivery_new"),
       );
       source.addEventListener("agent_stop", bump("agent_stop"));
-      source.addEventListener("agent_turn_cost_new", bump("agent_turn_cost_new"));
+      source.addEventListener("task_events", bump("task_events"));
       source.addEventListener("scheduled_jobs_change", bump("scheduled_jobs_change"));
       source.addEventListener("webhook_handlers_change", bump("webhook_handlers_change"));
       source.addEventListener("dash.health_tick", bump("dash.health_tick"));

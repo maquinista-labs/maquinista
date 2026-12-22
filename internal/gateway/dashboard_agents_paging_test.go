@@ -145,3 +145,62 @@ func TestDashboardAgentsSeenSince(t *testing.T) {
 		t.Fatalf("search agents = %v; want zz-old", body["agents"])
 	}
 }
+
+// TestDashboardAgentsTaskStatusFilter pins the Fleet Pulse deep-link contract:
+// In review / Merge queue tiles pass task_status=review|ready_to_merge and the
+// agents list narrows through agents.task_id instead of ignoring the query.
+func TestDashboardAgentsTaskStatusFilter(t *testing.T) {
+	pool := setup(t)
+	defer pool.Close()
+
+	mustExec(t, pool, `
+		INSERT INTO tasks (id, title, status) VALUES
+			('zz-rev-task',   'review task', 'review'),
+			('zz-merge-task', 'merge task',  'ready_to_merge'),
+			('zz-done-task',  'done task',   'done')
+	`)
+	mustExec(t, pool, `
+		INSERT INTO agents
+			(id, tmux_session, tmux_window, task_id, handle, role, status, last_seen)
+		VALUES
+			('zz-rev-agent',   's', 'w', 'zz-rev-task',   'reviewer-zz1',   'reviewer', 'running', NOW()),
+			('zz-merge-agent', 's', 'w', 'zz-merge-task', 'merger-zz1',     'merger',   'running', NOW() - INTERVAL '1 minute'),
+			('zz-done-agent',  's', 'w', 'zz-done-task',  'implementer-zz1','implementer','running', NOW() - INTERVAL '2 minutes'),
+			('zz-no-task',     's', 'w', NULL,            'atlas-zz',       'user',     'running', NOW() - INTERVAL '3 minutes')
+	`)
+
+	token, _, srv := harness(t, pool, []string{ScopeDashboardRead})
+
+	cases := []struct {
+		query string
+		total float64
+		ids   []string
+	}{
+		{"q=zz&task_status=review", 1, []string{"zz-rev-agent"}},
+		{"q=zz&task_status=ready_to_merge", 1, []string{"zz-merge-agent"}},
+		{"q=zz&task_status=review,ready_to_merge", 2, []string{"zz-rev-agent", "zz-merge-agent"}},
+		{"q=zz&task_status=done", 1, []string{"zz-done-agent"}},
+		{"q=zz&task_status=does_not_exist", 0, nil},
+	}
+	for _, tc := range cases {
+		resp, body := doJSON(t, http.MethodGet, srv.URL+"/api/agents?"+tc.query, token, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: %d %v", tc.query, resp.StatusCode, body)
+		}
+		if got, _ := body["total"].(float64); got != tc.total {
+			t.Fatalf("%s: total = %v; want %v", tc.query, body["total"], tc.total)
+		}
+		seen := map[string]bool{}
+		for _, raw := range body["agents"].([]any) {
+			seen[raw.(map[string]any)["id"].(string)] = true
+		}
+		for _, id := range tc.ids {
+			if !seen[id] {
+				t.Fatalf("%s: agents = %v; want %s", tc.query, body["agents"], id)
+			}
+		}
+		if len(seen) != len(tc.ids) {
+			t.Fatalf("%s: agents = %v; want %v", tc.query, body["agents"], tc.ids)
+		}
+	}
+}

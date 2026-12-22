@@ -15,11 +15,14 @@ export type AgentStatus =
   | "archived";
 
 // Filters accepted by GET /api/agents (ADR-0029 D2 / MAQ-457).
-// state is a comma-separated gateway state vocabulary; q searches handles.
+// state is a comma-separated gateway state vocabulary; q searches handles;
+// task_status joins through agents.task_id so the Fleet Pulse's In review /
+// Merge queue tiles deep-link to the agents attached to those tasks.
 export type AgentListFilters = {
   state?: string;
   role?: string;
   q?: string;
+  task_status?: string;
 };
 
 // One keyset page from GET /api/agents plus the filtered total. Both cursor
@@ -209,14 +212,13 @@ export type ConversationItem = {
   at: string;
 };
 
-export type KPIs = {
-  active_agents: number;
-  total_agents: number;
-  messages: number;
-  tokens_today: { input: number; output: number };
-  cost_today_cents: number;
-  cost_month_projected_cents: number;
-  cost_by_model: Array<{ model: string; cents: number }>;
+// Fleet Pulse work-state counts (ADR-0029 D1), served by GET /api/fleet.
+export type FleetPulse = {
+  running: number;
+  needs_human: number;
+  in_review: number;
+  merge_queue: number;
+  failed_24h: number;
 };
 
 export type ScheduledJob = {

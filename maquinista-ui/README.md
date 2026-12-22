@@ -146,7 +146,7 @@ gate is reviewed against, not a per-machine promise.
 
 The comparator's discrimination sensor lives in the visual spec itself
 (`visual evidence — discrimination sensor`): it drives the real `/agents`
-tree, shifts the KPI strip by **2 px**, asserts the pixel diff exceeds the
+tree, shifts the Fleet Pulse band by **2 px**, asserts the pixel diff exceeds the
 threshold, then removes the shift and asserts the capture is back to exactly
 `0` pixels. The Vitest case (`tests/unit/visual.test.ts`) additionally exercises
 the PNG codec and comparator in isolation.

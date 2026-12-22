@@ -56,7 +56,7 @@ export const VISUAL_ROUTES: VisualRoute[] = [
     key: "root",
     label: "/",
     path: "/",
-    testId: "kpi-strip",
+    testId: "fleet-pulse",
     hideTestIds: ["system-health-card", "sandbox-card"],
   },
   { key: "jobs", label: "/jobs", path: "/jobs", testId: "jobs-page" },
@@ -70,7 +70,7 @@ export const VISUAL_ROUTES: VisualRoute[] = [
     key: "agents",
     label: "/agents",
     path: "/agents",
-    testId: "kpi-strip",
+    testId: "fleet-pulse",
     // Both panels report host-local runtime state (uptime/pid and the
     // overlay store's free bytes). They are masked so two runs on different
     // machines still compare the same deterministic tree.

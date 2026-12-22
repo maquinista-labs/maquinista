@@ -4,35 +4,61 @@
 // live updates.
 
 import { AgentsListClient } from "@/components/dash/agents-list-client";
-import { KpiStrip } from "@/components/dash/kpi-strip";
+import { FleetPulse } from "@/components/dash/fleet-pulse";
 import { SandboxCard } from "@/components/dash/sandbox-card";
 import { SpawnAgent } from "@/components/dash/spawn-agent";
 import { SystemHealthCard } from "@/components/dash/system-health-card";
 import {
   buildAgentsPath,
-  DEFAULT_AGENT_FILTERS,
+  normalizeAgentFilters,
 } from "@/lib/agents-query";
 import { serverGetJSON } from "@/lib/server-api";
-import type { AgentListPage, KPIs } from "@/lib/types";
+import type {
+  AgentListFilters,
+  AgentListPage,
+  FleetPulse as FleetPulseCounts,
+} from "@/lib/types";
 
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
 
-export default async function AgentsPage() {
+type SearchParams = Record<string, string | string[] | undefined>;
+
+function first(value: string | string[] | undefined): string {
+  return Array.isArray(value) ? (value[0] ?? "") : (value ?? "");
+}
+
+// Filters live in the URL so a Fleet Pulse tile is a real deep-link: the
+// Server Component fetches page 1 for the same query the client shows.
+function filtersFromSearchParams(params: SearchParams): AgentListFilters {
+  return normalizeAgentFilters({
+    state: first(params.state),
+    role: first(params.role),
+    q: first(params.q),
+    task_status: first(params.task_status),
+  });
+}
+
+export default async function AgentsPage({
+  searchParams,
+}: {
+  searchParams: Promise<SearchParams>;
+}) {
+  const filters = filtersFromSearchParams(await searchParams);
   let agents: AgentListPage = { agents: [], total: 0, next_cursor: null };
-  let kpis: KPIs | undefined;
+  let fleet: FleetPulseCounts | undefined;
   let error: string | null = null;
   try {
-    const [agentsBody, kpiBody] = await Promise.all([
-      serverGetJSON<AgentListPage>(buildAgentsPath(DEFAULT_AGENT_FILTERS)),
-      serverGetJSON<KPIs>("/api/kpis"),
+    const [agentsBody, fleetBody] = await Promise.all([
+      serverGetJSON<AgentListPage>(buildAgentsPath(filters)),
+      serverGetJSON<FleetPulseCounts>("/api/fleet"),
     ]);
     agents = {
       agents: agentsBody.agents ?? [],
       total: agentsBody.total ?? agentsBody.agents?.length ?? 0,
       next_cursor: agentsBody.next_cursor ?? agentsBody.nextCursor ?? null,
     };
-    kpis = kpiBody;
+    fleet = fleetBody;
   } catch (err) {
     error = err instanceof Error ? err.message : String(err);
   }
@@ -57,8 +83,8 @@ export default async function AgentsPage() {
 
       {!error && (
         <>
-          <KpiStrip initial={kpis} />
-          <AgentsListClient initial={agents} />
+          <FleetPulse initial={fleet} />
+          <AgentsListClient initial={agents} initialFilters={filters} />
           <SandboxCard />
           <SystemHealthCard />
         </>
