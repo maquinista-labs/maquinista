@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -113,6 +114,7 @@ type dashAgentQuery struct {
 	statuses []string
 	roles    []string
 	q        string
+	since    *time.Time
 	limit    int
 	cursor   *dashAgentCursor
 }
@@ -204,6 +206,32 @@ func parseDashAgentRoles(raw string) ([]string, error) {
 	return roles, nil
 }
 
+// parseDashAgentSince accepts a duration ("7d", "24h", "30m") or an RFC3339
+// timestamp for the active-window filter. The default UI view uses 7d so the
+// list never starts with the whole historical fleet.
+func parseDashAgentSince(raw string) (*time.Time, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return &t, nil
+	}
+	if strings.HasSuffix(raw, "d") {
+		days, err := strconv.Atoi(strings.TrimSuffix(raw, "d"))
+		if err != nil || days < 0 {
+			return nil, fmt.Errorf("bad since %q", raw)
+		}
+		t := time.Now().Add(-time.Duration(days) * 24 * time.Hour)
+		return &t, nil
+	}
+	if d, err := time.ParseDuration(raw); err == nil && d >= 0 {
+		t := time.Now().Add(-d)
+		return &t, nil
+	}
+	return nil, fmt.Errorf("bad since %q", raw)
+}
+
 func dashEncodeAgentCursor(a dashAgent) string {
 	if a.LastSeen == nil {
 		return "|" + a.ID
@@ -253,6 +281,12 @@ func dashAgentWhere(q dashAgentQuery) (string, []any) {
 	if q.q != "" {
 		args = append(args, "%"+q.q+"%")
 		conds = append(conds, fmt.Sprintf("COALESCE(a.handle, '') ILIKE $%d", len(args)))
+	}
+	if q.since != nil {
+		args = append(args, *q.since)
+		// A recently spawned agent may not have last_seen yet; started_at is
+		// the fallback so the default window never hides a live session.
+		conds = append(conds, fmt.Sprintf("COALESCE(a.last_seen, a.started_at) >= $%d::timestamptz", len(args)))
 	}
 	return strings.Join(conds, " AND "), args
 }
@@ -365,13 +399,35 @@ func (s *Server) dashGetAgent(ctx context.Context, id string) (*dashAgent, error
 
 func (s *Server) handleDashAgentsList(w http.ResponseWriter, r *http.Request, _ *Client) error {
 	// Accept the canonical cursor plus the inbox/outbox "before" spelling
-	// (and "after"/"since" aliases) so paging clients can use one convention.
+	// (and "after"/"next_cursor" aliases) so paging clients can use one
+	// convention. "since" is special: a duration/timestamp is the active-window
+	// filter, while a cursor-shaped value (timestamp|id) keeps the old alias.
+	sinceRaw := r.URL.Query().Get("seen_since")
+	if sinceRaw == "" {
+		if v := r.URL.Query().Get("since"); v != "" {
+			if _, err := parseDashAgentSince(v); err == nil {
+				sinceRaw = v
+			}
+		}
+	}
+	since, err := parseDashAgentSince(sinceRaw)
+	if err != nil {
+		writeNoStore(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return nil
+	}
 	rawCursor := r.URL.Query().Get("cursor")
-	for _, key := range []string{"before", "after", "since", "next_cursor"} {
+	for _, key := range []string{"before", "after", "next_cursor"} {
 		if rawCursor != "" {
 			break
 		}
 		rawCursor = r.URL.Query().Get(key)
+	}
+	if rawCursor == "" {
+		if v := r.URL.Query().Get("since"); v != "" {
+			if _, err := parseDashAgentSince(v); err != nil {
+				rawCursor = v
+			}
+		}
 	}
 	cursor, err := dashDecodeAgentCursor(rawCursor)
 	if err != nil {
@@ -392,6 +448,7 @@ func (s *Server) handleDashAgentsList(w http.ResponseWriter, r *http.Request, _ 
 		statuses: states,
 		roles:    roles,
 		q:        strings.TrimSpace(r.URL.Query().Get("q")),
+		since:    since,
 		limit:    parseLimit(r.URL.Query().Get("limit"), 30, 100),
 		cursor:   cursor,
 	})

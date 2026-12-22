@@ -87,7 +87,7 @@ All routes are thin SELECT/UPDATE wrappers; `dashboard:read` for GETs and
 | Method | Route | Former UI handler |
 |--------|-------|-------------------|
 | GET | `/health` | `/api/health` (pg pool + watchdog bounds) |
-| GET/POST | `/agents` | list agents / spawn agent |
+| GET/POST | `/agents` | list agents (paged `limit`/`cursor`, `state`/`role`/`q` filters, `seen_since` window) / spawn agent |
 | GET | `/agents/check-handle`, `/agents/new-catalog` | spawn modal helpers |
 | GET | `/agents/{id}` | agent detail |
 | GET/POST | `/agents/{id}/inbox` | list / enqueue dashboard message |

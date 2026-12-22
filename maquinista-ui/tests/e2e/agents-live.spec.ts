@@ -60,6 +60,49 @@ test.describe("agents list — live data", () => {
     );
   });
 
+  test("default view is recent; search reaches a terminated session", async ({
+    page,
+  }) => {
+    await insertAgent({ id: "recent" });
+    await insertAgent({
+      id: "old-stopped",
+      handle: "reviewer-old-handle",
+      status: "stopped",
+      lastSeen: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000),
+    });
+
+    await page.goto("/agents");
+    await expect(page.getByTestId("agent-card-recent")).toBeVisible();
+    await expect(page.getByTestId("agent-card-old-stopped")).toHaveCount(0);
+
+    await page.getByTestId("agents-search").fill("reviewer-old-handle");
+    await expect(page.getByTestId("agent-card-old-stopped")).toBeVisible({
+      timeout: 5000,
+    });
+  });
+
+  test("state filter can switch the view to stopped sessions", async ({
+    page,
+  }) => {
+    await insertAgent({ id: "recent" });
+    await insertAgent({
+      id: "terminated",
+      status: "stopped",
+      lastSeen: new Date(Date.now() - 2 * 24 * 60 * 60 * 1000),
+    });
+
+    await page.goto("/agents");
+    await expect(page.getByTestId("agent-card-recent")).toBeVisible();
+    await expect(page.getByTestId("agent-card-terminated")).toHaveCount(0);
+
+    await page
+      .getByTestId("agents-state-filters")
+      .getByRole("button", { name: "Stopped" })
+      .click();
+    await expect(page.getByTestId("agent-card-terminated")).toBeVisible();
+    await expect(page.getByTestId("agent-card-recent")).toHaveCount(0);
+  });
+
   test("unread inbox badge reflects pending rows", async ({ page }) => {
     await insertAgent({ id: "inboxy" });
     await insertInbox("inboxy", "please help");
