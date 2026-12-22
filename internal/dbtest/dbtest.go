@@ -295,12 +295,6 @@ func PgContainerWithInitDSN(t *testing.T, init func(*pgxpool.Pool) error) (*pgxp
 			return pool, dsn
 		}
 		if attempt == 1 && IsGone(err) {
-			// Replace the container explicitly: an EOF can leave the old
-			// postmaster reachable for admin connections while migration
-			// clients still get severed, and retrying on it would just
-			// reproduce the same failure.
-			pool.Close()
-			restartSharedContainer()
 			continue
 		}
 		t.Fatalf("initialize database: %v", err)
