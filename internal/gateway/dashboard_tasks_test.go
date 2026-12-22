@@ -93,7 +93,7 @@ func TestDashboardTaskRoutes_ScopesAndAudit(t *testing.T) {
 		t.Fatalf("successful task reads audited = %d, want 1", readAudits)
 	}
 
-	actToken, actClient, actSrv := harness(t, pool, []string{ScopeTasksAct})
+	actToken, actClient, actSrv := harnessNamed(t, pool, "hermes-act", []string{ScopeTasksAct})
 
 	// The mutation scope is the inverse: act cannot read the task.
 	resp, _ = doJSON(t, http.MethodGet, actSrv.URL+"/api/tasks/task-oa", actToken, nil)
@@ -120,8 +120,8 @@ func TestDashboardTaskRoutes_ScopesAndAudit(t *testing.T) {
 		t.Fatalf("decisions = %v; want 1", decisions)
 	}
 	decision, _ := decisions[0].(map[string]any)
-	if decision["verb"] != pipeline.OperatorActionSnooze || decision["source"] != "dashboard" || decision["actor"] != "hermes" {
-		t.Fatalf("decision = %v; want snooze/dashboard/hermes", decision)
+	if decision["verb"] != pipeline.OperatorActionSnooze || decision["source"] != "dashboard" || decision["actor"] != "hermes-act" {
+		t.Fatalf("decision = %v; want snooze/dashboard/hermes-act", decision)
 	}
 	// The snooze defers the decision: the card keeps its data but the action
 	// verbs disappear until the timestamp passes.
