@@ -82,8 +82,8 @@ func TestDashboardRoutes_ReadActAndAudit(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /dashboard/kpis = %d (%v); want 200", resp.StatusCode, body)
 	}
-	if _, ok := body["active_agents"]; !ok {
-		t.Fatalf("KPI payload missing active_agents: %v", body)
+	if _, ok := body["running"]; !ok {
+		t.Fatalf("fleet-pulse payload missing running: %v", body)
 	}
 
 	// Reads cannot mutate.
@@ -143,5 +143,87 @@ func TestDashboardRoutes_ReadActAndAudit(t *testing.T) {
 	}
 	if actAudits != 1 {
 		t.Fatalf("kill wrote %d successful audit rows; want 1", actAudits)
+	}
+}
+
+// TestDashboardFleetPulse pins ADR-0029 D1: one endpoint (both /fleet and the
+// legacy /kpis alias) returns exactly the five work-state counts, with no
+// cost/token aggregates in the payload.
+func TestDashboardFleetPulse(t *testing.T) {
+	pool := setup(t)
+	defer pool.Close()
+	ctx := context.Background()
+
+	// Baseline: the migration seeds synthetic notifiers; make every agent
+	// non-live, then seed one live row.
+	mustExec(t, pool, `UPDATE agents SET status = 'stopped'`)
+	mustExec(t, pool, `UPDATE agents SET status = 'running' WHERE id = 'atlas'`)
+	mustExec(t, pool, `UPDATE agents SET status = 'dead' WHERE id = 'beta'`)
+
+	mustExec(t, pool, `
+		INSERT INTO tasks (id, title, status) VALUES
+			('parked', 'parked', 'pending_approval'),
+			('reviewing', 'reviewing', 'review'),
+			('merging', 'merging', 'ready_to_merge'),
+			('failed-recent', 'failed-recent', 'failed'),
+			('failed-old', 'failed-old', 'failed'),
+			('retired', 'retired', 'done')
+	`)
+	mustExec(t, pool, `UPDATE tasks SET status_since = NOW() - INTERVAL '2 days' WHERE id = 'failed-old'`)
+
+	mustExec(t, pool, `
+		INSERT INTO operator_cards (kind, dedup_key, agent_id, status) VALUES
+			('doctor_unregistered_session', 'atlas', 'atlas', 'open'),
+			('doctor_unregistered_session', 'beta', 'beta', 'open'),
+			('doctor_unregistered_session', 'old', 'atlas', 'resolved')
+	`)
+	mustExec(t, pool, `
+		INSERT INTO operator_queue_state
+			(issue_id, issue_key, title, url, board_state, operator_label, active)
+		VALUES ('queue-card', 'MAQ-1', 'gate', 'https://example.test/MAQ-1', 'Todo', TRUE, TRUE)
+	`)
+	mustExec(t, pool, `
+		INSERT INTO task_context (task_id, kind, content, created_at) VALUES
+			('retired', 'observation', 'watchdog: reviewer frozen (round 1) — auto-retired', NOW()),
+			('failed-recent', 'observation', 'watchdog: fixer frozen (round 1) — auto-retired', NOW()),
+			('retired', 'observation', 'watchdog: reviewer frozen (round 1) — old', NOW() - INTERVAL '2 days')
+	`)
+
+	token, _, srv := harness(t, pool, []string{ScopeDashboardRead})
+	for _, path := range []string{"/api/fleet", "/api/kpis", "/dashboard/fleet"} {
+		resp, body := doJSON(t, http.MethodGet, srv.URL+path, token, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s = %d (%v); want 200", path, resp.StatusCode, body)
+		}
+		want := map[string]float64{
+			"running":     1,
+			"needs_human": 4, // 1 parked task + 2 open doctor cards + 1 operator-queue card
+			"in_review":   1,
+			"merge_queue": 1,
+			"failed_24h":  3, // 1 failed task + 2 recent watchdog retirements
+		}
+		for field, n := range want {
+			if got, _ := body[field].(float64); got != n {
+				t.Errorf("%s: %s = %v; want %v (body %v)", path, field, body[field], n, body)
+			}
+		}
+		for _, retired := range []string{
+			"active_agents", "total_agents", "messages", "tokens_today",
+			"cost_today_cents", "cost_month_projected_cents", "cost_by_model",
+		} {
+			if _, ok := body[retired]; ok {
+				t.Errorf("%s: payload still carries retired field %q: %v", path, retired, body)
+			}
+		}
+	}
+
+	var audits int
+	if err := pool.QueryRow(ctx, `
+		SELECT COUNT(*)::int FROM gateway_audit WHERE action = 'GET /fleet' AND ok
+	`).Scan(&audits); err != nil {
+		t.Fatalf("audit count: %v", err)
+	}
+	if audits != 2 {
+		t.Fatalf("GET /api/fleet + /dashboard/fleet wrote %d successful audit rows; want 2", audits)
 	}
 }

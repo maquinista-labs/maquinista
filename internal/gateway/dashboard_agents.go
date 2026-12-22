@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"math"
 	"net/http"
 	"os"
 	"regexp"
@@ -1082,67 +1081,54 @@ func (s *Server) handleDashAgentSpawn(w http.ResponseWriter, r *http.Request, _ 
 	return nil
 }
 
-// ── KPIs / global inbox / soul templates ─────────────────────────────
+// ── fleet pulse / global inbox / soul templates ──────────────────────
+
+// dashFleetPulse is the /fleet (and slimmed /kpis) payload: the five
+// work-state counts the agents-page top band renders (ADR-0029 D1). Cost
+// aggregates are deliberately absent — raw token columns stay in the DB, but
+// the dashboard no longer surfaces spend. SSE agent/task events invalidate
+// this query client-side.
+type dashFleetPulse struct {
+	Running    int64 `json:"running"`
+	NeedsHuman int64 `json:"needs_human"`
+	InReview   int64 `json:"in_review"`
+	MergeQueue int64 `json:"merge_queue"`
+	Failed24h  int64 `json:"failed_24h"`
+}
+
+// dashFleetPulseSQL computes all five counts in one round trip. Live agents
+// are exactly the statuses the rest of the daemon treats as live
+// (running/idle/working/spawning), so a hibernated or stopped pane is not
+// "running". A failed-24h event is either a task that landed in 'failed' or
+// a watchdog retirement observation (the freeze ledger's 'watchdog: …' rows);
+// failures and retirements are counted as events, not deduplicated per task,
+// because a retried leg is a real failure the operator should see.
+const dashFleetPulseSQL = `
+	SELECT
+		(SELECT COUNT(*) FROM agents
+		 WHERE status IN ('running','idle','working','spawning')) AS running,
+		(SELECT COUNT(*) FROM tasks WHERE status = 'pending_approval')
+			+ (SELECT COUNT(*) FROM operator_cards WHERE status = 'open')
+			+ (SELECT COUNT(*) FROM operator_queue_state
+			   WHERE operator_label = TRUE AND active = TRUE AND closed_at IS NULL) AS needs_human,
+		(SELECT COUNT(*) FROM tasks WHERE status = 'review') AS in_review,
+		(SELECT COUNT(*) FROM tasks WHERE status = 'ready_to_merge') AS merge_queue,
+		(SELECT COUNT(*) FROM tasks
+		 WHERE status = 'failed' AND status_since >= NOW() - INTERVAL '24 hours')
+			+ (SELECT COUNT(*) FROM task_context
+			   WHERE kind = 'observation' AND content LIKE 'watchdog:%'
+			     AND created_at >= NOW() - INTERVAL '24 hours') AS failed_24h
+`
 
 func (s *Server) handleDashKPIs(w http.ResponseWriter, r *http.Request, _ *Client) error {
-	var active, total, inFlight int64
-	var inputToday, outputToday, centsToday, centsMonth int64
-	var byModel []byte
-	err := s.pool.QueryRow(r.Context(), `
-		WITH a AS (
-			SELECT COUNT(*) FILTER (WHERE status = 'working') AS active,
-			       COUNT(*) AS total
-			FROM agents WHERE status <> 'archived' OR status IS NULL
-		), msgs AS (
-			SELECT (SELECT COUNT(*) FROM agent_inbox WHERE status IN ('pending','processing'))
-			     + (SELECT COUNT(*) FROM agent_outbox WHERE status = 'pending') AS in_flight
-		), tc AS (
-			SELECT COALESCE(SUM(input_tokens),0)::bigint AS input_today,
-			       COALESCE(SUM(output_tokens),0)::bigint AS output_today,
-			       COALESCE(SUM(input_usd_cents + output_usd_cents),0)::int AS cents_today
-			FROM agent_turn_costs WHERE finished_at >= date_trunc('day', NOW())
-		), tm AS (
-			SELECT COALESCE(SUM(input_usd_cents + output_usd_cents),0)::int AS cents_month
-			FROM agent_turn_costs WHERE finished_at >= date_trunc('month', NOW())
-		), donut AS (
-			SELECT model, COALESCE(SUM(input_usd_cents + output_usd_cents),0)::int AS cents
-			FROM agent_turn_costs WHERE finished_at >= date_trunc('day', NOW())
-			GROUP BY model
-		)
-		SELECT a.active, a.total, msgs.in_flight, tc.input_today, tc.output_today,
-		       tc.cents_today, tm.cents_month,
-		       COALESCE((SELECT json_agg(row_to_json(donut)) FROM donut), '[]')
-		FROM a, msgs, tc, tm`).Scan(&active, &total, &inFlight, &inputToday,
-		&outputToday, &centsToday, &centsMonth, &byModel)
-	if err != nil {
+	var out dashFleetPulse
+	if err := s.pool.QueryRow(r.Context(), dashFleetPulseSQL).Scan(
+		&out.Running, &out.NeedsHuman, &out.InReview, &out.MergeQueue, &out.Failed24h,
+	); err != nil {
 		writeNoStore(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return err
 	}
-	now := time.Now()
-	start := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
-	daysElapsed := int(math.Ceil(now.Sub(start).Hours() / 24))
-	if daysElapsed < 1 {
-		daysElapsed = 1
-	}
-	daysInMonth := time.Date(now.Year(), now.Month()+1, 0, 0, 0, 0, 0, now.Location()).Day()
-	projection := int64(0)
-	if daysElapsed > 0 {
-		projection = int64(math.Round(float64(centsMonth) / float64(daysElapsed) * float64(daysInMonth)))
-	}
-	var models []map[string]any
-	_ = json.Unmarshal(byModel, &models)
-	outModels := make([]map[string]any, 0, len(models))
-	for _, m := range models {
-		outModels = append(outModels, map[string]any{
-			"model": m["model"], "cents": m["cents"],
-		})
-	}
-	writeNoStore(w, http.StatusOK, map[string]any{
-		"active_agents": active, "total_agents": total, "messages": inFlight,
-		"tokens_today": map[string]int64{"input": inputToday, "output": outputToday},
-		"cost_today_cents": centsToday, "cost_month_projected_cents": projection,
-		"cost_by_model": outModels,
-	})
+	writeNoStore(w, http.StatusOK, out)
 	return nil
 }
 

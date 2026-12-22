@@ -421,7 +421,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request, client *Cl
 	channels := []string{
 		"agent_inbox_new", "agent_outbox_new", "channel_delivery_new",
 		"agent_stop", "tool_event", "agent_status", "agent_turn_cost_new",
-		"scheduled_jobs_change", "webhook_handlers_change",
+		"task_events", "scheduled_jobs_change", "webhook_handlers_change",
 	}
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()

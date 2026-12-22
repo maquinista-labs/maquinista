@@ -44,7 +44,9 @@ func (s *Server) routeDashboard(w http.ResponseWriter, r *http.Request, client *
 	case method == http.MethodGet && path == "/agents/new-catalog":
 		read(s.handleDashNewCatalog)
 		return true
-	case method == http.MethodGet && path == "/kpis":
+	case method == http.MethodGet && (path == "/fleet" || path == "/kpis"):
+		// /kpis is the pre-ADR-0029 name; it now carries the same slimmed
+		// fleet-pulse payload (no cost aggregates) so either client name works.
 		read(s.handleDashKPIs)
 		return true
 	case method == http.MethodGet && path == "/operator":
