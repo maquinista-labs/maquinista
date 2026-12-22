@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useState, useEffect, useRef } from "react";
 import { useQuery } from "@tanstack/react-query";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -10,6 +10,8 @@ import { cn } from "@/lib/utils";
 import { useAgentLive, useAgentStatus, formatElapsed } from "@/lib/use-agent-live";
 import type { LiveToolCall } from "@/lib/use-agent-live";
 import type { ConversationItem } from "@/lib/types";
+import type { SystemPromptEnvelope } from "@/lib/system-prompt";
+import { decodeSystemPromptEnvelope } from "@/lib/system-prompt";
 
 const TOOL_EMOJI: Record<string, string> = {
   bash: "🖥",
@@ -108,6 +110,55 @@ const mdComponents = {
     </blockquote>
   ),
 };
+
+function SystemPromptDisclosure({
+  envelope,
+}: {
+  envelope: SystemPromptEnvelope;
+}) {
+  const [showRaw, setShowRaw] = useState(false);
+  return (
+    <details
+      data-testid="conv-system-prompt"
+      className="w-full max-w-[85%] rounded-2xl border border-border/60 bg-muted/30 px-3 py-2 text-sm"
+    >
+      <summary className="flex cursor-pointer items-center gap-2 text-xs font-medium text-muted-foreground">
+        <span>System prompt</span>
+        <span className="rounded bg-muted/60 px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-wide">
+          {envelope.type}
+        </span>
+      </summary>
+      <div className="mt-2 flex justify-end">
+        <button
+          type="button"
+          data-testid="conv-system-prompt-raw-toggle"
+          aria-pressed={showRaw}
+          onClick={() => setShowRaw((v) => !v)}
+          className="rounded border border-border/60 px-1.5 py-0.5 text-[10px] text-muted-foreground hover:text-foreground"
+        >
+          {showRaw ? "markdown" : "raw"}
+        </button>
+      </div>
+      {showRaw ? (
+        <pre
+          data-testid="conv-system-prompt-raw"
+          className="mt-1 overflow-x-auto whitespace-pre-wrap break-words rounded border border-border/40 bg-foreground/8 p-2 font-mono text-xs"
+        >
+          {envelope.raw}
+        </pre>
+      ) : (
+        <div
+          data-testid="conv-system-prompt-markdown"
+          className="mt-1 text-foreground"
+        >
+          <ReactMarkdown components={mdComponents} remarkPlugins={[remarkGfm]}>
+            {envelope.prompt}
+          </ReactMarkdown>
+        </div>
+      )}
+    </details>
+  );
+}
 
 export function ConversationView(props: Props) {
   const agentId = "agentId" in props ? props.agentId : undefined;
@@ -220,6 +271,24 @@ export function ConversationView(props: Props) {
           if (entry.kind === "db") {
             const it = entry.item;
             if (it.kind === "inbox") {
+              const envelope = decodeSystemPromptEnvelope(it.excerpt);
+              if (envelope) {
+                // Session-opening prompt — collapsed disclosure, prose by
+                // default, escaped wire envelope reachable behind "raw".
+                return (
+                  <motion.div
+                    key={`db-inbox-${it.id}`}
+                    data-testid={`conv-bubble-${it.id}`}
+                    className="flex w-full justify-start"
+                    initial={{ opacity: 0, y: 6 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0 }}
+                    transition={{ type: "spring", stiffness: 380, damping: 30, delay: Math.min(index * 0.04, 0.3) }}
+                  >
+                    <SystemPromptDisclosure envelope={envelope} />
+                  </motion.div>
+                );
+              }
               // User message — compact, right-aligned, no bubble chrome
               return (
                 <motion.div
