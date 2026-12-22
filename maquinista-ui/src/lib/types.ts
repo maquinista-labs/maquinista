@@ -6,6 +6,7 @@ export type AgentStatus =
   | "running"
   | "working"
   | "spawning"
+  | "provisioning"
   | "idle"
   | "stopped"
   | "failed"

@@ -60,6 +60,12 @@ func main() {
 	log.SetPrefix("guest-agent: ")
 	log.SetFlags(log.Lmicroseconds)
 
+	// MAQ-463: make a broken rootfs loud on the serial console at boot rather
+	// than only when the host's readiness probe or a later exec reveals it.
+	if _, err := os.Stat("/bin/sh"); err != nil {
+		log.Printf("WARNING: /bin/sh missing or unusable at boot: %v", err)
+	}
+
 	// P4-6 egress: start the loopback forwarder before anything can need
 	// it. A failure to start is logged inside startEgressForwarder and must
 	// NOT take PID 1 down — the guest stays fully operable (exec/PTY/
@@ -128,6 +134,10 @@ func handleExec(cfd int) {
 	}
 	cmd.Stderr = cmd.Stdout // merge — host sees one interleaved stream
 	if err := cmd.Start(); err != nil {
+		// MAQ-463: a missing /bin/sh (torn rootfs copy) used to surface only
+		// as a per-tick reconcile failure. Make the boot-time cause explicit
+		// both on the serial console and on the exec channel.
+		log.Printf("exec start failed for %q: %v", cmdline, err)
 		fmt.Fprintf(f, "start: %v\n__EXIT__:-1\n", err)
 		return
 	}

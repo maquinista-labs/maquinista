@@ -5,11 +5,15 @@
 package firecracker
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -188,25 +192,149 @@ func (l *firecrackerLauncher) Restore(spec RestoreSpec) (VMProcess, error) {
 	}
 }
 
-// materializeDisk gives the VM its own writable copy of the rootfs image.
+// materializeDisk gives the VM its own writable copy of a SEALED rootfs image.
 // Booting the shared base rw means concurrent VMs journal-replay the same
 // ext4 — the second mount sees mid-replay metadata and symlinks like
 // /bin/sh resolve to garbage (ENOENT on every guest exec). One sparse copy
 // per VM boot isolates journals at the cost of a few hundred MB of real
 // blocks; stale copies are removed before the copy and by Stop().
+//
+// MAQ-463: the copy is fingerprinted against its source. A copy taken while
+// the base was being rewritten could still differ from the image the guest
+// expects (the 21/12 coordinator booted a fresh copy whose /bin/sh was gone),
+// so a changed source or a divergent copy is refused BEFORE a VM boots.
 func (l *firecrackerLauncher) materializeDisk(runDir string) (string, error) {
 	base, err := l.rootfs()
 	if err != nil {
 		return "", err
 	}
+	before, err := os.Stat(base)
+	if err != nil {
+		return "", fmt.Errorf("stat rootfs %s: %w", base, err)
+	}
 	disk := filepath.Join(runDir, "disk.img")
 	if err := os.Remove(disk); err != nil && !os.IsNotExist(err) {
 		return "", fmt.Errorf("stale disk %s: %w", disk, err)
 	}
-	if out, err := exec.Command("cp", "--sparse=always", base, disk).CombinedOutput(); err != nil {
-		return "", fmt.Errorf("disk copy %s -> %s: %w: %s", base, disk, err, out)
+	if err := copyRootfs(base, disk); err != nil {
+		return "", err
+	}
+
+	// The base must not have moved while cp read it. A writer mid-rewrite
+	// changes the inode's mtime/size; refuse the copy instead of booting a
+	// torn image. (Fingerprint equality below catches the remaining cases.)
+	after, err := os.Stat(base)
+	if err != nil {
+		_ = os.Remove(disk)
+		return "", fmt.Errorf("stat rootfs %s after copy: %w", base, err)
+	}
+	if !sameFileVersion(before, after) {
+		_ = os.Remove(disk)
+		return "", fmt.Errorf("rootfs %s changed while copying (size %d->%d, mtime %s->%s) — refusing an unsealed base",
+			base, before.Size(), after.Size(), before.ModTime(), after.ModTime())
+	}
+
+	sourceFP, err := fileSHA256(base)
+	if err != nil {
+		_ = os.Remove(disk)
+		return "", fmt.Errorf("fingerprint rootfs %s: %w", base, err)
+	}
+	copyFP, err := fileSHA256(disk)
+	if err != nil {
+		_ = os.Remove(disk)
+		return "", fmt.Errorf("fingerprint disk copy %s: %w", disk, err)
+	}
+	if copyFP != sourceFP {
+		_ = os.Remove(disk)
+		return "", fmt.Errorf("disk copy %s fingerprint %s diverges from sealed rootfs %s fingerprint %s",
+			disk, copyFP, base, sourceFP)
+	}
+
+	// A source touched during the fingerprint pass is not a sealed snapshot.
+	final, err := os.Stat(base)
+	if err != nil || !sameFileVersion(before, final) {
+		_ = os.Remove(disk)
+		return "", fmt.Errorf("rootfs %s changed during fingerprinting — refusing a torn copy", base)
+	}
+
+	// Optional build-time seal: scripts/mkrootfs.sh writes <rootfs>.sha256.
+	// When present it is the authority (a replaced/corrupt base is refused).
+	if err := verifyRootfsManifest(base, sourceFP); err != nil {
+		_ = os.Remove(disk)
+		return "", err
 	}
 	return disk, nil
+}
+
+// copyRootfs makes the sparse per-VM copy. GNU cp keeps holes sparse; a
+// minimal/BusyBox cp without --sparse=always gets one plain-cp retry (still
+// correct, just less space-efficient) instead of failing a boot on a missing
+// option.
+func copyRootfs(base, disk string) error {
+	out, err := exec.Command("cp", "--sparse=always", base, disk).CombinedOutput()
+	if err == nil {
+		return nil
+	}
+	msg := strings.ToLower(string(out) + " " + err.Error())
+	if !strings.Contains(msg, "unrecognized option") &&
+		!strings.Contains(msg, "invalid option") &&
+		!strings.Contains(msg, "illegal option") {
+		return fmt.Errorf("disk copy %s -> %s: %w: %s", base, disk, err, out)
+	}
+	// A minimal cp rejected only the sparse flag; retry without it.
+	_ = os.Remove(disk)
+	out2, err2 := exec.Command("cp", base, disk).CombinedOutput()
+	if err2 == nil {
+		return nil
+	}
+	return fmt.Errorf("disk copy %s -> %s: %w: %s; plain-cp fallback: %v: %s",
+		base, disk, err, out, err2, out2)
+}
+
+// sameFileVersion reports whether two stats describe the same, unmodified
+// file. mtime+size catch an in-place rewrite; SameFile catches replacement.
+func sameFileVersion(a, b os.FileInfo) bool {
+	return a.Size() == b.Size() &&
+		a.ModTime().Equal(b.ModTime()) &&
+		os.SameFile(a, b)
+}
+
+// fileSHA256 streams a file's fingerprint (sparse holes read as zeroes).
+func fileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// verifyRootfsManifest checks the optional <rootfs>.sha256 seal produced by
+// mkrootfs.sh. No manifest means legacy assets (the source-vs-copy fingerprint
+// above still applies); a present but unreadable/mismatched seal is fatal.
+func verifyRootfsManifest(base, sourceFP string) error {
+	manifest := base + ".sha256"
+	data, err := os.ReadFile(manifest)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read rootfs seal %s: %w", manifest, err)
+	}
+	fields := strings.Fields(string(data))
+	if len(fields) == 0 {
+		return fmt.Errorf("rootfs seal %s is empty", manifest)
+	}
+	want := strings.ToLower(fields[0])
+	if want != sourceFP {
+		return fmt.Errorf("rootfs %s fingerprint %s does not match its seal %s (%s) — refusing to boot an unsealed base",
+			base, sourceFP, manifest, want)
+	}
+	return nil
 }
 
 // Launch boots one VM and waits until the FC process accepts its API socket.

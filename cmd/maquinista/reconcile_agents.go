@@ -19,9 +19,15 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/git"
 	"github.com/maquinista-labs/maquinista/internal/mailbox"
 	"github.com/maquinista-labs/maquinista/internal/memory"
+	"github.com/maquinista-labs/maquinista/internal/pipeline"
 	"github.com/maquinista-labs/maquinista/internal/sandbox"
 	"github.com/maquinista-labs/maquinista/internal/state"
 )
+
+// respawnBreakerLimit is the number of consecutive failed reconcile respawns
+// after which the row is parked dead instead of being retried every 5s
+// (MAQ-463). Success resets the counter; an explicit resume clears it too.
+const respawnBreakerLimit = 5
 
 // reconcileAgentPanes walks every persistent agent (role='user',
 // task_id IS NULL, status live) and ensures each has a running tmux
@@ -49,9 +55,11 @@ func reconcileAgentPanes(ctx context.Context, cfg *config.Config, pool *pgxpool.
 	}
 	// Respawn persistent user agents whose pane is absent. stop_requested
 	// filters out agents the operator explicitly `agent kill`-ed — those
-	// stay parked. Status is widened to 'stopped' because `maquinista
-	// stop` parks rows that way (see agent.KillAll). status='archived'
-	// and 'dead' are permanent terminal states — skipped.
+	// stay parked. `stopped` is deliberately NOT selected (MAQ-463): it is
+	// user intent, not a crash to heal. Rows reconcile owns are either live
+	// states or the explicit `provisioning` state used by dashboard spawn,
+	// `agent add`, and the daemon-restart park (agent.KillAll). status
+	// 'archived'/'dead' are permanent terminal states — skipped.
 	rows, err := pool.Query(ctx, `
 		SELECT id, COALESCE(cwd,''), COALESCE(tmux_window,''), COALESCE(runner_type,''),
 		       COALESCE(session_id,''),
@@ -62,10 +70,10 @@ func reconcileAgentPanes(ctx context.Context, cfg *config.Config, pool *pgxpool.
 		  AND task_id IS NULL
 		  AND stop_requested = FALSE
 		  AND (
-		        status IN ('running','idle','working','stopped')
+		        status IN ('running','idle','working','provisioning')
 		        -- 'spawning' rows whose last_seen is stale mean the spawn process
-		        -- died mid-flight; treat them like 'stopped' so reconcile can
-		        -- recover. Fresh 'spawning' rows (last_seen < 60s ago) are
+		        -- died mid-flight; treat them like 'provisioning' so reconcile
+		        -- can recover. Fresh 'spawning' rows (last_seen < 60s ago) are
 		        -- skipped — another goroutine is actively creating the window.
 		        OR (status = 'spawning' AND last_seen < NOW() - INTERVAL '60 seconds')
 		      )
@@ -173,6 +181,7 @@ func reconcileAgentPanes(ctx context.Context, cfg *config.Config, pool *pgxpool.
 		}
 		if err := respawnAgent(ctx, cfg, pool, botState, defaultCWD, a.ID, a.CWD, a.RunnerType, a.SessionID, a.WorkspaceScope, a.RepoRoot, prov); err != nil {
 			log.Printf("reconcile: respawn %s: %v", a.ID, err)
+			recordRespawnFailure(ctx, pool, a.ID, err)
 			continue
 		}
 		respawned++
@@ -203,27 +212,30 @@ func adoptLiveAgent(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool,
 	_ = botState.Save(filepath.Join(cfg.MaquinistaDir, "state.json"))
 }
 
-// promoteAdoptedAgent marks a parked agent live again once its pane is
-// proven up. The reconcile query deliberately includes status='stopped'
-// so daemon restarts can re-adopt parked panes, but the attach-alive
-// path used to leave the row 'stopped' — the sidecar manager only boots
-// sidecars for running/idle/working agents, so the adopted instance
-// served nobody until a human flipped the status (observed 04/12 with
-// the firecracker E2E stack: VM alive, agent unreachable). Mirrors the
-// respawn path's status write, restricted to rows that are actually
-// parked so already-running agents keep their catch-up epoch untouched.
+// promoteAdoptedAgent marks a provisioning/spawning agent live again once its
+// pane is proven up. The reconcile query never selects `stopped` rows
+// (MAQ-463: stop is user intent), so neither does this promotion — leave a
+// stopped row stopped even if some other path proved a substrate instance
+// alive; explicit resume owns that transition. The attach-alive path used to
+// leave an eligible row parked — the sidecar manager only boots sidecars for
+// running/idle/working agents, so the adopted instance served nobody until a
+// human flipped the status (observed 04/12 with the firecracker E2E stack: VM
+// alive, agent unreachable). Mirrors the respawn path's status write,
+// restricted to rows that are actually parked so already-running agents keep
+// their catch-up epoch untouched.
 func promoteAdoptedAgent(ctx context.Context, pool *pgxpool.Pool, agentID string) {
 	upCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	ct, err := pool.Exec(upCtx, `
 		UPDATE agents
-		SET status = 'running', last_seen = NOW(), started_at = NOW()
-		WHERE id = $1 AND status = 'stopped'
+		SET status = 'running', last_seen = NOW(), started_at = NOW(),
+		    respawn_failures = 0, respawn_failed_at = NULL
+		WHERE id = $1 AND status IN ('provisioning','spawning')
 	`, agentID)
 	if err != nil {
 		log.Printf("reconcile: promote adopted agent %s: %v", agentID, err)
 	} else if ct.RowsAffected() > 0 {
-		log.Printf("reconcile: %s pane proven live (adopted); status stopped -> running", agentID)
+		log.Printf("reconcile: %s pane proven live (adopted); status -> running", agentID)
 	}
 }
 
@@ -415,17 +427,18 @@ func respawnAgent(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, b
 	}
 
 	// Publish the new tmux_window and mark the pane live. This is the one
-	// status write reconcile owns: the pane was just proven up, and a row
-	// left 'stopped' here leaves the monitor blind until a human flips it
-	// (observed 01/10). Operator intent is respected upstream — rows with
-	// stop_requested=TRUE never reach this function. started_at refreshes
-	// the pane epoch for binding/discovery logic.
+	// status write reconcile owns: the pane was just proven up, and leaving
+	// it non-live here blinds the monitor until a human flips it (observed
+	// 01/10). Operator intent is respected upstream — stopped rows are never
+	// selected and rows with stop_requested=TRUE never reach this function.
+	// started_at refreshes the pane epoch for binding/discovery logic.
 	upCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	if _, err := pool.Exec(upCtx, `
 		UPDATE agents
 		SET tmux_window = $2, last_seen = NOW(),
-		    status = 'running', started_at = NOW()
+		    status = 'running', started_at = NOW(),
+		    respawn_failures = 0, respawn_failed_at = NULL
 		WHERE id = $1
 	`, agentID, windowID); err != nil {
 		return fmt.Errorf("update agents: %w", err)
@@ -445,6 +458,47 @@ func respawnAgent(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, b
 		_ = botState.Save(filepath.Join(cfg.MaquinistaDir, "state.json"))
 	}
 	return nil
+}
+
+// recordRespawnFailure is the per-agent churn breaker (MAQ-463). The
+// increment and the terminal transition are one atomic UPDATE so overlapping
+// reconcile passes cannot both trip it; only the pass that actually flips the
+// row to dead emits the alert. Once dead the row leaves the reconcile query,
+// so attempt six cannot happen without an explicit heal/resume. Rows that
+// became terminal or operator-stopped while the attempt was in flight are
+// left alone — a failed spawn must never overwrite user intent with `dead`.
+func recordRespawnFailure(ctx context.Context, pool *pgxpool.Pool, agentID string, cause error) {
+	upCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	var failures int
+	var status string
+	err := pool.QueryRow(upCtx, `
+		UPDATE agents
+		SET respawn_failures = respawn_failures + 1,
+		    respawn_failed_at = NOW(),
+		    status = CASE WHEN respawn_failures + 1 >= $2 THEN 'dead' ELSE status END
+		WHERE id = $1
+		  AND status NOT IN ('dead','stopped','archived')
+		  AND stop_requested = FALSE
+		RETURNING respawn_failures, status
+	`, agentID, respawnBreakerLimit).Scan(&failures, &status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return // already terminal / stopped — nothing to count or alert
+	}
+	if err != nil {
+		log.Printf("reconcile: record respawn failure for %s: %v", agentID, err)
+		return
+	}
+	if status != "dead" || failures < respawnBreakerLimit {
+		return
+	}
+	log.Printf("reconcile: respawn breaker tripped for %s after %d consecutive failures — marked dead, attempts stopped (last error: %v)",
+		agentID, failures, cause)
+	notifyCtx, notifyCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer notifyCancel()
+	pipeline.Notifyf(notifyCtx, pool,
+		"🆘 Agent respawn breaker tripped — %s: %d consecutive reconcile respawns failed; the row is now `dead` and will not be retried. Last error: %v. Heal the spawn path, then resume the agent explicitly (`maquinista agent spawn %s`).",
+		agentID, failures, cause, agentID)
 }
 
 // injectResumeCatchup reads the agent's started_at timestamp, builds a
@@ -541,9 +595,9 @@ func stringOrEmpty(p *string) string {
 // substrate level: legs retired before the retire path learned to tear
 // VMs down, rows `maquinista stop` deletes outright, and anything the
 // in-memory registry lost across a daemon restart. Plain 'stopped' rows
-// are never touched: that status is the mid-spawn window and the restart
-// park the reconcile/adoption passes own (a stopped user row with a live
-// VM is exactly what adoptLiveAgent re-binds). Best-effort and idempotent:
+// are never touched: that status is user intent (MAQ-463), not a restart
+// park. The daemon-stop park is `provisioning`, and an explicit resume
+// flips stopped to provisioning before reconcile boots it. Best-effort and idempotent:
 // Destroy on a no-longer-booted id is a no-op, so the sweep races the
 // retire path's own teardown safely.
 //

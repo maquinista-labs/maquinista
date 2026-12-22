@@ -10,6 +10,7 @@ import (
 	"syscall"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/maquinista-labs/maquinista/internal/config"
 	"github.com/maquinista-labs/maquinista/internal/gateway"
 	"github.com/maquinista-labs/maquinista/internal/gh"
 	"github.com/maquinista-labs/maquinista/internal/pipeline"
@@ -49,7 +50,7 @@ var gatewayServeCmd = &cobra.Command{
 			log.Println("gateway: shutdown")
 			cancel()
 		}()
-		cfg := gatewayConfig(gatewayServeAddr)
+		cfg := gatewayConfig(pool, gatewayServeAddr)
 		cfg.OperatorActions = operatorActionDeps(pool, "dashboard", nil, "", nil)
 		log.Printf("gateway: listening on %s", cfg.Addr)
 		return gateway.Run(ctx, pool, cfg)
@@ -222,7 +223,7 @@ func runGatewayInProcess(ctx context.Context, p *pgxpool.Pool, addr string, deps
 		return
 	}
 	go func() {
-		cfg := gatewayConfig(addr)
+		cfg := gatewayConfig(p, addr)
 		cfg.OperatorActions = deps
 		log.Printf("gateway: listening on %s", cfg.Addr)
 		if err := gateway.Run(ctx, p, cfg); err != nil && ctx.Err() == nil {
@@ -235,9 +236,27 @@ func runGatewayInProcess(ctx context.Context, p *pgxpool.Pool, addr string, deps
 // identity secret is a separate shared key: the router signs the verified
 // operator identity with it, so holding an mqn_ token alone cannot forge an
 // audit identity.
-func gatewayConfig(addr string) gateway.Config {
+//
+// The sandbox provider is optional: gateway serve is a useful surface even
+// when .env is incomplete. Without it, dashRespawn still flips the row to
+// provisioning but cannot tear down a live VM leg first (MAQ-463); the log
+// line names the degraded path.
+func gatewayConfig(pool *pgxpool.Pool, addr string) gateway.Config {
 	cfg := gateway.DefaultConfig(addr)
 	cfg.IdentitySecret = strings.TrimSpace(os.Getenv("MAQUINISTA_GATEWAY_IDENTITY_SECRET"))
+	mainCfg, err := config.Load()
+	if err != nil {
+		log.Printf("gateway: config load failed, respawn will skip substrate teardown: %v", err)
+		return cfg
+	}
+	prov, perr := sandboxProvider(mainCfg, pool)
+	if perr != nil {
+		log.Printf("gateway: sandbox provider unavailable, respawn will skip substrate teardown: %v", perr)
+		return cfg
+	}
+	cfg.KillLeg = func(agentID, windowID string) error {
+		return teardownAgentLeg(prov, mainCfg.TmuxSessionName, agentID, windowID)
+	}
 	return cfg
 }
 

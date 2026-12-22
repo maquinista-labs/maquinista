@@ -109,15 +109,14 @@ type Config struct {
 
 // liveAgentStatusSQL is the set of agents.status values that mean "a pane
 // is actually working this task". `stopped` is deliberately excluded
-// (MAQ-18): SpawnFresh pre-registers the row as 'stopped' and only flips
-// it to 'running' once the tmux window exists (agentspawn.SpawnFresh),
-// the sidecar marks rows 'stopped' when a window vanishes mid-drive
-// (sidecar.Manager), and `maquinista stop` parks rows that way — in all
-// three the pane is gone, so the row must never wedge a task. The
-// dashboard "stopped + empty tmux_window = needs provisioning" state is
-// reachable only for role='user' + task_id IS NULL rows
-// (reconcileAgentPanes), so it cannot collide with the task-scoped rows
-// this package reasons about.
+// (MAQ-18): task-scoped SpawnFresh pre-registers its row as 'stopped' and
+// only flips it to 'running' once the pane exists
+// (agentspawn.SpawnFresh), and the sidecar marks rows 'stopped' when a
+// window vanishes mid-drive (sidecar.Manager). In both cases the pane is
+// gone, so the row must never wedge a task. Persistent rows use the
+// explicit `provisioning` boot state instead (MAQ-463: `stopped` there is
+// user intent, and reconcile never revives it); this package only reasons
+// about task-scoped rows, whose BOOT transient remains `stopped`.
 const liveAgentStatusSQL = `'running','idle','working','spawning'`
 
 // LiveAgentStatusSQL exposes the liveness predicate as a SQL list literal
@@ -133,8 +132,9 @@ func LiveAgentStatusSQL() string { return liveAgentStatusSQL }
 // task-scoped agent row — before ReapStaleClaims releases it back to
 // 'ready'. The bound is what keeps the reaper away from fresh claims:
 // DispatchOne commits 'claimed' BEFORE EnsureAgent inserts the agent row,
-// and that row itself starts life as 'stopped' for up to ~15s
-// (SpawnFresh's ready-wait). Both windows are far shorter than this.
+// and that task-scoped row itself starts life as 'stopped' for up to ~15s
+// (SpawnFresh's ready-wait; persistent rows use `provisioning`, MAQ-463).
+// Both windows are far shorter than this.
 const staleClaimBoundSQL = `INTERVAL '5 minutes'`
 
 // Run drives the task-scheduler loop until ctx is cancelled.
@@ -309,11 +309,11 @@ func LogBlockedReadyTasks(ctx context.Context, pool *pgxpool.Pool) (int, error) 
 // staleClaimBoundSQL — the mid-flight death case: implementor pane
 // vanishes, the sidecar parks the row at 'stopped', and the task would
 // otherwise sit 'claimed' forever with nobody working it. The claimed_at
-// bound keeps the reaper away from fresh claims, whose agent row does not
-// exist yet (claimed is committed before EnsureAgent) or is still in
-// SpawnFresh's 'stopped' pre-registration phase. Agent rows themselves
-// are left alone: DispatchOne's claim-TX release handles them when the
-// task is re-claimed.
+// bound keeps the reaper away from fresh claims, whose task-scoped agent
+// row does not exist yet (claimed is committed before EnsureAgent) or is
+// still in SpawnFresh's 'stopped' pre-registration phase (persistent rows
+// are never task-scoped). Agent rows themselves are left alone:
+// DispatchOne's claim-TX release handles them when the task is re-claimed.
 func ReapStaleClaims(ctx context.Context, pool *pgxpool.Pool) (int, error) {
 	rows, err := pool.Query(ctx, `
 		UPDATE tasks t

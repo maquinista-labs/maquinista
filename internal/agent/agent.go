@@ -306,16 +306,24 @@ func KillAll(pool *pgxpool.Pool, tmuxSession string) error {
 			}
 			continue
 		}
-		// Persistent user agents: preserve the row. The tmux window is
-		// about to die with the session; mark status='stopped' and
-		// clear tmux_window so the startup reconcile respawns cleanly.
+		// Persistent user agents: preserve the row. The instance is about
+		// to die with the daemon; mark status='provisioning' so the startup
+		// reconcile respawns cleanly. `stopped` is reserved for user intent
+		// (MAQ-463) and must never be revived by a reconcile tick; the
+		// explicit daemon stop is a restart park, hence provisioning.
+		//
+		// Only rows a daemon restart should actually boot are rewritten:
+		// stopped/archived/dead rows are user intent or terminal state, so
+		// their status AND stop_requested survive the stop/start cycle. A
+		// blanket UPDATE here resurrected deliberately stopped agents.
 		if _, err := pool.Exec(context.Background(), `
 			UPDATE agents
-			SET status = 'stopped',
+			SET status = 'provisioning',
 			    tmux_window = '',
 			    last_seen = NOW(),
 			    stop_requested = FALSE
 			WHERE id = $1
+			  AND status IN ('running','idle','working','spawning')
 		`, a.ID); err != nil {
 			fmt.Printf("warning: park persistent agent %s: %v\n", a.ID, err)
 		}
