@@ -150,6 +150,25 @@ origin delivery.
 This means the dashboard shows agent responses immediately once the outbox
 row exists, even if the relay and dispatcher are not running.
 
+## A2A send and task delegation (MAQ-449)
+
+Besides the relay's outbox mention fanout, agents (notably the coordinator)
+can dispatch immediately through two typed surfaces:
+
+- `a2a.SendToAgent(from, to, text, externalMsgID)` inserts one `agent_inbox`
+  row with `from_kind='agent'`, `origin_channel='a2a'` on a `kind='a2a'`
+  conversation. The external message id is the idempotency key; a replay
+  returns the original row. The same `a2a.GuardDelivery` pair cap applies.
+- `a2a.DelegateTask` (CLI: `maquinista delegate --to <handle> --task <id>`)
+  requires the sender's `allow_delegation=true`, makes the target the task's
+  durable `owner_agent_id` (refusing a different existing owner), sends the
+  task id in the A2A text, and records a `delegation` `task_context` row. The
+  coordinator discovers candidates with `maquinista agents --json`.
+
+Task progress is not an A2A message loop: the origin projector writes the
+lifecycle transitions back to the task's origin thread (see
+[pipeline.md](pipeline.md)).
+
 ## A2A loop guard (ADR-0012 F-3 / S-2a)
 
 A2A deliveries from one agent to another (relay mention fanout with
