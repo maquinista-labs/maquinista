@@ -160,20 +160,27 @@ can dispatch immediately through two typed surfaces:
   conversation. The external message id is the idempotency key; a replay
   returns the original row. The same `a2a.GuardDelivery` pair cap applies.
 - `a2a.DelegateTask` (CLI: `maquinista delegate --to <handle> --task <id>`)
-  requires the sender's `allow_delegation=true`, makes the target the task's
-  durable `owner_agent_id` (refusing a different existing owner), sends the
-  task id in the A2A text, and records a `delegation` `task_context` row. The
-  owner claim, inbox delivery, and audit row are one transaction: a failed
-  send rolls the claim back (no owner without a delivered hand-off), and the
-  task row's `FOR UPDATE` lock makes concurrent claims converge on one
-  winner (`ErrTaskOwned` for the loser). Terminal tasks and tasks whose PR is
-  already merged/closed are refused (`ErrTaskTerminal`) rather than reopened
-  through delegation. The coordinator discovers candidates with `maquinista
-  agents --json`.
+  requires the sender's `allow_delegation=true`, accepts only a fresh,
+  unclaimed `ready` task, makes the target the task's durable
+  `owner_agent_id` (refusing a different existing owner), sends the task id in
+  the A2A text, and records a `delegation` `task_context` row. The owner stamp
+  lands only after the inbox delivery exists: a failed send leaves no owner to
+  roll back, and a task pre-stamped with `--owner-agent` has that stamp
+  released when no prior delivery exists. The task row's `FOR UPDATE` lock
+  makes concurrent claims converge on one winner (`ErrTaskOwned` for the
+  loser). Terminal tasks and tasks whose PR is already merged/closed are
+  refused (`ErrTaskTerminal`) rather than reopened through delegation, and an
+  in-flight/claimed task is refused (`ErrTaskNotReady`). Both endpoints are
+  canonicalized, so a handle keys the gate, conversation, loop guard, and
+  audit row exactly like the id-keyed relay rows. The coordinator discovers
+  candidates with `maquinista agents --json`.
 
 Owner-addressed `ready` tasks are reserved for this hand-off: the task
 scheduler's claim pass skips them (and journals the skip), so the specialist
-that received the A2A message is not raced by an autonomous implementor.
+that received the A2A message is not raced by an autonomous implementor. An
+explicit requeue/reopen clears the live owner; the liveness belt then keys the
+reserved row on its recorded delegation delivery rather than excluding it, so
+a hand-off that never lands still becomes loud.
 
 Task progress is not an A2A message loop: the origin projector writes the
 lifecycle transitions back to the task's origin thread (see

@@ -661,7 +661,7 @@ func fixerEpisodeSuperseded(ctx context.Context, pool *pgxpool.Pool, taskID stri
 // reset. Guarded on the status: a raced transition writes nothing.
 func requeueFixerEpisodeTx(ctx context.Context, tx pgx.Tx, taskID string) error {
 	tag, err := tx.Exec(ctx, `
-		UPDATE tasks SET status = 'ready', claimed_by = NULL, claimed_at = NULL
+		UPDATE tasks SET status = 'ready', claimed_by = NULL, claimed_at = NULL, owner_agent_id = NULL
 		WHERE id = $1 AND status = 'changes_requested'
 	`, taskID)
 	if err != nil {

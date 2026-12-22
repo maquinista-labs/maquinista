@@ -321,3 +321,61 @@ func TestLiveness_ReadyTaskNoAgentFires(t *testing.T) {
 		t.Fatalf("alerts = %d, want 1", got)
 	}
 }
+
+// TestLiveness_DelegationStallIsNotExcluded pins the owner-addressed case:
+// a delegated ready task has no task-scoped agent for its whole lifetime, so
+// the belt must key on the recorded A2A hand-off rather than skip the row.
+// A fresh hand-off stays silent; an old or never-recorded one fires.
+func TestLiveness_DelegationStallIsNotExcluded(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	execOK(t, pool, `
+		INSERT INTO agents (id, tmux_session, tmux_window)
+		VALUES ('stall-owner', 's', 'w')
+	`)
+
+	// Owned but no delegation delivery was ever recorded.
+	seedLivenessTask(t, pool, "lv-own-nodel", "uuid-lv-own-nodel", "ready", "2 hours")
+	execOK(t, pool, `UPDATE tasks SET owner_agent_id='stall-owner' WHERE id='lv-own-nodel'`)
+
+	// Fresh hand-off: still inside the bound, the specialist may be picking
+	// it up — silent.
+	seedLivenessTask(t, pool, "lv-own-fresh", "uuid-lv-own-fresh", "ready", "2 hours")
+	execOK(t, pool, `UPDATE tasks SET owner_agent_id='stall-owner' WHERE id='lv-own-fresh'`)
+	execOK(t, pool, `
+		INSERT INTO agent_inbox
+			(agent_id, from_kind, from_id, origin_channel, external_msg_id, content, status)
+		VALUES ('stall-owner', 'agent', 'coordinator', 'a2a',
+		        'delegate:lv-own-fresh:stall-owner', '{"type":"text","text":"work"}'::jsonb, 'pending')
+	`)
+
+	// Old, still-unconsumed hand-off: the sidecar never delivered it.
+	seedLivenessTask(t, pool, "lv-own-stale", "uuid-lv-own-stale", "ready", "2 hours")
+	execOK(t, pool, `UPDATE tasks SET owner_agent_id='stall-owner' WHERE id='lv-own-stale'`)
+	execOK(t, pool, `
+		INSERT INTO agent_inbox
+			(agent_id, from_kind, from_id, origin_channel, external_msg_id, content, status, enqueued_at)
+		VALUES ('stall-owner', 'agent', 'coordinator', 'a2a',
+		        'delegate:lv-own-stale:stall-owner', '{"type":"text","text":"work"}'::jsonb,
+		        'pending', NOW() - interval '2 hours')
+	`)
+
+	// A live task-scoped agent means the owner is working: silent.
+	seedLivenessTask(t, pool, "lv-own-live", "uuid-lv-own-live", "ready", "2 hours")
+	execOK(t, pool, `UPDATE tasks SET owner_agent_id='stall-owner' WHERE id='lv-own-live'`)
+	seedReviewer(t, pool, "reviewer-lv-own-live", "lv-own-live")
+
+	if err := dispatchLivenessPass(ctx, pool, 10*time.Minute); err != nil {
+		t.Fatalf("liveness pass: %v", err)
+	}
+	for id, want := range map[string]int{
+		"lv-own-nodel": 1,
+		"lv-own-fresh": 0,
+		"lv-own-stale": 1,
+		"lv-own-live":  0,
+	} {
+		if got := livenessAlerts(t, pool, id); got != want {
+			t.Errorf("%s alerts = %d, want %d", id, got, want)
+		}
+	}
+}

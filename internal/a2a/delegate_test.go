@@ -401,3 +401,172 @@ func TestDelegateTask_OwnerAddressedTaskIsNotSchedulerClaimed(t *testing.T) {
 		t.Errorf("task = status:%q owner:%q claimed_by:%q, want ready/planner/empty", status, owner, claimedBy)
 	}
 }
+
+func TestDelegateTask_RejectsClaimedOrNonReadyTask(t *testing.T) {
+	pool := delegationSetup(t)
+	ctx := context.Background()
+	cases := []struct {
+		id, status, claimedBy string
+	}{
+		{"t-claimed", "claimed", "impl-1"},
+		{"t-review", "review", ""},
+		{"t-parked", "pending_approval", ""},
+	}
+	for _, tc := range cases {
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO tasks (id, title, status, claimed_by)
+			VALUES ($1, 'In flight', $2, NULLIF($3, ''))
+		`, tc.id, tc.status, tc.claimedBy); err != nil {
+			t.Fatalf("insert %s: %v", tc.id, err)
+		}
+		_, err := DelegateTask(ctx, pool, DelegationRequest{
+			From: "coordinator", To: "planner", TaskID: tc.id,
+		})
+		if !errors.Is(err, ErrTaskNotReady) {
+			t.Errorf("%s (%s/%s): want ErrTaskNotReady, got %v", tc.id, tc.status, tc.claimedBy, err)
+		}
+	}
+}
+
+func TestDelegateTask_PreOwnedSendFailureReleasesOwnerAndKeepsGuardEvent(t *testing.T) {
+	t.Setenv(LoopGuardEnv, "on")
+	t.Setenv(LoopMaxEnv, "1")
+	pool := delegationSetup(t)
+	ctx := context.Background()
+	// The coordinator's documented create path stamps the owner before the
+	// first send. A blocked hand-off must not leave that reservation behind.
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO tasks (id, title, status, owner_agent_id)
+		VALUES ('t-preowned', 'Pre-owned', 'ready', 'planner')
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := DelegateTask(ctx, pool, DelegationRequest{
+		From: "coordinator", To: "planner", TaskID: "t-preowned",
+	})
+	if !errors.Is(err, ErrLoopGuardTripped) {
+		t.Fatalf("want ErrLoopGuardTripped, got %v", err)
+	}
+
+	var owner string
+	if err := pool.QueryRow(ctx,
+		`SELECT COALESCE(owner_agent_id,'') FROM tasks WHERE id='t-preowned'`).Scan(&owner); err != nil {
+		t.Fatal(err)
+	}
+	if owner != "" {
+		t.Errorf("task owner = %q after failed send, want unowned", owner)
+	}
+	var deliveries, guardEvents int
+	if err := pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM agent_inbox
+		WHERE origin_channel='a2a' AND external_msg_id LIKE 'delegate:t-preowned:%'
+	`).Scan(&deliveries); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM agent_inbox
+		WHERE origin_channel='a2a' AND external_msg_id LIKE 'loopguard:delegate:t-preowned:%'
+	`).Scan(&guardEvents); err != nil {
+		t.Fatal(err)
+	}
+	if deliveries != 0 {
+		t.Errorf("delegation deliveries = %d, want 0 after blocked send", deliveries)
+	}
+	if guardEvents != 1 {
+		t.Errorf("loop-guard events = %d, want 1 visible in the timeline", guardEvents)
+	}
+}
+
+func TestDelegateTask_CanonicalizesSenderHandle(t *testing.T) {
+	pool := delegationSetup(t)
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO tasks (id, title, status) VALUES ('t-handle-from', 'Handle from', 'ready')
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	d, err := DelegateTask(ctx, pool, DelegationRequest{
+		From: "COORDINATOR", To: "PLANNER", TaskID: "t-handle-from",
+	})
+	if err != nil {
+		t.Fatalf("DelegateTask via handles: %v", err)
+	}
+
+	var fromID string
+	if err := pool.QueryRow(ctx,
+		`SELECT from_id FROM agent_inbox WHERE id=$1`, d.InboxID).Scan(&fromID); err != nil {
+		t.Fatal(err)
+	}
+	if fromID != "coordinator" {
+		t.Errorf("inbox from_id = %q, want canonical id coordinator", fromID)
+	}
+	var auditAgent string
+	if err := pool.QueryRow(ctx, `
+		SELECT agent_id FROM task_context
+		WHERE task_id='t-handle-from' AND kind='delegation'
+	`).Scan(&auditAgent); err != nil {
+		t.Fatal(err)
+	}
+	if auditAgent != "coordinator" {
+		t.Errorf("delegation audit agent = %q, want canonical id coordinator", auditAgent)
+	}
+}
+
+func TestDelegateTask_RequeueClearsOwnerAndSchedulerClaims(t *testing.T) {
+	pool := delegationSetup(t)
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO tasks (id, title, status, worktree_path)
+		VALUES ('t-requeue', 'Requeue delegated', 'ready', '/tmp/t-requeue')
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DelegateTask(ctx, pool, DelegationRequest{
+		From: "coordinator", To: "planner", TaskID: "t-requeue",
+	}); err != nil {
+		t.Fatalf("DelegateTask: %v", err)
+	}
+
+	// The delegated owner round ends in a needs-human park; the operator
+	// resolves it through the sanctioned requeue transition.
+	if _, err := pool.Exec(ctx, `
+		UPDATE tasks SET status='pending_approval', claimed_by=NULL, claimed_at=NULL
+		WHERE id='t-requeue'
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RequeueTask(pool, "t-requeue", "operator"); err != nil {
+		t.Fatalf("RequeueTask: %v", err)
+	}
+	var owner string
+	if err := pool.QueryRow(ctx,
+		`SELECT COALESCE(owner_agent_id,'') FROM tasks WHERE id='t-requeue'`).Scan(&owner); err != nil {
+		t.Fatal(err)
+	}
+	if owner != "" {
+		t.Fatalf("owner = %q after requeue, want cleared so the scheduler can claim", owner)
+	}
+
+	spawned := false
+	ok, err := taskscheduler.DispatchOne(ctx, pool, taskscheduler.Config{
+		EnsureAgent: func(_ context.Context, _, taskID string) (string, error) {
+			spawned = true
+			id := "impl-" + taskID
+			if _, err := pool.Exec(ctx, `
+				INSERT INTO agents (id, tmux_session, tmux_window, status, task_id)
+				VALUES ($1, 's', $1, 'working', $2)
+			`, id, taskID); err != nil {
+				return "", err
+			}
+			return id, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("DispatchOne: %v", err)
+	}
+	if !ok || !spawned {
+		t.Fatalf("scheduler did not claim requeued task: dispatched=%v spawned=%v", ok, spawned)
+	}
+}

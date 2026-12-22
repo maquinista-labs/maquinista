@@ -47,6 +47,15 @@ func SendToAgent(ctx context.Context, pool *pgxpool.Pool, from, to, text, extern
 		return nil, errors.New("a2a: message text is required")
 	}
 
+	// Canonicalize the sender too: a handle must key the self-send refusal,
+	// conversation, and loop guard the same way the id-keyed relay rows do.
+	canonicalFrom, err := resolveAgentToken(ctx, pool, from)
+	if err != nil {
+		return nil, fmt.Errorf("resolve sender: %w", err)
+	}
+	if canonicalFrom == "" {
+		canonicalFrom = from
+	}
 	canonical, err := resolveAgentToken(ctx, pool, to)
 	if err != nil {
 		return nil, fmt.Errorf("resolve target: %w", err)
@@ -54,7 +63,7 @@ func SendToAgent(ctx context.Context, pool *pgxpool.Pool, from, to, text, extern
 	if canonical == "" {
 		return nil, fmt.Errorf("%w: %q", ErrUnknownAgent, to)
 	}
-	if canonical == from {
+	if canonical == canonicalFrom {
 		return nil, errors.New("a2a: refusing to send to self")
 	}
 	if externalMsgID == "" {
@@ -67,7 +76,7 @@ func SendToAgent(ctx context.Context, pool *pgxpool.Pool, from, to, text, extern
 	}
 	defer tx.Rollback(ctx)
 
-	sent, tripped, err := sendToAgentTx(ctx, tx, from, canonical, text, externalMsgID)
+	sent, tripped, err := sendToAgentTx(ctx, tx, canonicalFrom, canonical, text, externalMsgID)
 	if err != nil {
 		return nil, err
 	}

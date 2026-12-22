@@ -349,7 +349,7 @@ func LogBlockedReadyTasks(ctx context.Context, pool *pgxpool.Pool) (int, error) 
 func ReapStaleClaims(ctx context.Context, pool *pgxpool.Pool) (int, error) {
 	rows, err := pool.Query(ctx, `
 		UPDATE tasks t
-		SET status = 'ready', claimed_by = NULL, claimed_at = NULL
+		SET status = 'ready', claimed_by = NULL, claimed_at = NULL, owner_agent_id = NULL
 		WHERE t.status = 'claimed'
 		  AND t.claimed_at < NOW() - `+staleClaimBoundSQL+`
 		  AND NOT EXISTS (

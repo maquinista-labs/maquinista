@@ -305,7 +305,9 @@ implementor. Owner-addressed `ready` rows (`owner_agent_id` non-empty) are
 skipped by the claim pass and journaled: they are reserved for the
 coordinator's `a2a.DelegateTask` hand-off, so an autonomous implementor can
 never double-dispatch the same ask while the specialist is working it
-(MAQ-449).
+(MAQ-449). The requeue/reopen transitions clear that live owner; delegation
+cannot start on a non-`ready` or already-claimed row, and a failed first
+hand-off releases a pre-set owner, so a reserved row always has a way out.
 
 - worktree guard: the task must have a usable `worktree_path` — SpawnFresh
   does not stat; a bad path fails the spawn with a readable error and
@@ -1171,19 +1173,21 @@ with no live agent and nothing spawning, forever. `dispatchLivenessPass`
 for exactly that: a pipeline task sitting in `ready`/`claimed`/`review`/
 `changes_requested` with NO live agent row and no spawn attempt since the
 last piece of leg activity (anchor = newest of last agent-row start, last
-non-marker `task_context` write, task creation), past the spawn grace
-(`MAQUINISTA_WATCHDOG_SPAWN` — the same window a newborn may legitimately
-take to boot), fires ONE needs-human note on the Pipeline topic. Exactly-once
-per drop episode rides the claimParkFanout anchor-and-marker pattern: the
-single-statement claim inserts a `liveness` marker only when no newer
-marker exists, and any fresh activity re-arms the alarm for the NEXT drop.
+non-marker `task_context` write, task creation, and — for an owner-addressed
+row — the recorded A2A delegation delivery's enqueue/claim/process time),
+past the spawn grace (`MAQUINISTA_WATCHDOG_SPAWN` — the same window a newborn
+may legitimately take to boot), fires ONE needs-human note on the Pipeline
+topic. Exactly-once per drop episode rides the claimParkFanout anchor-and-marker
+pattern: the single-statement claim inserts a `liveness` marker only when no
+newer marker exists, and any fresh activity re-arms the alarm for the NEXT drop.
 Notify-only by design — the auto-recovery is the transitions' job (MAQ-54
 made the silent-success re-arm one); the belt exists so a dropped dispatch
 is loud, not so it becomes a second dispatcher. `ready_to_merge` and the
 terminal/parked states are excluded: waiting for the approve verb there is
-the designed resting state. A `ready` row with a durable `owner_agent_id`
-is also excluded: it is reserved for the coordinator's A2A delegation and
-legitimately has no task-scoped agent (MAQ-449).
+the designed resting state. A `ready` row with a durable `owner_agent_id` is
+NOT excluded: its hand-off is keyed on the recorded delegation delivery, so a
+specialist that never consumed the A2A message (or died after consuming it
+without claiming the task) still fires the belt (MAQ-449).
 
 ## State machine first (recovery flows through transitions)
 

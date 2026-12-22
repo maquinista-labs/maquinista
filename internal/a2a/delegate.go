@@ -33,6 +33,12 @@ var ErrTaskOwned = errors.New("a2a: task already has a different owner")
 // side effect of a hand-off.
 var ErrTaskTerminal = errors.New("a2a: task is in a terminal status")
 
+// ErrTaskNotReady is returned when a delegation names a task that is not a
+// fresh, unclaimed ready row. Delegation owns the hand-off; racing a claim or
+// re-dispatching a task already in flight is refused instead of silently
+// double-dispatching it.
+var ErrTaskNotReady = errors.New("a2a: task is not ready for delegation")
+
 // DelegationRequest is one coordinator -> specialist hand-off.
 type DelegationRequest struct {
 	From          string
@@ -53,17 +59,20 @@ type Delegation struct {
 // DelegateTask dispatches an existing task to a specialist over A2A.
 //
 // It requires the sender's soul to have allow_delegation=true (the coordinator
-// template does). An unowned task becomes owned by the target; a task already
-// owned by a different agent is refused so two specialists cannot silently
-// contend for one ask. Terminal tasks are refused instead of being reopened
-// through this side channel. The A2A text always carries the task id, and a
-// task_context row records the hand-off for the task's audit trail.
+// template does). Only a fresh, unclaimed ready task can be delegated. An
+// unowned task becomes owned by the target; a task already owned by a different
+// agent is refused so two specialists cannot silently contend for one ask.
+// Terminal tasks are refused instead of being reopened through this side
+// channel. The A2A text always carries the task id, and a task_context row
+// records the hand-off for the task's audit trail.
 //
-// Ownership, delivery, and audit are one transaction: a failed send (loop
-// guard, insert, commit) rolls the owner claim back, so a task can never be
-// stamped as owned by an agent that never received the hand-off. The task row
-// is locked FOR UPDATE, which serializes concurrent delegations; the loser
-// re-reads the committed owner and returns ErrTaskOwned.
+// Ownership and delivery are one transaction: the owner stamp lands only after
+// the inbox row exists, so a failed send can never leave a task reserved for an
+// agent that never received the hand-off. A task the coordinator pre-stamped
+// with `--owner-agent` has that stamp released when the first send fails and no
+// prior delivery exists. The task row is locked FOR UPDATE, which serializes
+// concurrent delegations; the loser re-reads the committed owner and returns
+// ErrTaskOwned.
 func DelegateTask(ctx context.Context, pool *pgxpool.Pool, req DelegationRequest) (*Delegation, error) {
 	if pool == nil {
 		return nil, errors.New("a2a: nil pool")
@@ -75,6 +84,16 @@ func DelegateTask(ctx context.Context, pool *pgxpool.Pool, req DelegationRequest
 		return nil, errors.New("a2a: from, to, and task_id are required")
 	}
 
+	// Canonicalize both endpoints: a handle must key the gate, conversation,
+	// self-send refusal, audit row, and loop guard exactly like the id relay
+	// writes. Leaving `from` raw split conversation/guard history by spelling.
+	from, err := resolveAgentToken(ctx, pool, req.From)
+	if err != nil {
+		return nil, fmt.Errorf("resolve sender: %w", err)
+	}
+	if from == "" {
+		from = req.From
+	}
 	canonical, err := resolveAgentToken(ctx, pool, req.To)
 	if err != nil {
 		return nil, fmt.Errorf("resolve target: %w", err)
@@ -82,11 +101,11 @@ func DelegateTask(ctx context.Context, pool *pgxpool.Pool, req DelegationRequest
 	if canonical == "" {
 		return nil, fmt.Errorf("%w: %q", ErrUnknownAgent, req.To)
 	}
-	if canonical == req.From {
+	if canonical == from {
 		return nil, errors.New("a2a: refusing to delegate a task to self")
 	}
 
-	allowed, _, err := delegationGate(ctx, pool, req.From)
+	allowed, _, err := delegationGate(ctx, pool, from)
 	if err != nil {
 		return nil, fmt.Errorf("delegation gate: %w", err)
 	}
@@ -100,16 +119,16 @@ func DelegateTask(ctx context.Context, pool *pgxpool.Pool, req DelegationRequest
 	}
 	defer tx.Rollback(ctx)
 
-	var title, body, status, owner, prState, originChannel, originThread string
+	var title, body, status, owner, claimedBy, prState, originChannel, originThread string
 	var originChat *int64
 	err = tx.QueryRow(ctx, `
 		SELECT title, body, status, COALESCE(owner_agent_id, ''),
-		       COALESCE(pr_state, ''),
+		       COALESCE(claimed_by, ''), COALESCE(pr_state, ''),
 		       COALESCE(origin_channel, ''), origin_chat_id,
 		       COALESCE(origin_thread_id, '')
 		FROM tasks WHERE id = $1
 		FOR UPDATE
-	`, req.TaskID).Scan(&title, &body, &status, &owner, &prState,
+	`, req.TaskID).Scan(&title, &body, &status, &owner, &claimedBy, &prState,
 		&originChannel, &originChat, &originThread)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, fmt.Errorf("%w: %q", ErrTaskNotFound, req.TaskID)
@@ -120,31 +139,11 @@ func DelegateTask(ctx context.Context, pool *pgxpool.Pool, req DelegationRequest
 	if isTerminalTaskStatus(status, prState) {
 		return nil, fmt.Errorf("%w: %s is %s", ErrTaskTerminal, req.TaskID, status)
 	}
+	if !strings.EqualFold(strings.TrimSpace(status), "ready") || claimedBy != "" {
+		return nil, fmt.Errorf("%w: %s is %s (claimed_by %q)", ErrTaskNotReady, req.TaskID, status, claimedBy)
+	}
 	if owner != "" && owner != canonical {
 		return nil, fmt.Errorf("%w: %s is owned by %s", ErrTaskOwned, req.TaskID, owner)
-	}
-	if owner == "" {
-		var claimedOwner string
-		err = tx.QueryRow(ctx, `
-			UPDATE tasks SET owner_agent_id = $2
-			WHERE id = $1 AND (owner_agent_id IS NULL OR owner_agent_id = '')
-			RETURNING owner_agent_id
-		`, req.TaskID, canonical).Scan(&claimedOwner)
-		if errors.Is(err, pgx.ErrNoRows) {
-			// The row lock should make this unreachable, but a write from an
-			// older/foreign path must still lose cleanly rather than claim.
-			var current string
-			if qerr := tx.QueryRow(ctx,
-				`SELECT COALESCE(owner_agent_id, '') FROM tasks WHERE id = $1`,
-				req.TaskID).Scan(&current); qerr != nil {
-				return nil, fmt.Errorf("re-read task owner: %w", qerr)
-			}
-			if current != canonical {
-				return nil, fmt.Errorf("%w: %s is owned by %s", ErrTaskOwned, req.TaskID, current)
-			}
-		} else if err != nil {
-			return nil, fmt.Errorf("stamp task owner: %w", err)
-		}
 	}
 
 	instruction := strings.TrimSpace(req.Instruction)
@@ -174,16 +173,60 @@ func DelegateTask(ctx context.Context, pool *pgxpool.Pool, req DelegationRequest
 		// A retry of the same task -> specialist hand-off is idempotent.
 		msgID = "delegate:" + req.TaskID + ":" + canonical
 	}
-	sent, tripped, err := sendToAgentTx(ctx, tx, req.From, canonical, text, msgID)
+	sent, tripped, err := sendToAgentTx(ctx, tx, from, canonical, text, msgID)
 	if err != nil {
+		// The delivery insert did not land. Roll the tx back first so the
+		// task row lock is released before the cleanup write; then release a
+		// task pre-stamped by `tasks create --owner-agent` when no earlier
+		// delivery for this key exists (the scheduler must be able to reach
+		// a hand-off that never happened).
+		_ = tx.Rollback(ctx)
+		if rerr := releaseOwnerIfNoDelivery(ctx, pool, req.TaskID, owner, msgID); rerr != nil {
+			return nil, fmt.Errorf("%w (release pre-set owner: %v)", err, rerr)
+		}
 		return nil, err
 	}
 	if tripped {
-		// Returning here rolls the owner stamp back with the delivery. The
-		// loop-guard system event is rolled back too: there is no hand-off
-		// to keep visible, and the task remains exactly as it was.
+		// Keep the loop-guard system event so the blocked hand-off is visible
+		// in the dashboard timeline exactly when it strands the task. Commit
+		// it, then release a pre-existing owner if this attempt never
+		// delivered; an unowned task is not stamped until after the send.
+		if cerr := tx.Commit(ctx); cerr != nil {
+			return nil, fmt.Errorf("commit loop guard: %w", cerr)
+		}
+		if rerr := releaseOwnerIfNoDelivery(ctx, pool, req.TaskID, owner, msgID); rerr != nil {
+			return nil, fmt.Errorf("%w: %s -> %s consecutive cap reached (release pre-set owner: %v)",
+				ErrLoopGuardTripped, from, canonical, rerr)
+		}
 		return nil, fmt.Errorf("%w: %s -> %s consecutive cap reached",
-			ErrLoopGuardTripped, req.From, canonical)
+			ErrLoopGuardTripped, from, canonical)
+	}
+
+	// The delivery has landed. Only now stamp ownership: a failed send can
+	// never leave a reserved task behind, and an already-owned row keeps its
+	// owner (the pre-delegation create path).
+	if owner == "" {
+		var claimedOwner string
+		err = tx.QueryRow(ctx, `
+			UPDATE tasks SET owner_agent_id = $2
+			WHERE id = $1 AND (owner_agent_id IS NULL OR owner_agent_id = '')
+			RETURNING owner_agent_id
+		`, req.TaskID, canonical).Scan(&claimedOwner)
+		if errors.Is(err, pgx.ErrNoRows) {
+			// The row lock should make this unreachable, but a write from an
+			// older/foreign path must still lose cleanly rather than claim.
+			var current string
+			if qerr := tx.QueryRow(ctx,
+				`SELECT COALESCE(owner_agent_id, '') FROM tasks WHERE id = $1`,
+				req.TaskID).Scan(&current); qerr != nil {
+				return nil, fmt.Errorf("re-read task owner: %w", qerr)
+			}
+			if current != canonical {
+				return nil, fmt.Errorf("%w: %s is owned by %s", ErrTaskOwned, req.TaskID, current)
+			}
+		} else if err != nil {
+			return nil, fmt.Errorf("stamp task owner: %w", err)
+		}
 	}
 
 	note := fmt.Sprintf("delegated to %s over A2A (conversation %s, inbox %s)",
@@ -195,11 +238,19 @@ func DelegateTask(ctx context.Context, pool *pgxpool.Pool, req DelegationRequest
 		    SELECT 1 FROM task_context
 		    WHERE task_id = $1 AND kind = 'delegation' AND content = $3
 		)
-	`, req.TaskID, req.From, note); err != nil {
+	`, req.TaskID, from, note); err != nil {
+		_ = tx.Rollback(ctx)
+		if rerr := releaseOwnerIfNoDelivery(ctx, pool, req.TaskID, owner, msgID); rerr != nil {
+			return nil, fmt.Errorf("record delegation audit: %w (release pre-set owner: %v)", err, rerr)
+		}
 		return nil, fmt.Errorf("record delegation audit: %w", err)
 	}
 
 	if err := tx.Commit(ctx); err != nil {
+		_ = tx.Rollback(ctx)
+		if rerr := releaseOwnerIfNoDelivery(ctx, pool, req.TaskID, owner, msgID); rerr != nil {
+			return nil, fmt.Errorf("commit delegation: %w (release pre-set owner: %v)", err, rerr)
+		}
 		return nil, fmt.Errorf("commit delegation: %w", err)
 	}
 	return &Delegation{
@@ -208,6 +259,34 @@ func DelegateTask(ctx context.Context, pool *pgxpool.Pool, req DelegationRequest
 		ConversationID: sent.ConversationID,
 		InboxID:        sent.InboxID,
 	}, nil
+}
+
+// releaseOwnerIfNoDelivery releases a pre-existing owner after a failed
+// hand-off, but only when no A2A delivery with this idempotency key exists.
+// A prior successful delegation keeps its owner; a create-time `--owner-agent`
+// stamp whose first send never landed must be released so the scheduler can
+// recover it instead of silently skipping a reserved task forever.
+func releaseOwnerIfNoDelivery(ctx context.Context, pool *pgxpool.Pool, taskID, owner, msgID string) error {
+	if owner == "" {
+		return nil
+	}
+	var delivered bool
+	if err := pool.QueryRow(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM agent_inbox
+			WHERE origin_channel = 'a2a' AND external_msg_id = $1
+		)
+	`, msgID).Scan(&delivered); err != nil {
+		return err
+	}
+	if delivered {
+		return nil
+	}
+	_, err := pool.Exec(ctx, `
+		UPDATE tasks SET owner_agent_id = NULL
+		WHERE id = $1 AND owner_agent_id = $2
+	`, taskID, owner)
+	return err
 }
 
 // isTerminalTaskStatus reports whether a task is past the point where a

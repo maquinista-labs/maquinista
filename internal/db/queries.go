@@ -615,7 +615,10 @@ func RecordFailure(pool *pgxpool.Pool, taskID, agentID, output string) error {
 		UPDATE tasks
 		SET    status     = 'ready',
 		       claimed_by = NULL,
-		       claimed_at = NULL
+		       claimed_at = NULL,
+		       -- A requeue ends the delegated owner round; leaving the
+		       -- stamp would reserve the task for a hand-off that is over.
+		       owner_agent_id = NULL
 		WHERE  id         = $1
 		  AND  claimed_by = $2
 		  AND  attempt    < max_attempts
@@ -651,7 +654,8 @@ func ReclaimStale(pool *pgxpool.Pool, minutes int) (int, error) {
 		UPDATE tasks
 		SET    status     = 'ready',
 		       claimed_by = NULL,
-		       claimed_at = NULL
+		       claimed_at = NULL,
+		       owner_agent_id = NULL
 		WHERE  status     = 'claimed'
 		  AND  claimed_at < NOW() - make_interval(mins => $1)
 	`, minutes)
@@ -858,7 +862,8 @@ func DeleteAgent(pool *pgxpool.Pool, id string) error {
 		UPDATE tasks
 		SET    status     = 'ready',
 		       claimed_by = NULL,
-		       claimed_at = NULL
+		       claimed_at = NULL,
+		       owner_agent_id = NULL
 		WHERE  claimed_by = $1
 		  AND  status     = 'claimed'
 	`, id)
@@ -1376,7 +1381,8 @@ func ApproveTask(pool *pgxpool.Pool, taskID, approvedBy string) error {
 		UPDATE tasks
 		SET    status      = 'ready',
 		       approved_by = $2,
-		       approved_at = NOW()
+		       approved_at = NOW(),
+		       owner_agent_id = NULL
 		WHERE  id     = $1
 		  AND  status = 'pending_approval'
 	`, taskID, approvedBy)
@@ -1422,6 +1428,7 @@ func RequeueTask(pool *pgxpool.Pool, taskID, requeuedBy string) error {
 		SET    status     = 'ready',
 		       claimed_by = NULL,
 		       claimed_at = NULL,
+		       owner_agent_id = NULL,
 		       -- MAQ-339: the spawn-failure ladder is an automated budget; a
 		       -- sanctioned human requeue starts over rather than inheriting a
 		       -- counter and a backoff window from the parked episode.
@@ -1463,6 +1470,7 @@ func RequeueTaskProvisioned(pool *pgxpool.Pool, taskID, requeuedBy, worktree, no
 		       worktree_path = $2,
 		       claimed_by = NULL,
 		       claimed_at = NULL,
+		       owner_agent_id = NULL,
 		       -- MAQ-339: a sanctioned human requeue starts the spawn ladder over.
 		       spawn_failures      = 0,
 		       spawn_backoff_until = NULL
@@ -1496,6 +1504,7 @@ func ReopenFailedTask(pool *pgxpool.Pool, taskID, reopenedBy, note string) (bool
 		SET    status              = 'ready',
 		       claimed_by          = NULL,
 		       claimed_at          = NULL,
+		       owner_agent_id      = NULL,
 		       done_at             = NULL,
 		       attempt             = 0,
 		       spawn_failures      = 0,
@@ -1525,7 +1534,8 @@ func UnclaimTask(pool *pgxpool.Pool, taskID string) error {
 		UPDATE tasks
 		SET    status     = 'ready',
 		       claimed_by = NULL,
-		       claimed_at = NULL
+		       claimed_at = NULL,
+		       owner_agent_id = NULL
 		WHERE  id     = $1
 		  AND  status = 'claimed'
 	`, taskID)
@@ -1551,7 +1561,7 @@ func DraftRelease(pool *pgxpool.Pool, taskID string) error {
 	}
 
 	tag, err := pool.Exec(context.Background(), `
-		UPDATE tasks SET status = $2 WHERE id = $1 AND status = 'draft'
+		UPDATE tasks SET status = $2, owner_agent_id = NULL WHERE id = $1 AND status = 'draft'
 	`, taskID, targetStatus)
 	if err != nil {
 		return fmt.Errorf("releasing draft task: %w", err)
@@ -1568,7 +1578,7 @@ func DraftReleaseAll(pool *pgxpool.Pool, projectID string) (int, error) {
 	// First, move drafts with unmet deps to pending.
 	pool.Exec(context.Background(), `
 		UPDATE tasks
-		SET    status = 'pending'
+		SET    status = 'pending', owner_agent_id = NULL
 		WHERE  status     = 'draft'
 		  AND  project_id = $1
 		  AND  id IN (
@@ -1582,7 +1592,7 @@ func DraftReleaseAll(pool *pgxpool.Pool, projectID string) (int, error) {
 	// Then, move remaining drafts (no unmet deps) to ready.
 	tag, err := pool.Exec(context.Background(), `
 		UPDATE tasks
-		SET    status = 'ready'
+		SET    status = 'ready', owner_agent_id = NULL
 		WHERE  status     = 'draft'
 		  AND  project_id = $1
 	`, projectID)
