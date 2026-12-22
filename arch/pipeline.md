@@ -629,9 +629,12 @@ live reviewer agent:
   "re-dispatched — no new round burned" note instead of the claim.
   Either way the round prompt is built (see **Human PR comments**, below
   — deliberately with NO transaction open, so the gh comment fetch never
-  holds a DB tx) and enqueued in its own tx (`external_msg_id =
-  review:<task>:<round>` dedups). A crash between record and enqueue
-  heals via the prompt pass
+  holds a DB tx) and written in its own tx (`external_msg_id =
+  review:<task>:<round>`). The spawn path UPSERTS the global key so a
+  stale prompt row left by a retired leg is repointed at the fresh
+  reviewer instead of swallowing its prompt. `agents.spawned_round`
+  records the round that leg actually received. A crash between record
+  and enqueue heals via the prompt pass
 - on a `uq_agents_task_live` spawn failure, runs the **stuck-worker
   self-heal (MAQ-14)**: if the blocking live row is the task's worker —
   implementor or healer, the `CompletionRolesSQL` set (the heal queue's
@@ -644,9 +647,16 @@ live reviewer agent:
   heal guards the fixer pass.
 
 **Prompt heal.** A crash between spawn and enqueue leaves a live reviewer
-with no prompt; the heal pass re-enqueues exactly one (dedup'd) on the next
-tick. The heal builds the prompt through the same code as the spawn pass,
-so it carries the human-comment section too.
+with no prompt; the heal pass re-enqueues it on the next tick. The heal
+builds the prompt through the same code as the spawn pass, so it carries
+the human-comment section too. The expected key is derived from the
+reviewer row's `spawned_round`, not the moving `tasks.review_rounds`: a
+reviewer tied to a superseded round is a permanent gap and raises the
+stuck alert immediately. A normal missing prompt may be healed at most
+three consecutive times; at the cap the pass stops enqueueing and writes
+`metadata->'prompt_heal_stuck'` (error log + expected `external_msg_id` +
+the inbox ids/key rows actually present). A fresh reviewer (new agent id)
+starts with a fresh counter.
 
 **Human PR comments (MAQ-16).** When a round prompt is built, dispatch
 fetches the PR's issue comments (`GhRunner.PRComments` — `gh pr view --json

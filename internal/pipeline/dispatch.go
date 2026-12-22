@@ -900,15 +900,7 @@ func recordReviewRound(ctx context.Context, pool *pgxpool.Pool, g GhRunner, agen
 		return round, err
 	}
 	defer tx.Rollback(ctx)
-	_, _, err = mailbox.EnqueueInbox(ctx, tx, mailbox.InboxMessage{
-		AgentID:       agentID,
-		FromKind:      "system",
-		FromID:        "pipeline",
-		OriginChannel: "task",
-		ExternalMsgID: fmt.Sprintf("review:%s:%d", taskID, round),
-		Content:       content,
-	})
-	if err != nil {
+	if err := upsertReviewPromptTx(ctx, tx, agentID, taskID, round, content); err != nil {
 		return round, err
 	}
 	return round, tx.Commit(ctx)
@@ -940,6 +932,9 @@ func dispatchReviewerRound(ctx context.Context, pool *pgxpool.Pool, g GhRunner, 
 		// the retire tx, so the dedup slot is free), no bump, no "round
 		// starting" claim (the round already started once). The PR pickup
 		// marker dedups on the same needle upstream.
+		if err := markReviewerSpawnedRound(ctx, pool, agentID, taskID, round); err != nil {
+			log.Printf("pipeline: dispatch: record spawned round %s/%d: %v", agentID, round, err)
+		}
 		if err := enqueueReviewPrompt(ctx, pool, g, agentID, taskID, round); err != nil {
 			return round, err
 		}
@@ -949,7 +944,13 @@ func dispatchReviewerRound(ctx context.Context, pool *pgxpool.Pool, g GhRunner, 
 		log.Printf("pipeline: dispatch: re-issued reviewer %s for task %s round %d (infrastructure respawn — review_rounds untouched)", agentID, taskID, round)
 		return round, nil
 	}
-	return recordReviewRound(ctx, pool, g, agentID, taskID)
+	round, err = recordReviewRound(ctx, pool, g, agentID, taskID)
+	if round > 0 {
+		if merr := markReviewerSpawnedRound(ctx, pool, agentID, taskID, round); merr != nil {
+			log.Printf("pipeline: dispatch: record spawned round %s/%d: %v", agentID, round, merr)
+		}
+	}
+	return round, err
 }
 
 // reviewerStallReuseRound decides whether a fresh reviewer for task should
@@ -1057,57 +1058,323 @@ func reviewPromptBody(taskID string, round int, criteria, humanComments string) 
 	return body
 }
 
-// promptPass heals the crash-between-spawn-and-enqueue case: a live reviewer
-// whose round's prompt row is missing gets exactly one (dedup'd) re-enqueue.
+// Prompt heal (MAQ-462). The old heal looked only at tasks.review_rounds and
+// re-enqueued forever: when the live reviewer belonged to a different round —
+// or an old prompt row had claimed the (origin_channel, external_msg_id) key —
+// the gap never closed and every dispatch tick logged the same "healing" line
+// while the leg starved to first_token_stall.
+//
+// The heal is now bounded and diagnosable:
+//   - the expected key is derived from the reviewer row's spawned_round, not
+//     just the moving task round; a round skew alerts immediately (a leg tied
+//     to a superseded round cannot be healed by another prompt),
+//   - each missing-prompt gap records one heal attempt per pass, and after
+//     promptHealMax consecutive attempts the heal stops and writes an explicit
+//     metadata alert naming the expected external_msg_id and the inbox ids
+//     actually present,
+//   - a fresh reviewer row (new agent id, or spawned_round reset) has no prior
+//     counters, so a new leg gets a fresh budget.
+const (
+	promptHealKind     = "prompt_heal"
+	promptHealMax      = 3
+	promptHealAlertKey = "prompt_heal_stuck"
+)
+
+// The OR arms are deliberate: a round-skewed reviewer is a permanent gap even
+// when the old round's prompt row still exists, so it must surface without
+// waiting for NOT EXISTS.
 const promptHealSQL = `
-SELECT a.id, t.id, t.review_rounds
+SELECT a.id, t.id,
+       COALESCE(a.spawned_round, t.review_rounds) AS expected_round,
+       t.review_rounds,
+       COALESCE(a.spawned_round, -1)
 FROM tasks t
 JOIN agents a ON a.task_id = t.id AND a.status <> 'dead' AND a.role = '` + reviewerRole + `'
 WHERE t.status = 'review'
   AND t.metadata->>'ticket_issue_id' IS NOT NULL
-  AND NOT EXISTS (
+  AND (
+        (a.spawned_round IS NOT NULL AND a.spawned_round <> t.review_rounds)
+     OR NOT EXISTS (
         SELECT 1 FROM agent_inbox i
         WHERE i.agent_id = a.id
           AND i.origin_channel = 'task'
-          AND i.external_msg_id = 'review:' || t.id || ':' || t.review_rounds)`
+          AND i.external_msg_id = 'review:' || t.id || ':' || COALESCE(a.spawned_round, t.review_rounds)))
+ORDER BY a.id`
+
+type promptGap struct {
+	agentID, taskID string
+	round           int
+	taskRound       int
+	spawnedRound    int // -1 when the agent predates the spawned_round column
+}
+
+func promptGapKey(g promptGap) string {
+	return fmt.Sprintf("review:%s:%d", g.taskID, g.round)
+}
 
 func promptPass(ctx context.Context, pool *pgxpool.Pool, g GhRunner) error {
 	rows, err := pool.Query(ctx, promptHealSQL)
 	if err != nil {
 		return err
 	}
-	type gap struct {
-		agentID, taskID string
-		round           int
-	}
-	var gaps []gap
+	var gaps []promptGap
 	for rows.Next() {
-		var g gap
-		if err := rows.Scan(&g.agentID, &g.taskID, &g.round); err != nil {
+		var gap promptGap
+		if err := rows.Scan(&gap.agentID, &gap.taskID, &gap.round, &gap.taskRound, &gap.spawnedRound); err != nil {
 			rows.Close()
 			return err
 		}
-		gaps = append(gaps, g)
+		gaps = append(gaps, gap)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return err
 	}
 	for _, gap := range gaps {
-		log.Printf("pipeline: dispatch: healing missing review prompt %s round %d", gap.taskID, gap.round)
-		if err := enqueueReviewPrompt(ctx, pool, g, gap.agentID, gap.taskID, gap.round); err != nil {
-			log.Printf("pipeline: dispatch: heal prompt %s: %v", gap.taskID, err)
+		// A new reviewer leg owns a new counter: clear an alert left by the
+		// previous (retired) leg before evaluating this one.
+		if err := resetStalePromptHealAlert(ctx, pool, gap.taskID, gap.agentID); err != nil {
+			log.Printf("pipeline: dispatch: reset prompt-heal alert %s: %v", gap.taskID, err)
+		}
+		key := promptGapKey(gap)
+
+		if gap.spawnedRound >= 0 && gap.spawnedRound != gap.taskRound {
+			if err := alertPromptHealStuck(ctx, pool, gap, key, "round_skew", 0); err != nil {
+				log.Printf("pipeline: dispatch: prompt-heal alert %s: %v", gap.taskID, err)
+			}
+			continue // a prompt for the superseded round cannot unstick this leg
+		}
+
+		heals, err := countPromptHealAttempts(ctx, pool, gap, key)
+		if err != nil {
+			log.Printf("pipeline: dispatch: prompt-heal count %s: %v", gap.taskID, err)
+			continue
+		}
+		if heals >= promptHealMax {
+			if err := alertPromptHealStuck(ctx, pool, gap, key, "heal_exhausted", heals); err != nil {
+				log.Printf("pipeline: dispatch: prompt-heal alert %s: %v", gap.taskID, err)
+			}
+			continue
+		}
+
+		attempt := heals + 1
+		log.Printf("pipeline: dispatch: healing missing review prompt %s round %d (attempt %d/%d, key %s)",
+			gap.taskID, gap.round, attempt, promptHealMax, key)
+		if err := recordPromptHealAttempt(ctx, pool, gap, key); err != nil {
+			log.Printf("pipeline: dispatch: record prompt-heal attempt %s: %v", gap.taskID, err)
+		}
+		inserted, herr := healReviewPrompt(ctx, pool, g, gap.agentID, gap.taskID, gap.round)
+		if herr != nil {
+			log.Printf("pipeline: dispatch: heal prompt %s (key %s): %v", gap.taskID, key, herr)
+		} else if !inserted {
+			log.Printf("pipeline: dispatch: heal prompt %s suppressed — key %s already belongs to another inbox row (see stuck alert)", gap.taskID, key)
+		} else {
+			if err := resetPromptHealBudget(ctx, pool, gap, key); err != nil {
+				log.Printf("pipeline: dispatch: reset prompt-heal budget %s: %v", gap.taskID, err)
+			}
+			continue
+		}
+
+		if attempt >= promptHealMax {
+			if err := alertPromptHealStuck(ctx, pool, gap, key, "heal_exhausted", attempt); err != nil {
+				log.Printf("pipeline: dispatch: prompt-heal alert %s: %v", gap.taskID, err)
+			}
 		}
 	}
 	return nil
 }
 
-func enqueueReviewPrompt(ctx context.Context, pool *pgxpool.Pool, g GhRunner, agentID, taskID string, round int) error {
-	// Build with no transaction open (see recordReviewRound).
-	content, err := json.Marshal(map[string]any{
+func countPromptHealAttempts(ctx context.Context, pool *pgxpool.Pool, gap promptGap, key string) (int, error) {
+	var n int
+	err := pool.QueryRow(ctx, `
+		SELECT count(*) FROM task_context
+		WHERE task_id = $1 AND agent_id = $2 AND kind = $3 AND content = $4
+	`, gap.taskID, gap.agentID, promptHealKind, key).Scan(&n)
+	return n, err
+}
+
+func recordPromptHealAttempt(ctx context.Context, pool *pgxpool.Pool, gap promptGap, key string) error {
+	_, err := pool.Exec(ctx, `
+		INSERT INTO task_context (task_id, agent_id, kind, content)
+		VALUES ($1, $2, $3, $4)
+	`, gap.taskID, gap.agentID, promptHealKind, key)
+	return err
+}
+
+// resetStalePromptHealAlert drops a stuck flag left by a previous reviewer
+// leg. The current leg gets an unambiguous state: either it heals, or it
+// raises its own alert with its own ids.
+func resetStalePromptHealAlert(ctx context.Context, pool *pgxpool.Pool, taskID, agentID string) error {
+	_, err := pool.Exec(ctx, `
+		UPDATE tasks
+		SET metadata = COALESCE(metadata, '{}'::jsonb) - $2::text
+		WHERE id = $1
+		  AND metadata->$2::text->>'agent_id' IS DISTINCT FROM $3
+	`, taskID, promptHealAlertKey, agentID)
+	return err
+}
+
+func clearPromptHealStuck(ctx context.Context, pool *pgxpool.Pool, taskID string) error {
+	_, err := pool.Exec(ctx, `
+		UPDATE tasks SET metadata = COALESCE(metadata, '{}'::jsonb) - $2::text WHERE id = $1
+	`, taskID, promptHealAlertKey)
+	return err
+}
+
+// resetPromptHealBudget closes a healed gap completely: the attempts belong to
+// the gap that just disappeared, so a later gap starts at zero (fresh spawns
+// also reset via markReviewerSpawnedRound).
+func resetPromptHealBudget(ctx context.Context, pool *pgxpool.Pool, gap promptGap, key string) error {
+	if _, err := pool.Exec(ctx, `
+		DELETE FROM task_context
+		WHERE task_id = $1 AND agent_id = $2 AND kind = $3 AND content = $4
+	`, gap.taskID, gap.agentID, promptHealKind, key); err != nil {
+		return err
+	}
+	return clearPromptHealStuck(ctx, pool, gap.taskID)
+}
+
+// alertPromptHealStuck is the explicit escalation: error log + task metadata
+// with the expected key and the rows actually present. It replaces silent
+// re-enqueueing at the heal cap (and flags a round-skewed reviewer at once).
+func alertPromptHealStuck(ctx context.Context, pool *pgxpool.Pool, gap promptGap, key, reason string, heals int) error {
+	agentIDs, keyRows := promptHealDiagnostics(ctx, pool, gap.agentID, key)
+	payload, err := json.Marshal(map[string]any{
+		"stuck":           true,
+		"reason":          reason,
+		"task_id":         gap.taskID,
+		"agent_id":        gap.agentID,
+		"round":           gap.round,
+		"task_round":      gap.taskRound,
+		"spawned_round":   gap.spawnedRound,
+		"external_msg_id": key,
+		"heals":           heals,
+		"inbox_ids":       agentIDs,
+		"key_rows":        keyRows,
+		"at":              time.Now().UTC(),
+	})
+	if err != nil {
+		return err
+	}
+
+	var prevAgent, prevKey *string
+	_ = pool.QueryRow(ctx, `
+		SELECT metadata->$2::text->>'agent_id', metadata->$2::text->>'external_msg_id'
+		FROM tasks WHERE id = $1
+	`, gap.taskID, promptHealAlertKey).Scan(&prevAgent, &prevKey)
+	freshAlert := prevAgent == nil || *prevAgent != gap.agentID || prevKey == nil || *prevKey != key
+
+	if _, err := pool.Exec(ctx, `
+		UPDATE tasks
+		SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object($2::text, $3::jsonb)
+		WHERE id = $1
+	`, gap.taskID, promptHealAlertKey, string(payload)); err != nil {
+		return err
+	}
+	if freshAlert {
+		log.Printf("pipeline: dispatch: ERROR prompt_heal_stuck task=%s agent=%s reason=%s expected_round=%d task_round=%d spawned_round=%d heals=%d external_msg_id=%s inbox_ids=%v key_rows=%v",
+			gap.taskID, gap.agentID, reason, gap.round, gap.taskRound, gap.spawnedRound, heals, key, agentIDs, keyRows)
+	}
+	return nil
+}
+
+func promptHealDiagnostics(ctx context.Context, pool *pgxpool.Pool, agentID, key string) ([]string, []string) {
+	agentIDs := []string{}
+	rows, err := pool.Query(ctx, `
+		SELECT COALESCE(external_msg_id, '<null>')
+		FROM agent_inbox
+		WHERE agent_id = $1
+		ORDER BY enqueued_at DESC
+		LIMIT 20
+	`, agentID)
+	if err == nil {
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err == nil {
+				agentIDs = append(agentIDs, id)
+			}
+		}
+		rows.Close()
+	}
+
+	keyRows := []string{}
+	rows, err = pool.Query(ctx, `
+		SELECT agent_id || ':' || COALESCE(external_msg_id, '<null>') || ':' || status
+		FROM agent_inbox
+		WHERE origin_channel = 'task' AND external_msg_id = $1
+		ORDER BY enqueued_at DESC
+	`, key)
+	if err == nil {
+		for rows.Next() {
+			var row string
+			if err := rows.Scan(&row); err == nil {
+				keyRows = append(keyRows, row)
+			}
+		}
+		rows.Close()
+	}
+	return agentIDs, keyRows
+}
+
+// markReviewerSpawnedRound binds the reviewer row to the round it actually
+// received. promptPass uses this instead of the moving task counter to tell a
+// live leg with a missing prompt from a leg deliberately left behind by a
+// round bump. A new spawn also clears any alert from the previous leg.
+func markReviewerSpawnedRound(ctx context.Context, pool *pgxpool.Pool, agentID, taskID string, round int) error {
+	tag, err := pool.Exec(ctx, `
+		UPDATE agents SET spawned_round = $3 WHERE id = $1 AND task_id = $2
+	`, agentID, taskID, round)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("agent %s is not bound to task %s", agentID, taskID)
+	}
+	// Fresh spawn, fresh heal budget. Drop the previous leg's counters even
+	// when the id happened to be reused.
+	if _, err := pool.Exec(ctx, `
+		DELETE FROM task_context WHERE task_id = $1 AND kind = $2
+	`, taskID, promptHealKind); err != nil {
+		return err
+	}
+	return clearPromptHealStuck(ctx, pool, taskID)
+}
+
+// reviewPromptContent is shared by the spawn and heal paths so an issued
+// prompt and a healed one carry the same contract.
+func reviewPromptContent(ctx context.Context, pool *pgxpool.Pool, g GhRunner, agentID, taskID string, round int) ([]byte, error) {
+	return json.Marshal(map[string]any{
 		"type": "review", "task_id": taskID, "round": round,
 		"prompt": buildReviewPrompt(ctx, pool, g, taskID, round, agentID),
 	})
+}
+
+func reviewPromptMessage(agentID, taskID string, round int, content []byte) mailbox.InboxMessage {
+	return mailbox.InboxMessage{
+		AgentID:       agentID,
+		FromKind:      "system",
+		FromID:        "pipeline",
+		OriginChannel: "task",
+		ExternalMsgID: fmt.Sprintf("review:%s:%d", taskID, round),
+		Content:       content,
+	}
+}
+
+func upsertReviewPromptTx(ctx context.Context, tx pgx.Tx, agentID, taskID string, round int, content []byte) error {
+	key := fmt.Sprintf("review:%s:%d", taskID, round)
+	if _, err := mailbox.UpsertInbox(ctx, tx, reviewPromptMessage(agentID, taskID, round, content)); err != nil {
+		return err
+	}
+	log.Printf("pipeline: dispatch: enqueued review prompt %s for agent %s round %d", key, agentID, round)
+	return nil
+}
+
+// enqueueReviewPrompt is the spawn-path writer. It UPSERTS because the dedup
+// key is global: a stale prompt row from a retired leg can otherwise swallow a
+// fresh reviewer's prompt and leave promptPass healing the same gap forever.
+func enqueueReviewPrompt(ctx context.Context, pool *pgxpool.Pool, g GhRunner, agentID, taskID string, round int) error {
+	// Build with no transaction open (see recordReviewRound).
+	content, err := reviewPromptContent(ctx, pool, g, agentID, taskID, round)
 	if err != nil {
 		return err
 	}
@@ -1116,18 +1383,34 @@ func enqueueReviewPrompt(ctx context.Context, pool *pgxpool.Pool, g GhRunner, ag
 		return err
 	}
 	defer tx.Rollback(ctx)
-	_, _, err = mailbox.EnqueueInbox(ctx, tx, mailbox.InboxMessage{
-		AgentID:       agentID,
-		FromKind:      "system",
-		FromID:        "pipeline",
-		OriginChannel: "task",
-		ExternalMsgID: fmt.Sprintf("review:%s:%d", taskID, round),
-		Content:       content,
-	})
-	if err != nil {
+	if err := upsertReviewPromptTx(ctx, tx, agentID, taskID, round, content); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+// healReviewPrompt is the heal-path writer. Unlike the spawn path it must NOT
+// repoint an existing row silently: inserted=false means another agent owns
+// the key, which is exactly the mismatch the stuck alert must report.
+func healReviewPrompt(ctx context.Context, pool *pgxpool.Pool, g GhRunner, agentID, taskID string, round int) (bool, error) {
+	content, err := reviewPromptContent(ctx, pool, g, agentID, taskID, round)
+	if err != nil {
+		return false, err
+	}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback(ctx)
+	_, inserted, err := mailbox.EnqueueInbox(ctx, tx, reviewPromptMessage(agentID, taskID, round, content))
+	if err != nil {
+		return false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	log.Printf("pipeline: dispatch: healed review prompt review:%s:%d for agent %s (inserted=%t)", taskID, round, agentID, inserted)
+	return inserted, nil
 }
 
 // liveReviewersSQL drives both the verdict pass and the watchdog: live
