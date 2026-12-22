@@ -2,6 +2,7 @@ package inboxecho
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -16,12 +17,36 @@ import (
 // ProcessOne call; the dedicated listener leaves the single pool slot free
 // for the drain work.
 func TestRun_FanoutListenerOutsidePool(t *testing.T) {
-	adminPool, dsn := dbtest.PgContainer(t)
-	if _, err := db.RunMigrations(adminPool); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
+
+	// PgContainerWithInit retries once on a replacement container when the
+	// shared postmaster exits mid-migration (gate infra hiccup).
+	adminPool := dbtest.PgContainerWithInit(t, func(pool *pgxpool.Pool) error {
+		if _, err := db.RunMigrations(pool); err != nil {
+			return fmt.Errorf("migrations: %w", err)
+		}
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO agents (id, tmux_session, tmux_window) VALUES ('echo-a','s','w')
+		`); err != nil {
+			return fmt.Errorf("seed agent: %w", err)
+		}
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO topic_agent_bindings
+				(topic_id, agent_id, binding_type, user_id, thread_id, chat_id)
+			VALUES (42, 'echo-a', 'owner', 'u1', '42', -1001)
+		`); err != nil {
+			return fmt.Errorf("seed binding: %w", err)
+		}
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO agent_inbox (agent_id, from_kind, origin_channel, content)
+			VALUES ('echo-a', 'user', 'dashboard', '{"type":"text","text":"hello"}'::jsonb)
+		`); err != nil {
+			return fmt.Errorf("seed inbox: %w", err)
+		}
+		return nil
+	})
+	dsn := adminPool.Config().ConnString()
 
 	cfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
@@ -33,25 +58,6 @@ func TestRun_FanoutListenerOutsidePool(t *testing.T) {
 		t.Fatalf("limited pool: %v", err)
 	}
 	t.Cleanup(pool.Close)
-
-	if _, err := adminPool.Exec(ctx, `
-		INSERT INTO agents (id, tmux_session, tmux_window) VALUES ('echo-a','s','w')
-	`); err != nil {
-		t.Fatalf("seed agent: %v", err)
-	}
-	if _, err := adminPool.Exec(ctx, `
-		INSERT INTO topic_agent_bindings
-			(topic_id, agent_id, binding_type, user_id, thread_id, chat_id)
-		VALUES (42, 'echo-a', 'owner', 'u1', '42', -1001)
-	`); err != nil {
-		t.Fatalf("seed binding: %v", err)
-	}
-	if _, err := adminPool.Exec(ctx, `
-		INSERT INTO agent_inbox (agent_id, from_kind, origin_channel, content)
-		VALUES ('echo-a', 'user', 'dashboard', '{"type":"text","text":"hello"}'::jsonb)
-	`); err != nil {
-		t.Fatalf("seed inbox: %v", err)
-	}
 
 	done := make(chan error, 1)
 	go func() { done <- Run(ctx, pool, "test-worker") }()

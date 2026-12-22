@@ -17,12 +17,18 @@ import (
 
 func setup(t *testing.T) *pgxpool.Pool {
 	t.Helper()
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := db.RunMigrations(pool); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
-	exec(t, pool, `INSERT INTO agents (id, tmux_session, tmux_window) VALUES ('alpha','s','w')`)
-	return pool
+	// PgContainerWithInit retries once on a replacement container when the
+	// shared postmaster exits mid-migration (gate infra hiccup).
+	return dbtest.PgContainerWithInit(t, func(pool *pgxpool.Pool) error {
+		if _, err := db.RunMigrations(pool); err != nil {
+			return fmt.Errorf("migrations: %w", err)
+		}
+		if _, err := pool.Exec(context.Background(),
+			`INSERT INTO agents (id, tmux_session, tmux_window) VALUES ('alpha','s','w')`); err != nil {
+			return fmt.Errorf("seed agents: %w", err)
+		}
+		return nil
+	})
 }
 
 func exec(t *testing.T, pool *pgxpool.Pool, sql string, args ...any) {
