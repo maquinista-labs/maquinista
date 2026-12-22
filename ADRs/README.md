@@ -37,3 +37,4 @@ Status lifecycle: Proposed → Accepted → Deprecated/Superseded.
 | [0027](0027-coordinator-channel.md) | Coordinator channel — ask-to-task entry under Maquinista; topic vs dedicated group vs repo-native, durable task origin/owner, A2A deferral, progress mirror | Proposed |
 | [0028](0028-brisar-ui-ideas-snapshot.md) | Brisar UI ideas port — snapshot adoptions (PWA shell done, mobile shell patterns, tokens artifact, WIG pass); never a canonical tracking dependency | Accepted (2026-12-21) |
 | [0029](0029-fleet-pulse-and-paged-agents-list.md) | Fleet pulse replaces cost KPIs — server-paged, filtered, searchable agents list; readable identity, honest status, chat prompt rendering | Proposed |
+| [0030](0030-deterministic-visual-capture.md) | Deterministic visual capture — digest-pinned capture VM owned by the pipeline, browserless credential-free legs, mechanically published PR evidence | Proposed |
