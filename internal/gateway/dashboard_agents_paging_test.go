@@ -117,8 +117,8 @@ func TestDashboardAgentsSeenSince(t *testing.T) {
 
 	mustExec(t, pool, `
 		INSERT INTO agents (id, tmux_session, tmux_window, handle, role, status, last_seen) VALUES
-			('zz-fresh', 's', 'w', 'implementer-fresh', 'implementer', 'running', NOW()),
-			('zz-old',   's', 'w', 'reviewer-old',    'reviewer',    'stopped', NOW() - INTERVAL '30 days')
+			('zz-fresh', 's', 'w', 'zz-fresh', 'implementer', 'running', NOW()),
+			('zz-old',   's', 'w', 'zz-old',    'reviewer',    'stopped', NOW() - INTERVAL '30 days')
 	`)
 
 	token, _, srv := harness(t, pool, []string{ScopeDashboardRead})
