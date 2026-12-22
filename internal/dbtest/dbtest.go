@@ -7,15 +7,19 @@ package dbtest
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/testcontainers/testcontainers-go"
 	tcpg "github.com/testcontainers/testcontainers-go/modules/postgres"
@@ -23,11 +27,89 @@ import (
 )
 
 var (
-	sharedOnce      sync.Once
+	sharedMu        sync.Mutex
 	sharedContainer *tcpg.PostgresContainer
 	sharedErr       error
 	nextDatabase    atomic.Uint64
 )
+
+// ensureSharedContainer starts the process-wide container once. The mutex
+// replaces sync.Once because a container can die mid-suite (postmaster exit)
+// and the next caller must be able to start a fresh one.
+func ensureSharedContainer() {
+	sharedMu.Lock()
+	defer sharedMu.Unlock()
+	if sharedContainer == nil && sharedErr == nil {
+		startSharedContainer()
+	}
+}
+
+// restartSharedContainer replaces a dead container. A postmaster that exits
+// mid-migration otherwise poisons every later test with "connection refused"
+// even though only the first test hit the crash.
+func restartSharedContainer() {
+	sharedMu.Lock()
+	defer sharedMu.Unlock()
+	if sharedContainer != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		_ = sharedContainer.Terminate(ctx)
+		cancel()
+	}
+	sharedContainer = nil
+	sharedErr = nil
+	startSharedContainer()
+}
+
+func sharedDSN() (string, error) {
+	sharedMu.Lock()
+	defer sharedMu.Unlock()
+	if sharedErr != nil {
+		return "", sharedErr
+	}
+	if sharedContainer == nil {
+		return "", fmt.Errorf("postgres container is not running")
+	}
+	return sharedContainer.ConnectionString(context.Background(), "sslmode=disable")
+}
+
+// IsGone reports whether err means the shared Postgres container went away
+// rather than the test/migration being wrong. Callers use it to retry once on
+// a fresh container (MAQ-456 gate: postmaster exit during migrations).
+func IsGone(err error) bool {
+	if err == nil {
+		return false
+	}
+	// A postmaster that dies while migrations are in flight severs the
+	// connection at the protocol layer, which pgx surfaces as io.EOF or
+	// io.ErrUnexpectedEOF ("unexpected EOF") rather than a PgError. Treat
+	// those as container loss too; otherwise the retry never runs and the
+	// package reds on an infra hiccup.
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		switch pgErr.Code {
+		case "08000", "08003", "08006", "57P01", "57P02", "57P03":
+			return true
+		}
+	}
+	msg := strings.ToLower(err.Error())
+	for _, hint := range []string{
+		"unexpected postmaster exit",
+		"unexpected eof",
+		"unexpected end of file",
+		"terminating connection",
+		"connection refused",
+		"connection reset by peer",
+		"failed to connect",
+	} {
+		if strings.Contains(msg, hint) {
+			return true
+		}
+	}
+	return false
+}
 
 // startSharedContainer runs postgres:16-alpine once for the test binary. All
 // PgContainer calls share it; per-call isolation comes from creating and
@@ -114,52 +196,106 @@ func PgContainer(t *testing.T) (*pgxpool.Pool, string) {
 		t.Skip("MAQUINISTA_SKIP_DOCKER_TESTS set")
 	}
 
-	sharedOnce.Do(startSharedContainer)
-	if sharedErr != nil {
-		t.Skipf("postgres container unavailable: %v", sharedErr)
-	}
-
 	ctx := context.Background()
-	adminDSN, err := sharedContainer.ConnectionString(ctx, "sslmode=disable")
-	if err != nil {
-		t.Fatalf("connection string: %v", err)
-	}
-
-	dbName := fmt.Sprintf("maquinista_t_%d_%d", os.Getpid(), nextDatabase.Add(1))
-	quoted := pgx.Identifier{dbName}.Sanitize()
-
-	admin, err := pgx.Connect(ctx, adminDSN)
-	if err != nil {
-		t.Fatalf("connect admin database: %v", err)
-	}
-	if _, err := admin.Exec(ctx, "CREATE DATABASE "+quoted); err != nil {
-		_ = admin.Close(ctx)
-		t.Fatalf("create database %s: %v", dbName, err)
-	}
-	if err := admin.Close(ctx); err != nil {
-		t.Fatalf("close admin database: %v", err)
-	}
-
-	t.Cleanup(func() {
-		dropCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		cleaner, err := pgx.Connect(dropCtx, adminDSN)
+	// Two attempts: if the shared container died between tests, restart it
+	// and provision the fresh database again. The first attempt's cleanup
+	// stays registered but is harmless against the old container.
+	for attempt := 1; attempt <= 2; attempt++ {
+		ensureSharedContainer()
+		sharedMu.Lock()
+		err := sharedErr
+		sharedMu.Unlock()
 		if err != nil {
-			return
+			t.Skipf("postgres container unavailable: %v", err)
 		}
-		defer cleaner.Close(dropCtx)
-		_, _ = cleaner.Exec(dropCtx, "DROP DATABASE IF EXISTS "+quoted+" WITH (FORCE)")
-	})
 
-	dsn, err := databaseDSN(adminDSN, dbName)
-	if err != nil {
-		t.Fatalf("database connection string: %v", err)
-	}
-	pool, err := pgxpool.New(ctx, dsn)
-	if err != nil {
-		t.Fatalf("new pool: %v", err)
-	}
-	t.Cleanup(pool.Close)
+		adminDSN, err := sharedDSN()
+		if err != nil {
+			if attempt == 1 {
+				restartSharedContainer()
+				continue
+			}
+			t.Fatalf("connection string: %v", err)
+		}
 
-	return pool, dsn
+		dbName := fmt.Sprintf("maquinista_t_%d_%d", os.Getpid(), nextDatabase.Add(1))
+		quoted := pgx.Identifier{dbName}.Sanitize()
+
+		admin, err := pgx.Connect(ctx, adminDSN)
+		if err != nil {
+			if attempt == 1 && IsGone(err) {
+				restartSharedContainer()
+				continue
+			}
+			t.Fatalf("connect admin database: %v", err)
+		}
+		if _, err := admin.Exec(ctx, "CREATE DATABASE "+quoted); err != nil {
+			_ = admin.Close(ctx)
+			if attempt == 1 && IsGone(err) {
+				restartSharedContainer()
+				continue
+			}
+			t.Fatalf("create database %s: %v", dbName, err)
+		}
+		if err := admin.Close(ctx); err != nil {
+			t.Fatalf("close admin database: %v", err)
+		}
+
+		t.Cleanup(func() {
+			dropCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			cleaner, err := pgx.Connect(dropCtx, adminDSN)
+			if err != nil {
+				return
+			}
+			defer cleaner.Close(dropCtx)
+			_, _ = cleaner.Exec(dropCtx, "DROP DATABASE IF EXISTS "+quoted+" WITH (FORCE)")
+		})
+
+		dsn, err := databaseDSN(adminDSN, dbName)
+		if err != nil {
+			t.Fatalf("database connection string: %v", err)
+		}
+		pool, err := pgxpool.New(ctx, dsn)
+		if err != nil {
+			if attempt == 1 && IsGone(err) {
+				restartSharedContainer()
+				continue
+			}
+			t.Fatalf("new pool: %v", err)
+		}
+		t.Cleanup(pool.Close)
+
+		return pool, dsn
+	}
+
+	t.Fatal("postgres container provisioning did not succeed")
+	return nil, ""
+}
+
+// PgContainerWithInit provisions a fresh database and runs init against it,
+// retrying once on a replacement container when init fails because the
+// postmaster exited mid-suite. The migration chain is the long pole here, so
+// this is the seam that keeps a single infra hiccup from reding a package.
+func PgContainerWithInit(t *testing.T, init func(*pgxpool.Pool) error) *pgxpool.Pool {
+	t.Helper()
+	for attempt := 1; attempt <= 2; attempt++ {
+		pool, _ := PgContainer(t)
+		err := init(pool)
+		if err == nil {
+			return pool
+		}
+		if attempt == 1 && IsGone(err) {
+			// Replace the container explicitly: an EOF can leave the old
+			// postmaster reachable for admin connections while migration
+			// clients still get severed, and retrying on it would just
+			// reproduce the same failure.
+			pool.Close()
+			restartSharedContainer()
+			continue
+		}
+		t.Fatalf("initialize database: %v", err)
+	}
+	t.Fatal("database initialization did not succeed")
+	return nil
 }

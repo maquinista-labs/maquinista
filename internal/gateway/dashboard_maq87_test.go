@@ -3,6 +3,8 @@ package gateway
 import (
 	"context"
 	"net/http"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -78,12 +80,12 @@ func TestDashboardRoutes_ReadActAndAudit(t *testing.T) {
 	}
 
 	// /dashboard/* is the explicit UI alias for the same canonical surface.
-	resp, body = doJSON(t, http.MethodGet, readSrv.URL+"/dashboard/kpis", readToken, nil)
+	resp, body = doJSON(t, http.MethodGet, readSrv.URL+"/dashboard/fleet", readToken, nil)
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /dashboard/kpis = %d (%v); want 200", resp.StatusCode, body)
+		t.Fatalf("GET /dashboard/fleet = %d (%v); want 200", resp.StatusCode, body)
 	}
-	if _, ok := body["active_agents"]; !ok {
-		t.Fatalf("KPI payload missing active_agents: %v", body)
+	if _, ok := body["running"]; !ok {
+		t.Fatalf("fleet-pulse payload missing running: %v", body)
 	}
 
 	// Reads cannot mutate.
@@ -143,5 +145,132 @@ func TestDashboardRoutes_ReadActAndAudit(t *testing.T) {
 	}
 	if actAudits != 1 {
 		t.Fatalf("kill wrote %d successful audit rows; want 1", actAudits)
+	}
+}
+
+// TestDashboardFleetPulse pins ADR-0029 D1: /fleet returns exactly the five
+// work-state counts, with no cost/token aggregates in the payload. /kpis
+// stays on the pre-ADR-0029 cost shape until OS-3 switches the UI.
+func TestDashboardFleetPulse(t *testing.T) {
+	pool := setup(t)
+	defer pool.Close()
+	ctx := context.Background()
+
+	// Baseline: the migration seeds synthetic notifiers; make every agent
+	// non-live, then seed a live row. beta is a VM whose run dir holds a
+	// hibernation snapshot: it keeps a live status in the agents row but has
+	// no FC process, so it must not count as running (ADR-0029 D1).
+	mustExec(t, pool, `UPDATE agents SET status = 'stopped'`)
+	mustExec(t, pool, `UPDATE agents SET status = 'running' WHERE id = 'atlas'`)
+	mustExec(t, pool, `UPDATE agents SET status = 'running', runner_type = 'vm', tmux_window = 'beta' WHERE id = 'beta'`)
+	runDir := t.TempDir()
+	t.Setenv("MAQUINISTA_SANDBOX_RUN_DIR", runDir)
+	if err := os.MkdirAll(filepath.Join(runDir, "beta"), 0o755); err != nil {
+		t.Fatalf("mkdir hibernated run dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(runDir, "beta", "snapshot_vmstate"), []byte("snapshot"), 0o644); err != nil {
+		t.Fatalf("write hibernation snapshot marker: %v", err)
+	}
+
+	mustExec(t, pool, `
+		INSERT INTO tasks (id, title, status) VALUES
+			('parked', 'parked', 'pending_approval'),
+			('reviewing', 'reviewing', 'review'),
+			('merging', 'merging', 'ready_to_merge'),
+			('infra-stop', 'infra-stop', 'failed'),
+			('failed-plain', 'failed-plain', 'failed'),
+			('failed-old', 'failed-old', 'failed'),
+			('silent', 'silent', 'done'),
+			('retired', 'retired', 'done')
+	`)
+	mustExec(t, pool, `UPDATE tasks SET status_since = NOW() - INTERVAL '2 days' WHERE id = 'failed-old'`)
+	mustExec(t, pool, `UPDATE tasks SET metadata = '{"stop_reason":"infra"}'::jsonb WHERE id = 'infra-stop'`)
+
+	mustExec(t, pool, `
+		INSERT INTO operator_cards (kind, dedup_key, agent_id, issue_id, status) VALUES
+			('doctor_unregistered_session', 'atlas', 'atlas', NULL, 'open'),
+			('doctor_unregistered_session', 'beta', 'beta', NULL, 'open'),
+			('doctor_unregistered_session', 'issue-queue', 'atlas', 'queue-card', 'open'),
+			('doctor_unregistered_session', 'old', 'atlas', NULL, 'resolved')
+	`)
+	mustExec(t, pool, `
+		INSERT INTO operator_queue_state
+			(issue_id, issue_key, title, url, board_state, operator_label, active)
+		VALUES ('queue-card', 'MAQ-1', 'gate', 'https://example.test/MAQ-1', 'Todo', TRUE, TRUE)
+	`)
+	// The parked task, the non-null issue operator card and the operator-queue
+	// row are the same ticket: the fleet pulse must count one human decision,
+	// not three.
+	mustExec(t, pool, `
+		INSERT INTO ticket_issue_map (issue_id, issue_key, team_id, task_id)
+		VALUES ('queue-card', 'MAQ-1', 'team-1', 'parked')
+	`)
+	// The infra stop writes a failed task transition AND a watchdog retire
+	// observation; failed_24h must count that single event once. The silent
+	// success retirement is still a watchdog retirement (ADR-0029 D1), and a
+	// plain failed task has no watchdog cover so its own transition counts.
+	mustExec(t, pool, `
+		INSERT INTO task_context (task_id, kind, content, created_at) VALUES
+			('infra-stop', 'observation', 'watchdog: fixer frozen (round 1) — auto-retired', NOW()),
+			('silent', 'observation', 'watchdog: reviewer turn-ended without a verdict (round 1) — silent success; auto-retired', NOW()),
+			('retired', 'observation', 'watchdog: reviewer frozen (round 1) — auto-retired', NOW()),
+			('retired', 'observation', 'watchdog: reviewer frozen (round 1) — old', NOW() - INTERVAL '2 days')
+	`)
+
+	token, _, srv := harness(t, pool, []string{ScopeDashboardRead})
+	for _, path := range []string{"/api/fleet", "/dashboard/fleet"} {
+		resp, body := doJSON(t, http.MethodGet, srv.URL+path, token, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s = %d (%v); want 200", path, resp.StatusCode, body)
+		}
+		want := map[string]float64{
+			"running":     1, // atlas only; beta holds a hibernation snapshot
+			"needs_human": 3, // parked task/queue/card ticket deduped + 2 open doctor cards
+			"in_review":   1,
+			"merge_queue": 1,
+			"failed_24h":  4, // plain failed task + infra/silent/retired watchdog retirements
+		}
+		for field, n := range want {
+			if got, _ := body[field].(float64); got != n {
+				t.Errorf("%s: %s = %v; want %v (body %v)", path, field, body[field], n, body)
+			}
+		}
+		for _, retired := range []string{
+			"active_agents", "total_agents", "messages", "tokens_today",
+			"cost_today_cents", "cost_month_projected_cents", "cost_by_model",
+		} {
+			if _, ok := body[retired]; ok {
+				t.Errorf("%s: payload still carries retired field %q: %v", path, retired, body)
+			}
+		}
+	}
+
+	// Legacy /kpis keeps the old cost shape for the one-release UI overlap.
+	for _, path := range []string{"/api/kpis", "/dashboard/kpis"} {
+		resp, body := doJSON(t, http.MethodGet, srv.URL+path, token, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s = %d (%v); want 200", path, resp.StatusCode, body)
+		}
+		for _, field := range []string{
+			"active_agents", "total_agents", "messages", "tokens_today",
+			"cost_today_cents", "cost_month_projected_cents", "cost_by_model",
+		} {
+			if _, ok := body[field]; !ok {
+				t.Errorf("%s: legacy payload missing %q: %v", path, field, body)
+			}
+		}
+		if _, ok := body["running"]; ok {
+			t.Errorf("%s: legacy payload unexpectedly carries fleet field running: %v", path, body)
+		}
+	}
+
+	var audits int
+	if err := pool.QueryRow(ctx, `
+		SELECT COUNT(*)::int FROM gateway_audit WHERE action = 'GET /fleet' AND ok
+	`).Scan(&audits); err != nil {
+		t.Fatalf("audit count: %v", err)
+	}
+	if audits != 2 {
+		t.Fatalf("GET /api/fleet + /dashboard/fleet wrote %d successful audit rows; want 2", audits)
 	}
 }
