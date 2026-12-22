@@ -185,6 +185,7 @@ func TestEnqueueReviewPrompt_RepointsStaleKey(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
 	seedReviewTask(t, pool, "tp", "uuid-p", "/tmp/wt-tp")
+	seedReviewer(t, pool, "reviewer-tp", "tp")
 	execOK(t, pool, `INSERT INTO agents (id, tmux_session, tmux_window, role, task_id, status,
 		runner_type, cwd, window_name, started_at, last_seen, stop_requested)
 		VALUES ('reviewer-old', 'sess', 'reviewer-old', 'reviewer', 'tp', 'dead',
