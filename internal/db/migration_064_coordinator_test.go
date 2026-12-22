@@ -9,15 +9,10 @@ import (
 	"context"
 	"strings"
 	"testing"
-
-	"github.com/maquinista-labs/maquinista/internal/dbtest"
 )
 
 func TestMigration064_CoordinatorCore(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := RunMigrations(pool); err != nil {
-		t.Fatalf("RunMigrations: %v", err)
-	}
+	pool := migratedPool(t)
 	ctx := context.Background()
 
 	// Origin/owner columns are first-class, nullable task columns.
@@ -119,10 +114,7 @@ func TestMigration064_CoordinatorCore(t *testing.T) {
 // so an operator-created `coordinator` under a different id does not make the
 // migration fail on uq_agents_handle_lower.
 func TestMigration064_ExistingCoordinatorHandle(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := RunMigrations(pool); err != nil {
-		t.Fatalf("RunMigrations: %v", err)
-	}
+	pool := migratedPool(t)
 	ctx := context.Background()
 
 	// Replace the seeded coordinator with an operator row that owns the same

@@ -3,15 +3,10 @@ package db
 import (
 	"context"
 	"testing"
-
-	"github.com/maquinista-labs/maquinista/internal/dbtest"
 )
 
 func TestMigration010_AppliesCleanly(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := RunMigrations(pool); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	pool := migratedPool(t)
 	for _, tbl := range []string{"scheduled_jobs", "webhook_handlers"} {
 		var ok bool
 		pool.QueryRow(context.Background(), `
@@ -24,10 +19,7 @@ func TestMigration010_AppliesCleanly(t *testing.T) {
 }
 
 func TestMigration010_FromKindAcceptsScheduledAndWebhook(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := RunMigrations(pool); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	pool := migratedPool(t)
 	mustExec(t, pool, `INSERT INTO agents (id, tmux_session, tmux_window) VALUES ('a','s','w')`)
 
 	for _, kind := range []string{"scheduled", "webhook", "user", "agent", "system"} {
@@ -49,10 +41,7 @@ func TestMigration010_FromKindAcceptsScheduledAndWebhook(t *testing.T) {
 }
 
 func TestMigration010_WebhookPathUniqueWhenEnabled(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := RunMigrations(pool); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	pool := migratedPool(t)
 	mustExec(t, pool, `INSERT INTO agents (id, tmux_session, tmux_window) VALUES ('a','s','w')`)
 
 	const tmpl = `/review-pr {{.number}}`

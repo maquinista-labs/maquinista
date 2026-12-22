@@ -11,15 +11,11 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/maquinista-labs/maquinista/internal/dbtest"
 )
 
 func outboxPool(t *testing.T) *pgxpool.Pool {
 	t.Helper()
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := RunMigrations(pool); err != nil {
-		t.Fatalf("RunMigrations: %v", err)
-	}
+	pool := migratedPool(t)
 	return pool
 }
 

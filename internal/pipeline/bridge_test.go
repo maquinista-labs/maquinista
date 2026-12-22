@@ -18,7 +18,15 @@ import (
 // testPool spins a disposable Postgres with the full migration chain applied.
 func testPool(t *testing.T) *pgxpool.Pool {
 	t.Helper()
-	return dbtest.PgContainerWithInit(t, func(pool *pgxpool.Pool) error {
+	pool, _ := testPoolDSN(t)
+	return pool
+}
+
+// testPoolDSN is testPool plus the fresh database's DSN (for the done-script
+// test, which hands it to a subprocess).
+func testPoolDSN(t *testing.T) (*pgxpool.Pool, string) {
+	t.Helper()
+	return dbtest.PgContainerWithInitDSN(t, func(pool *pgxpool.Pool) error {
 		if _, err := db.RunMigrations(pool); err != nil {
 			return fmt.Errorf("RunMigrations: %w", err)
 		}

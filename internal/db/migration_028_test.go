@@ -3,8 +3,6 @@ package db
 import (
 	"context"
 	"testing"
-
-	"github.com/maquinista-labs/maquinista/internal/dbtest"
 )
 
 // TestMigration028_WorkspaceSwitchTrigger verifies the trigger from
@@ -13,10 +11,7 @@ import (
 // active_workspace_id changes. This is the hot-path contract the
 // reconcile loop relies on to avoid joining on every pass.
 func TestMigration028_WorkspaceSwitchTrigger(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := RunMigrations(pool); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	pool := migratedPool(t)
 	ctx := context.Background()
 
 	// Seed an agent + two workspaces.
@@ -58,10 +53,7 @@ func TestMigration028_WorkspaceSwitchTrigger(t *testing.T) {
 // CHECK constraints: scope must be in the enum; scope=shared must
 // leave worktree_dir / branch NULL, scope=agent/task must populate them.
 func TestMigration028_ConstraintsRejectInvalidShapes(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := RunMigrations(pool); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	pool := migratedPool(t)
 	ctx := context.Background()
 
 	mustExec(t, pool, `INSERT INTO agents (id, tmux_session, tmux_window, status) VALUES ('alice','s','w','stopped')`)
@@ -100,10 +92,7 @@ func TestMigration028_ConstraintsRejectInvalidShapes(t *testing.T) {
 // TestMigration028_CascadeDelete: deleting an agent cascades to its
 // workspaces. FK is ON DELETE CASCADE on agent_workspaces.agent_id.
 func TestMigration028_CascadeDelete(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := RunMigrations(pool); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	pool := migratedPool(t)
 	ctx := context.Background()
 
 	mustExec(t, pool, `INSERT INTO agents (id, tmux_session, tmux_window, status) VALUES ('alice','s','w','stopped')`)

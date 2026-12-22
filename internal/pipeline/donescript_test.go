@@ -16,9 +16,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
-
-	"github.com/maquinista-labs/maquinista/internal/db"
-	"github.com/maquinista-labs/maquinista/internal/dbtest"
 )
 
 func scriptEnv(dsn, agentID, testCmd string) []string {
@@ -44,10 +41,7 @@ func TestDoneScript_RetiresTerminalAgents(t *testing.T) {
 	if _, err := exec.LookPath("psql"); err != nil {
 		t.Skip("psql not installed (the pane completion route shells out to it)")
 	}
-	pool, dsn := dbtest.PgContainer(t)
-	if _, err := db.RunMigrations(pool); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	pool, dsn := testPoolDSN(t)
 	ctx := context.Background()
 	script, err := filepath.Abs("../../scripts/maquinista-done")
 	if err != nil {

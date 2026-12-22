@@ -4,15 +4,10 @@ import (
 	"context"
 	"strings"
 	"testing"
-
-	"github.com/maquinista-labs/maquinista/internal/dbtest"
 )
 
 func TestMigration011_AppliesAndPreservesRows(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := RunMigrations(pool); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	pool := migratedPool(t)
 
 	// Pre-existing row (migrated-in) is unaffected.
 	ctx := context.Background()
@@ -33,10 +28,7 @@ func TestMigration011_AppliesAndPreservesRows(t *testing.T) {
 }
 
 func TestMigration011_UniqueLiveAgent(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := RunMigrations(pool); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	pool := migratedPool(t)
 	ctx := context.Background()
 
 	mustExec(t, pool, `INSERT INTO tasks (id, title) VALUES ('t1','x')`)
@@ -56,10 +48,7 @@ func TestMigration011_UniqueLiveAgent(t *testing.T) {
 }
 
 func TestMigration011_PrUrlIndexUsable(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := RunMigrations(pool); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	pool := migratedPool(t)
 	ctx := context.Background()
 
 	// Populate enough rows and ANALYZE so the planner prefers the index.
