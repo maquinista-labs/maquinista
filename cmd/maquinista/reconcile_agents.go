@@ -464,7 +464,9 @@ func respawnAgent(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, b
 // increment and the terminal transition are one atomic UPDATE so overlapping
 // reconcile passes cannot both trip it; only the pass that actually flips the
 // row to dead emits the alert. Once dead the row leaves the reconcile query,
-// so attempt six cannot happen without an explicit heal/resume.
+// so attempt six cannot happen without an explicit heal/resume. Rows that
+// became terminal or operator-stopped while the attempt was in flight are
+// left alone — a failed spawn must never overwrite user intent with `dead`.
 func recordRespawnFailure(ctx context.Context, pool *pgxpool.Pool, agentID string, cause error) {
 	upCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
@@ -475,11 +477,13 @@ func recordRespawnFailure(ctx context.Context, pool *pgxpool.Pool, agentID strin
 		SET respawn_failures = respawn_failures + 1,
 		    respawn_failed_at = NOW(),
 		    status = CASE WHEN respawn_failures + 1 >= $2 THEN 'dead' ELSE status END
-		WHERE id = $1 AND status NOT IN ('dead', 'archived', 'stopped')
+		WHERE id = $1
+		  AND status NOT IN ('dead','stopped','archived')
+		  AND stop_requested = FALSE
 		RETURNING respawn_failures, status
 	`, agentID, respawnBreakerLimit).Scan(&failures, &status)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return // already terminal or parked by the operator — nothing to count or alert
+		return // already terminal / stopped — nothing to count or alert
 	}
 	if err != nil {
 		log.Printf("reconcile: record respawn failure for %s: %v", agentID, err)

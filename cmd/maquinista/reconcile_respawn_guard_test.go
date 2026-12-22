@@ -53,6 +53,20 @@ func maq463Config(t *testing.T) *config.Config {
 	}
 }
 
+// parkMAQ463Coordinator removes the seeded coordinator from the reconcile
+// selection so each breaker/stopped test observes only the row it seeds.
+// Migration 064 intentionally seeds the coordinator as `provisioning` (the
+// explicit boot state), so a test that wants a quiet reconcile must park it.
+func parkMAQ463Coordinator(t *testing.T, pool *pgxpool.Pool) {
+	t.Helper()
+	if _, err := pool.Exec(context.Background(), `
+		UPDATE agents SET status = 'stopped', stop_requested = FALSE
+		WHERE id = 'coordinator'
+	`); err != nil {
+		t.Fatalf("park coordinator: %v", err)
+	}
+}
+
 func seedMAQ463Agent(t *testing.T, pool *pgxpool.Pool, id, status string) {
 	t.Helper()
 	if _, err := pool.Exec(context.Background(), `
@@ -71,6 +85,7 @@ func TestReconcileNeverRespawnsStoppedRows(t *testing.T) {
 	if _, err := db.RunMigrations(pool); err != nil {
 		t.Fatalf("migrations: %v", err)
 	}
+	parkMAQ463Coordinator(t, pool)
 	seedMAQ463Agent(t, pool, "user-parked", "stopped")
 	prov := &maq463FakeProvider{attempts: map[string]int{}}
 
@@ -96,6 +111,7 @@ func TestReconcileRespawnBreakerTripsAtFive(t *testing.T) {
 	if _, err := db.RunMigrations(pool); err != nil {
 		t.Fatalf("migrations: %v", err)
 	}
+	parkMAQ463Coordinator(t, pool)
 	seedMAQ463Agent(t, pool, "broken-boot", "running")
 	prov := &maq463FakeProvider{fail: true, attempts: map[string]int{}}
 
@@ -120,7 +136,9 @@ func TestReconcileRespawnBreakerTripsAtFive(t *testing.T) {
 	var alerts int
 	if err := pool.QueryRow(context.Background(), `
 		SELECT COUNT(*) FROM agent_outbox
-		WHERE agent_id='pipeline' AND content->>'text' LIKE '%Agent respawn breaker tripped%'
+		WHERE agent_id='pipeline'
+		  AND content->>'text' LIKE '%Agent respawn breaker tripped%'
+		  AND content->>'text' LIKE '%broken-boot%'
 	`).Scan(&alerts); err != nil {
 		t.Fatalf("count alerts: %v", err)
 	}
