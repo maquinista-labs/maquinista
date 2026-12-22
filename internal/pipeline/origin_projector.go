@@ -50,11 +50,12 @@ func DefaultOriginProjectorConfig() OriginProjectorConfig {
 // the origin thread hears about work, review, human gates, and terminal
 // outcomes, not every internal step.
 var originProjectedStatuses = map[string]bool{
-	"claimed":          true,
-	"review":           true,
-	"pending_approval": true,
-	"done":             true,
-	"failed":           true,
+	"claimed":           true,
+	"review":            true,
+	"pending_approval":  true,
+	"changes_requested": true,
+	"done":              true,
+	"failed":            true,
 }
 
 // RunOriginProjector runs the projector until ctx is cancelled. It subscribes
@@ -94,6 +95,8 @@ type originTask struct {
 	OwnerAgentID    *string
 	NotifierAgentID string
 	IssueKey        *string
+	TicketURL       string
+	PRURL           string
 }
 
 // originEvent is one lifecycle event to project.
@@ -111,7 +114,7 @@ SELECT t.id, t.title, t.status, t.status_since, t.created_at,
        t.origin_chat_id, t.origin_thread_id,
        COALESCE(NULLIF(i.origin_user_id, ''), NULLIF(t.owner_agent_id, ''), 'origin'),
        t.owner_agent_id, COALESCE(NULLIF(t.owner_agent_id, ''), NULLIF(i.agent_id, ''), 'origin-projector'),
-       m.issue_key
+       m.issue_key, COALESCE(t.metadata->>'ticket_url', ''), COALESCE(t.pr_url, '')
 FROM   tasks t
 LEFT JOIN agent_inbox i ON i.id = t.origin_inbox_id
 LEFT JOIN ticket_issue_map m ON m.task_id = t.id
@@ -119,13 +122,17 @@ WHERE  t.origin_chat_id IS NOT NULL
   AND  t.origin_thread_id IS NOT NULL
   AND  t.origin_thread_id <> ''
   AND  COALESCE(NULLIF(t.origin_channel, ''), 'telegram') = 'telegram'
+  -- MAQ-445 snooze: a deferred decision is not projected while its fixed-24h
+  -- timestamp is in the future. The event stays owed in the ledger, so the
+  -- next tick after expiry delivers the transition instead of dropping it.
+  AND (t.operator_snoozed_until IS NULL OR t.operator_snoozed_until <= NOW())
   AND (
         NOT EXISTS (
             SELECT 1 FROM task_progress_events e
             WHERE e.task_id = t.id AND e.event_key = 'created'
         )
         OR (
-            t.status IN ('claimed','review','pending_approval','done','failed')
+            t.status IN ('claimed','review','pending_approval','changes_requested','done','failed')
             AND NOT EXISTS (
                 SELECT 1 FROM task_progress_events e
                 WHERE e.task_id = t.id
@@ -149,7 +156,8 @@ func ProjectOriginOnce(ctx context.Context, pool *pgxpool.Pool) (int, error) {
 		var t originTask
 		if err := rows.Scan(&t.ID, &t.Title, &t.Status, &t.StatusSince,
 			&t.CreatedAt, &t.ChatID, &t.ThreadID, &t.UserID,
-			&t.OwnerAgentID, &t.NotifierAgentID, &t.IssueKey); err != nil {
+			&t.OwnerAgentID, &t.NotifierAgentID, &t.IssueKey,
+			&t.TicketURL, &t.PRURL); err != nil {
 			rows.Close()
 			return 0, fmt.Errorf("origin projector scan: %w", err)
 		}
@@ -202,11 +210,18 @@ func projectOriginEvent(ctx context.Context, pool *pgxpool.Pool, t originTask, e
 	// Link decoration is best-effort and reads the authoritative row at
 	// projection time (ticket/PR links may have landed since creation).
 	text = decorateTaskNote(ctx, pool, t.ID, text)
-	content, err := json.Marshal(map[string]string{
+	payload := map[string]any{
 		"type":    "text",
 		"text":    text,
 		"task_id": t.ID,
-	})
+	}
+	// MAQ-445: human-actionable transitions carry the operator quick-action
+	// keyboard. The buttons are parameterless by contract; the executor
+	// re-reads task state, so any stale card remains safe to tap.
+	if buttons := originActionButtons(t.ID, ev.Status, ev.StatusSince, t.TicketURL, t.PRURL); len(buttons) > 0 {
+		payload["buttons"] = buttons
+	}
+	content, err := json.Marshal(payload)
 	if err != nil {
 		return false, fmt.Errorf("encode content: %w", err)
 	}
@@ -296,6 +311,8 @@ func originProgressText(headline, status string) string {
 		return fmt.Sprintf("👀 %s is in review.", headline)
 	case "pending_approval":
 		return fmt.Sprintf("🆘 %s needs a human decision (pending approval).", headline)
+	case "changes_requested":
+		return fmt.Sprintf("🙋 %s has changes requested — a human decision is waiting.", headline)
 	case "done":
 		return fmt.Sprintf("✅ %s is done.", headline)
 	case "failed":
@@ -303,4 +320,40 @@ func originProgressText(headline, status string) string {
 	default:
 		return fmt.Sprintf("%s: %s", status, headline)
 	}
+}
+
+// originActionButtons renders the one-tap operator keyboard for a
+// human-actionable origin card (MAQ-445). The catalog is shared with the
+// dashboard task view; callback data carries the task id, status token and a
+// short status_since episode token so the executor can reject a card from an
+// earlier episode with the same status. The Linear/PR link is a URL button (it
+// never executes anything).
+func originActionButtons(taskID, status string, statusSince time.Time, ticketURL, prURL string) []map[string]string {
+	defs := OperatorActionsForStatus(status)
+	if len(defs) == 0 {
+		return nil
+	}
+	out := make([]map[string]string, 0, len(defs))
+	for _, d := range defs {
+		if d.Verb == OperatorActionLink {
+			link := ticketURL
+			if link == "" {
+				link = prURL
+			}
+			if link == "" {
+				continue
+			}
+			out = append(out, map[string]string{"text": d.Label, "url": link})
+			continue
+		}
+		callback := "opact:" + d.Verb + ":" + taskID
+		if token := operatorStatusToken(status); token != "" {
+			callback += ":" + token + operatorActionEpisodeToken(statusSince)
+		}
+		out = append(out, map[string]string{
+			"text":          d.Label,
+			"callback_data": callback,
+		})
+	}
+	return out
 }

@@ -10,8 +10,6 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/maquinista-labs/maquinista/internal/db"
-	"github.com/maquinista-labs/maquinista/internal/dbtest"
 	"github.com/maquinista-labs/maquinista/internal/sandbox"
 	sandboxtmux "github.com/maquinista-labs/maquinista/internal/sandbox/tmux"
 )
@@ -60,10 +58,7 @@ func seedVMLegRow(t *testing.T, pool *pgxpool.Pool, id, status string, stopReque
 // regression: a live Firecracker leg (empty tmux_window, id == leg name)
 // must survive a sweep pass instead of being destroyed as "row gone".
 func TestSweepRetiredVMLegsMatchesFirecrackerRowsByID(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := db.RunMigrations(pool); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	pool := migratedPool(t)
 	ctx := context.Background()
 	leg := "implementor-84ec719a-r93"
 	seedVMLegRow(t, pool, leg, "running", false)
@@ -93,10 +88,7 @@ func TestSweepRetiredVMLegsMatchesFirecrackerRowsByID(t *testing.T) {
 }
 
 func TestSweepRetiredVMLegs(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := db.RunMigrations(pool); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	pool := migratedPool(t)
 	ctx := context.Background()
 
 	dead, archived, gone, running, parked, killed := "leg-dead", "leg-archived", "leg-gone", "leg-running", "leg-stopped", "leg-stopped-req"
@@ -128,19 +120,13 @@ func TestSweepRetiredVMLegs(t *testing.T) {
 }
 
 func TestSweepRetiredVMLegsTmuxBackendNoop(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := db.RunMigrations(pool); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	pool := migratedPool(t)
 	// tmux provider has no Destroyer: the sweep must return silently.
 	sweepRetiredVMLegs(context.Background(), pool, sandboxtmux.Provider{})
 }
 
 func TestSweepRetiredVMLegsDestroyFailureKeepsGoing(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := db.RunMigrations(pool); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	pool := migratedPool(t)
 	legs := []string{"leg-fail", "leg-ok"}
 	prov := &fakeDestroyer{legs: legs, failOn: "leg-fail"}
 	sweepRetiredVMLegs(context.Background(), pool, prov) // must not panic / abort on the failure

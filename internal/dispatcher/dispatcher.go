@@ -26,6 +26,30 @@ type TelegramClient interface {
 	SendMessage(ctx context.Context, chatID int64, threadID int, text string) (externalMsgID int64, err error)
 }
 
+// InlineButton is the channel-neutral form of a Telegram inline keyboard
+// button. A callback button carries CallbackData; a link button carries URL.
+// The origin projector writes this shape into agent_outbox.content; the
+// dispatcher renders it as reply_markup without parsing prose.
+type InlineButton struct {
+	Text         string `json:"text"`
+	CallbackData string `json:"callback_data,omitempty"`
+	URL          string `json:"url,omitempty"`
+}
+
+// KeyboardClient is the optional Telegram seam for messages that carry an
+// inline keyboard. Clients that only implement TelegramClient still receive
+// the text (buttons degrade to a text-only card); the production BotAPIClient
+// implements this interface.
+type KeyboardClient interface {
+	SendMessageWithKeyboard(ctx context.Context, chatID int64, threadID int, text string, buttons []InlineButton) (externalMsgID int64, err error)
+}
+
+// ButtonsClient is an alias shape kept for callers that name the seam after
+// the payload rather than the keyboard.
+type ButtonsClient interface {
+	SendMessageWithButtons(ctx context.Context, chatID int64, threadID int, text string, buttons []InlineButton) (externalMsgID int64, err error)
+}
+
 // RateLimitError is the 429 case. RetryAfter is the server-specified cooldown.
 type RateLimitError struct {
 	RetryAfter time.Duration
@@ -95,6 +119,7 @@ func ProcessOne(ctx context.Context, pool *pgxpool.Pool, client TelegramClient, 
 		threadIDStr string
 		threadID   int
 		text       string
+		buttons    []InlineButton
 		attempts   int
 	}
 
@@ -131,7 +156,7 @@ func ProcessOne(ctx context.Context, pool *pgxpool.Pool, client TelegramClient, 
 	if err != nil {
 		return false, fmt.Errorf("claim delivery: %w", err)
 	}
-	c.text = renderContent(rawContent)
+	c.text, c.buttons = renderContent(rawContent)
 	if c.threadIDStr != "" {
 		if _, scanErr := fmt.Sscanf(c.threadIDStr, "%d", &c.threadID); scanErr != nil {
 			c.threadID = 0
@@ -157,7 +182,7 @@ func ProcessOne(ctx context.Context, pool *pgxpool.Pool, client TelegramClient, 
 		limiter.Wait(ctx)
 	}
 
-	msgID, sendErr := client.SendMessage(ctx, c.chatID, c.threadID, c.text)
+	msgID, sendErr := sendMessageWithButtons(ctx, client, c.chatID, c.threadID, c.text, c.buttons)
 	if sendErr == nil {
 		_, uerr := pool.Exec(ctx, `
 			UPDATE channel_deliveries
@@ -205,22 +230,28 @@ func ProcessOne(ctx context.Context, pool *pgxpool.Pool, client TelegramClient, 
 	return true, uerr
 }
 
-// renderContent projects a (possibly {parts:[]}) JSON blob into plain text.
-// Unknown shapes fall back to the marshaled original so nothing is silently
-// dropped.
-func renderContent(raw []byte) string {
+// renderContent projects a (possibly {parts:[]}) JSON blob into plain text
+// plus the optional inline keyboard. Unknown shapes fall back to the
+// marshaled original so nothing is silently dropped.
+func renderContent(raw []byte) (string, []InlineButton) {
 	var body struct {
-		Text  string `json:"text"`
-		Parts []struct {
+		Text   string         `json:"text"`
+		Parts  []struct {
 			Type string `json:"type"`
 			Text string `json:"text"`
 		} `json:"parts"`
+		Buttons        []InlineButton `json:"buttons"`
+		InlineKeyboard []InlineButton `json:"inline_keyboard"`
 	}
 	if err := json.Unmarshal(raw, &body); err != nil {
-		return string(raw)
+		return string(raw), nil
+	}
+	buttons := body.Buttons
+	if len(buttons) == 0 {
+		buttons = body.InlineKeyboard
 	}
 	if body.Text != "" && len(body.Parts) == 0 {
-		return body.Text
+		return body.Text, buttons
 	}
 	var b strings.Builder
 	if body.Text != "" {
@@ -235,7 +266,23 @@ func renderContent(raw []byte) string {
 		}
 	}
 	if b.Len() == 0 {
-		return string(raw)
+		return string(raw), buttons
 	}
-	return b.String()
+	return b.String(), buttons
+}
+
+// sendMessageWithButtons prefers the keyboard seam when the card carries
+// buttons and the client supports it. A text-only client still gets the text
+// (never a dropped card); this keeps shadow/test clients and older adapters
+// working.
+func sendMessageWithButtons(ctx context.Context, client TelegramClient, chatID int64, threadID int, text string, buttons []InlineButton) (int64, error) {
+	if len(buttons) > 0 {
+		if kc, ok := client.(KeyboardClient); ok {
+			return kc.SendMessageWithKeyboard(ctx, chatID, threadID, text, buttons)
+		}
+		if bc, ok := client.(ButtonsClient); ok {
+			return bc.SendMessageWithButtons(ctx, chatID, threadID, text, buttons)
+		}
+	}
+	return client.SendMessage(ctx, chatID, threadID, text)
 }

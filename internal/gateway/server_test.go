@@ -50,14 +50,21 @@ func mustExec(t *testing.T, pool *pgxpool.Pool, sql string, args ...any) {
 // scopes are exactly `scopes`. Returns the client token, client id and
 // the test server.
 func harness(t *testing.T, pool *pgxpool.Pool, scopes []string) (token string, clientID uuid.UUID, srv *httptest.Server) {
+	return harnessNamed(t, pool, "hermes", scopes)
+}
+
+// harnessNamed is harness with a caller-chosen client name. Tests that stand
+// up more than one client use this so the actor recorded on a decision is
+// deterministic instead of the unique-name fallback below.
+func harnessNamed(t *testing.T, pool *pgxpool.Pool, name string, scopes []string) (token string, clientID uuid.UUID, srv *httptest.Server) {
 	t.Helper()
 	ctx := context.Background()
 	// Keep the default client name for the single-client tests (they assert
 	// from_id/client == "hermes"), but allow a test to stand up a second
 	// client with different scopes in the same fresh database.
-	token, clientID, err := CreateClient(ctx, pool, "hermes", scopes)
+	token, clientID, err := CreateClient(ctx, pool, name, scopes)
 	if err != nil && (strings.Contains(err.Error(), "23505") || strings.Contains(err.Error(), "duplicate key")) {
-		token, clientID, err = CreateClient(ctx, pool, "hermes-"+uuid.NewString(), scopes)
+		token, clientID, err = CreateClient(ctx, pool, name+"-"+uuid.NewString(), scopes)
 	}
 	if err != nil {
 		t.Fatalf("create client: %v", err)

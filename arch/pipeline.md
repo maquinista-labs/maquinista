@@ -2118,8 +2118,8 @@ recovery is operator work (`tasks set-pr`) or a merge-leg re-arm.
 > pipeline-owned capture stage (ADR-0030, VE cards).
 
 The UI slice (`maquinista-ui/**`) has a second gate: a PR touching it must
-carry reviewable visual evidence. `make e2e-visual` captures the seven
-dashboard routes in both Playwright projects, compares them to the committed
+carry reviewable visual evidence. `make e2e-visual` captures the nine
+dashboard routes (including `/tasks/[id]`) in both Playwright projects, compares them to the committed
 baselines under `maquinista-ui/tests/e2e/__screenshots__/`, and writes
 `maquinista-ui/tests/e2e/.artifacts/<sha>/visual-manifest.json` (one row per
 route/viewport with `ratio` + `status`, the `ui_tree` source digest the run
@@ -2128,7 +2128,7 @@ proves, plus optional flow videos). The `ui_tree` digest covers the
 so later evidence publishes cannot invalidate the manifest that produced them.
 Only the explicit `make e2e-visual-update` target writes
 baselines; a normal run never updates them. The producer verifies the full
-7-route × 2-project matrix after Playwright and fails on a missing fixture
+9-route × 2-project matrix after Playwright and fails on a missing fixture
 rather than skipping routes to a false green. The initial baseline PNGs are
 bootstrapped by an explicit update run and committed for review; until that
 bootstrap exists, `e2e-visual` stays out of `make ci` so a clean checkout
@@ -2148,3 +2148,31 @@ publish evidence (that instruction shipped with the gate in
 `internal/pipeline/visualevidence.go` and its dispatch prompt block — both
 removed 2026-12-22; `ProcessMergeGH` no longer parses the PR body for the
 marker, and `parkGateFailure` no longer has a `visual` step label).
+
+## Operator quick actions (MAQ-445)
+
+Human-actionable origin cards (pending_approval / changes_requested / failed)
+carry the same parameterless verb set on both surfaces: approve, resolve,
+investigate, snooze (fixed 24h), repair card, Linear link. The origin
+projector writes the Telegram inline keyboard into `agent_outbox.content`
+(`buttons`); the dispatcher renders it as `reply_markup`. The dashboard task
+view reads `GET /tasks/{id}` and posts `POST /tasks/{id}/actions/{verb}`
+(gateway scopes `tasks:read` / `tasks:act`, audited like every dashboard
+call). Both channels call `pipeline.ExecuteOperatorAction`: it re-reads the
+task before acting, binds the rendered card to one episode (Telegram embeds a
+short `status_since` token in callback data; the dashboard sends
+`expected_status_since`), rejects a stale status/episode with
+`ErrOperatorActionStale` before claiming anything, claims the
+`task_operator_actions` decision key (identical bursts collapse), runs the
+guarded state-machine transition, and journals the actor/task/verb/result.
+`force_merge` is deliberately absent from the catalog: only the dashboard
+offers it behind a confirm dialog, never the Telegram one-tap surface. It is
+offered for `changes_requested` (lift + merge) and `ready_to_merge` (merge),
+not for `pending_approval`, where a force only accepts the current head.
+
+Snooze is a deferral with real consumers: `tasks.operator_snoozed_until`
+hides the task view's decision verbs, filters the dashboard Operator queue,
+and pauses the origin projector (the event stays owed in the ledger, so a
+transition missed during the window is delivered after expiry). The status
+trigger clears the timestamp on every status change, so a fresh parked
+episode never inherits the previous episode's quiet window.

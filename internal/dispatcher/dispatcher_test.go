@@ -10,8 +10,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/maquinista-labs/maquinista/internal/db"
-	"github.com/maquinista-labs/maquinista/internal/dbtest"
 )
 
 type mockSend struct {
@@ -41,10 +39,7 @@ func (m *mockClient) SendMessage(ctx context.Context, chatID int64, threadID int
 
 func setup(t *testing.T) *pgxpool.Pool {
 	t.Helper()
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := db.RunMigrations(pool); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	pool := migratedPool(t)
 	mustExec(t, pool, `INSERT INTO agents (id, tmux_session, tmux_window) VALUES ('alpha','s','w')`)
 	return pool
 }

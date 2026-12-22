@@ -279,11 +279,20 @@ func PgContainer(t *testing.T) (*pgxpool.Pool, string) {
 // this is the seam that keeps a single infra hiccup from reding a package.
 func PgContainerWithInit(t *testing.T, init func(*pgxpool.Pool) error) *pgxpool.Pool {
 	t.Helper()
+	pool, _ := PgContainerWithInitDSN(t, init)
+	return pool
+}
+
+// PgContainerWithInitDSN is PgContainerWithInit plus the fresh database's
+// connection string (for tests that hand a DSN to a subprocess or a separate
+// connection).
+func PgContainerWithInitDSN(t *testing.T, init func(*pgxpool.Pool) error) (*pgxpool.Pool, string) {
+	t.Helper()
 	for attempt := 1; attempt <= 2; attempt++ {
-		pool, _ := PgContainer(t)
+		pool, dsn := PgContainer(t)
 		err := init(pool)
 		if err == nil {
-			return pool
+			return pool, dsn
 		}
 		if attempt == 1 && IsGone(err) {
 			// Replace the container explicitly: an EOF can leave the old
@@ -297,5 +306,5 @@ func PgContainerWithInit(t *testing.T, init func(*pgxpool.Pool) error) *pgxpool.
 		t.Fatalf("initialize database: %v", err)
 	}
 	t.Fatal("database initialization did not succeed")
-	return nil
+	return nil, ""
 }

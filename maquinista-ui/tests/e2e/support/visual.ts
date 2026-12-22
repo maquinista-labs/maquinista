@@ -90,6 +90,12 @@ export const VISUAL_ROUTES: VisualRoute[] = [
   },
   { key: "inbox", label: "/inbox", path: "/inbox", testId: "inbox-list" },
   { key: "auth", label: "/auth", path: "/auth", testId: "auth-panel" },
+  {
+    key: "tasks-id",
+    label: "/tasks/[id]",
+    path: "/tasks/visual-task",
+    testId: "task-detail-page",
+  },
 ];
 
 export type VisualManifestRoute = {

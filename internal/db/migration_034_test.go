@@ -4,16 +4,10 @@ import (
 	"context"
 	"strings"
 	"testing"
-
-	"github.com/maquinista-labs/maquinista/internal/dbtest"
 )
 
 func TestMigration034_TicketIssueMap(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	applied, err := RunMigrations(pool)
-	if err != nil {
-		t.Fatalf("RunMigrations: %v", err)
-	}
+	pool, applied := migratedPoolApplied(t)
 	has := func(name string) bool {
 		for _, n := range applied {
 			if n == name {
@@ -84,10 +78,7 @@ func TestMigration034_TicketIssueMap(t *testing.T) {
 }
 
 func TestMigration034_ReviewRounds(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := RunMigrations(pool); err != nil {
-		t.Fatalf("RunMigrations: %v", err)
-	}
+	pool := migratedPool(t)
 	ctx := context.Background()
 
 	var dtype string
@@ -117,10 +108,7 @@ func TestMigration034_ReviewRounds(t *testing.T) {
 }
 
 func TestMigration034_Cascade(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := RunMigrations(pool); err != nil {
-		t.Fatalf("RunMigrations: %v", err)
-	}
+	pool := migratedPool(t)
 	ctx := context.Background()
 
 	mustExec(t, pool, `INSERT INTO tasks (id, title) VALUES ('t1', 'cascade me')`)

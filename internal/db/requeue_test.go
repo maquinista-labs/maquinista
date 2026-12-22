@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/maquinista-labs/maquinista/internal/dbtest"
 )
 
 // seedParkedTask inserts a pending_approval task carrying the residue of its
@@ -27,10 +26,7 @@ func seedParkedTask(t *testing.T, pool *pgxpool.Pool, taskID, claimedBy, worktre
 // updates the same PR, releases the stale claim, and stamps the journal
 // (MAQ-40).
 func TestRequeueTask_FromPendingApproval(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := RunMigrations(pool); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	pool := migratedPool(t)
 	seedParkedTask(t, pool, "rq1", "reviewer-rq1-r2", "/tmp/wt-rq1")
 
 	if err := RequeueTask(pool, "rq1", "otavio"); err != nil {
@@ -72,10 +68,7 @@ func TestRequeueTask_FromPendingApproval(t *testing.T) {
 // TestRequeueTask_RejectsOtherStatuses: requeue only undoes the park —
 // every other status is an error, exactly like ApproveTask/RejectTask.
 func TestRequeueTask_RejectsOtherStatuses(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := RunMigrations(pool); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	pool := migratedPool(t)
 	for _, status := range []string{"ready", "claimed", "review", "ready_to_merge", "done", "failed"} {
 		taskID := "rq-" + status
 		seedParkedTask(t, pool, taskID, "", "")
@@ -94,10 +87,7 @@ func TestRequeueTask_RejectsOtherStatuses(t *testing.T) {
 // worktree (the state the old "requeue after fixing the registry" advice
 // produced, which the scheduler parked again).
 func TestRequeueTaskProvisioned(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := RunMigrations(pool); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	pool := migratedPool(t)
 	seedParkedTask(t, pool, "rqp1", "refused-claim", "")
 
 	if err := RequeueTaskProvisioned(pool, "rqp1", "otavio", "/tmp/wt-rqp1", "requeued with worktree"); err != nil {
@@ -133,10 +123,7 @@ func TestRequeueTaskProvisioned(t *testing.T) {
 // this verb (the plain requeue is the right door), and a terminal task must
 // not move at all.
 func TestRequeueTaskProvisioned_Guards(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := RunMigrations(pool); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	pool := migratedPool(t)
 	seedParkedTask(t, pool, "rqp2", "", "/tmp/wt-existing")
 
 	err := RequeueTaskProvisioned(pool, "rqp2", "otavio", "/tmp/wt-new", "note")
@@ -162,10 +149,7 @@ func TestRequeueTaskProvisioned_Guards(t *testing.T) {
 // An empty worktree_path is as unspawnable as NULL (the scheduler checks
 // both), so the recovery transition must accept and repair it too.
 func TestRequeueTaskProvisioned_EmptyWorktreeIsRecoverable(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := RunMigrations(pool); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	pool := migratedPool(t)
 	if _, err := pool.Exec(context.Background(), `
 		INSERT INTO tasks (id, title, status, worktree_path)
 		VALUES ('rqp3', 'task rqp3', 'pending_approval', '')
@@ -194,10 +178,7 @@ func TestRequeueTaskProvisioned_EmptyWorktreeIsRecoverable(t *testing.T) {
 // must not stamp approved_by (that would misreport who the human release
 // authority was; only the approve verb does that).
 func TestRequeueTask_ApproveFieldsUntouched(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := RunMigrations(pool); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	pool := migratedPool(t)
 	seedParkedTask(t, pool, "rq2", "", "")
 
 	if err := RequeueTask(pool, "rq2", "cli"); err != nil {

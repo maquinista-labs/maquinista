@@ -1482,6 +1482,43 @@ func RequeueTaskProvisioned(pool *pgxpool.Pool, taskID, requeuedBy, worktree, no
 	return nil
 }
 
+// ReopenFailedTask is the operator's one-tap exit from the terminal failed
+// state (MAQ-445 quick actions). It is guarded on status='failed' so a stale
+// card racing a newer transition is a clean no-op. Worktree, branch and PR
+// are preserved: the next round continues the same artifact instead of
+// starting a duplicate. The attempt budget and spawn-failure ladder are
+// reset, exactly like a sanctioned requeue: a reopen gives the task another
+// full life, so a task that failed at attempt >= max_attempts is not marked
+// failed again on its next test failure.
+func ReopenFailedTask(pool *pgxpool.Pool, taskID, reopenedBy, note string) (bool, error) {
+	tag, err := pool.Exec(context.Background(), `
+		UPDATE tasks
+		SET    status              = 'ready',
+		       claimed_by          = NULL,
+		       claimed_at          = NULL,
+		       done_at             = NULL,
+		       attempt             = 0,
+		       spawn_failures      = 0,
+		       spawn_backoff_until = NULL
+		WHERE  id = $1
+		  AND  status = 'failed'
+	`, taskID)
+	if err != nil {
+		return false, fmt.Errorf("reopening failed task: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return false, nil
+	}
+	msg := "reopened failed→ready by " + reopenedBy
+	if note != "" {
+		msg += " — " + note
+	}
+	if err := AddObservation(pool, taskID, reopenedBy, msg); err != nil {
+		return true, fmt.Errorf("journaling reopen: %w", err)
+	}
+	return true, nil
+}
+
 // UnclaimTask releases a claimed task back to ready.
 func UnclaimTask(pool *pgxpool.Pool, taskID string) error {
 	tag, err := pool.Exec(context.Background(), `

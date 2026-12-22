@@ -7,15 +7,10 @@ import (
 	"context"
 	"testing"
 	"time"
-
-	"github.com/maquinista-labs/maquinista/internal/dbtest"
 )
 
 func TestLedgerRollup(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := RunMigrations(pool); err != nil {
-		t.Fatalf("RunMigrations: %v", err)
-	}
+	pool := migratedPool(t)
 	ctx := context.Background()
 
 	seed := func(sql string, args ...any) {

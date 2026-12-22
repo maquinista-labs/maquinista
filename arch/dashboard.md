@@ -65,6 +65,8 @@ maquinista-ui (Next.js)          maquinista-router (operator cookie)
 | POST | `/api/sandbox/disk/gc` | Surface the existing `maquinista sandbox disk gc` verb via `MAQUINISTA_BIN` (MAQ-58) |
 | GET | `/api/sandbox/egress` | Recent `sandbox_egress_audit` rows, optional `?agent_id=` + `?limit=` (MAQ-58) |
 | GET | `/api/operator` | Active human-action cards from the local `operator_queue_state` mirror, oldest first (ADR-0017 OC-3) |
+| GET | `/api/tasks/:id` | Task view + operator quick actions + decision log (MAQ-445) |
+| GET/POST | `/api/tasks/:id/actions[/:verb]` | Read the allowed verb set / execute one guarded operator action (MAQ-445) |
 | GET | `/api/agents/:id/artifacts` | Published bundles for the agent (artifact/v1, ADR-0012 S-1a) |
 | GET | `/api/artifacts/:id` | Artifact metadata + URL stub/hosting state |
 | GET | `/api/artifacts/:id/html` | Inline HTML bundle, served with the sandbox CSP for the iframe viewer |
@@ -102,7 +104,9 @@ is part of this substrate slice.
 table through the gateway and never calls the Linear API.
 
 - **Rows** — `operator_label = TRUE AND active = TRUE AND closed_at IS NULL`,
-  sorted by `queued_at` ascending (longest-waiting debt first).
+  sorted by `queued_at` ascending (longest-waiting debt first). A task with an
+  active MAQ-445 `operator_snoozed_until` is joined out until the deferral
+  expires; snooze never mutates the board card.
 - **Fields** — board ID (`issue_key`), title, Linear link, age from the queue
   anchor, and the last watcher-ledger event.
 - **Empty state** — explicit **"no human action pending"**; an empty queue is

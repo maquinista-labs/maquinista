@@ -56,6 +56,42 @@ func (s *Server) routeDashboard(w http.ResponseWriter, r *http.Request, client *
 		read(s.handleDashOperator)
 		return true
 
+	// ── tasks / operator quick actions (MAQ-445) ────────────────────
+	case strings.HasPrefix(path, "/tasks/"):
+		id, sub, ok := subroute(path, "/tasks/")
+		if !ok {
+			return false
+		}
+		switch {
+		case method == http.MethodGet && sub == "":
+			s.requireDashboardAny(w, r, client, action, []string{ScopeTasksRead, ScopeDashboardRead}, func(w http.ResponseWriter, r *http.Request, c *Client) error {
+				return s.handleDashTaskGet(w, r, c, id)
+			})
+		case method == http.MethodGet && (sub == "actions" || sub == "actions/"):
+			s.requireDashboardAny(w, r, client, action, []string{ScopeTasksRead, ScopeDashboardRead}, func(w http.ResponseWriter, r *http.Request, c *Client) error {
+				return s.handleDashTaskActionsGet(w, r, c, id)
+			})
+		case method == http.MethodPost && (sub == "actions" || sub == "actions/"):
+			s.requireDashboardAny(w, r, client, action, []string{ScopeTasksAct, ScopeDashboardAct}, func(w http.ResponseWriter, r *http.Request, c *Client) error {
+				return s.handleDashTaskActionPost(w, r, c, id, "")
+			})
+		case method == http.MethodPost && strings.HasPrefix(sub, "actions/"):
+			verb := strings.TrimPrefix(sub, "actions/")
+			if verb == "" || strings.Contains(verb, "/") {
+				return false
+			}
+			s.requireDashboardAny(w, r, client, action, []string{ScopeTasksAct, ScopeDashboardAct}, func(w http.ResponseWriter, r *http.Request, c *Client) error {
+				return s.handleDashTaskActionPost(w, r, c, id, verb)
+			})
+		case method == http.MethodPost && sub == "force-merge":
+			s.requireDashboardAny(w, r, client, action, []string{ScopeTasksAct, ScopeDashboardAct}, func(w http.ResponseWriter, r *http.Request, c *Client) error {
+				return s.handleDashTaskActionPost(w, r, c, id, "force_merge")
+			})
+		default:
+			return false
+		}
+		return true
+
 	// ── artifacts (MAQ-382 / ADR-0012 S-1a) ──────────────────────
 	case strings.HasPrefix(path, "/artifacts/"):
 		id, sub, ok := subroute(path, "/artifacts/")
@@ -283,6 +319,36 @@ func dashMarkHandlerAudited(r *http.Request) *http.Request {
 func dashHandlerAudits(r *http.Request) bool {
 	v, _ := r.Context().Value(dashAuditContextKey{}).(bool)
 	return v
+}
+
+// requireDashboardAny accepts any one of the scopes (the dedicated tasks:*
+// family or the legacy dashboard:* family). Same audit/handler contract as
+// requireDashboard.
+func (s *Server) requireDashboardAny(w http.ResponseWriter, r *http.Request, client *Client, action string, scopes []string, h func(http.ResponseWriter, *http.Request, *Client) error) {
+	allowed := false
+	for _, scope := range scopes {
+		if clientHasScope(r.Context(), s.pool, client.ID, scope) {
+			allowed = true
+			break
+		}
+	}
+	if !allowed {
+		s.audit(r, client, action, "scope_denied:"+strings.Join(scopes, "|"), http.StatusForbidden, nil)
+		writeError(w, http.StatusForbidden, "missing scope "+strings.Join(scopes, " or "))
+		return
+	}
+	sw := &statusWriter{ResponseWriter: w}
+	err := h(sw, dashMarkHandlerAudited(r), client)
+	status := sw.status
+	if status == 0 {
+		status = http.StatusOK
+	}
+	errText := ""
+	if err != nil {
+		errText = err.Error()
+		log.Printf("gateway: %s %s (client=%s): %v", r.Method, r.URL.Path, client.Name, err)
+	}
+	s.audit(r, client, action, errText, status, nil)
 }
 
 // requireDashboard enforces one dashboard scope, executes the handler and

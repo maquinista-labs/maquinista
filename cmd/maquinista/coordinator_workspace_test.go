@@ -4,9 +4,6 @@ import (
 	"context"
 	"path/filepath"
 	"testing"
-
-	"github.com/maquinista-labs/maquinista/internal/db"
-	"github.com/maquinista-labs/maquinista/internal/dbtest"
 )
 
 // TestEnsureCoordinatorWorkspace covers MAQ-448's seed leg: migration 064
@@ -14,10 +11,7 @@ import (
 // default cwd on reconcile. The fill is idempotent and never overwrites a
 // root an operator already chose.
 func TestEnsureCoordinatorWorkspace(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := db.RunMigrations(pool); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	pool := migratedPool(t)
 	ctx := context.Background()
 
 	var root, cwd string
