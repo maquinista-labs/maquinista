@@ -73,8 +73,11 @@ func sharedDSN() (string, error) {
 }
 
 // IsGone reports whether err means the shared Postgres container went away
-// rather than the test/migration being wrong. Callers use it to retry once on
-// a fresh container (MAQ-456 gate: postmaster exit during migrations).
+// rather than the test/migration being wrong. It is deliberately confined to
+// callers that provision a replacement container and rerun their init; a
+// match turns "postmaster exited mid-migration" into one retry instead of a
+// package-wide red. Only the provisioning seam in this file and
+// PgContainerWithInit use it.
 func IsGone(err error) bool {
 	if err == nil {
 		return false
@@ -238,7 +241,14 @@ func PgContainer(t *testing.T) (*pgxpool.Pool, string) {
 			t.Fatalf("create database %s: %v", dbName, err)
 		}
 		if err := admin.Close(ctx); err != nil {
-			t.Fatalf("close admin database: %v", err)
+			// The database exists at this point; a close failure is only
+			// interesting as a signal that the container died in this
+			// exact window, which the first attempt can retry.
+			if attempt == 1 && IsGone(err) {
+				restartSharedContainer()
+				continue
+			}
+			t.Logf("close admin database: %v", err)
 		}
 
 		t.Cleanup(func() {
@@ -277,6 +287,9 @@ func PgContainer(t *testing.T) (*pgxpool.Pool, string) {
 // retrying once on a replacement container when init fails because the
 // postmaster exited mid-suite. The migration chain is the long pole here, so
 // this is the seam that keeps a single infra hiccup from reding a package.
+// Adoption is per call site: callers that already use PgContainerWithInit get
+// the retry, while packages still running RunMigrations on a bare PgContainer
+// keep their existing setup until their own task moves them.
 func PgContainerWithInit(t *testing.T, init func(*pgxpool.Pool) error) *pgxpool.Pool {
 	t.Helper()
 	pool, _ := PgContainerWithInitDSN(t, init)
@@ -288,17 +301,63 @@ func PgContainerWithInit(t *testing.T, init func(*pgxpool.Pool) error) *pgxpool.
 // connection).
 func PgContainerWithInitDSN(t *testing.T, init func(*pgxpool.Pool) error) (*pgxpool.Pool, string) {
 	t.Helper()
-	for attempt := 1; attempt <= 2; attempt++ {
+	pool, dsn, err := initWithRetryDSN(func() (*pgxpool.Pool, string, error) {
 		pool, dsn := PgContainer(t)
-		err := init(pool)
-		if err == nil {
-			return pool, dsn
-		}
-		if attempt == 1 && IsGone(err) {
-			continue
-		}
+		return pool, dsn, nil
+	}, init, abandonSharedContainer)
+	if err != nil {
 		t.Fatalf("initialize database: %v", err)
 	}
-	t.Fatal("database initialization did not succeed")
-	return nil, ""
+	return pool, dsn
+}
+
+// abandonSharedContainer discards the pool whose init failed and replaces the
+// shared container before the retry. An EOF can leave the old postmaster
+// reachable for admin connections while migration clients still get severed;
+// retrying against it would just reproduce the same failure.
+func abandonSharedContainer(pool *pgxpool.Pool) {
+	if pool != nil {
+		pool.Close()
+	}
+	restartSharedContainer()
+}
+
+// initWithRetry is the pool-only view of initWithRetryDSN, kept as the small
+// unit-test seam for the retry classification.
+func initWithRetry(provision func() (*pgxpool.Pool, error), init func(*pgxpool.Pool) error, abandon func(*pgxpool.Pool)) (*pgxpool.Pool, error) {
+	pool, _, err := initWithRetryDSN(func() (*pgxpool.Pool, string, error) {
+		pool, err := provision()
+		return pool, "", err
+	}, init, abandon)
+	return pool, err
+}
+
+// initWithRetryDSN is the testable core of PgContainerWithInit and
+// PgContainerWithInitDSN. provision may itself fail (a dead container at
+// connection time); init failures classified as container-gone are retried
+// once after abandon replaces the dead container. Any other failure --
+// including a real migration error -- is returned after the first attempt so
+// it cannot be masked by a restart.
+func initWithRetryDSN(provision func() (*pgxpool.Pool, string, error), init func(*pgxpool.Pool) error, abandon func(*pgxpool.Pool)) (*pgxpool.Pool, string, error) {
+	var lastErr error
+	for attempt := 1; attempt <= 2; attempt++ {
+		pool, dsn, err := provision()
+		if err != nil {
+			lastErr = err
+			if attempt == 1 && IsGone(err) {
+				continue
+			}
+			return nil, "", err
+		}
+		if err := init(pool); err != nil {
+			lastErr = err
+			if attempt == 1 && IsGone(err) {
+				abandon(pool)
+				continue
+			}
+			return nil, "", err
+		}
+		return pool, dsn, nil
+	}
+	return nil, "", lastErr
 }

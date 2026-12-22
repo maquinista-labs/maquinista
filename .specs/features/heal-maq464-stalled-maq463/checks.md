@@ -56,7 +56,8 @@ run reached green on the affected and pipeline packages but hit pre-existing
 testcontainers co-tenancy failures in `internal/monitor` / `internal/routing`
 and a reaper-connect timeout in `internal/orchestrator`; those packages are
 outside this diff and their failures are container-startup noise, not code
-verdicts.
+verdicts. The dbtest retry documented in C8 is wired at the gateway/pipeline
+gate call sites; it does not change the monitor/routing/orchestrator result.
 
 ### C4 — PR #253 is the healed artifact and follows the PR contract
 
@@ -98,3 +99,26 @@ Transitions used: `git` (replay/commit/merge/push), `gh pr create`, and
 `maquinista tasks set-pr`. No SQL `UPDATE`/`DELETE` ran against `tasks`,
 `agents`, `operator_cards`, or `merge_queue`; state reads were read-only
 SELECTs.
+
+### C8 — the dbtest retry seam is unit-tested
+
+```
+cd /work
+go test ./internal/dbtest -run 'TestIsGone|TestInitWithRetry' -v; echo dbtest_rc=$?
+```
+
+`TestIsGone` is a table test over the pgconn SQLSTATEs (`08000`, `08003`,
+`08006`, `57P01`, `57P02`, `57P03`), the `io.EOF`/`io.ErrUnexpectedEOF`
+wrappers, and the network/postmaster message hints, including negative
+cases for migration syntax errors and non-connection SQLSTATEs.
+`TestInitWithRetryRetriesContainerGone` proves a container-gone init failure
+abandons the dead pool exactly once, activates the replacement seam, provisions
+and initializes exactly once more, and returns the replacement pool;
+`TestInitWithRetryRetriesProvisionGone` covers a dead container at connection
+time; `TestInitWithRetryDoesNotMaskMigrationFailure` proves a real migration
+error is returned after the first attempt without an abandon/restart. The gate
+call sites exercised by this dossier are `internal/gateway/server_test.go`
+(non-DSN) and `internal/pipeline/bridge_test.go` (DSN); both use
+`PgContainerWithInit`. The resolve session could not execute this command (the
+sandbox guest has no Go toolchain); the host merge gate carries the execution
+on the pushed tree.
