@@ -2097,6 +2097,16 @@ recovery is operator work (`tasks set-pr`) or a merge-leg re-arm.
 
 ### Visual evidence gate (MAQ-376)
 
+> **DISABLED 2026-12-22 (ADR-0030 interim).** The blocking gate described in
+> the second half of this section is removed from the pipeline: the capture
+> step it depends on does not work end-to-end (no browser in the guest
+> rootfs, per the ADR-0021 credential wall) and it produced the MAQ-389
+> escape instead of reviewable evidence, parking UI PRs indefinitely. UI
+> PRs currently merge on the quality gate alone. The `make e2e-visual*`
+> targets below remain as MANUAL tooling; a reviewer leg is told NOT to run
+> them or publish evidence. Re-introduction of a hardened gate rides on the
+> pipeline-owned capture stage (ADR-0030, VE cards).
+
 The UI slice (`maquinista-ui/**`) has a second gate: a PR touching it must
 carry reviewable visual evidence. `make e2e-visual` captures the seven
 dashboard routes in both Playwright projects, compares them to the committed
@@ -2121,15 +2131,10 @@ baselines it links to on the PR branch (raw URLs render inline; `--no-publish`
 keeps the body inspectable without moving the branch). The report refuses an
 older artifact run for HEAD so pre-commit evidence cannot be published after a
 later UI change.
-The reviewer prompt names this marker as required input for UI diffs. Before
-the Go quality legs, `ProcessMergeGH` checks whether the pinned branch touched
-`maquinista-ui/**` and, if so, parses the PR body: a missing/malformed marker,
-a marker outside `## Evidence` or more than one marker, an incomplete route
-matrix, a `ui_tree` different from the gated `maquinista-ui` source tree
-(evidence paths excluded), or any route
-above the 0.10% pixel budget is a `visual` gate failure. Like the other gate legs it routes below the retry cap
-back through `changes_requested` (fresh fixer) and parks `pending_approval`
-at the cap; a baseline refresh committed in the same PR is the explicit
-reviewable resolution. The check rides the optional `PRView` seam, so a
-GhRunner without it (local/test stub) skips visual evidence rather than
-inventing a verdict.
+The reviewer prompt no longer names the marker as required input: while the
+gate is disabled, UI diffs are judged on the code diff alone and reviewer
+legs are instructed not to run `make e2e-visual*` or edit the PR body to
+publish evidence (that instruction shipped with the gate in
+`internal/pipeline/visualevidence.go` and its dispatch prompt block — both
+removed 2026-12-22; `ProcessMergeGH` no longer parses the PR body for the
+marker, and `parkGateFailure` no longer has a `visual` step label).
