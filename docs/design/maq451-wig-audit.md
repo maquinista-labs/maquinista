@@ -1,6 +1,6 @@
 # MAQ-451 — maquinista-ui WIG + ADR-0028 audit (UI-1 receipts)
 
-- **Status:** Audit complete. Gates UI-2 / UI-3 / UI-4. No `src/**` changes in this card.
+- **Status:** Audit complete. Gates UI-2 / UI-3 / UI-4. No `src/**` changes in this card. UI-4 has since landed the durable checklist at [`docs/design/wig-checklist.md`](./wig-checklist.md); the W-17/W-18 rows below remain the pre-UI-4 receipts.
 - **Date:** 2026-12-22
 - **Surface:** `maquinista-ui` at `07cffc3` (branch `maq451`).
 - **Inputs:** ADR-0028 (UI idea list + the load-bearing assumption), `docs/design/dashboard-ui-v2.md`, the `maquinista-ui` source tree, PWA assets, and the existing Vitest/Playwright suites.
