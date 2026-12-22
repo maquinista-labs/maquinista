@@ -14,6 +14,8 @@ import (
 // Users without a binding pass everywhere — the pre-MAQ-45
 // single-operator behavior; bound users may only reach agents rooted in
 // one of their repos, and the check fails closed on unresolvable roots.
+// routing.CheckAgentPolicy adds the MAQ-448 owner carve-out for the user's
+// own role='user' agents before this policy runs.
 func repoPolicyFromConfig(cfg *config.Config) routing.RepoPolicy {
 	return func(ctx context.Context, userID, repoRoot string) error {
 		id, err := strconv.ParseInt(userID, 10, 64)

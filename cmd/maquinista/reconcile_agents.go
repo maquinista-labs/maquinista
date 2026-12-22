@@ -42,6 +42,11 @@ func reconcileAgentPanes(ctx context.Context, cfg *config.Config, pool *pgxpool.
 	if pool == nil {
 		return 0, nil
 	}
+	// MAQ-448: migration 064 seeds the coordinator with an empty workspace
+	// root. Fill it before policy checks or respawns see the fail-closed row.
+	if err := ensureCoordinatorWorkspace(ctx, pool, defaultCWD); err != nil {
+		log.Printf("reconcile: coordinator workspace seed: %v (continuing)", err)
+	}
 	// Respawn persistent user agents whose pane is absent. stop_requested
 	// filters out agents the operator explicitly `agent kill`-ed — those
 	// stay parked. Status is widened to 'stopped' because `maquinista

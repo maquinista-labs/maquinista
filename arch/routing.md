@@ -129,6 +129,14 @@ spawned a topic's agent first fixes the topic's repo; a user bound to a
 different repo must use a different topic. Non-goals (ADR-0009 F1+): a
 tenant column/seam, sandboxing, BYOK.
 
+**Owner carve-out (MAQ-448).** A role='user' agent owned by the requesting
+user passes the repo check even when its root is unresolved. The coordinator
+is seeded by migration 064 with empty workspace columns; the daemon's
+reconcile pass fills its root from the default cwd before policy checks,
+and the carve-out keeps an owner's own agent reachable if that seed has not
+run yet. Non-user (task-scoped) roles do not get the carve-out, and a
+foreign user still hits the fail-closed root check.
+
 ## Routing state
 
 All routing state lives in Postgres:
