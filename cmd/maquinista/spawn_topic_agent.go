@@ -88,14 +88,20 @@ func newTopicAgentSpawner(cfg *config.Config, pool *pgxpool.Pool, botState *stat
 		}
 		existingRoot := ""
 		if err == nil {
-			root, rerr := routing.AgentRepoRoot(ctx, pool, agentID)
-			if rerr != nil {
-				return "", fmt.Errorf("spawn_topic_agent: agent repo lookup: %w", rerr)
+			access, aerr := routing.AgentAccessFor(ctx, pool, agentID)
+			if aerr != nil {
+				return "", fmt.Errorf("spawn_topic_agent: agent repo lookup: %w", aerr)
 			}
-			if restricted && !cfg.MayAccessRepo(userNum, root) {
+			if access == nil {
+				return "", fmt.Errorf("spawn_topic_agent: agent %s disappeared during spawn", agentID)
+			}
+			// MAQ-448: an owner may always reuse their own role='user' agent,
+			// even if its workspace root is unresolved. Foreign agents still
+			// go through the fail-closed repo binding.
+			if restricted && !access.OwnedByUser(userID) && !cfg.MayAccessRepo(userNum, access.RepoRoot) {
 				return "", fmt.Errorf("spawn_topic_agent: user %s: %w", userID, routing.ErrRepoForbidden)
 			}
-			existingRoot = root
+			existingRoot = access.RepoRoot
 		}
 		if err == nil && isLiveStatus(status) && tmuxWindowExists(cfg.TmuxSessionName, existingWindow) {
 			log.Printf("spawn_topic_agent: %s already live at %s:%s; reusing",

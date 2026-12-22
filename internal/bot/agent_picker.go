@@ -59,7 +59,8 @@ func (b *Bot) showAgentPicker(chatID int64, threadID int, userID int64, pendingT
 
 	// MAQ-45: restricted users only see agents inside their own repos — a
 	// foreign agent must not even appear as a pickable option. Fail-closed:
-	// an agent with an unresolvable repo is hidden from restricted users.
+	// an agent with an unresolvable repo is hidden from restricted users,
+	// except their own role='user' agents (MAQ-448 owner carve-out).
 	var ids []string
 	userStr := strconv.FormatInt(userID, 10)
 	for _, id := range all {

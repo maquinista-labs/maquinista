@@ -438,6 +438,63 @@ func TestRepoPolicy_ExistingAgentsWithoutRepoRoot(t *testing.T) {
 	}
 }
 
+// TestRepoPolicy_OwnerRoleUserBypass covers MAQ-448: an owner can reach their
+// own role='user' agent even when its workspace root is unresolved, while a
+// foreign user (and an owner of a non-user role) still fails closed.
+func TestRepoPolicy_OwnerRoleUserBypass(t *testing.T) {
+	pool := setup(t)
+	ctx := context.Background()
+	exec(t, pool, `
+		INSERT INTO users (id, handle) VALUES ('u-owner','u-owner'), ('u-other','u-other')
+	`)
+	exec(t, pool, `
+		UPDATE agents
+		SET role='user', owner_user_id='u-owner', workspace_repo_root=NULL, cwd=NULL
+		WHERE id='alpha'
+	`)
+	exec(t, pool, `
+		UPDATE agents
+		SET role='implementor', owner_user_id='u-owner', workspace_repo_root=NULL, cwd=NULL
+		WHERE id='beta'
+	`)
+	policy := forbidPolicy("/srv/alpha")
+
+	// Owner + role=user + empty root: allowed by the carve-out.
+	res, err := Resolve(ctx, pool, nil, policy, "u-owner", "920", ptrInt64(-9001), "@alpha hi")
+	if err != nil {
+		t.Fatalf("owner's role=user agent rejected: %v", err)
+	}
+	if res.AgentID != "alpha" {
+		t.Errorf("agent=%q, want alpha", res.AgentID)
+	}
+
+	// The coordinator's real path is tier 2 (owner binding), so cover it too.
+	exec(t, pool, `
+		INSERT INTO topic_agent_bindings
+			(topic_id, agent_id, binding_type, user_id, thread_id, chat_id)
+		VALUES (923, 'alpha', 'owner', 'u-owner', '923', -9001)
+	`)
+	res, err = Resolve(ctx, pool, nil, policy, "u-owner", "923", ptrInt64(-9001), "plain ask")
+	if err != nil {
+		t.Fatalf("owner's tier-2 binding rejected: %v", err)
+	}
+	if res.Tier != TierOwnerBinding || res.AgentID != "alpha" {
+		t.Errorf("tier-2 owner carve-out res=%+v", res)
+	}
+
+	// Same empty root, different user: still fail closed.
+	_, err = Resolve(ctx, pool, nil, policy, "u-other", "921", ptrInt64(-9001), "@alpha hi")
+	if !errors.Is(err, ErrRepoForbidden) {
+		t.Fatalf("foreign user err=%v, want ErrRepoForbidden", err)
+	}
+
+	// The owner still cannot use the carve-out for a non-user role.
+	_, err = Resolve(ctx, pool, nil, policy, "u-owner", "922", ptrInt64(-9001), "@beta hi")
+	if !errors.Is(err, ErrRepoForbidden) {
+		t.Fatalf("non-user role err=%v, want ErrRepoForbidden", err)
+	}
+}
+
 func TestConfirmPickerChoice_RepoPolicy(t *testing.T) {
 	pool := setup(t)
 	ctx := context.Background()

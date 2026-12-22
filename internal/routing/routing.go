@@ -73,41 +73,76 @@ type RepoPolicy func(ctx context.Context, userID, repoRoot string) error
 // errors.Is to render a user-facing rejection instead of a generic error.
 var ErrRepoForbidden = errors.New("routing: repo not allowed for user")
 
-// AgentRepoRoot resolves the repo an agent operates on:
-// agents.workspace_repo_root when set, falling back to the agent's cwd
-// (legacy rows predate the workspace columns). Returns "" for an unknown
-// agent or one with neither column set.
-func AgentRepoRoot(ctx context.Context, pool *pgxpool.Pool, agentID string) (string, error) {
-	if agentID == "" {
-		return "", nil
-	}
-	var root string
-	err := pool.QueryRow(ctx, `
-		SELECT COALESCE(NULLIF(workspace_repo_root,''), NULLIF(cwd,''), '')
-		FROM agents WHERE id=$1
-	`, agentID).Scan(&root)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return "", nil
-	}
-	if err != nil {
-		return "", fmt.Errorf("agent repo root lookup: %w", err)
-	}
-	return root, nil
+// AgentAccess is the repo + membership shape the routing policy needs for
+// one agent. Role and OwnerUserID back the MAQ-448 owner carve-out.
+type AgentAccess struct {
+	RepoRoot    string
+	Role        string
+	OwnerUserID string
 }
 
-// CheckAgentPolicy applies policy to the repo of agentID. Unknown agents
-// pass through so callers keep rendering their own "no such agent"
-// error; a nil policy passes. The policy's error is returned unwrapped so
-// errors.Is(err, ErrRepoForbidden) works at the call site.
+// OwnedByUser reports whether the agent is a persistent user agent owned by
+// userID. Task-scoped roles never qualify: the carve-out is for an owner's
+// own role='user' agents (the coordinator included), not for bypassing repo
+// isolation on pipeline legs.
+func (a *AgentAccess) OwnedByUser(userID string) bool {
+	return a != nil && a.Role == "user" && a.OwnerUserID != "" && a.OwnerUserID == userID
+}
+
+// AgentAccessFor resolves the repo an agent operates on plus the ownership
+// fields the repo policy needs. RepoRoot is agents.workspace_repo_root when
+// set, falling back to the agent's cwd (legacy rows predate the workspace
+// columns). Unknown agents return (nil, nil) so callers keep rendering their
+// own "no such agent" error.
+func AgentAccessFor(ctx context.Context, pool *pgxpool.Pool, agentID string) (*AgentAccess, error) {
+	if agentID == "" {
+		return nil, nil
+	}
+	var a AgentAccess
+	err := pool.QueryRow(ctx, `
+		SELECT COALESCE(NULLIF(workspace_repo_root,''), NULLIF(cwd,''), ''),
+		       COALESCE(role,''),
+		       COALESCE(owner_user_id,'')
+		FROM agents WHERE id=$1
+	`, agentID).Scan(&a.RepoRoot, &a.Role, &a.OwnerUserID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("agent repo root lookup: %w", err)
+	}
+	return &a, nil
+}
+
+// AgentRepoRoot resolves the repo an agent operates on. Returns "" for an
+// unknown agent or one with neither workspace root nor cwd set.
+func AgentRepoRoot(ctx context.Context, pool *pgxpool.Pool, agentID string) (string, error) {
+	a, err := AgentAccessFor(ctx, pool, agentID)
+	if err != nil || a == nil {
+		return "", err
+	}
+	return a.RepoRoot, nil
+}
+
+// CheckAgentPolicy applies policy to the repo of agentID. A role='user'
+// agent owned by the requesting user bypasses the repo check (MAQ-448): an
+// owner can always reach their own persistent agent, even when its workspace
+// root is unresolved. Unknown agents pass through so callers keep rendering
+// their own "no such agent" error; a nil policy passes. The policy's error is
+// returned unwrapped so errors.Is(err, ErrRepoForbidden) works at the call
+// site.
 func CheckAgentPolicy(ctx context.Context, pool *pgxpool.Pool, policy RepoPolicy, userID, agentID string) error {
 	if policy == nil || agentID == "" {
 		return nil
 	}
-	root, err := AgentRepoRoot(ctx, pool, agentID)
+	a, err := AgentAccessFor(ctx, pool, agentID)
 	if err != nil {
 		return err
 	}
-	return policy(ctx, userID, root)
+	if a == nil || a.OwnedByUser(userID) {
+		return nil
+	}
+	return policy(ctx, userID, a.RepoRoot)
 }
 
 // AgentOwner is the canonical agent→owner edge (MAQ-383): one query over
