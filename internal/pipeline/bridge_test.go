@@ -18,11 +18,12 @@ import (
 // testPool spins a disposable Postgres with the full migration chain applied.
 func testPool(t *testing.T) *pgxpool.Pool {
 	t.Helper()
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := db.RunMigrations(pool); err != nil {
-		t.Fatalf("RunMigrations: %v", err)
-	}
-	return pool
+	return dbtest.PgContainerWithInit(t, func(pool *pgxpool.Pool) error {
+		if _, err := db.RunMigrations(pool); err != nil {
+			return fmt.Errorf("RunMigrations: %w", err)
+		}
+		return nil
+	})
 }
 
 // execOK is the local mustExec (the db package one is not importable).
