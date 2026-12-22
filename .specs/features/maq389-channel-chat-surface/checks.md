@@ -36,7 +36,7 @@ message → timeline, one inbox row per agent member, and reply attribution;
 cd maquinista-ui && npm ci --no-audit --no-fund && npm run build && npm test
 ```
 
-Observed: Next standalone build green; Vitest 14 files / 75 tests green.
+Observed: Next standalone build green; Vitest 19 files / 96 tests green.
 
 ### C4 — Browser path (web channels + DMs)
 
@@ -45,9 +45,9 @@ cd maquinista-ui && rm -rf .next/standalone
 E2E_VISUAL=0 E2E_VISUAL_UPDATE=0 npx playwright test tests/e2e/channels.spec.ts
 ```
 
-Observed: 3/3 green on chromium-desktop — create/message/reply with APP
-attribution, join/add member/message from the web app, and DM read/write with
-`channel_id NULL`.
+Observed: 4/4 green on chromium-desktop — create/message/reply with APP
+attribution, two-agent fan-out dedupe with A2A attribution, join/add
+member/message from the web app, and DM read/write with `channel_id NULL`.
 
 ### C5 — Telegram untouched
 
