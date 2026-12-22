@@ -667,7 +667,8 @@ func recordSpawnFailure(ctx context.Context, pool *pgxpool.Pool, cfg Config, tas
 		    spawn_backoff_until  = NOW() + LEAST($2::interval * POWER(2, spawn_failures), $3::interval),
 		    status               = 'ready',
 		    claimed_by           = NULL,
-		    claimed_at           = NULL
+		    claimed_at           = NULL,
+		    owner_agent_id       = NULL
 		WHERE id = $1 AND status = 'claimed'
 		RETURNING spawn_failures
 	`, taskID, spawnBackoffBase, spawnBackoffCap).Scan(&failures)

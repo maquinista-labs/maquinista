@@ -31,6 +31,10 @@ psql "$DB" -t -A -c "
       WHERE status='ready'
         $PROJECT_FILTER
         AND attempt < max_attempts
+        -- Owner-addressed rows are reserved for their delegate hand-off;
+        -- only the owner may claim its own task (MAQ-449).
+        AND (owner_agent_id IS NULL OR owner_agent_id = ''
+             OR owner_agent_id = '$AGENT_ID')
       ORDER BY priority DESC, created_at ASC
       LIMIT 1 FOR UPDATE SKIP LOCKED
     )

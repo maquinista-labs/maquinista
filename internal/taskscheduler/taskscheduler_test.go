@@ -1018,6 +1018,40 @@ func TestDispatchOne_BacksOffAfterSpawnFailure(t *testing.T) {
 	}
 }
 
+// MAQ-449: a spawn failure requeues a claimed task to ready. A task claimed
+// outside DispatchOne (the shell claim/pick paths) can still carry a
+// delegated owner; leaving it set would make the next scheduler pass skip
+// the row forever.
+func TestRecordSpawnFailure_ClearsDelegatedOwner(t *testing.T) {
+	pool := setup(t)
+	ctx := context.Background()
+
+	exec(t, pool, `
+		INSERT INTO tasks (id, title, status, claimed_by, claimed_at, owner_agent_id)
+		VALUES ('SF', 'spawn failure', 'claimed', '@impl', NOW(), 'specialist-owner')
+	`)
+
+	if err := recordSpawnFailure(ctx, pool, Config{}, "SF", errors.New("spawn exploded")); err != nil {
+		t.Fatalf("recordSpawnFailure: %v", err)
+	}
+
+	if got := taskStatus(t, pool, "SF"); got != "ready" {
+		t.Errorf("status = %q, want ready", got)
+	}
+	var owner, claimedBy string
+	if err := pool.QueryRow(ctx, `
+		SELECT COALESCE(owner_agent_id, ''), COALESCE(claimed_by, '') FROM tasks WHERE id = 'SF'
+	`).Scan(&owner, &claimedBy); err != nil {
+		t.Fatal(err)
+	}
+	if owner != "" {
+		t.Errorf("owner_agent_id = %q after spawn-failure requeue, want cleared", owner)
+	}
+	if claimedBy != "" {
+		t.Errorf("claimed_by = %q after spawn-failure requeue, want cleared", claimedBy)
+	}
+}
+
 // MAQ-339: once a spawn has failed spawnFailureParkThreshold times in a row,
 // the task parks needs-human with a verdict note instead of looping forever.
 // An id space or worktree that stays broken is a human problem.

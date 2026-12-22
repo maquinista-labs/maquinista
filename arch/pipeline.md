@@ -305,7 +305,10 @@ implementor. Owner-addressed `ready` rows (`owner_agent_id` non-empty) are
 skipped by the claim pass and journaled: they are reserved for the
 coordinator's `a2a.DelegateTask` hand-off, so an autonomous implementor can
 never double-dispatch the same ask while the specialist is working it
-(MAQ-449). The requeue/reopen transitions clear that live owner; delegation
+(MAQ-449). The shell `maquinista-claim` path applies the same reservation
+(owner empty or equal to the caller). Every automatic requeue/reopen into
+`ready` — the pre-review gate rejection and spawn-failure backoff included —
+clears that live owner alongside `claimed_by`/`claimed_at`; delegation
 cannot start on a non-`ready` or already-claimed row, and a failed first
 hand-off releases a pre-set owner, so a reserved row always has a way out.
 
@@ -358,7 +361,8 @@ hand-off releases a pre-set owner, so a reserved row always has a way out.
   database round-trip speed (MAQ-342: ~33.5k attempts / 7 min, log storm,
   zero progress). Migration `055` adds `tasks.spawn_failures` +
   `tasks.spawn_backoff_until`; the claim pass skips tasks inside their
-  window, the failure path bumps the counter and sets
+  window, the failure path bumps the counter, clears the lease and any
+  delegated owner, and sets
   `NOW() + LEAST(30s * 2^n, 15m)`, and a successful dispatch resets both.
   After `spawnFailureParkThreshold` (5) consecutive failures — ~8 min of a
   broken ladder — the task parks `pending_approval` with a verdict note and
