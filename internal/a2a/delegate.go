@@ -279,8 +279,8 @@ func DelegateTask(ctx context.Context, pool *pgxpool.Pool, req DelegationRequest
 }
 
 // releaseOwnerIfNoDelivery releases a pre-existing owner after a failed
-// hand-off, but only when no A2A delivery with this idempotency key targeted
-// this agent. A prior successful delegation keeps its owner; a create-time
+// hand-off, but only when the task has no earlier committed delegation and no
+// A2A delivery with this idempotency key targeted this agent. A create-time
 // `--owner-agent` stamp whose first send never landed (or whose key collided
 // with another target's delivery) must be released so the scheduler can
 // recover it instead of silently skipping a reserved task forever.
@@ -288,6 +288,24 @@ func releaseOwnerIfNoDelivery(ctx context.Context, pool *pgxpool.Pool, taskID, o
 	if owner == "" {
 		return nil
 	}
+
+	// A committed delegation stamps its idempotency key on the task. If that
+	// key differs from the failing attempt, the task already has a real
+	// hand-off: releasing the owner would let the scheduler steal work that a
+	// specialist may still be doing. Only a task whose first hand-off never
+	// landed (no recorded key) or whose recorded key is this same failed
+	// attempt may be released.
+	var recordedKey string
+	if err := pool.QueryRow(ctx, `
+		SELECT COALESCE(metadata->>'delegation_msg_id', '')
+		FROM tasks WHERE id = $1
+	`, taskID).Scan(&recordedKey); err != nil {
+		return err
+	}
+	if recordedKey != "" && recordedKey != msgID {
+		return nil
+	}
+
 	var delivered bool
 	if err := pool.QueryRow(ctx, `
 		SELECT EXISTS(
@@ -300,10 +318,14 @@ func releaseOwnerIfNoDelivery(ctx context.Context, pool *pgxpool.Pool, taskID, o
 	if delivered {
 		return nil
 	}
+
+	// Re-check the recorded key in the UPDATE so a concurrent delegation that
+	// commits while this cleanup waits on the row lock keeps its owner.
 	_, err := pool.Exec(ctx, `
 		UPDATE tasks SET owner_agent_id = NULL
 		WHERE id = $1 AND owner_agent_id = $2
-	`, taskID, owner)
+		  AND COALESCE(metadata->>'delegation_msg_id', '') = $3
+	`, taskID, owner, recordedKey)
 	return err
 }
 

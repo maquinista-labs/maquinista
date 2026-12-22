@@ -553,6 +553,61 @@ func TestDelegateTask_RejectsClaimedOrNonReadyTask(t *testing.T) {
 	}
 }
 
+func TestDelegateTask_FailedRedispatchKeepsPriorDelegationOwner(t *testing.T) {
+	t.Setenv(LoopGuardEnv, "on")
+	t.Setenv(LoopMaxEnv, "2")
+	pool := delegationSetup(t)
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO tasks (id, title, status) VALUES ('t-redispatch', 'Redispatch', 'ready')
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := DelegateTask(ctx, pool, DelegationRequest{
+		From: "coordinator", To: "planner", TaskID: "t-redispatch",
+		ExternalMsgID: "custom:first-handoff",
+	}); err != nil {
+		t.Fatalf("first DelegateTask: %v", err)
+	}
+
+	// The second hand-off trips the pair cap. Its failure must not release the
+	// owner from the first, successful delegation (the specialist may still be
+	// working the task).
+	if _, err := DelegateTask(ctx, pool, DelegationRequest{
+		From: "coordinator", To: "planner", TaskID: "t-redispatch",
+		ExternalMsgID: "custom:second-handoff",
+	}); !errors.Is(err, ErrLoopGuardTripped) {
+		t.Fatalf("second DelegateTask = %v, want ErrLoopGuardTripped", err)
+	}
+
+	var owner, key string
+	if err := pool.QueryRow(ctx, `
+		SELECT COALESCE(owner_agent_id, ''),
+		       COALESCE(metadata->>'delegation_msg_id', '')
+		FROM tasks WHERE id='t-redispatch'
+	`).Scan(&owner, &key); err != nil {
+		t.Fatal(err)
+	}
+	if owner != "planner" {
+		t.Errorf("owner = %q after failed redispatch, want planner (prior hand-off keeps the reservation)", owner)
+	}
+	if key != "custom:first-handoff" {
+		t.Errorf("recorded key = %q, want the first successful hand-off", key)
+	}
+	var deliveries int
+	if err := pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM agent_inbox
+		WHERE origin_channel='a2a' AND agent_id='planner'
+		  AND external_msg_id IN ('custom:first-handoff','custom:second-handoff')
+	`).Scan(&deliveries); err != nil {
+		t.Fatal(err)
+	}
+	if deliveries != 1 {
+		t.Errorf("delegation deliveries = %d, want only the first hand-off", deliveries)
+	}
+}
+
 func TestDelegateTask_PreOwnedSendFailureReleasesOwnerAndKeepsGuardEvent(t *testing.T) {
 	t.Setenv(LoopGuardEnv, "on")
 	t.Setenv(LoopMaxEnv, "1")
