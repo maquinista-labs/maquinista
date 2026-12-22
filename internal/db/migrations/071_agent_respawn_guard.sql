@@ -24,5 +24,19 @@ CREATE INDEX IF NOT EXISTS idx_agents_respawn_failures
 
 -- Existing rows parked as `stopped` stay parked: that is user intent and
 -- reviving them is an explicit resume (`maquinista agent spawn <id>`), not a
--- migration side effect. The coordinator's stuck stopped row (MAQ-463) is
--- healed that way once the operator resumes it.
+-- migration side effect.
+--
+-- The seeded coordinator is the one exception. Migration 064 used to seed it
+-- `stopped` as a startup park, so an upgraded deployment can carry a
+-- coordinator that no reconcile tick will ever boot. This is not user intent
+-- unless an operator explicitly stopped it (`agent kill` / archive sets
+-- stop_requested=TRUE); claim that row back into the explicit provisioning
+-- boot state. Fresh installs already seed `provisioning`, so this is a no-op
+-- for them.
+UPDATE agents
+SET status = 'provisioning', last_seen = NOW()
+WHERE id = 'coordinator'
+  AND role = 'user'
+  AND task_id IS NULL
+  AND status = 'stopped'
+  AND stop_requested = FALSE;

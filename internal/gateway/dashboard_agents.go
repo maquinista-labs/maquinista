@@ -816,6 +816,26 @@ func (s *Server) handleDashAgentKill(w http.ResponseWriter, r *http.Request, _ *
 }
 
 func (s *Server) dashRespawn(ctx context.Context, id string) (bool, error) {
+	// Tear the old substrate instance down BEFORE clearing its handle:
+	// a Firecracker handle is a provider instance id, not a tmux window,
+	// and losing it lets reconcile's Spawn hit "instance already running"
+	// (which then feeds the MAQ-463 respawn breaker). A row already parked
+	// with an empty handle can still own a live VM; KillLeg receives the
+	// agent id so it can Destroy by the substrate's id convention.
+	var windowID string
+	if err := s.pool.QueryRow(ctx, `
+		SELECT COALESCE(tmux_window,'') FROM agents WHERE id = $1
+	`, id).Scan(&windowID); err != nil {
+		if err == pgx.ErrNoRows {
+			return false, nil
+		}
+		return false, err
+	}
+	if s.cfg.KillLeg != nil {
+		if err := s.cfg.KillLeg(id, windowID); err != nil {
+			return false, fmt.Errorf("teardown agent instance: %w", err)
+		}
+	}
 	tag, err := s.pool.Exec(ctx, `UPDATE agents
 		SET tmux_window = '', stop_requested = FALSE, session_id = '',
 		    status = CASE WHEN status IN ('stopped','dead') THEN 'provisioning' ELSE status END,

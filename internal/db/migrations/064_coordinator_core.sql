@@ -57,20 +57,23 @@ FROM soul_templates t
 WHERE t.id = 'coordinator'
   AND agent_souls.template_id = 'coordinator';
 
--- Seed the one persistent coordinator agent.  `status='stopped'` + an empty
--- tmux_window is the same parked shape `agent add` uses: the start reconcile
--- loop brings the pane up, and the topic provisioner binds a topic without
--- fighting a live spawn.  Guard on both the id and the handle: `agents` has
--- the unique `uq_agents_handle_lower` index in addition to its primary key,
--- so an operator-created `coordinator` under a different id would otherwise
--- fail the migration.  When either row exists this is a no-op.
+-- Seed the one persistent coordinator agent.  `status='provisioning'` + an
+-- empty tmux_window is the explicit reconcile-owned boot state (`agent add`
+-- uses the same shape): the startup reconcile brings the pane up, and the
+-- topic provisioner binds a topic without fighting a live spawn.  `stopped`
+-- is reserved for user intent (MAQ-463) and must never be the seed state —
+-- that would leave a fresh install without a coordinator forever.
+-- Guard on both the id and the handle: `agents` has the unique
+-- `uq_agents_handle_lower` index in addition to its primary key, so an
+-- operator-created `coordinator` under a different id would otherwise fail
+-- the migration.  When either row exists this is a no-op.
 INSERT INTO agents
     (id, handle, tmux_session, tmux_window, role, status, runner_type,
      window_name, started_at, last_seen, stop_requested, workspace_scope)
 SELECT
     -- runner_type='' means "daemon default" (pi unless explicitly
     -- configured), matching the reconcile loop's empty-row fallback.
-    'coordinator', 'coordinator', 'maquinista', '', 'user', 'stopped', '',
+    'coordinator', 'coordinator', 'maquinista', '', 'user', 'provisioning', '',
     'coordinator', NOW(), NOW(), FALSE, 'shared'
 WHERE NOT EXISTS (
     SELECT 1 FROM agents

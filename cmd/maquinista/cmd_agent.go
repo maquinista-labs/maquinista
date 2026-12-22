@@ -79,7 +79,7 @@ var agentEditCmd = &cobra.Command{
 
 var agentSpawnCmd = &cobra.Command{
 	Use:   "spawn <agent-id>",
-	Short: "Force-respawn an agent: kill its tmux window (if any), clear tmux_window, run reconcile on this row",
+	Short: "Force-respawn an agent: tear down its substrate instance (tmux pane or VM), clear tmux_window, run reconcile on this row",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		return runAgentSpawn(args[0])
@@ -168,13 +168,12 @@ func runAgentSpawn(id string) error {
 		return err
 	}
 
-	if existingWindow != "" {
-		if err := tmux.KillWindow(cfg.TmuxSessionName, existingWindow); err != nil {
-			// "can't find window" is fine — already gone.
-			if !tmux.IsWindowDead(err) {
-				return fmt.Errorf("kill tmux window: %w", err)
-			}
-		}
+	prov, perr := sandboxProvider(cfg, pool)
+	if perr != nil {
+		return fmt.Errorf("resolve sandbox provider: %w", perr)
+	}
+	if err := teardownAgentLeg(prov, cfg.TmuxSessionName, id, existingWindow); err != nil {
+		return fmt.Errorf("teardown agent instance: %w", err)
 	}
 
 	if _, err := pool.Exec(ctx, `

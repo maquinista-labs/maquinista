@@ -44,6 +44,12 @@ type Config struct {
 	// dashboard actions behave like the Telegram approve path). A zero value
 	// falls back to the guarded DB defaults.
 	OperatorActions pipeline.OperatorActionDeps
+	// KillLeg force-kills the substrate instance behind an agent row before
+	// dashRespawn clears its handle (MAQ-463). The cmd layer wires it from
+	// the daemon sandbox provider so VM instance ids go through Destroyer
+	// instead of a silent tmux kill-window. nil leaves the handle untouched
+	// (tests / no provider); the reconcile tick still owns recovery.
+	KillLeg func(agentID, windowID string) error
 }
 
 // DefaultConfig returns production defaults.

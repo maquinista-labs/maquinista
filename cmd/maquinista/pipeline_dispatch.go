@@ -65,6 +65,34 @@ func killLegFunc(prov sandbox.Provider) func(session, windowID string) error {
 	}
 }
 
+// teardownAgentLeg force-kills the substrate instance behind an agent row
+// before an explicit resume clears its handle (MAQ-463). tmux handles keep
+// the tmux path; Firecracker instance ids are the agent id on every backend,
+// so a row whose tmux_window was already cleared can still own a live VM.
+// Destroy by id is a no-op when nothing is booted, making the handle-empty
+// case safe for tmux-native rows under a firecracker fleet too. Without this
+// teardown reconcile's Spawn hits "instance already running" and feeds the
+// respawn breaker instead of resuming the agent.
+func teardownAgentLeg(prov sandbox.Provider, session, agentID, windowID string) error {
+	if windowID != "" {
+		if err := killLegFunc(prov)(session, windowID); err != nil {
+			// A stale tmux handle is already gone; the VM leg (if any) is
+			// still reaped below by agent id.
+			if !sandbox.IsTmuxHandle(windowID) || !tmux.IsWindowDead(err) {
+				return err
+			}
+		}
+	}
+	if prov == nil || prov.Backend() != "firecracker" {
+		return nil
+	}
+	d, ok := prov.(sandbox.Destroyer)
+	if !ok {
+		return fmt.Errorf("sandbox backend %s lacks Destroyer — VM leg %s cannot be torn down", prov.Backend(), agentID)
+	}
+	return d.Destroy(agentID)
+}
+
 // SpawnReviewer implements pipeline.ReviewSpawner. Role/SoulTemplateID
 // default to the reviewer pair when empty (EX-03 callers); EX-04's fixer
 // pass sets both explicitly.

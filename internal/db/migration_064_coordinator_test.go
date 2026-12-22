@@ -47,7 +47,9 @@ func TestMigration064_CoordinatorCore(t *testing.T) {
 	}
 
 	// The one persistent coordinator agent is seeded from the coordinator
-	// template and bound to a normal user pane.
+	// template and bound to a normal user pane. It starts in the explicit
+	// reconcile boot state: `stopped` is user intent (MAQ-463), so a fresh
+	// install must never seed the coordinator there.
 	var id, handle, role, status, templateID string
 	if err := pool.QueryRow(ctx, `
 		SELECT a.id, COALESCE(a.handle,''), a.role, a.status,
@@ -57,7 +59,7 @@ func TestMigration064_CoordinatorCore(t *testing.T) {
 	`).Scan(&id, &handle, &role, &status, &templateID); err != nil {
 		t.Fatalf("coordinator agent lookup: %v", err)
 	}
-	if id != "coordinator" || handle != "coordinator" || role != "user" || status != "stopped" {
+	if id != "coordinator" || handle != "coordinator" || role != "user" || status != "provisioning" {
 		t.Errorf("coordinator row = (%q,%q,%q,%q)", id, handle, role, status)
 	}
 	if templateID != "coordinator" {

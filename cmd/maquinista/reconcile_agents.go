@@ -212,10 +212,12 @@ func adoptLiveAgent(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool,
 	_ = botState.Save(filepath.Join(cfg.MaquinistaDir, "state.json"))
 }
 
-// promoteAdoptedAgent marks a provisioned/spawning agent live again once its
-// pane is proven up. The reconcile query no longer selects `stopped` rows
-// (MAQ-463: stop is user intent), but the attach-alive path used to leave an
-// eligible row parked — the sidecar manager only boots sidecars for
+// promoteAdoptedAgent marks a provisioning/spawning agent live again once its
+// pane is proven up. The reconcile query never selects `stopped` rows
+// (MAQ-463: stop is user intent), so neither does this promotion — leave a
+// stopped row stopped even if some other path proved a substrate instance
+// alive; explicit resume owns that transition. The attach-alive path used to
+// leave an eligible row parked — the sidecar manager only boots sidecars for
 // running/idle/working agents, so the adopted instance served nobody until a
 // human flipped the status (observed 04/12 with the firecracker E2E stack: VM
 // alive, agent unreachable). Mirrors the respawn path's status write,
@@ -228,7 +230,7 @@ func promoteAdoptedAgent(ctx context.Context, pool *pgxpool.Pool, agentID string
 		UPDATE agents
 		SET status = 'running', last_seen = NOW(), started_at = NOW(),
 		    respawn_failures = 0, respawn_failed_at = NULL
-		WHERE id = $1 AND status IN ('stopped','provisioning','spawning')
+		WHERE id = $1 AND status IN ('provisioning','spawning')
 	`, agentID)
 	if err != nil {
 		log.Printf("reconcile: promote adopted agent %s: %v", agentID, err)
@@ -425,11 +427,11 @@ func respawnAgent(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, b
 	}
 
 	// Publish the new tmux_window and mark the pane live. This is the one
-	// status write reconcile owns: the pane was just proven up, and a row
-	// left 'stopped' here leaves the monitor blind until a human flips it
-	// (observed 01/10). Operator intent is respected upstream — rows with
-	// stop_requested=TRUE never reach this function. started_at refreshes
-	// the pane epoch for binding/discovery logic.
+	// status write reconcile owns: the pane was just proven up, and leaving
+	// it non-live here blinds the monitor until a human flips it (observed
+	// 01/10). Operator intent is respected upstream — stopped rows are never
+	// selected and rows with stop_requested=TRUE never reach this function.
+	// started_at refreshes the pane epoch for binding/discovery logic.
 	upCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	if _, err := pool.Exec(upCtx, `
@@ -590,9 +592,9 @@ func stringOrEmpty(p *string) string {
 // substrate level: legs retired before the retire path learned to tear
 // VMs down, rows `maquinista stop` deletes outright, and anything the
 // in-memory registry lost across a daemon restart. Plain 'stopped' rows
-// are never touched: that status is the mid-spawn window and the restart
-// park the reconcile/adoption passes own (a stopped user row with a live
-// VM is exactly what adoptLiveAgent re-binds). Best-effort and idempotent:
+// are never touched: that status is user intent (MAQ-463), not a restart
+// park. The daemon-stop park is `provisioning`, and an explicit resume
+// flips stopped to provisioning before reconcile boots it. Best-effort and idempotent:
 // Destroy on a no-longer-booted id is a no-op, so the sweep races the
 // retire path's own teardown safely.
 //
