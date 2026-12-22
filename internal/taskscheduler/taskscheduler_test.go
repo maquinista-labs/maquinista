@@ -21,10 +21,10 @@ import (
 
 func setup(t *testing.T) *pgxpool.Pool {
 	t.Helper()
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := db.RunMigrations(pool); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	pool := dbtest.PgContainerWithInit(t, func(pool *pgxpool.Pool) error {
+		_, err := db.RunMigrations(pool)
+		return err
+	})
 	return pool
 }
 

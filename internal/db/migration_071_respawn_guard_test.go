@@ -7,15 +7,10 @@ package db
 import (
 	"context"
 	"testing"
-
-	"github.com/maquinista-labs/maquinista/internal/dbtest"
 )
 
 func TestMigration071HealsSeededCoordinatorOnly(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := RunMigrations(pool); err != nil {
-		t.Fatalf("RunMigrations: %v", err)
-	}
+	pool := migratedPool(t)
 	ctx := context.Background()
 	sql, err := migrationsFS.ReadFile("migrations/071_agent_respawn_guard.sql")
 	if err != nil {
