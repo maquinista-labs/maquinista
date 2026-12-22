@@ -474,13 +474,12 @@ func recordRespawnFailure(ctx context.Context, pool *pgxpool.Pool, agentID strin
 		UPDATE agents
 		SET respawn_failures = respawn_failures + 1,
 		    respawn_failed_at = NOW(),
-		    last_seen = NOW(),
 		    status = CASE WHEN respawn_failures + 1 >= $2 THEN 'dead' ELSE status END
-		WHERE id = $1 AND status <> 'dead'
+		WHERE id = $1 AND status NOT IN ('dead', 'archived', 'stopped')
 		RETURNING respawn_failures, status
 	`, agentID, respawnBreakerLimit).Scan(&failures, &status)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return // already terminal — nothing to count or alert
+		return // already terminal or parked by the operator — nothing to count or alert
 	}
 	if err != nil {
 		log.Printf("reconcile: record respawn failure for %s: %v", agentID, err)
