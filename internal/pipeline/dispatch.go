@@ -957,10 +957,10 @@ func dispatchReviewerRound(ctx context.Context, pool *pgxpool.Pool, g GhRunner, 
 // of bumping it. Reuse requires ALL of:
 //
 //  1. the task's NEWEST reviewer-freeze observation is an infrastructure
-//     failure that did no review work: a first-token stall or an egress loss
-//     (cause first_token_stall / egress_loss — the watchdog classifies
-//     never-streamed legs this way, and the egress pass retires a leg that
-//     never delivered a verdict), and
+//     failure that did no review work: a first-token stall, an egress loss,
+//     or another terminal LLM error (cause first_token_stall / egress_loss /
+//     llm_error — the watchdog classifies never-streamed legs this way, and
+//     the infra-error pass retires a leg that never delivered a verdict), and
 //  2. no verdict row landed after that retire — a verdict means the round
 //     COMPLETED after the stall (fixer loop, reround), so the task re-entered
 //     review through the genuine path and the spawn is a real new round, and
@@ -984,7 +984,7 @@ func reviewerStallReuseRound(ctx context.Context, pool *pgxpool.Pool, taskID str
 	if err != nil {
 		return 0, false, err
 	}
-	if cause == nil || (*cause != CauseFirstTokenStall && *cause != CauseEgressLoss) {
+	if cause == nil || (*cause != CauseFirstTokenStall && *cause != CauseEgressLoss && *cause != CauseLLMError) {
 		return 0, false, nil // a freeze with output (true_freeze) = genuine progress lost; new round is real
 	}
 	var newerVerdict bool

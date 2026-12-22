@@ -314,3 +314,67 @@ func TestEgressPass_MergerReDrivesEpisodeThenCleansUpOnStop(t *testing.T) {
 		t.Fatalf("metadata infra_cause = %q, want %q", infraCause, CauseEgressLoss)
 	}
 }
+
+// TestEgressPass_LLMErrorReDrivesThenStops pins the MAQ-447 hand-off: a
+// non-connection terminal error run (429/provider failure) is an infra-error
+// victim too. The first loss re-drives the implementor once; the second in
+// the same episode stops the task as infrastructure failure with
+// infra_cause=llm_error, never a nudge/silent-success respawn loop.
+func TestEgressPass_LLMErrorReDrivesThenStops(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	seedReviewTask(t, pool, "el", "uuid-el", "/tmp/wt-el")
+	execOK(t, pool, `UPDATE tasks SET status = 'claimed', claimed_by = 'implementor-el', claimed_at = NOW() WHERE id = 'el'`)
+	seedImplementor(t, pool, "implementor-el", "el", "NOW() - interval '2 minutes'")
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, agent_id, kind, content, cause, created_at)
+		VALUES ('el', 'implementor-el', 'observation',
+		        'agent-error: implementor accumulated 3 consecutive assistant entries with stopReason=error and zero tokens; the runner stopped without the completion verb (last entry e3); last error: 429 Rate limit exceeded',
+		        $1, NOW())
+	`, CauseLLMError)
+
+	if err := egressPass(ctx, pool, "sess", nil); err != nil {
+		t.Fatalf("egressPass 1: %v", err)
+	}
+	if got := agentStatus(t, pool, "implementor-el"); got != "dead" {
+		t.Fatalf("agent after first llm error = %q, want dead", got)
+	}
+	if got := taskCol(t, pool, "el", "status"); got != "ready" {
+		t.Fatalf("task after first llm error = %q, want ready (claim requeued)", got)
+	}
+
+	// Fresh leg, same episode loses on another terminal error: stop as infra.
+	execOK(t, pool, `UPDATE tasks SET status = 'claimed', claimed_by = 'implementor-el-r2', claimed_at = NOW() WHERE id = 'el'`)
+	seedImplementor(t, pool, "implementor-el-r2", "el", "NOW() - interval '2 minutes'")
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, agent_id, kind, content, cause, created_at)
+		VALUES ('el', 'implementor-el-r2', 'observation',
+		        'agent-error: implementor accumulated 4 consecutive assistant entries with stopReason=error and zero tokens; last error: Provider returned an empty response',
+		        $1, NOW())
+	`, CauseLLMError)
+
+	if err := egressPass(ctx, pool, "sess", nil); err != nil {
+		t.Fatalf("egressPass 2: %v", err)
+	}
+	if got := taskCol(t, pool, "el", "status"); got != "failed" {
+		t.Fatalf("task after second llm error = %q, want failed (infra stop)", got)
+	}
+	var infraCause string
+	if err := pool.QueryRow(ctx, `SELECT metadata->>'infra_cause' FROM tasks WHERE id = 'el'`).Scan(&infraCause); err != nil {
+		t.Fatal(err)
+	}
+	if infraCause != CauseLLMError {
+		t.Fatalf("metadata infra_cause = %q, want %q", infraCause, CauseLLMError)
+	}
+	var stopNote string
+	if err := pool.QueryRow(ctx, `
+		SELECT content FROM task_context
+		WHERE task_id = 'el' AND kind = 'verdict'
+		ORDER BY id DESC LIMIT 1
+	`).Scan(&stopNote); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stopNote, "LLM error") || !strings.Contains(stopNote, "infrastructure") || !strings.Contains(stopNote, "no VERDICT") {
+		t.Fatalf("infra stop note = %q, want LLM error + infrastructure + no VERDICT", stopNote)
+	}
+}

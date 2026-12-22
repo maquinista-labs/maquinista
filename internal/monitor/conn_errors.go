@@ -1,23 +1,27 @@
-// Early LLM-connection-failure signal for sandbox-VM agents (MAQ-357).
+// Early LLM-failure signal for sandbox-VM and host pi agents (MAQ-357,
+// broadened by MAQ-447).
 //
-// The failure this file makes visible: the guest's egress path resets (host
-// listener re-served / vsock muxer transient) and the agent's pi runner keeps
-// retrying its model call. Every retry appends an assistant entry with
-// stopReason "error", errorMessage "Connection error." and zero usage, then
-// goes quiet: no outbox text, no task_context row, nothing the operator can
-// see. The freeze watchdog eventually retires the leg after its 30-minute
-// silence bound, burning the round.
+// The failure this file makes visible: the agent's pi runner retries a model
+// call that keeps failing — a reset host egress path (MAQ-357), a 429
+// quota/rate limit, a provider rejection, an empty response — and appends an
+// assistant entry with stopReason "error" and zero usage, then goes quiet:
+// no outbox text, no task_context row, nothing the operator can see. The
+// freeze watchdog eventually retires the leg after its 30-minute silence
+// bound, burning the round. Worse, the parser drops these empty-content
+// entries, so a batch can still look like it closed on older assistant text
+// and stamp a false turn end (a nudge to a dead session).
 //
-// The guestagent now retries the host dial (MAQ-357). This detector is the
-// second half: after N *consecutive* assistant connection-error entries (the
-// transcript's own evidence of a sustained upstream outage), write ONE
-// task_context observation (cause=egress_loss) and ONE Pipeline notification
-// before the freeze. It deliberately does NOT write an agent_outbox row:
+// After N *consecutive* terminal error entries (the transcript's own evidence
+// of a sustained failure), write ONE task_context observation and ONE
+// Pipeline notification before the freeze. Connection errors keep the MAQ-357
+// cause=egress_loss contract; every other terminal error is cause=llm_error
+// (MAQ-447). The detector deliberately does NOT write an agent_outbox row:
 // that is the watchdog's liveness signal, and swallowing the freeze is not
 // the fix — the operator must see the failing leg, and a genuinely dead host
 // still retires on the normal state transition. Since MAQ-427 the cause is
-// also the pipeline's hand-off: its egress pass retires the leg and re-drives
-// it once, then stops a repeat loss as an explicit infrastructure failure.
+// also the pipeline's hand-off: its infra-error pass retires the leg and
+// re-drives it once, then stops a repeat failure as an explicit
+// infrastructure failure.
 //
 // Detection is tail-based and rides transcript growth, exactly like the
 // turn-end shadow signal: VMSource flags the newest mirror, the detector
@@ -56,13 +60,25 @@ const connectionErrorTailSize = 256 << 10
 const connectionErrorFresh = 30 * time.Second
 
 // ConnectionErrorInspector is the optional per-source capability for finding
-// a sustained LLM-connection-error run in the transcript tail.
+// a sustained LLM-connection-error run in the transcript tail. Kept for the
+// MAQ-357 tests; production uses the broader AgentErrorInspector below.
 type ConnectionErrorInspector interface {
 	// TailConnectionErrors reports the number of consecutive assistant
 	// connection-error entries at the tail, plus the last entry's id and
 	// timestamp (dedup + freshness). count 0 means the tail is not in an
 	// error run; a non-error message resets it.
 	TailConnectionErrors(session ActiveSession) (count int, lastID string, at time.Time)
+}
+
+// AgentErrorInspector is the optional per-source capability for finding a
+// sustained run of terminal assistant errors at the transcript tail
+// (MAQ-447). Unlike ConnectionErrorInspector it covers every stopReason=error
+// entry — 429 quota/rate-limit, provider rejection, model failure — because
+// they all end the round without the completion verb and all need the same
+// infra-error disposition. allConnection distinguishes the MAQ-357 egress
+// class from the general one so the ledger keeps naming the real cause.
+type AgentErrorInspector interface {
+	TailAgentErrors(session ActiveSession) (count int, lastID string, at time.Time, message string, allConnection bool)
 }
 
 // piErrorEntry is the minimal pi message shape this detector reads. It is
@@ -96,21 +112,36 @@ func isConnectionErrorEntry(e piErrorEntry) bool {
 	return strings.Contains(msg, "connection") || strings.Contains(msg, "econnreset") || strings.Contains(msg, "reset by peer")
 }
 
-// piTailConnectionErrors walks a pi JSONL transcript backwards from the tail,
-// counting consecutive assistant connection-error messages. Metadata lines
+// isTerminalErrorEntry classifies ANY assistant entry that ends the model
+// call in an error (MAQ-447). The runner writes content: [] with
+// stopReason=error and then stops — parsePiLine drops it, so the round has
+// no completion verb and, before this detector, looked like a clean turn
+// end (nudge + silent-success respawn). The errorMessage may be a connection
+// reset, a 429 rate limit, a provider rejection, or empty; all are terminal.
+func isTerminalErrorEntry(e piErrorEntry) bool {
+	if e.Type != "message" || e.Message == nil || e.Message.Role != "assistant" {
+		return false
+	}
+	return strings.EqualFold(e.Message.StopReason, "error")
+}
+
+// piTailAgentErrors walks a pi JSONL transcript backwards from the tail,
+// counting consecutive assistant terminal-error messages. Metadata lines
 // (model_change, compaction, ...) are skipped; the first non-error MESSAGE
 // resets the run and stops the scan. An unterminated final line is ignored
 // (pi mid-append; the complete entry is visible on a later poll).
-func piTailConnectionErrors(path string) (count int, lastID string, at time.Time) {
+// allConnection is true when every counted entry is the MAQ-357 connection
+// class, so the caller can keep that cause when it applies.
+func piTailAgentErrors(path string) (count int, lastID string, at time.Time, message string, allConnection bool) {
 	f, err := os.Open(path)
 	if err != nil {
-		return 0, "", time.Time{}
+		return 0, "", time.Time{}, "", false
 	}
 	defer f.Close()
 
 	fi, err := f.Stat()
 	if err != nil {
-		return 0, "", time.Time{}
+		return 0, "", time.Time{}, "", false
 	}
 	size := fi.Size()
 	if size > connectionErrorTailSize {
@@ -119,7 +150,7 @@ func piTailConnectionErrors(path string) (count int, lastID string, at time.Time
 	buf := make([]byte, size)
 	n, err := f.ReadAt(buf, fi.Size()-int64(len(buf)))
 	if err != nil && n == 0 {
-		return 0, "", time.Time{}
+		return 0, "", time.Time{}, "", false
 	}
 	buf = buf[:n]
 
@@ -127,8 +158,9 @@ func piTailConnectionErrors(path string) (count int, lastID string, at time.Time
 	if i := bytes.LastIndexByte(buf, '\n'); i >= 0 {
 		buf = buf[:i]
 	} else {
-		return 0, "", time.Time{}
+		return 0, "", time.Time{}, "", false
 	}
+	allConnection = true
 	for len(buf) > 0 {
 		start := bytes.LastIndexByte(buf, '\n') + 1
 		line := buf[start:]
@@ -143,17 +175,34 @@ func piTailConnectionErrors(path string) (count int, lastID string, at time.Time
 		if err := json.Unmarshal(line, &e); err != nil || e.Type != "message" || e.Message == nil {
 			continue // metadata / garbage — keep walking back
 		}
-		if !isConnectionErrorEntry(e) {
+		if !isTerminalErrorEntry(e) {
 			break // any other conversation message closes the error run
 		}
 		count++
+		if !isConnectionErrorEntry(e) {
+			allConnection = false
+		}
 		if lastID == "" {
 			lastID = e.ID
 			if lastID == "" {
 				lastID = e.Timestamp
 			}
 			at, _ = time.Parse(time.RFC3339, e.Timestamp)
+			message = e.Message.ErrorMessage
 		}
+	}
+	if count == 0 {
+		allConnection = false
+	}
+	return count, lastID, at, message, allConnection
+}
+
+// piTailConnectionErrors preserves the MAQ-357 connection-only contract: a
+// run containing any non-connection error is not an egress-loss run.
+func piTailConnectionErrors(path string) (count int, lastID string, at time.Time) {
+	count, lastID, at, _, allConnection := piTailAgentErrors(path)
+	if !allConnection {
+		return 0, "", time.Time{}
 	}
 	return count, lastID, at
 }
@@ -166,6 +215,15 @@ func (v *VMSource) TailConnectionErrors(session ActiveSession) (int, string, tim
 		return 0, "", time.Time{}
 	}
 	return piTailConnectionErrors(path)
+}
+
+// TailAgentErrors implements AgentErrorInspector for VMSource.
+func (v *VMSource) TailAgentErrors(session ActiveSession) (int, string, time.Time, string, bool) {
+	path, ok := v.newestMirror(session.WindowID)
+	if !ok {
+		return 0, "", time.Time{}, "", false
+	}
+	return piTailAgentErrors(path)
 }
 
 // TailConnectionErrors implements ConnectionErrorInspector for host pi
@@ -183,18 +241,75 @@ func (p *PiSource) TailConnectionErrors(session ActiveSession) (int, string, tim
 	return piTailConnectionErrors(path)
 }
 
-// detectConnectionErrors fires the early signal once per sustained error run:
-// a journal line (always), a task_context observation (the machine ledger) and
-// a Pipeline notification (the human surface). It runs after transcript
-// growth, like detectTurnEnd; a non-error tail clears the per-window marker so
-// a later outage is a fresh episode.
+// TailAgentErrors implements AgentErrorInspector for host pi sessions too.
+func (p *PiSource) TailAgentErrors(session ActiveSession) (int, string, time.Time, string, bool) {
+	entry, ok := p.lastSessionMap[session.Key]
+	if !ok || entry.SessionID == "" {
+		return 0, "", time.Time{}, "", false
+	}
+	path := p.findSessionFile(entry)
+	if path == "" {
+		return 0, "", time.Time{}, "", false
+	}
+	return piTailAgentErrors(path)
+}
+
+// detectConnectionErrors preserves the MAQ-357 connection-only entry point
+// (tests drive it with a stub). Production calls detectAgentErrors, which
+// covers every terminal assistant error class.
 func (m *Monitor) detectConnectionErrors(src TranscriptSource, sess ActiveSession) {
 	ins, ok := src.(ConnectionErrorInspector)
 	if !ok {
 		return
 	}
 	count, lastID, at := ins.TailConnectionErrors(sess)
-	if count < connectionErrorThreshold {
+	m.reportLLMErrorRun(sess, count, lastID, at, "", true)
+}
+
+// detectAgentErrors fires the early signal once per sustained terminal-error
+// run: a journal line (always), a task_context observation (the machine
+// ledger) and a Pipeline notification (the human surface). It runs after
+// transcript growth, like detectTurnEnd; a non-error tail clears the
+// per-window marker so a later outage is a fresh episode.
+func (m *Monitor) detectAgentErrors(src TranscriptSource, sess ActiveSession) {
+	ins, ok := src.(AgentErrorInspector)
+	if !ok {
+		m.detectConnectionErrors(src, sess)
+		return
+	}
+	count, lastID, at, message, allConnection := ins.TailAgentErrors(sess)
+	m.reportLLMErrorRun(sess, count, lastID, at, message, allConnection)
+}
+
+// tailIsTerminalError reports whether the transcript tail is in a terminal
+// error run. It gates the turn-end producer: an error entry carries empty
+// content (the parser drops it), so a batch can end on earlier assistant text
+// even though the runner actually stopped on an error — stamping a clean turn
+// end into agents.last_turn_end_at and nudging a dead session (MAQ-447).
+func (m *Monitor) tailIsTerminalError(src TranscriptSource, sess ActiveSession) bool {
+	ins, ok := src.(AgentErrorInspector)
+	if !ok {
+		return false
+	}
+	count, _, _, _, _ := ins.TailAgentErrors(sess)
+	return count > 0
+}
+
+// reportLLMErrorRun is the shared emission point for the connection class and
+// the general terminal-error class. allConnection selects the MAQ-357 egress
+// cause/note; any other error is CauseLLMError. Both are state-machine
+// hand-offs consumed by the pipeline's infra-error pass.
+func (m *Monitor) reportLLMErrorRun(sess ActiveSession, count int, lastID string, at time.Time, message string, allConnection bool) {
+	// Connection errors are retried every ~10s, so three consecutive entries
+	// separate a sustained outage from one blip. A non-connection terminal
+	// error (429/provider/model failure) is not a retry cadence: the runner
+	// may stop after one, and waiting for three leaves the round in the 30m
+	// freeze/respawn loop MAQ-447 exists to remove. One is the signal.
+	threshold := connectionErrorThreshold
+	if !allConnection && count > 0 {
+		threshold = 1
+	}
+	if count < threshold {
 		// A healthy tail (count 0) ends the episode; a short run is still
 		// building and must not leave the fired marker set.
 		if count == 0 {
@@ -231,25 +346,50 @@ func (m *Monitor) detectConnectionErrors(src TranscriptSource, sess ActiveSessio
 	}
 
 	m.connErrorRuns.Store(sess.WindowID, true)
-	log.Printf("monitor: LLM connection-error run detected window=%s agent=%s task=%s role=%s count=%d last=%s — guest egress upstream unreachable; early signal emitted before the freeze watchdog",
-		sess.WindowID, agentID, taskID, role, count, lastID)
+	cause := pipeline.CauseLLMError
+	if allConnection {
+		cause = pipeline.CauseEgressLoss
+	}
 
-	note := "connection-error: " + role + " accumulated " + itoa(count) +
-		" consecutive assistant `Connection error` entries with zero tokens; guest egress upstream unreachable (last entry " + lastID + ")"
-	// MAQ-427: the cause is the hand-off to the pipeline's egress pass. It
-	// retires the leg immediately and re-drives it once (same round/episode),
-	// then stops a repeat loss as an explicit infrastructure failure instead
-	// of letting the freeze watchdog burn the respawn budget into a
-	// misleading round-cap park.
+	if allConnection {
+		log.Printf("monitor: LLM connection-error run detected window=%s agent=%s task=%s role=%s count=%d last=%s — guest egress upstream unreachable; early signal emitted before the freeze watchdog",
+			sess.WindowID, agentID, taskID, role, count, lastID)
+	} else {
+		log.Printf("monitor: LLM terminal-error run detected window=%s agent=%s task=%s role=%s count=%d last=%s message=%q — the runner stopped on an error; early signal emitted before the freeze watchdog",
+			sess.WindowID, agentID, taskID, role, count, lastID, message)
+	}
+
+	note := ""
+	if allConnection {
+		note = "connection-error: " + role + " accumulated " + itoa(count) +
+			" consecutive assistant `Connection error` entries with zero tokens; guest egress upstream unreachable (last entry " + lastID + ")"
+	} else {
+		note = "agent-error: " + role + " accumulated " + itoa(count) +
+			" consecutive assistant entries with stopReason=error and zero tokens; the runner stopped without the completion verb (last entry " + lastID + ")"
+		if strings.TrimSpace(message) != "" {
+			note += "; last error: " + message
+		}
+	}
+	// MAQ-427/MAQ-447: the cause is the hand-off to the pipeline's infra-error
+	// pass. It retires the leg immediately and re-drives it once (same
+	// round/episode), then stops a repeat failure as an explicit
+	// infrastructure failure instead of letting the freeze watchdog burn the
+	// respawn budget into a misleading round-cap park.
 	if _, err := m.pool.Exec(ctx, `
 		INSERT INTO task_context (task_id, agent_id, kind, content, cause)
 		VALUES ($1, $2, 'observation', $3, $4)
-	`, taskID, agentID, note, pipeline.CauseEgressLoss); err != nil {
-		log.Printf("monitor: connection-error journal agent=%s task=%s: %v", agentID, taskID, err)
+	`, taskID, agentID, note, cause); err != nil {
+		log.Printf("monitor: llm-error journal agent=%s task=%s cause=%s: %v", agentID, taskID, cause, err)
 	}
-	pipeline.NotifyTaskf(ctx, m.pool, taskID,
-		"⚠️ LLM connection error — %s: %s is retrying its LLM call inside the sandbox VM — %d consecutive `Connection error` turns with zero tokens. The pipeline will retire this leg and re-drive it once; a second egress loss stops the task as an infrastructure failure instead of parking it at the round cap. Check the VM's serial.log for `egress: host dial`.",
-		pipeline.TaskTitle(ctx, m.pool, taskID), role, count)
+	if allConnection {
+		pipeline.NotifyTaskf(ctx, m.pool, taskID,
+			"⚠️ LLM connection error — %s: %s is retrying its LLM call inside the sandbox VM — %d consecutive `Connection error` turns with zero tokens. The pipeline will retire this leg and re-drive it once; a second egress loss stops the task as an infrastructure failure instead of parking it at the round cap. Check the VM's serial.log for `egress: host dial`.",
+			pipeline.TaskTitle(ctx, m.pool, taskID), role, count)
+	} else {
+		pipeline.NotifyTaskf(ctx, m.pool, taskID,
+			"⚠️ LLM error — %s: %s stopped on %d consecutive assistant errors with zero tokens (%s). The pipeline will retire this leg and re-drive it once; a second error stops the task as an infrastructure failure instead of nudging a dead session or parking it at the round cap.",
+			pipeline.TaskTitle(ctx, m.pool, taskID), role, count, message)
+	}
 }
 
 // itoa is a tiny dependency-free int formatter: the note is assembled before

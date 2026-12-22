@@ -1,8 +1,11 @@
-// Egress-loss disposition (MAQ-427).
+// Infra-error disposition (MAQ-427, broadened by MAQ-447).
 //
-// The monitor's connection-error detector (MAQ-357) observes the guest's
-// upstream LLM egress failing while the leg is still alive: consecutive
-// assistant entries with stopReason=error and zero tokens. Before this pass
+// The monitor observes the leg failing at the LLM boundary while still
+// alive: consecutive assistant entries with stopReason=error and zero tokens.
+// MAQ-357 named the connection/egress class; MAQ-447 broadened the same path
+// to every terminal error (429 quota, provider rejection, model failure)
+// because the parser drops those zero-content entries and the round would
+// otherwise look like a clean turn end. Before this pass
 // the signal was informational only — the leg kept retrying until the freeze
 // watchdog retired it ~30m later, and repeated losses burned the whole
 // respawn budget, parking tasks as needs-human at the round cap with a
@@ -11,19 +14,20 @@
 //
 // egressPass turns the monitor signal into a first-class leg failure:
 //
-//  1. the first egress loss for an episode retires the leg immediately and
+//  1. the first infra error for an episode retires the leg immediately and
 //     re-drives it once on the same round/episode (reviewer: same round;
 //     fixer: same fix episode; implementor/healer: claim requeued; merger:
 //     same merge episode) — no true-freeze respawn budget is touched;
-//  2. a second egress loss in the same episode stops the task as an
+//  2. a second infra error in the same episode stops the task as an
 //     explicit infrastructure failure (status failed + metadata
-//     stop_reason=infra/infra_cause=egress_loss + a verdict row naming the
+//     stop_reason=infra/infra_cause=<cause> + a verdict row naming the
 //     cause), never pending_approval and never a round-cap
-//     request_changes.
+//     request_changes. Egress and general LLM errors share one re-drive
+//     budget, so alternating classes cannot chain fresh legs forever.
 //
-// The monitor writes the signal observation with cause=egress_loss; this
-// pass reads only fresh signals (5m) from live legs, so a recovered leg is
-// not murdered by a stale backlog row after a daemon restart.
+// The monitor writes the signal observation with cause=egress_loss or
+// cause=llm_error; this pass reads only fresh signals (5m) from live legs,
+// so a recovered leg is not murdered by a stale backlog row after a restart.
 package pipeline
 
 import (
@@ -42,20 +46,31 @@ import (
 // that recovered while the daemon was down.
 const egressSignalFresh = 5 * time.Minute
 
-// egressVictim is one live leg with a fresh monitor egress-loss signal.
+// egressVictim is one live leg with a fresh monitor infra-error signal.
 type egressVictim struct {
 	agentID, session, window, role string
 	taskID, title, status          string
 	round                          int
+	cause                          string // CauseEgressLoss or CauseLLMError
 }
 
 // egressVictimsSQL selects live task legs whose CURRENT episode has a fresh
-// connection-error observation from the monitor. The `created_at >
-// a.started_at` clause ties the signal to this leg, not a previous pane on
-// the same task; the cause literal is the monitor's MAQ-427 contract.
+// monitor error observation (MAQ-357 egress loss or MAQ-447 terminal LLM
+// error). The `created_at > a.started_at` clause ties the signal to this leg,
+// not a previous pane on the same task; the cause column carries which
+// monitor contract fired so the retire names it honestly.
 const egressVictimsSQL = `
 SELECT a.id, a.tmux_session, a.tmux_window, a.role,
-       t.id, t.title, t.status, t.review_rounds
+       t.id, t.title, t.status, t.review_rounds,
+       (SELECT sig.cause FROM task_context sig
+        WHERE sig.task_id = t.id
+          AND sig.agent_id = a.id
+          AND sig.kind = 'observation'
+          AND sig.cause IN ($1, $2)
+          AND (sig.content LIKE 'connection-error:%' OR sig.content LIKE 'agent-error:%')
+          AND sig.created_at > a.started_at
+          AND sig.created_at > NOW() - make_interval(secs => $3)
+        ORDER BY sig.created_at DESC, sig.id DESC LIMIT 1)
 FROM agents a
 JOIN tasks t ON t.id = a.task_id
 WHERE a.status IN ('running','idle','working','spawning')
@@ -65,18 +80,18 @@ WHERE a.status IN ('running','idle','working','spawning')
         WHERE sig.task_id = t.id
           AND sig.agent_id = a.id
           AND sig.kind = 'observation'
-          AND sig.cause = $1
-          AND sig.content LIKE 'connection-error:%'
+          AND sig.cause IN ($1, $2)
+          AND (sig.content LIKE 'connection-error:%' OR sig.content LIKE 'agent-error:%')
           AND sig.created_at > a.started_at
-          AND sig.created_at > NOW() - make_interval(secs => $2))
+          AND sig.created_at > NOW() - make_interval(secs => $3))
 ORDER BY a.started_at`
 
-// egressPass disposes of every live leg with a fresh egress-loss signal.
+// egressPass disposes of every live leg with a fresh infra-error signal.
 // It runs AFTER the verdict passes so a verdict that landed before the loss
 // is still counted; the task-status guard in the retire tx keeps a raced
 // transition safe.
 func egressPass(ctx context.Context, pool *pgxpool.Pool, sessionName string, killWindow func(session, windowID string) error) error {
-	rows, err := pool.Query(ctx, egressVictimsSQL, CauseEgressLoss, egressSignalFresh.Seconds())
+	rows, err := pool.Query(ctx, egressVictimsSQL, CauseEgressLoss, CauseLLMError, egressSignalFresh.Seconds())
 	if err != nil {
 		return err
 	}
@@ -84,7 +99,7 @@ func egressPass(ctx context.Context, pool *pgxpool.Pool, sessionName string, kil
 	for rows.Next() {
 		var v egressVictim
 		if err := rows.Scan(&v.agentID, &v.session, &v.window, &v.role,
-			&v.taskID, &v.title, &v.status, &v.round); err != nil {
+			&v.taskID, &v.title, &v.status, &v.round, &v.cause); err != nil {
 			rows.Close()
 			return err
 		}
@@ -96,7 +111,7 @@ func egressPass(ctx context.Context, pool *pgxpool.Pool, sessionName string, kil
 	}
 	for _, v := range victims {
 		if err := disposeEgressVictim(ctx, pool, v, sessionName, killWindow); err != nil {
-			log.Printf("pipeline: egress: dispose %s role=%s task=%s: %v", v.agentID, v.role, v.taskID, err)
+			log.Printf("pipeline: egress: dispose %s role=%s task=%s cause=%s: %v", v.agentID, v.role, v.taskID, v.cause, err)
 		}
 	}
 	return nil
@@ -131,6 +146,18 @@ func egressEpisodePrefix(v egressVictim, merger mergeConflictMarker) (prefix, la
 	}
 }
 
+// infraErrorDetail names the monitor class in every retire note. The cause
+// rides the observation AND the retire row, so the card/ledger never claims
+// an egress loss for a quota/model failure.
+func infraErrorDetail(cause string) (detail, humanDetail string) {
+	if cause == CauseLLMError {
+		return "LLM error: repeated terminal assistant entries (stopReason=error) without the completion verb",
+			"stopped on repeated LLM errors before delivering a completion"
+	}
+	return "egress loss: sustained upstream LLM connection errors in the guest transcript",
+		"lost upstream LLM egress (repeated connection errors)"
+}
+
 func disposeEgressVictim(ctx context.Context, pool *pgxpool.Pool, v egressVictim, sessionName string, killWindow func(session, windowID string) error) error {
 	var mergerMarker mergeConflictMarker
 	if v.role == mergerRole {
@@ -148,16 +175,21 @@ func disposeEgressVictim(ctx context.Context, pool *pgxpool.Pool, v egressVictim
 	if prefix == "" {
 		return nil // unknown role: leave it to the freeze watchdog
 	}
-	spent, err := CountEgressRetries(ctx, pool, v.taskID, prefix)
+	cause := v.cause
+	if cause != CauseLLMError {
+		cause = CauseEgressLoss
+	}
+	detail, humanDetail := infraErrorDetail(cause)
+	spent, err := CountInfraErrorRetries(ctx, pool, v.taskID, prefix)
 	if err != nil {
 		return err
 	}
 	if spent >= EgressRetryCap {
-		note := fmt.Sprintf("%s — egress loss: sustained upstream LLM connection errors in the guest transcript; %d egress re-drive(s) already spent (cap %d), stopping as infrastructure failure — no VERDICT landed",
-			prefix, spent, EgressRetryCap)
-		human := fmt.Sprintf("the %s kept losing upstream LLM egress after %d re-drive(s) — stopped the task for an infrastructure failure (not a needs-human verdict). No VERDICT was delivered.",
-			label, spent)
-		applied, err := RetireFrozenAgentCause(ctx, pool, v.agentID, v.taskID, "retired; stopped as an infrastructure failure", note, human, CauseEgressLoss, func(tx pgx.Tx) error {
+		note := fmt.Sprintf("%s — %s; %d infra re-drive(s) already spent (cap %d), stopping as infrastructure failure — no VERDICT landed",
+			prefix, detail, spent, EgressRetryCap)
+		human := fmt.Sprintf("the %s %s after %d re-drive(s) — stopped the task for an infrastructure failure (not a needs-human verdict). No VERDICT was delivered.",
+			label, humanDetail, spent)
+		applied, err := RetireFrozenAgentCause(ctx, pool, v.agentID, v.taskID, "retired; stopped as an infrastructure failure", note, human, cause, func(tx pgx.Tx) error {
 			switch v.role {
 			case fixerRole:
 				if err := releaseFixEpisodeTx(ctx, tx, v.taskID); err != nil {
@@ -165,18 +197,18 @@ func disposeEgressVictim(ctx context.Context, pool *pgxpool.Pool, v egressVictim
 				}
 			case mergerRole:
 				if err := closeMergerEpisodeTx(ctx, tx, v.agentID, v.taskID, mergerMarker,
-					fmt.Sprintf("egress loss stopped the task as an infrastructure failure after %d re-drive(s) (cap %d) — no VERDICT landed", spent, EgressRetryCap)); err != nil {
+					fmt.Sprintf("%s stopped the task as an infrastructure failure after %d re-drive(s) (cap %d) — no VERDICT landed", detail, spent, EgressRetryCap)); err != nil {
 					return err
 				}
 			}
-			return StopInfraCauseTx(ctx, tx, v.taskID, v.status, CauseEgressLoss, note)
+			return StopInfraCauseTx(ctx, tx, v.taskID, v.status, cause, note)
 		})
 		if err != nil {
 			return err
 		}
 		if applied {
-			log.Printf("pipeline: egress: retired %s on task=%s role=%s round=%d — egress re-drive cap (%d) exhausted, stopped as infra failure",
-				v.agentID, v.taskID, v.role, v.round, EgressRetryCap)
+			log.Printf("pipeline: egress: retired %s on task=%s role=%s round=%d cause=%s — infra re-drive cap (%d) exhausted, stopped as infra failure",
+				v.agentID, v.taskID, v.role, v.round, cause, EgressRetryCap)
 			killReviewerPane(sessionName, v.session, v.window, killWindow)
 		}
 		return nil
@@ -197,15 +229,15 @@ func disposeEgressVictim(ctx context.Context, pool *pgxpool.Pool, v egressVictim
 		}
 	}
 
-	note := fmt.Sprintf("%s — egress loss: sustained upstream LLM connection errors in the guest transcript; auto-retired, %s (no respawn budget burned)",
-		prefix, redrive)
-	human := fmt.Sprintf("the %s lost upstream LLM egress (repeated connection errors) — retired it and %s. No action needed.",
-		label, redrive)
+	note := fmt.Sprintf("%s — %s; auto-retired, %s (no respawn budget burned)",
+		prefix, detail, redrive)
+	human := fmt.Sprintf("the %s %s — retired it and %s. No action needed.",
+		label, humanDetail, redrive)
 	disposition := "retired and re-armed"
 	if fixerSuperseded || v.role == WorkerRole || v.role == HealerRole {
 		disposition = "retired; returned to the ready queue"
 	}
-	applied, err := RetireFrozenAgentCause(ctx, pool, v.agentID, v.taskID, disposition, note, human, CauseEgressLoss, func(tx pgx.Tx) error {
+	applied, err := RetireFrozenAgentCause(ctx, pool, v.agentID, v.taskID, disposition, note, human, cause, func(tx pgx.Tx) error {
 		switch v.role {
 		case fixerRole:
 			if err := releaseFixEpisodeTx(ctx, tx, v.taskID); err != nil {
@@ -230,8 +262,8 @@ func disposeEgressVictim(ctx context.Context, pool *pgxpool.Pool, v egressVictim
 		return err
 	}
 	if applied {
-		log.Printf("pipeline: egress: retired %s on task=%s role=%s round=%d — egress loss, re-driving once (budget %d/%d)",
-			v.agentID, v.taskID, v.role, v.round, spent+1, EgressRetryCap)
+		log.Printf("pipeline: egress: retired %s on task=%s role=%s round=%d cause=%s — infra error, re-driving once (budget %d/%d)",
+			v.agentID, v.taskID, v.role, v.round, cause, spent+1, EgressRetryCap)
 		killReviewerPane(sessionName, v.session, v.window, killWindow)
 	}
 	return nil

@@ -23,6 +23,8 @@
 // blocks at EOF, vs 22 mid-turn messages with `stopReason:"toolUse"`. The
 // structural check (no toolCall block) is primary; stopReason only
 // corroborates it in fixtures, never gates the logic — pi may omit it.
+// The one exception is `stopReason:"error"` (MAQ-447): that entry is a
+// terminal failure, not a clean close, so it is never classified as turn end.
 //
 // Detection rides the poll loop: whenever a bound transcript grows, scan
 // its tail. The scan walks backwards over metadata lines (model_change,
@@ -41,6 +43,7 @@ import (
 	"encoding/json"
 	"log"
 	"os"
+	"strings"
 	"time"
 )
 
@@ -142,6 +145,12 @@ func piTailTurnEnd(path string) piTailTurnEndResult {
 func piTurnEndFromEntry(e piEntry) piTailTurnEndResult {
 	m := e.Message
 	if m.Role != "assistant" {
+		return piTailTurnEndResult{}
+	}
+	// MAQ-447: stopReason=error is a terminal failure, not a clean turn
+	// close. Classifying it as a turn end would feed the silent-success
+	// ledger and the completion nudge into a session that already stopped.
+	if strings.EqualFold(m.StopReason, "error") {
 		return piTailTurnEndResult{}
 	}
 	for _, c := range m.Content {

@@ -46,6 +46,14 @@ WHERE t.status = 'claimed'
   AND a.status IN (` + liveAgentStatusSQL + `)
   AND a.last_turn_end_at IS NOT NULL
   AND NOT a.turn_end_nudged
+  AND NOT EXISTS (
+        SELECT 1 FROM task_context sig
+        WHERE sig.task_id = a.task_id
+          AND sig.agent_id = a.id
+          AND sig.kind = 'observation'
+          AND sig.cause IN ('` + pipeline.CauseEgressLoss + `', '` + pipeline.CauseLLMError + `')
+          AND sig.created_at > a.started_at
+          AND sig.created_at > NOW() - INTERVAL '5 minutes')
   AND NOT (TRUE` + pipeline.FreezeFilterSQL + `)`
 
 // NudgeTurnEndedClaims fires the implementor phase's one-shot completion
