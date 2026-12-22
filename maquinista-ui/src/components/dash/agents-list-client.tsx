@@ -60,11 +60,11 @@ export function AgentsListClient({
     [searchParams],
   );
 
-  const [search, setSearch] = useState(filters.q);
+  const [search, setSearch] = useState(filters.q ?? "");
 
   // Keep the input in step with back/forward navigation and tile deep-links.
   useEffect(() => {
-    setSearch(filters.q);
+    setSearch(filters.q ?? "");
   }, [filters.q]);
 
   const replaceFilters = useCallback(
