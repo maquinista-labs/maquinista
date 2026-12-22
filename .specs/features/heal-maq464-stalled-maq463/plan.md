@@ -60,7 +60,7 @@ compiled or tested.
    green.
 6. Committed the recovered implementation as `2bc1b5d`, pushed `origin/maq463`,
    and opened **PR #253** with a title-case title and `## What?` / `## Why?`
-   body citing MAQ-463.
+   body citing MAQ-463; the final tip is `ba153ce` after the migration-header number fix.
 7. Stamped the subject task through the typed verb
    `maquinista tasks set-pr --id 816c8e04… --url .../pull/253`. MAQ-463 now
    sits `review` with `pr_url=.../pull/253` and `pr_state=open`, so the doctor

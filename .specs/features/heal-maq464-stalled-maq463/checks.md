@@ -69,7 +69,7 @@ git diff --check origin/main..HEAD; echo diffcheck=$?
 
 Observed: `OPEN | [MAQ-463] Reconcile: skip stopped rows, add respawn breaker
 and sealed rootfs copies | .../pull/253 | maq463 -> main | MERGEABLE`;
-`headRefOid` matches the worktree HEAD `79caf30`. The body carries
+`headRefOid` matches the worktree HEAD `ba153ce` (final tip after the migration-header fix). The body carries
 `## What?` and `## Why?` and cites MAQ-463; diff check rc=0.
 
 ### C5 — the target task carries the PR through the typed transition
