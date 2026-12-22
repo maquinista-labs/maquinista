@@ -1,4 +1,4 @@
--- Migration 069: reconcile respawn guard + per-agent failure breaker (MAQ-463).
+-- Migration 071: reconcile respawn guard + per-agent failure breaker (MAQ-463).
 --
 -- A `stopped` agent row is user intent: reconcile must never revive it just
 -- because no VM/pane exists. Rows that SHOULD be booted by reconcile use the
