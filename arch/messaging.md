@@ -179,10 +179,12 @@ mirrors `agent_inbox` rows to Telegram — the **inbox echo pipeline**.
 ### How it works
 
 1. **Fanout** (`inboxecho.Run`) — subscribes to `NOTIFY agent_inbox_new`.
-   Claims inbox rows where `origin_channel NOT IN ('telegram', 'a2a')` and
-   `echo_processed = FALSE`. For each, inserts one `inbox_echoes` row per
-   owner binding (one per subscribed Telegram topic). Marks the inbox row
-   `echo_processed = TRUE`.
+   Claims inbox rows where `origin_channel NOT IN ('telegram', 'a2a')`,
+   `channel_id IS NULL`, and `echo_processed = FALSE`. For each, inserts one
+   `inbox_echoes` row per owner binding (one per subscribed Telegram topic).
+   Marks the inbox row `echo_processed = TRUE`. Channel-stamped posts are
+   web-only: the dashboard reads them directly, so they are never mirrored to
+   Telegram (matching the relay's outbound rule for channel-stamped replies).
 
 2. **Dispatch** (`inboxecho.RunDispatch`) — subscribes to `NOTIFY
    inbox_echo_new`. Claims pending `inbox_echoes` rows, formats the content
@@ -218,17 +220,18 @@ Adding a new channel requires no structural changes:
 
 The `inbox_echoes` table and fanout loop are channel-agnostic by design.
 
-## Web channels substrate (ADR-0012 F-1 / S-1b)
+## Web channels and DMs (ADR-0012 F-1 / F-2 / S-3a)
 
-There is now a first-class channel object, but **no message path uses it yet**. Migration
-`059_channels.sql` adds the substrate; S-3a is the first consumer.
+The web chat surface ships over the channel object from migration `059_channels.sql`.
+`channels` is the durable room, `channel_members` is its membership universe, and
+messages stay in the mailbox tables.
 
 ```sql
 channels (
     id          UUID        -- stable destination handle
     slug        TEXT        -- human URL key, UNIQUE
     name        TEXT
-    kind        TEXT        -- 'channel' | 'dm' (DM upgrade is F-2/S-3a)
+    kind        TEXT        -- 'channel' | 'dm' (web DMs use the agent timeline today)
     description TEXT
     created_by  TEXT        -- namespaced actor id (no users FK until F-5)
     archived_at TIMESTAMPTZ
@@ -247,18 +250,24 @@ channel_members (
 
 Messages stay in `agent_inbox` / `agent_outbox`: both gained a nullable `channel_id`
 destination stamp. A channel message is therefore still one inbox/outbox row with a
-channel destination, not a second timeline table. All current writers leave the stamp
-NULL; relay, dispatcher and dashboard reads are unchanged. Backfill is intentionally
-zero rows — Telegram bindings are not rewritten into channels.
+channel destination, not a second timeline table. Backfill is intentionally zero rows —
+Telegram bindings are not rewritten into channels.
 
-When S-3a lands, the dashboard chat surface can:
+S-3a wires the stamp through the existing paths:
 
-- write `agent_inbox` with `origin_channel='dashboard'` (or a future `channel`) plus
-  `channel_id`, keeping `origin_*` fields as the actor hint;
-- read `agent_outbox WHERE channel_id = ?` for the channel timeline;
-- resolve mention/membership from `channel_members` without touching Telegram routing.
+- a dashboard channel send writes one `agent_inbox` row per live agent member with
+  `origin_channel='dashboard'`, `from_id='operator'`, and `channel_id` set;
+- `mailbox.AppendOutbox` inherits `channel_id` from the `in_reply_to` inbox row when
+  the outbox writer does not supply one, so agent replies stay on the channel;
+- relay mention fanout carries the outbox's `channel_id` onto the A2A inbox rows it
+  enqueues, keeping a channel-origin @mention in the same room;
+- the channel timeline reads both tables filtered by `channel_id`, taking the latest
+  N rows per direction.
 
-Telegram topics keep working exactly as before; they are not rows in `channels`.
+Telegram and per-agent dashboard DMs keep `channel_id` NULL. Relay/dispatcher do not
+deliver web-channel messages — the web UI reads them from the mailbox tables — and
+their Telegram fanout still keys on `origin_channel='telegram'` / topic bindings.
+Channels therefore add no routing-ladder tier and no Telegram change.
 
 ## Telegram topic bindings
 

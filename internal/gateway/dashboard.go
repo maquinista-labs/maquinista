@@ -162,6 +162,61 @@ func (s *Server) routeDashboard(w http.ResponseWriter, r *http.Request, client *
 		}
 		return true
 
+	// ── channels + DMs (ADR-0012 F-1/F-2, S-3a) ──────────────────────
+	case path == "/channels":
+		switch method {
+		case http.MethodGet:
+			read(s.handleDashChannelsList)
+		case http.MethodPost:
+			act(s.handleDashChannelCreate)
+		default:
+			return false
+		}
+		return true
+	case strings.HasPrefix(path, "/channels/"):
+		ref, sub, ok := subroute(path, "/channels/")
+		if !ok {
+			return false
+		}
+		switch {
+		case method == http.MethodGet && sub == "":
+			read(func(w http.ResponseWriter, r *http.Request, c *Client) error {
+				return s.handleDashChannelGet(w, r, c, ref)
+			})
+		case method == http.MethodGet && (sub == "timeline" || sub == "messages"):
+			read(func(w http.ResponseWriter, r *http.Request, c *Client) error {
+				return s.handleDashChannelTimeline(w, r, c, ref)
+			})
+		case method == http.MethodPost && (sub == "messages" || sub == "message"):
+			act(func(w http.ResponseWriter, r *http.Request, c *Client) error {
+				return s.handleDashChannelMessagePost(w, r, c, ref)
+			})
+		case method == http.MethodPost && sub == "join":
+			act(func(w http.ResponseWriter, r *http.Request, c *Client) error {
+				return s.handleDashChannelJoin(w, r, c, ref)
+			})
+		case method == http.MethodPost && sub == "leave":
+			act(func(w http.ResponseWriter, r *http.Request, c *Client) error {
+				return s.handleDashChannelLeave(w, r, c, ref)
+			})
+		case method == http.MethodPost && sub == "members":
+			act(func(w http.ResponseWriter, r *http.Request, c *Client) error {
+				return s.handleDashChannelMemberAdd(w, r, c, ref)
+			})
+		case method == http.MethodDelete && strings.HasPrefix(sub, "members/"):
+			rest := strings.TrimPrefix(sub, "members/")
+			kind, memberID, ok := strings.Cut(rest, "/")
+			if !ok || kind == "" || memberID == "" || strings.Contains(memberID, "/") {
+				return false
+			}
+			act(func(w http.ResponseWriter, r *http.Request, c *Client) error {
+				return s.handleDashChannelMemberRemove(w, r, c, ref, kind, memberID)
+			})
+		default:
+			return false
+		}
+		return true
+
 	// ── sandbox (VM surface, MAQ-58) ────────────────────────────────
 	case method == http.MethodGet && path == "/sandbox/disk":
 		read(s.handleDashSandboxDisk)

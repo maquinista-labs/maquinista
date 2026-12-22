@@ -88,6 +88,9 @@ func doJSON(t *testing.T, method, url, token string, body any) (*http.Response, 
 	if err != nil {
 		t.Fatalf("request: %v", err)
 	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
