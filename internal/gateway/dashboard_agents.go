@@ -1102,10 +1102,11 @@ type dashFleetPulse struct {
 	Failed24h  int64 `json:"failed_24h"`
 }
 
-// dashFleetPulseSQL computes all five counts in one round trip. Live agents
-// are exactly the statuses the rest of the daemon treats as live
-// (running/idle/working/spawning), so a hibernated or stopped pane is not
-// "running".
+// dashFleetPulseSQL computes the four work-state counts that do not need
+// host liveness. Running is counted separately by dashFleetRunning: a
+// hibernated VM keeps its pre-suspend live status in agents, so the status
+// set alone would count a leg with no FC process. The dashboard's snapshot
+// marker (dashHibernatedVMs) is the authoritative liveness correction.
 //
 // needs_human deduplicates sources by ticket identity: a parked task that
 // also has an open operator card or an active operator-queue row is still
@@ -1114,16 +1115,19 @@ type dashFleetPulse struct {
 // remain individually visible.
 //
 // failed_24h counts failures as events, not one row per task: a failed task
-// transition plus each watchdog retirement observation. Every `watchdog:`
-// task_context row is written inside a retire transaction
+// transition plus each watchdog retirement observation. An infra stop writes
+// both a failed task transition (metadata stop_reason=infra) and the retire's
+// `watchdog:` observation in the same transaction, so that task transition is
+// excluded when a recent watchdog observation already accounts for it — one
+// event, one count. Watchdog retirements that do not fail the task (parked,
+// silent success) still count on their own.
+// Every `watchdog:` task_context row is written inside a retire transaction
 // (RetireFrozenAgentCause or parkMergerConflict), including the
-// park-needs-human disposition; there are no informational watchdog rows in
-// this ledger. The partial index in migration 070 keeps the 24h scan off
-// the full ledger.
+// park-needs-human and silent-success dispositions; there are no
+// informational watchdog rows in this ledger. The partial index in
+// migration 070 keeps the 24h scan off the full ledger.
 const dashFleetPulseSQL = `
 	SELECT
-		(SELECT COUNT(*) FROM agents
-		 WHERE status IN ('running','idle','working','spawning')) AS running,
 		(SELECT COUNT(*) FROM (
 			SELECT DISTINCT key FROM (
 				SELECT COALESCE('issue:' || NULLIF(m.issue_id, ''), 'task:' || t.id) AS key
@@ -1146,21 +1150,61 @@ const dashFleetPulseSQL = `
 		) deduped) AS needs_human,
 		(SELECT COUNT(*) FROM tasks WHERE status = 'review') AS in_review,
 		(SELECT COUNT(*) FROM tasks WHERE status = 'ready_to_merge') AS merge_queue,
-		(SELECT COUNT(*) FROM tasks
-		 WHERE status = 'failed' AND status_since >= NOW() - INTERVAL '24 hours')
+		(SELECT COUNT(*) FROM tasks t
+		 WHERE t.status = 'failed' AND t.status_since >= NOW() - INTERVAL '24 hours'
+		   AND NOT (COALESCE(t.metadata->>'stop_reason', '') = 'infra' AND EXISTS (
+		       SELECT 1 FROM task_context tc
+		       WHERE tc.task_id = t.id AND tc.kind = 'observation'
+		         AND tc.content LIKE 'watchdog:%'
+		         AND tc.created_at >= NOW() - INTERVAL '24 hours')))
 			+ (SELECT COUNT(*) FROM task_context
 			   WHERE kind = 'observation' AND content LIKE 'watchdog:%'
 			     AND created_at >= NOW() - INTERVAL '24 hours') AS failed_24h
 `
 
+// dashFleetRunning counts the statuses the rest of the daemon treats as live
+// (running/idle/working/spawning), minus VM legs that now hold a hibernation
+// snapshot. Suspend does not rewrite agents.status, so without this check a
+// hibernated VM would inflate the fleet tile.
+func (s *Server) dashFleetRunning(ctx context.Context) (int64, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, runner_type, COALESCE(NULLIF(tmux_window, ''), id)
+		FROM agents
+		WHERE status IN ('running','idle','working','spawning')
+	`)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	hibernated := dashHibernatedVMs(dashRunDir())
+	var running int64
+	for rows.Next() {
+		var id, runner, instanceID string
+		if err := rows.Scan(&id, &runner, &instanceID); err != nil {
+			return 0, err
+		}
+		if runner == "vm" && hibernated[instanceID] {
+			continue
+		}
+		running++
+	}
+	return running, rows.Err()
+}
+
 func (s *Server) handleDashFleet(w http.ResponseWriter, r *http.Request, _ *Client) error {
 	var out dashFleetPulse
 	if err := s.pool.QueryRow(r.Context(), dashFleetPulseSQL).Scan(
-		&out.Running, &out.NeedsHuman, &out.InReview, &out.MergeQueue, &out.Failed24h,
+		&out.NeedsHuman, &out.InReview, &out.MergeQueue, &out.Failed24h,
 	); err != nil {
 		writeNoStore(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return err
 	}
+	running, err := s.dashFleetRunning(r.Context())
+	if err != nil {
+		writeNoStore(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return err
+	}
+	out.Running = running
 	writeNoStore(w, http.StatusOK, out)
 	return nil
 }

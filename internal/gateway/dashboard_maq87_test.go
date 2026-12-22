@@ -3,6 +3,8 @@ package gateway
 import (
 	"context"
 	"net/http"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -155,43 +157,63 @@ func TestDashboardFleetPulse(t *testing.T) {
 	ctx := context.Background()
 
 	// Baseline: the migration seeds synthetic notifiers; make every agent
-	// non-live, then seed one live row.
+	// non-live, then seed a live row. beta is a VM whose run dir holds a
+	// hibernation snapshot: it keeps a live status in the agents row but has
+	// no FC process, so it must not count as running (ADR-0029 D1).
 	mustExec(t, pool, `UPDATE agents SET status = 'stopped'`)
 	mustExec(t, pool, `UPDATE agents SET status = 'running' WHERE id = 'atlas'`)
-	mustExec(t, pool, `UPDATE agents SET status = 'dead' WHERE id = 'beta'`)
+	mustExec(t, pool, `UPDATE agents SET status = 'running', runner_type = 'vm', tmux_window = 'beta' WHERE id = 'beta'`)
+	runDir := t.TempDir()
+	t.Setenv("MAQUINISTA_SANDBOX_RUN_DIR", runDir)
+	if err := os.MkdirAll(filepath.Join(runDir, "beta"), 0o755); err != nil {
+		t.Fatalf("mkdir hibernated run dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(runDir, "beta", "snapshot_vmstate"), []byte("snapshot"), 0o644); err != nil {
+		t.Fatalf("write hibernation snapshot marker: %v", err)
+	}
 
 	mustExec(t, pool, `
 		INSERT INTO tasks (id, title, status) VALUES
 			('parked', 'parked', 'pending_approval'),
 			('reviewing', 'reviewing', 'review'),
 			('merging', 'merging', 'ready_to_merge'),
-			('failed-recent', 'failed-recent', 'failed'),
+			('infra-stop', 'infra-stop', 'failed'),
+			('failed-plain', 'failed-plain', 'failed'),
 			('failed-old', 'failed-old', 'failed'),
+			('silent', 'silent', 'done'),
 			('retired', 'retired', 'done')
 	`)
 	mustExec(t, pool, `UPDATE tasks SET status_since = NOW() - INTERVAL '2 days' WHERE id = 'failed-old'`)
+	mustExec(t, pool, `UPDATE tasks SET metadata = '{"stop_reason":"infra"}'::jsonb WHERE id = 'infra-stop'`)
 
 	mustExec(t, pool, `
-		INSERT INTO operator_cards (kind, dedup_key, agent_id, status) VALUES
-			('doctor_unregistered_session', 'atlas', 'atlas', 'open'),
-			('doctor_unregistered_session', 'beta', 'beta', 'open'),
-			('doctor_unregistered_session', 'old', 'atlas', 'resolved')
+		INSERT INTO operator_cards (kind, dedup_key, agent_id, issue_id, status) VALUES
+			('doctor_unregistered_session', 'atlas', 'atlas', NULL, 'open'),
+			('doctor_unregistered_session', 'beta', 'beta', NULL, 'open'),
+			('doctor_unregistered_session', 'issue-queue', 'atlas', 'queue-card', 'open'),
+			('doctor_unregistered_session', 'old', 'atlas', NULL, 'resolved')
 	`)
 	mustExec(t, pool, `
 		INSERT INTO operator_queue_state
 			(issue_id, issue_key, title, url, board_state, operator_label, active)
 		VALUES ('queue-card', 'MAQ-1', 'gate', 'https://example.test/MAQ-1', 'Todo', TRUE, TRUE)
 	`)
-	// The parked task and the operator-queue row are the same ticket: the
-	// fleet pulse must count one human decision, not two.
+	// The parked task, the non-null issue operator card and the operator-queue
+	// row are the same ticket: the fleet pulse must count one human decision,
+	// not three.
 	mustExec(t, pool, `
 		INSERT INTO ticket_issue_map (issue_id, issue_key, team_id, task_id)
 		VALUES ('queue-card', 'MAQ-1', 'team-1', 'parked')
 	`)
+	// The infra stop writes a failed task transition AND a watchdog retire
+	// observation; failed_24h must count that single event once. The silent
+	// success retirement is still a watchdog retirement (ADR-0029 D1), and a
+	// plain failed task has no watchdog cover so its own transition counts.
 	mustExec(t, pool, `
 		INSERT INTO task_context (task_id, kind, content, created_at) VALUES
+			('infra-stop', 'observation', 'watchdog: fixer frozen (round 1) — auto-retired', NOW()),
+			('silent', 'observation', 'watchdog: reviewer turn-ended without a verdict (round 1) — silent success; auto-retired', NOW()),
 			('retired', 'observation', 'watchdog: reviewer frozen (round 1) — auto-retired', NOW()),
-			('failed-recent', 'observation', 'watchdog: fixer frozen (round 1) — auto-retired', NOW()),
 			('retired', 'observation', 'watchdog: reviewer frozen (round 1) — old', NOW() - INTERVAL '2 days')
 	`)
 
@@ -202,11 +224,11 @@ func TestDashboardFleetPulse(t *testing.T) {
 			t.Fatalf("GET %s = %d (%v); want 200", path, resp.StatusCode, body)
 		}
 		want := map[string]float64{
-			"running":     1,
-			"needs_human": 3, // parked task/queue ticket deduped + 2 open doctor cards
+			"running":     1, // atlas only; beta holds a hibernation snapshot
+			"needs_human": 3, // parked task/queue/card ticket deduped + 2 open doctor cards
 			"in_review":   1,
 			"merge_queue": 1,
-			"failed_24h":  3, // 1 failed task + 2 recent watchdog retirements
+			"failed_24h":  4, // plain failed task + infra/silent/retired watchdog retirements
 		}
 		for field, n := range want {
 			if got, _ := body[field].(float64); got != n {

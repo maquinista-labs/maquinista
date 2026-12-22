@@ -159,6 +159,40 @@ func dashOverlayFor(sandboxDir, agentID string) *dashOverlay {
 	}
 }
 
+func dashVMHasSnapshot(instDir string) bool {
+	entries, err := os.ReadDir(instDir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "snapshot") {
+			return true
+		}
+	}
+	return false
+}
+
+// dashHibernatedVMs lists instance ids that hold restorable snapshot
+// artifacts. Suspend writes them and a successful Resume removes them, so
+// the marker is the gateway's authoritative "this leg has no live VM"
+// signal — the agents row keeps its pre-hibernation live status.
+func dashHibernatedVMs(runDir string) map[string]bool {
+	out := map[string]bool{}
+	entries, err := os.ReadDir(runDir)
+	if err != nil {
+		return out
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		if dashVMHasSnapshot(filepath.Join(runDir, e.Name())) {
+			out[e.Name()] = true
+		}
+	}
+	return out
+}
+
 func dashVMInfoFor(runDir, sandboxDir, instanceID, agentID, status string, alive map[string]bool) dashVMInfo {
 	instDir := filepath.Join(runDir, instanceID)
 	info := dashVMInfo{
@@ -167,17 +201,7 @@ func dashVMInfoFor(runDir, sandboxDir, instanceID, agentID, status string, alive
 	}
 	st, err := os.Stat(instDir)
 	runDirExists := err == nil
-	snapshot := false
-	if runDirExists {
-		if entries, err := os.ReadDir(instDir); err == nil {
-			for _, e := range entries {
-				if strings.HasPrefix(e.Name(), "snapshot") {
-					snapshot = true
-					break
-				}
-			}
-		}
-	}
+	snapshot := runDirExists && dashVMHasSnapshot(instDir)
 	info.State = dashDeriveVMState(alive[instanceID], status, runDirExists, snapshot)
 	if runDirExists {
 		if cfg, err := os.Stat(filepath.Join(instDir, "config.json")); err == nil {
