@@ -82,7 +82,17 @@ export async function insertAgent(params: {
   id: string;
   runnerType?: string;
   role?: string;
-  status?: "idle" | "working" | "dead";
+  status?:
+    | "running"
+    | "working"
+    | "spawning"
+    | "idle"
+    | "stopped"
+    | "failed"
+    | "dead"
+    | "crashed"
+    | "frozen"
+    | "archived";
   lastSeen?: Date | null;
   tmuxWindow?: string | null;
   stopRequested?: boolean;

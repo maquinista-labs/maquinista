@@ -5,7 +5,17 @@ import {
   type QueryKey,
 } from "@tanstack/react-query";
 
-import type { InboxRow, OutboxRow } from "@/lib/types";
+import {
+  agentFiltersKey,
+  buildAgentsPath,
+  normalizeAgentFilters,
+} from "@/lib/agents-query";
+import type {
+  AgentListFilters,
+  AgentListPage,
+  InboxRow,
+  OutboxRow,
+} from "@/lib/types";
 
 type Page<T> = { rows: T[]; nextCursor: string | null };
 
@@ -43,5 +53,42 @@ export function useOutbox(agentId: string) {
         pageParam as string | undefined,
       ),
     getNextPageParam: (last) => last.nextCursor ?? undefined,
+  });
+}
+
+// fetchAgentsPage normalizes the two cursor spellings the gateway emits;
+// everything else is already in the ADR-0029 page shape.
+async function fetchAgentsPage(
+  filters: AgentListFilters,
+  cursor: string | undefined,
+): Promise<AgentListPage> {
+  const res = await fetch(buildAgentsPath(filters, cursor), {
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error(`GET /api/agents ${res.status}`);
+  const body = (await res.json()) as AgentListPage;
+  return {
+    agents: body.agents ?? [],
+    next_cursor: body.next_cursor ?? body.nextCursor ?? null,
+    total: body.total ?? body.agents?.length ?? 0,
+  };
+}
+
+export function useAgentsInfinite(
+  filters: AgentListFilters,
+  initial?: AgentListPage,
+) {
+  const normalized = normalizeAgentFilters(filters);
+  return useInfiniteQuery<AgentListPage, Error>({
+    queryKey: ["agents", "infinite", agentFiltersKey(normalized)] as QueryKey,
+    initialPageParam: undefined as string | undefined,
+    queryFn: ({ pageParam }) =>
+      fetchAgentsPage(normalized, pageParam as string | undefined),
+    getNextPageParam: (last) =>
+      last.next_cursor ?? last.nextCursor ?? undefined,
+    initialData: initial
+      ? { pages: [initial], pageParams: [undefined] }
+      : undefined,
+    staleTime: 30_000,
   });
 }

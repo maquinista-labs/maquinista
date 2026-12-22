@@ -28,7 +28,7 @@ async function seedThreeAgents() {
            (id, handle, tmux_session, tmux_window, role, status,
             runner_type, cwd, window_name, started_at, last_seen,
             stop_requested)
-         VALUES ($1, $2, 'maquinista', '', 'user', 'stopped',
+         VALUES ($1, $2, 'maquinista', '', 'user', 'working',
                  'claude', '/tmp', $1, NOW(), NOW(), FALSE)`,
         [id, handle],
       );

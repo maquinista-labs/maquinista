@@ -107,3 +107,41 @@ func TestDashboardAgentsPagedFilteredSearch(t *testing.T) {
 		t.Fatalf("last_outbox_excerpt = %v", agents[0].(map[string]any)["last_outbox_excerpt"])
 	}
 }
+
+// TestDashboardAgentsSeenSince keeps the OS-4 default view bounded: the UI
+// sends seen_since=7d so week-old terminated sessions do not sit on page 1,
+// while a search/filter can still reach them without a time window.
+func TestDashboardAgentsSeenSince(t *testing.T) {
+	pool := setup(t)
+	defer pool.Close()
+
+	mustExec(t, pool, `
+		INSERT INTO agents (id, tmux_session, tmux_window, handle, role, status, last_seen) VALUES
+			('zz-fresh', 's', 'w', 'implementer-fresh', 'implementer', 'running', NOW()),
+			('zz-old',   's', 'w', 'reviewer-old',    'reviewer',    'stopped', NOW() - INTERVAL '30 days')
+	`)
+
+	token, _, srv := harness(t, pool, []string{ScopeDashboardRead})
+
+	resp, body := doJSON(t, http.MethodGet, srv.URL+"/api/agents?q=zz&seen_since=7d", token, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("seen_since: %d %v", resp.StatusCode, body)
+	}
+	if total, _ := body["total"].(float64); total != 1 {
+		t.Fatalf("seen_since total = %v; want 1", body["total"])
+	}
+	agents := body["agents"].([]any)
+	if len(agents) != 1 || agents[0].(map[string]any)["id"] != "zz-fresh" {
+		t.Fatalf("seen_since agents = %v; want zz-fresh", body["agents"])
+	}
+
+	// Searching for the terminated handle deliberately drops the window.
+	resp, body = doJSON(t, http.MethodGet, srv.URL+"/api/agents?q=zz-old", token, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("search: %d %v", resp.StatusCode, body)
+	}
+	agents = body["agents"].([]any)
+	if len(agents) != 1 || agents[0].(map[string]any)["id"] != "zz-old" {
+		t.Fatalf("search agents = %v; want zz-old", body["agents"])
+	}
+}

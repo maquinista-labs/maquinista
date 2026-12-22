@@ -8,22 +8,30 @@ import { KpiStrip } from "@/components/dash/kpi-strip";
 import { SandboxCard } from "@/components/dash/sandbox-card";
 import { SpawnAgent } from "@/components/dash/spawn-agent";
 import { SystemHealthCard } from "@/components/dash/system-health-card";
+import {
+  buildAgentsPath,
+  DEFAULT_AGENT_FILTERS,
+} from "@/lib/agents-query";
 import { serverGetJSON } from "@/lib/server-api";
-import type { AgentListItem, KPIs } from "@/lib/types";
+import type { AgentListPage, KPIs } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
 
 export default async function AgentsPage() {
-  let agents: AgentListItem[] = [];
+  let agents: AgentListPage = { agents: [], total: 0, next_cursor: null };
   let kpis: KPIs | undefined;
   let error: string | null = null;
   try {
     const [agentsBody, kpiBody] = await Promise.all([
-      serverGetJSON<{ agents: AgentListItem[] }>("/api/agents"),
+      serverGetJSON<AgentListPage>(buildAgentsPath(DEFAULT_AGENT_FILTERS)),
       serverGetJSON<KPIs>("/api/kpis"),
     ]);
-    agents = agentsBody.agents ?? [];
+    agents = {
+      agents: agentsBody.agents ?? [],
+      total: agentsBody.total ?? agentsBody.agents?.length ?? 0,
+      next_cursor: agentsBody.next_cursor ?? agentsBody.nextCursor ?? null,
+    };
     kpis = kpiBody;
   } catch (err) {
     error = err instanceof Error ? err.message : String(err);

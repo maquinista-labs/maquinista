@@ -2,7 +2,35 @@
 // Kept deliberately small; the Route Handler does the SQL, the
 // component does the render, the types pin the wire format.
 
-export type AgentStatus = "idle" | "working" | "dead" | "archived";
+export type AgentStatus =
+  | "running"
+  | "working"
+  | "spawning"
+  | "idle"
+  | "stopped"
+  | "failed"
+  | "dead"
+  | "crashed"
+  | "frozen"
+  | "archived";
+
+// Filters accepted by GET /api/agents (ADR-0029 D2 / MAQ-457).
+// state is a comma-separated gateway state vocabulary; q searches handles.
+export type AgentListFilters = {
+  state?: string;
+  role?: string;
+  q?: string;
+};
+
+// One keyset page from GET /api/agents plus the filtered total. Both cursor
+// spellings are present because the gateway keeps nextCursor for the older
+// inbox/outbox pages and next_cursor as the ADR-0029 canonical name.
+export type AgentListPage = {
+  agents: AgentListItem[];
+  next_cursor?: string | null;
+  nextCursor?: string | null;
+  total: number;
+};
 
 export type AgentListItem = {
   id: string;

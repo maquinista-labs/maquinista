@@ -46,7 +46,7 @@ maquinista-ui (Next.js)          maquinista-router (operator cookie)
 | Method | Route | What it does |
 |--------|-------|--------------|
 | GET | `/api/health` | Process + pool health, plus the freeze-watchdog bounds in force (`idle_ms` / `spawn_ms` / `respawn_cap`) shown on the agents page (MAQ-343) |
-| GET | `/api/agents` | List agents, server-paged by `(last_seen, id)`; `limit` (default 30, max 100), `cursor`/`before`, `state=`, `role=`, `q=` filters; returns `agents`, `next_cursor`, filtered `total` (ADR-0029 / MAQ-457) |
+| GET | `/api/agents` | List agents, server-paged by `(last_seen, id)`; `limit` (default 30, max 100), `cursor`/`before`, `state=`, `role=`, `q=` filters, `seen_since=` active window (`7d`/`24h`/RFC3339); returns `agents`, `next_cursor`, filtered `total` (ADR-0029 / MAQ-457, UI window MAQ-459) |
 | POST | `/api/agents` | Spawn new agent |
 | GET | `/api/agents/:id` | Single agent detail |
 | POST | `/api/agents/:id/inbox` | Send message to agent |
@@ -68,6 +68,18 @@ maquinista-ui (Next.js)          maquinista-router (operator cookie)
 | GET | `/api/agents/:id/artifacts` | Published bundles for the agent (artifact/v1, ADR-0012 S-1a) |
 | GET | `/api/artifacts/:id` | Artifact metadata + URL stub/hosting state |
 | GET | `/api/artifacts/:id/html` | Inline HTML bundle, served with the sandbox CSP for the iframe viewer |
+
+## Agents list paging (ADR-0029 OS-4, MAQ-459)
+
+The `/agents` list opens on the **last 7 days of non-stopped sessions**
+(`state=running,idle,failed,frozen&seen_since=7d`). SSR fetches page 1
+(`limit=50`); the client appends keyset pages through an
+`IntersectionObserver` sentinel and an explicit **Load more** fallback. The
+render cap is 600 cards; at the cap the list stops fetching and shows
+`showing X of Y — refine filters` plus a back-to-top affordance. Selecting a
+state/role or typing a search drops the default time window; search spans all
+states (archived included) so a terminated session is one query away. SSE
+invalidations refetch only the pages currently in the query cache.
 
 ## Web channels (substrate, ADR-0012 F-1 / S-1b)
 
