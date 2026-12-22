@@ -5,7 +5,7 @@
 - Deciders: repo owner
 - Scope: **In** — the enumerated idea list below, each adopted as a ONE-TIME snapshot, re-decided (not auto-synced) whenever brisar changes. **Not in scope** — treating brisar as a canonical UI reference to follow, a shared UI package or runtime dependency between the repos, cloning the Aurora brand palette/identity into an ops dashboard, and any offline/PWA service-worker fetch handler (needs its own ADR if an offline leg is ever designed — SSE surface).
 - Depends on: ADR-0019 (maquinista-ui owns the dashboard surface), ADR-0020 (edge delivery topology), MAQ-446 (PWA slice, already executed — commit 67a311c)
-- Related: `docs/design/dashboard-ui-v2.md` (comparison matrix already evaluates brisar as one input), house Web Interface Guidelines (WIG) checklist
+- Related: `docs/design/dashboard-ui-v2.md` (comparison matrix already evaluates brisar as one input), house Web Interface Guidelines (WIG) checklist — [`docs/design/wig-checklist.md`](../docs/design/wig-checklist.md)
 
 ## Context
 

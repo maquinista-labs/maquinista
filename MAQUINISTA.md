@@ -27,3 +27,11 @@ authority.
 ## Fixture criteria (MAQ-332 proof probe, operator-authorized)
 
 For the MAQ-332 proof probe only: `docs/proofs/p5-cutover-probe.md` must contain a section headed `## Round-2 marker`; a change to that file whose diff does not carry it is `VERDICT: request_changes`. This section is proof-scoped and may be removed once MAQ-332 merges.
+
+## maquinista-ui WIG gate (ADR-0028 idea 4 / UI-4)
+
+The house Web Interface Guidelines checklist is [`docs/design/wig-checklist.md`](docs/design/wig-checklist.md). It is BINDING for any PR whose diff changes the rendered `maquinista-ui` surface (`maquinista-ui/src/**`, `maquinista-ui/public/**`, design-token files, or `maquinista-ui/DESIGN.md`). Docs-only or non-rendered config changes under `maquinista-ui/` are exempt.
+
+- The PR's `## What?` must state the WIG result: `WIG: pass` with the 390 px layout and contrast checks, or `WIG: exceptions — <item>: <reason/follow-up>`. A UI-behaviour change with neither is incomplete.
+- The reviewer must apply the checklist to the diff. If the change has no stated WIG result, or claims a pass while skipping the 390 px or contrast checks without a documented exception, the verdict is `VERDICT: request_changes`.
+- The reviewer judges the code diff; do not require a browser-only claim the diff cannot support. Ask for the author's evidence instead, and treat an unproven visual check as an exception, not a pass.
