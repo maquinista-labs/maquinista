@@ -60,6 +60,12 @@ func main() {
 	log.SetPrefix("guest-agent: ")
 	log.SetFlags(log.Lmicroseconds)
 
+	// MAQ-463: make a broken rootfs loud on the serial console at boot rather
+	// than only when the host's readiness probe or a later exec reveals it.
+	if _, err := os.Stat("/bin/sh"); err != nil {
+		log.Printf("WARNING: /bin/sh missing or unusable at boot: %v", err)
+	}
+
 	// P4-6 egress: start the loopback forwarder before anything can need
 	// it. A failure to start is logged inside startEgressForwarder and must
 	// NOT take PID 1 down — the guest stays fully operable (exec/PTY/

@@ -50,6 +50,15 @@ trap 'rm -rf "$STAGE"' EXIT
 echo "== unpack alpine minirootfs"
 tar -xzf "$ASSETS/alpine.tar.gz" -C "$STAGE" --no-same-owner
 
+# MAQ-463: a guest without /bin/sh fails every exec channel command at boot
+# (the coordinator respawn loop's "fork/exec /bin/sh: no such file or
+# directory"). Refuse to build/seal an image whose shell is missing; the
+# launcher separately fingerprints each per-VM copy against the sealed base.
+if [ ! -e "$STAGE/bin/sh" ]; then
+  echo "mkrootfs: $STAGE/bin/sh missing after unpack — refusing to build a guest image without a shell" >&2
+  exit 1
+fi
+
 echo "== install guest-agent + init files"
 # Alpine has no glibc: a CGO/dynamically linked agent installs fine and then
 # dies at boot with "can't run '/sbin/guest-agent': No such file or directory"
