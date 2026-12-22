@@ -367,5 +367,11 @@ MKE2FS=$(command -v mke2fs || echo /sbin/mke2fs)  # ssh non-login shells often m
 FINAL_STAGE_BYTES=$(du -sb "$STAGE" | cut -f1)
 echo "== final stage content: ${FINAL_STAGE_BYTES} B"
 "$MKE2FS" -q -t ext4 -d "$STAGE" "$OUT" "$SIZE"
+# MAQ-463: seal the completed image. The launcher fingerprints every per-VM
+# copy against the base and refuses a base whose digest does not match this
+# manifest, so a copy taken mid-rewrite can never boot as a fresh rootfs.
+SHA=$(sha256sum "$OUT" | awk '{print $1}')
+printf '%s  %s\n' "$SHA" "$(basename "$OUT")" > "$OUT.sha256"
+echo "== seal: $OUT.sha256 ($SHA)"
 echo "== OK: $OUT ($(du -h "$OUT" | cut -f1))"
 echo "== image size: apparent $(stat -c '%s' "$OUT" 2>/dev/null || echo unknown) B, allocated $(du -B1 "$OUT" | cut -f1) B"

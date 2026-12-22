@@ -142,10 +142,10 @@ func init() {
 	rootCmd.AddCommand(agentCmd)
 }
 
-// runAgentSpawn: force-kill the existing tmux window (if any), clear
-// agents.tmux_window + mark status='stopped', then the next routing
-// ladder tick (or explicit message) spawns it fresh. For users who
-// want to bounce an agent without restarting the whole daemon.
+// runAgentSpawn: force-kill the existing runner instance (if any), clear
+// agents.tmux_window, mark the row 'provisioning' (the explicit reconcile
+// resume path), then let the next reconcile tick boot it fresh. For users
+// who want to bounce an agent without restarting the whole daemon.
 func runAgentSpawn(id string) error {
 	if err := connectDB(); err != nil {
 		return err
@@ -179,12 +179,13 @@ func runAgentSpawn(id string) error {
 
 	if _, err := pool.Exec(ctx, `
 		UPDATE agents
-		SET tmux_window = '', status = 'stopped', last_seen = NOW()
+		SET tmux_window = '', status = 'provisioning', last_seen = NOW(),
+		    stop_requested = FALSE, respawn_failures = 0, respawn_failed_at = NULL
 		WHERE id = $1
 	`, id); err != nil {
 		return fmt.Errorf("clear tmux_window: %w", err)
 	}
-	fmt.Printf("Respawn pending for %s — next message in its topic will re-create the pane via tier-3 spawn.\n", id)
+	fmt.Printf("Respawn pending for %s — reconcile will re-create the instance and clear the breaker.\n", id)
 	return nil
 }
 
@@ -240,14 +241,14 @@ func runAgentAdd(id string) error {
 	}
 	defer tx.Rollback(ctx)
 
-	// Insert the agents row (status='stopped' until the start daemon or
-	// tier-3 routing spawns a runner).
+	// Insert the agents row (status='provisioning' so the reconcile loop
+	// provisions the runner; `stopped` is reserved for user intent).
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO agents
 			(id, tmux_session, tmux_window, role, status, runner_type,
 			 cwd, window_name, started_at, last_seen, stop_requested,
 			 workspace_scope, workspace_repo_root)
-		VALUES ($1, 'maquinista', '', $2, 'stopped', $3, $4, $1, NOW(), NOW(), FALSE, $5, NULLIF($6, ''))
+		VALUES ($1, 'maquinista', '', $2, 'provisioning', $3, $4, $1, NOW(), NOW(), FALSE, $5, NULLIF($6, ''))
 	`, id, agentAddRole, agentAddRunner, cwd, string(scope), repoRoot); err != nil {
 		return fmt.Errorf("insert agent %s: %w", id, err)
 	}

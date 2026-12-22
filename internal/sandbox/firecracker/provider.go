@@ -698,7 +698,11 @@ func execOnce(uds string) error {
 			buf = append(buf, tmp[:n]...)
 			if i := lastExitMarker(buf); i >= 0 {
 				if string(buf[i:]) != "__EXIT__:0\n" {
-					return fmt.Errorf("marker %q", string(buf[i:]))
+					// Include the guest's pre-marker output: the boot-time cause
+					// (e.g. "start: fork/exec /bin/sh: no such file or directory")
+					// must be visible in the spawn error, not just the marker.
+					detail := strings.TrimSpace(string(buf[:i]))
+					return fmt.Errorf("exec probe output %q ended with marker %q", detail, string(buf[i:]))
 				}
 				return nil
 			}

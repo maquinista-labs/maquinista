@@ -817,7 +817,9 @@ func (s *Server) handleDashAgentKill(w http.ResponseWriter, r *http.Request, _ *
 
 func (s *Server) dashRespawn(ctx context.Context, id string) (bool, error) {
 	tag, err := s.pool.Exec(ctx, `UPDATE agents
-		SET tmux_window = '', stop_requested = FALSE, session_id = ''
+		SET tmux_window = '', stop_requested = FALSE, session_id = '',
+		    status = CASE WHEN status IN ('stopped','dead') THEN 'provisioning' ELSE status END,
+		    respawn_failures = 0, respawn_failed_at = NULL
 		WHERE id = $1`, id)
 	return tag.RowsAffected() > 0, err
 }
@@ -1135,7 +1137,7 @@ func (s *Server) handleDashAgentSpawn(w http.ResponseWriter, r *http.Request, _ 
 			(id, handle, tmux_session, tmux_window, role, status,
 			 runner_type, model, cwd, window_name,
 			 started_at, last_seen, stop_requested, workspace_scope)
-		VALUES ($1, $1, 'maquinista', '', 'user', 'stopped',
+		VALUES ($1, $1, 'maquinista', '', 'user', 'provisioning',
 			$2, $3, $4, $1, NOW(), NOW(), FALSE, 'shared')`,
 		req.Handle, req.Runner, model, cwd)
 	if err != nil {

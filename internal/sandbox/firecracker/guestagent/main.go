@@ -128,6 +128,10 @@ func handleExec(cfd int) {
 	}
 	cmd.Stderr = cmd.Stdout // merge — host sees one interleaved stream
 	if err := cmd.Start(); err != nil {
+		// MAQ-463: a missing /bin/sh (torn rootfs copy) used to surface only
+		// as a per-tick reconcile failure. Make the boot-time cause explicit
+		// both on the serial console and on the exec channel.
+		log.Printf("exec start failed for %q: %v", cmdline, err)
 		fmt.Fprintf(f, "start: %v\n__EXIT__:-1\n", err)
 		return
 	}
