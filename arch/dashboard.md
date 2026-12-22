@@ -46,7 +46,7 @@ maquinista-ui (Next.js)          maquinista-router (operator cookie)
 | Method | Route | What it does |
 |--------|-------|--------------|
 | GET | `/api/health` | Process + pool health, plus the freeze-watchdog bounds in force (`idle_ms` / `spawn_ms` / `respawn_cap`) shown on the agents page (MAQ-343) |
-| GET | `/api/agents` | List agents with status |
+| GET | `/api/agents` | List agents, server-paged by `(last_seen, id)`; `limit` (default 30, max 100), `cursor`/`before`, `state=`, `role=`, `q=` filters; returns `agents`, `next_cursor`, filtered `total` (ADR-0029 / MAQ-457) |
 | POST | `/api/agents` | Spawn new agent |
 | GET | `/api/agents/:id` | Single agent detail |
 | POST | `/api/agents/:id/inbox` | Send message to agent |

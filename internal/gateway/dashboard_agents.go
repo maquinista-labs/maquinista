@@ -100,30 +100,225 @@ type dashAgent struct {
 	VM                 any     `json:"vm"`
 }
 
-func (s *Server) dashListAgents(ctx context.Context) ([]dashAgent, error) {
-	rows, err := s.pool.Query(ctx, `
-		WITH latest_outbox AS (
-			SELECT DISTINCT ON (agent_id) agent_id, content, created_at
-			FROM agent_outbox ORDER BY agent_id, created_at DESC
-		),
-		inbox_counts AS (
-			SELECT agent_id, COUNT(*)::int AS unread_count
-			FROM agent_inbox WHERE status IN ('pending','processing')
-			GROUP BY agent_id
+type dashAgentCursor struct {
+	lastSeen *time.Time
+	id       string
+}
+
+// dashAgentQuery is the filtered, keyset-paged read behind GET /agents.
+// statuses/roles are already normalized to the SQL vocabulary (state labels
+// map to one or more agents.status values); q is a raw ILIKE term.
+type dashAgentQuery struct {
+	id       string
+	statuses []string
+	roles    []string
+	q        string
+	limit    int
+	cursor   *dashAgentCursor
+}
+
+// state labels the UI/filter surface speaks, mapped onto the status
+// vocabulary the daemons actually write. Running covers the live working
+// statuses; failed covers both the terminal 'dead' rows and explicit
+// failures. 'frozen' is accepted for callers that stamp it directly.
+var dashAgentStateStatuses = map[string][]string{
+	"running":  {"running", "working", "spawning"},
+	"working":  {"running", "working", "spawning"},
+	"idle":     {"idle"},
+	"stopped":  {"stopped"},
+	"failed":   {"failed", "dead", "crashed"},
+	"dead":     {"failed", "dead", "crashed"},
+	"frozen":   {"frozen"},
+	"archived": {"archived"},
+}
+
+var dashAgentRoles = map[string]bool{
+	"implementer": true,
+	"implementor": true,
+	"reviewer":    true,
+	"fixer":       true,
+	"merger":      true,
+	"other":       true,
+}
+
+// dashAgentRoleSQL resolves a filter role from the handle prefix first
+// (the interim identity source before ADR-0025 aliases), falling back to
+// agents.role only for handle-less rows. Minted pipeline handles are
+// <role>-<task>[-r<N>]; everything else is 'other'.
+const dashAgentRoleSQL = `CASE
+	WHEN SPLIT_PART(LOWER(COALESCE(a.handle, '')), '-', 1) IN ('implementer','implementor') THEN 'implementer'
+	WHEN SPLIT_PART(LOWER(COALESCE(a.handle, '')), '-', 1) = 'reviewer' THEN 'reviewer'
+	WHEN SPLIT_PART(LOWER(COALESCE(a.handle, '')), '-', 1) = 'fixer' THEN 'fixer'
+	WHEN SPLIT_PART(LOWER(COALESCE(a.handle, '')), '-', 1) = 'merger' THEN 'merger'
+	WHEN COALESCE(a.handle, '') = '' AND LOWER(a.role) IN ('implementer','implementor') THEN 'implementer'
+	WHEN COALESCE(a.handle, '') = '' AND LOWER(a.role) = 'reviewer' THEN 'reviewer'
+	WHEN COALESCE(a.handle, '') = '' AND LOWER(a.role) = 'fixer' THEN 'fixer'
+	WHEN COALESCE(a.handle, '') = '' AND LOWER(a.role) = 'merger' THEN 'merger'
+	ELSE 'other'
+END`
+
+func splitDashFilter(raw string) []string {
+	out := []string{}
+	for _, p := range strings.Split(raw, ",") {
+		p = strings.ToLower(strings.TrimSpace(p))
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func parseDashAgentStates(raw string) ([]string, error) {
+	var statuses []string
+	seen := map[string]bool{}
+	for _, state := range splitDashFilter(raw) {
+		mapped, ok := dashAgentStateStatuses[state]
+		if !ok {
+			return nil, fmt.Errorf("unknown state %q", state)
+		}
+		for _, st := range mapped {
+			if !seen[st] {
+				seen[st] = true
+				statuses = append(statuses, st)
+			}
+		}
+	}
+	return statuses, nil
+}
+
+func parseDashAgentRoles(raw string) ([]string, error) {
+	var roles []string
+	seen := map[string]bool{}
+	for _, role := range splitDashFilter(raw) {
+		if !dashAgentRoles[role] {
+			return nil, fmt.Errorf("unknown role %q", role)
+		}
+		if role == "implementor" {
+			role = "implementer"
+		}
+		if !seen[role] {
+			seen[role] = true
+			roles = append(roles, role)
+		}
+	}
+	return roles, nil
+}
+
+func dashEncodeAgentCursor(a dashAgent) string {
+	if a.LastSeen == nil {
+		return "|" + a.ID
+	}
+	return *a.LastSeen + "|" + a.ID
+}
+
+func dashDecodeAgentCursor(raw string) (*dashAgentCursor, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	at, id, ok := strings.Cut(raw, "|")
+	if !ok || id == "" {
+		return nil, fmt.Errorf("bad cursor")
+	}
+	if at == "" {
+		return &dashAgentCursor{id: id}, nil
+	}
+	t, err := time.Parse(time.RFC3339Nano, at)
+	if err != nil {
+		return nil, fmt.Errorf("bad cursor timestamp")
+	}
+	return &dashAgentCursor{lastSeen: &t, id: id}, nil
+}
+
+// dashAgentWhere builds the filter predicate (excluding the cursor; the
+// count must reflect the whole filtered set, not the remaining page).
+func dashAgentWhere(q dashAgentQuery) (string, []any) {
+	args := []any{}
+	conds := []string{}
+	if q.id != "" {
+		args = append(args, q.id)
+		conds = append(conds, fmt.Sprintf("a.id = $%d", len(args)))
+	}
+	if len(q.statuses) > 0 {
+		args = append(args, q.statuses)
+		conds = append(conds, fmt.Sprintf("a.status = ANY($%d::text[])", len(args)))
+	} else {
+		// Retain the old default: archived rows stay out unless explicitly
+		// requested with state=archived.
+		conds = append(conds, "(a.status <> 'archived' OR a.status IS NULL)")
+	}
+	if len(q.roles) > 0 {
+		args = append(args, q.roles)
+		conds = append(conds, fmt.Sprintf("%s = ANY($%d::text[])", dashAgentRoleSQL, len(args)))
+	}
+	if q.q != "" {
+		args = append(args, "%"+q.q+"%")
+		conds = append(conds, fmt.Sprintf("COALESCE(a.handle, '') ILIKE $%d", len(args)))
+	}
+	return strings.Join(conds, " AND "), args
+}
+
+func dashAgentCursorWhere(where string, args []any, c *dashAgentCursor) (string, []any) {
+	if c == nil {
+		return where, args
+	}
+	var cond string
+	if c.lastSeen != nil {
+		args = append(args, *c.lastSeen, c.id)
+		at := len(args) - 1
+		// NULLS LAST: once the cursor is on a non-null row, the null
+		// tail is still ahead of it, not behind it.
+		cond = fmt.Sprintf("(a.last_seen IS NULL OR a.last_seen < $%d::timestamptz OR (a.last_seen = $%d::timestamptz AND a.id < $%d::text))", at, at, at+1)
+	} else {
+		args = append(args, c.id)
+		cond = fmt.Sprintf("(a.last_seen IS NULL AND a.id < $%d::text)", len(args))
+	}
+	return where + " AND " + cond, args
+}
+
+// dashListAgents returns one page plus the total size of the filtered set.
+// Only the page rows touch agent_outbox / agent_inbox / agent_settings, so
+// payload work is O(page size) rather than O(fleet + outbox).
+func (s *Server) dashListAgents(ctx context.Context, q dashAgentQuery) ([]dashAgent, int64, string, error) {
+	limit := q.limit
+	if limit <= 0 {
+		limit = 30
+	}
+	where, filterArgs := dashAgentWhere(q)
+
+	var total int64
+	if err := s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM agents a WHERE `+where, filterArgs...).Scan(&total); err != nil {
+		return nil, 0, "", err
+	}
+
+	pageWhere, args := dashAgentCursorWhere(where, filterArgs, q.cursor)
+	args = append(args, limit+1) // +1 → has-more probe
+	rows, err := s.pool.Query(ctx, fmt.Sprintf(`
+		WITH page AS (
+			SELECT a.id, a.handle, a.owner_user_id, a.runner_type, a.model, a.role, a.status,
+			       a.stop_requested, a.tmux_window, a.started_at, a.last_seen
+			FROM agents a
+			WHERE %s
+			ORDER BY a.last_seen DESC NULLS LAST, a.id DESC
+			LIMIT $%d
 		)
 		SELECT a.id, a.handle, a.owner_user_id, a.runner_type, a.model, a.role, a.status,
 		       a.stop_requested, a.tmux_window, a.started_at, a.last_seen,
 		       lo.content, lo.created_at,
 		       COALESCE(ic.unread_count, 0), st.persona
-		FROM agents a
+		FROM page a
 		LEFT JOIN agent_settings st ON st.agent_id = a.id
-		LEFT JOIN latest_outbox lo ON lo.agent_id = a.id
-		LEFT JOIN inbox_counts ic ON ic.agent_id = a.id
-		WHERE a.status <> 'archived' OR a.status IS NULL
-		ORDER BY a.last_seen DESC NULLS LAST, a.started_at DESC
-	`)
+		LEFT JOIN LATERAL (
+			SELECT content, created_at FROM agent_outbox o
+			WHERE o.agent_id = a.id
+			ORDER BY o.created_at DESC LIMIT 1
+		) lo ON TRUE
+		LEFT JOIN LATERAL (
+			SELECT COUNT(*)::int AS unread_count FROM agent_inbox i
+			WHERE i.agent_id = a.id AND i.status IN ('pending','processing')
+		) ic ON TRUE
+		ORDER BY a.last_seen DESC NULLS LAST, a.id DESC`, pageWhere, len(args)), args...)
 	if err != nil {
-		return nil, err
+		return nil, 0, "", err
 	}
 	defer rows.Close()
 	out := []dashAgent{}
@@ -135,7 +330,7 @@ func (s *Server) dashListAgents(ctx context.Context) ([]dashAgent, error) {
 		if err := rows.Scan(&a.ID, &a.Handle, &a.OwnerUserID, &a.Runner, &a.Model, &a.Role,
 			&a.Status, &a.StopRequested, &a.TmuxWindow, &started, &lastSeen,
 			&content, &lastOutboxAt, &a.UnreadInboxCount, &a.Persona); err != nil {
-			return nil, err
+			return nil, 0, "", err
 		}
 		a.StartedAt = iso(started)
 		if lastSeen != nil {
@@ -147,27 +342,59 @@ func (s *Server) dashListAgents(ctx context.Context) ([]dashAgent, error) {
 		out = append(out, a)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, 0, "", err
 	}
-	return out, nil
+	var nextCursor string
+	if len(out) > limit {
+		out = out[:limit]
+		nextCursor = dashEncodeAgentCursor(out[len(out)-1])
+	}
+	return out, total, nextCursor, nil
 }
 
 func (s *Server) dashGetAgent(ctx context.Context, id string) (*dashAgent, error) {
-	all, err := s.dashListAgents(ctx)
+	agents, _, _, err := s.dashListAgents(ctx, dashAgentQuery{id: id, limit: 1})
 	if err != nil {
 		return nil, err
 	}
-	for i := range all {
-		if all[i].ID == id {
-			a := all[i]
-			return &a, nil
-		}
+	if len(agents) == 0 {
+		return nil, nil
 	}
-	return nil, nil
+	return &agents[0], nil
 }
 
 func (s *Server) handleDashAgentsList(w http.ResponseWriter, r *http.Request, _ *Client) error {
-	agents, err := s.dashListAgents(r.Context())
+	// Accept the canonical cursor plus the inbox/outbox "before" spelling
+	// (and "after"/"since" aliases) so paging clients can use one convention.
+	rawCursor := r.URL.Query().Get("cursor")
+	for _, key := range []string{"before", "after", "since", "next_cursor"} {
+		if rawCursor != "" {
+			break
+		}
+		rawCursor = r.URL.Query().Get(key)
+	}
+	cursor, err := dashDecodeAgentCursor(rawCursor)
+	if err != nil {
+		writeNoStore(w, http.StatusBadRequest, map[string]string{"error": "bad cursor"})
+		return nil
+	}
+	states, err := parseDashAgentStates(r.URL.Query().Get("state"))
+	if err != nil {
+		writeNoStore(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return nil
+	}
+	roles, err := parseDashAgentRoles(r.URL.Query().Get("role"))
+	if err != nil {
+		writeNoStore(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return nil
+	}
+	agents, total, nextCursor, err := s.dashListAgents(r.Context(), dashAgentQuery{
+		statuses: states,
+		roles:    roles,
+		q:        strings.TrimSpace(r.URL.Query().Get("q")),
+		limit:    parseLimit(r.URL.Query().Get("limit"), 30, 100),
+		cursor:   cursor,
+	})
 	if err != nil {
 		writeNoStore(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return err
@@ -176,7 +403,18 @@ func (s *Server) handleDashAgentsList(w http.ResponseWriter, r *http.Request, _ 
 		writeNoStore(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return err
 	}
-	writeNoStore(w, http.StatusOK, map[string]any{"agents": agents})
+	var next any
+	if nextCursor != "" {
+		next = nextCursor
+	}
+	writeNoStore(w, http.StatusOK, map[string]any{
+		"agents": agents,
+		// nextCursor keeps the wire spelling used by the inbox/outbox pages;
+		// ADR-0029's canonical name is next_cursor.
+		"next_cursor": next,
+		"nextCursor":  next,
+		"total":       total,
+	})
 	return nil
 }
 

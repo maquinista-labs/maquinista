@@ -1,0 +1,109 @@
+package gateway
+
+import (
+	"net/http"
+	"net/url"
+	"testing"
+)
+
+// TestDashboardAgentsPagedFilteredSearch pins the ADR-0029 / MAQ-457 list
+// contract: keyset paging over (last_seen, id), filtered total, state/role
+// filters and handle search composing in one read.
+func TestDashboardAgentsPagedFilteredSearch(t *testing.T) {
+	pool := setup(t)
+	defer pool.Close()
+
+	mustExec(t, pool, `
+		INSERT INTO agents (id, tmux_session, tmux_window, handle, role, status, last_seen) VALUES
+			('zz-impl-1', 's', 'w', 'implementer-zz1', 'implementer', 'running', NOW()),
+			('zz-impl-2', 's', 'w', 'implementer-zz2', 'implementer', 'running', NOW() - INTERVAL '1 minute'),
+			('zz-rev-1',  's', 'w', 'reviewer-zz1',    'reviewer',    'idle',    NOW() - INTERVAL '2 minutes'),
+			('zz-fix-1',  's', 'w', 'fixer-zz1',       'fixer',       'dead',    NOW() - INTERVAL '3 minutes'),
+			('zz-oth-1',  's', 'w', 'atlas-zz',        'user',        'stopped', NOW() - INTERVAL '4 minutes'),
+			('zz-arch-1', 's', 'w', 'reviewer-zzarch', 'reviewer',    'archived', NOW() - INTERVAL '5 minutes')
+	`)
+	mustExec(t, pool, `
+		INSERT INTO agent_outbox (agent_id, content) VALUES
+			('zz-impl-1', '{"text":"page one message"}'),
+			('zz-arch-1', '{"text":"archived message"}')
+	`)
+
+	token, _, srv := harness(t, pool, []string{ScopeDashboardRead})
+
+	seen := map[string]bool{}
+	cursor := ""
+	pages := 0
+	for {
+		u := srv.URL + "/api/agents?q=zz&limit=2"
+		if cursor != "" {
+			u += "&cursor=" + url.QueryEscape(cursor)
+		}
+		resp, body := doJSON(t, http.MethodGet, u, token, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("page %d: %d %v", pages+1, resp.StatusCode, body)
+		}
+		pages++
+		if total, _ := body["total"].(float64); total != 5 {
+			t.Fatalf("page %d total = %v; want 5 (archived excluded by default)", pages, body["total"])
+		}
+		for _, raw := range body["agents"].([]any) {
+			id := raw.(map[string]any)["id"].(string)
+			if seen[id] {
+				t.Fatalf("duplicate agent %s across pages", id)
+			}
+			seen[id] = true
+		}
+		cursor, _ = body["next_cursor"].(string)
+		if cursor == "" {
+			break
+		}
+		if pages > 10 {
+			t.Fatal("pagination does not terminate")
+		}
+	}
+	if len(seen) != 5 || pages != 3 {
+		t.Fatalf("paged %d agents in %d pages; want 5 in 3", len(seen), pages)
+	}
+
+	cases := []struct {
+		query string
+		total float64
+		id    string
+	}{
+		{"q=zz&state=idle", 1, "zz-rev-1"},
+		{"q=zz&state=failed", 1, "zz-fix-1"},
+		{"q=zz&state=archived", 1, "zz-arch-1"},
+		{"q=zz&role=implementer", 2, ""},
+		{"q=zz&role=reviewer", 1, "zz-rev-1"},
+		{"q=zz&role=reviewer&state=archived", 1, "zz-arch-1"},
+		{"q=zz&role=other", 1, "zz-oth-1"},
+	}
+	for _, tc := range cases {
+		resp, body := doJSON(t, http.MethodGet, srv.URL+"/api/agents?"+tc.query, token, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: %d %v", tc.query, resp.StatusCode, body)
+		}
+		if got, _ := body["total"].(float64); got != tc.total {
+			t.Fatalf("%s: total = %v; want %v", tc.query, body["total"], tc.total)
+		}
+		if tc.id != "" {
+			agents := body["agents"].([]any)
+			if len(agents) != 1 || agents[0].(map[string]any)["id"] != tc.id {
+				t.Fatalf("%s: agents = %v; want %s", tc.query, body["agents"], tc.id)
+			}
+		}
+	}
+
+	// The last-message excerpt is attached to the page row that has one.
+	resp, body := doJSON(t, http.MethodGet, srv.URL+"/api/agents?q=zz&state=running", token, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("running filter: %d %v", resp.StatusCode, body)
+	}
+	agents := body["agents"].([]any)
+	if len(agents) != 2 {
+		t.Fatalf("running rows = %v; want 2", body["agents"])
+	}
+	if agents[0].(map[string]any)["last_outbox_excerpt"] != "page one message" {
+		t.Fatalf("last_outbox_excerpt = %v", agents[0].(map[string]any)["last_outbox_excerpt"])
+	}
+}
