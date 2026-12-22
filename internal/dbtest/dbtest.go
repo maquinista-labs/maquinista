@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"strings"
@@ -78,6 +79,14 @@ func IsGone(err error) bool {
 	if err == nil {
 		return false
 	}
+	// A postmaster that dies while migrations are in flight severs the
+	// connection at the protocol layer, which pgx surfaces as io.EOF or
+	// io.ErrUnexpectedEOF ("unexpected EOF") rather than a PgError. Treat
+	// those as container loss too; otherwise the retry never runs and the
+	// package reds on an infra hiccup.
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) {
 		switch pgErr.Code {
@@ -88,6 +97,8 @@ func IsGone(err error) bool {
 	msg := strings.ToLower(err.Error())
 	for _, hint := range []string{
 		"unexpected postmaster exit",
+		"unexpected eof",
+		"unexpected end of file",
 		"terminating connection",
 		"connection refused",
 		"connection reset by peer",
@@ -275,6 +286,12 @@ func PgContainerWithInit(t *testing.T, init func(*pgxpool.Pool) error) *pgxpool.
 			return pool
 		}
 		if attempt == 1 && IsGone(err) {
+			// Replace the container explicitly: an EOF can leave the old
+			// postmaster reachable for admin connections while migration
+			// clients still get severed, and retrying on it would just
+			// reproduce the same failure.
+			pool.Close()
+			restartSharedContainer()
 			continue
 		}
 		t.Fatalf("initialize database: %v", err)
