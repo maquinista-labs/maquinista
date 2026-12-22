@@ -542,3 +542,20 @@ func TestBatchEndsWithTurnEnd(t *testing.T) {
 		}
 	}
 }
+
+// TestPiTailTurnEnd_ErrorIsNotACleanClose pins MAQ-447: a transcript ending
+// on an assistant stopReason=error entry (zero content, then silence) is a
+// terminal failure, not a turn close. Before this gate the parser dropped the
+// error entry, the batch looked like it ended on earlier assistant text, and
+// the producer stamped last_turn_end_at — nudging a dead session and
+// re-arming the round as a silent success.
+func TestPiTailTurnEnd_ErrorIsNotACleanClose(t *testing.T) {
+	ts := "2026-10-08T08:10:00.000Z"
+	path := writeTEFixture(t,
+		teUser("m1", ts, "work on the task"),
+		`{"type":"message","id":"m2","parentId":"m1","timestamp":"` + ts + `","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"429 Rate limit exceeded","usage":{"inputTokens":0,"outputTokens":0}}}`,
+	)
+	if got := piTailTurnEnd(path); got.Ended {
+		t.Fatalf("error tail classified as turn end (id=%q); want no clean close", got.MsgID)
+	}
+}

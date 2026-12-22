@@ -166,6 +166,16 @@ const (
 	// episode stops the task as an explicit infrastructure failure. Egress
 	// retires never consume the true-freeze respawn budget.
 	CauseEgressLoss = "egress_loss"
+	// CauseLLMError: the monitor observed a sustained run of assistant
+	// entries with stopReason=error that are NOT connection errors (MAQ-447) —
+	// a 429 quota/rate-limit, provider rejection, or another terminal model
+	// failure. The parser drops these zero-content entries, so without this
+	// cause the round looked like a clean turn end: a completion nudge went
+	// to an already-dead session and the freeze arm re-armed it as a silent
+	// success. Like egress loss this is known while the leg is alive; the
+	// same infra-error pass re-drives once and then stops the task as an
+	// infrastructure failure. Never consumes the true-freeze respawn budget.
+	CauseLLMError = "llm_error"
 )
 
 // FreezeCauseOf classifies a frozen agent from its monitor-written
@@ -351,6 +361,20 @@ func CountEgressRetries(ctx context.Context, pool *pgxpool.Pool, taskID, prefix 
 		WHERE task_id = $1 AND kind = 'observation'
 		  AND content LIKE $2 || '%' AND cause = $3
 	`, taskID, prefix, CauseEgressLoss).Scan(&n)
+	return n, err
+}
+
+// CountInfraErrorRetries counts the shared infra-error budget: egress losses
+// and general terminal LLM errors are both "the leg died before the verdict"
+// and share one re-drive. Counting them together stops a leg that alternates
+// failure classes from minting an unbounded chain of fresh agents.
+func CountInfraErrorRetries(ctx context.Context, pool *pgxpool.Pool, taskID, prefix string) (int, error) {
+	var n int
+	err := pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM task_context
+		WHERE task_id = $1 AND kind = 'observation'
+		  AND content LIKE $2 || '%' AND cause IN ($3, $4)
+	`, taskID, prefix, CauseEgressLoss, CauseLLMError).Scan(&n)
 	return n, err
 }
 

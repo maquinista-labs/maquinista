@@ -940,7 +940,11 @@ for `fixerPass`, a superseded comment-reround episode requeues to ready.
 **Turn-end completion contract (ADR-0008).** The watchdog is a BACKSTOP,
 not the completion detector. The monitor records a sticky turn-end signal
 (`agents.last_turn_end_at`) whenever a transcript batch closes on an
-assistant message with no pending tool call, and the pipeline consumes it
+assistant message with no pending tool call — but never when the raw
+transcript tail is a terminal error run (MAQ-447: error entries carry empty
+content and are dropped by the parser, so the batch could trail older text
+while the runner actually stopped on an error; that false close nudged a
+dead session and re-armed the round as a silent success). The pipeline consumes it
 through the missing state machine edge — `turn-end-no-done → nudge → done
 | retire(silent_success)` (the 08/10 r8 incident: work done, PR clean, no
 done verb — 30m of dead latency, the last respawn slot burned, and a
@@ -1092,31 +1096,38 @@ The reviewer arm additionally salvages its victim's undelivered write-up
 (see **Salvaged findings on watchdog respawn**, above) so the respawned
 round verifies + delivers instead of re-reviewing from scratch.
 
-- **Egress-loss class (MAQ-357/MAQ-427).** The monitor's
-  connection-error detector writes a fresh `cause=egress_loss` observation
-  while the leg is still alive (three consecutive assistant
-  `Connection error` turns with zero tokens). `egressPass` runs after the
-  verdict passes and turns that signal into a leg transition immediately,
-  instead of waiting out the freeze bound:
-  - the first loss in an episode retires the leg and re-drives it once on
+- **Infra-error class (MAQ-357/MAQ-427/MAQ-447).** The monitor writes a
+  fresh error observation while the leg is still alive (assistant
+  `stopReason=error` turns with zero tokens; three consecutive for the
+  retrying connection class, a single entry for other terminal errors). The
+  connection class
+  is `cause=egress_loss`; every other terminal error — 429 quota/rate limit,
+  provider rejection, empty response — is `cause=llm_error` (MAQ-447).
+  `egressPass` runs after the verdict passes and turns either signal into a
+  leg transition immediately, instead of waiting out the freeze bound:
+  - the first error in an episode retires the leg and re-drives it once on
     the same round/episode (reviewer re-issues the round, fixer re-arms the
     fix row, implementor/healer requeues the claim, merger re-arms the merge
     episode). The merger retire also releases the task's `merger_locks` row
     in the same tx, so the fresh leg can acquire it on the next dispatch
-    tick instead of waiting out `MAQUINISTA_MERGER_LOCK_STALE`. Egress retires
-    never spend the true-freeze respawn budget.
-  - a second loss in the same episode (reviewer/fixer round prefix,
+    tick instead of waiting out `MAQUINISTA_MERGER_LOCK_STALE`. Infra-error
+    retires never spend the true-freeze respawn budget, and egress + general
+    LLM errors share one re-drive budget so alternating classes cannot chain
+    fresh legs forever.
+  - a second error in the same episode (reviewer/fixer round prefix,
     implementor task prefix, merger entry/attempt) stops the task as an
     explicit infrastructure failure: status `failed`, metadata
-    `stop_reason=infra` / `infra_cause=egress_loss`, and a verdict row that
-    names the egress loss and says no VERDICT landed. The merger arm also
+    `stop_reason=infra` / `infra_cause=<cause>`, and a verdict row that
+    names the error class and says no VERDICT landed. The merger arm also
     consumes its episode marker and fails the pending `merge_queue` entry
     (and drops the lock) so a terminal stop leaves nothing to re-spawn or
     churn. This is deliberately distinct from the round-cap
-    `request_changes` park — an egress-frozen reviewer never read the diff,
+    `request_changes` park — an error-frozen reviewer never read the diff,
     so no review verdict may be fabricated.
   The signal is fresh-gated (5m) so a stale observation cannot retire a leg
-  that recovered while the daemon was down.
+  that recovered while the daemon was down. The nudge legs also exclude a
+  fresh infra-error observation: a dead session must not receive a
+  completion prompt.
 
 **Respawn cap (MAQ-31, round-2 review).** The in-round re-dispatch is a
 loop, and a systemic silent-worker outage would spin it forever —

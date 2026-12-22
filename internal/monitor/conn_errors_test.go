@@ -28,8 +28,29 @@ func (s stubConnErrorSource) TailConnectionErrors(ActiveSession) (int, string, t
 // errLine is one pi assistant entry with the observed MAQ-357 shape:
 // stopReason "error", errorMessage "Connection error.", content empty.
 func errLine(id string, at time.Time) string {
+	return agentErrLine(id, at, "Connection error.")
+}
+
+// agentErrLine is the same terminal shape with any error message (MAQ-447):
+// a 429 quota failure, provider rejection, or empty message.
+func agentErrLine(id string, at time.Time, message string) string {
 	return `{"type":"message","id":"` + id + `","parentId":"p","timestamp":"` + teRFC(at) +
-		`","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"Connection error.","usage":{"inputTokens":0,"outputTokens":0}}}`
+		`","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"` + message + `","usage":{"inputTokens":0,"outputTokens":0}}}`
+}
+
+// stubAgentErrorSource exposes the MAQ-447 generic inspector.
+type stubAgentErrorSource struct {
+	TranscriptSource
+	count         int
+	lastID        string
+	at            time.Time
+	message       string
+	allConnection bool
+}
+
+func (stubAgentErrorSource) Name() string { return "stub-agent-error" }
+func (s stubAgentErrorSource) TailAgentErrors(ActiveSession) (int, string, time.Time, string, bool) {
+	return s.count, s.lastID, s.at, s.message, s.allConnection
 }
 
 func okLine(id string, at time.Time) string {
@@ -184,5 +205,108 @@ func TestDetectConnectionErrors_BelowThresholdAndStaleAreSilent(t *testing.T) {
 		m.detectConnectionErrors(stubConnErrorSource{count: 3, lastID: "old", at: time.Now().Add(-time.Hour)}, sess)
 	}); strings.Contains(out, "LLM connection-error run detected") {
 		t.Fatalf("fired on stale backlog: %s", out)
+	}
+}
+
+// TestPiTailAgentErrors_CountsNonConnectionRun pins the MAQ-447 broadening:
+// a run of terminal 429/provider errors is a terminal error run even though
+// it is not an egress (connection) loss. The connection-only helper stays
+// silent for it so the ledger keeps the two classes distinct.
+func TestPiTailAgentErrors_CountsNonConnectionRun(t *testing.T) {
+	now := time.Now().UTC()
+	path := filepath.Join(t.TempDir(), "s.jsonl")
+	body := strings.Join([]string{
+		`{"type":"session","version":3,"id":"s","cwd":"/work"}`,
+		userLine("m1", now.Add(-40*time.Second)),
+		agentErrLine("m2", now.Add(-30*time.Second), "429 Rate limit exceeded: free-models-per-day-high-balance"),
+		`{"type":"model_change","id":"d1","parentId":"m2","timestamp":"t"}`,
+		agentErrLine("m3", now.Add(-20*time.Second), "429 Rate limit exceeded: free-models-per-day-high-balance"),
+		agentErrLine("m4", now.Add(-10*time.Second), "Provider returned an empty response"),
+	}, "\n") + "\n"
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	count, lastID, at, message, allConnection := piTailAgentErrors(path)
+	if count != 3 || lastID != "m4" || allConnection {
+		t.Fatalf("piTailAgentErrors = (%d, %q, %q, %v), want (3, m4, non-connection, false)",
+			count, lastID, message, allConnection)
+	}
+	if !strings.Contains(message, "empty response") {
+		t.Fatalf("last error message = %q, want the newest terminal error", message)
+	}
+	if at.IsZero() || time.Since(at) > time.Minute {
+		t.Fatalf("last timestamp = %v, want the m4 entry time", at)
+	}
+	if count, _, _ := piTailConnectionErrors(path); count != 0 {
+		t.Fatalf("connection-only count = %d, want 0 (a 429 is not an egress loss)", count)
+	}
+
+	// A successful assistant message closes the run.
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(okLine("m5", now) + "\n"); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if count, _, _, _, _ := piTailAgentErrors(path); count != 0 {
+		t.Fatalf("count after recovery = %d, want 0 (run reset)", count)
+	}
+}
+
+// TestDetectAgentErrors_NonConnectionUsesLLMErrorCause pins the pipeline
+// hand-off: a generic terminal-error run writes cause=llm_error (never
+// egress_loss), one observation + notification per run, before the freeze.
+func TestDetectAgentErrors_NonConnectionUsesLLMErrorCause(t *testing.T) {
+	pool := migratedPool(t)
+	seedTurnEndTask(t, pool, "task-llm-1")
+	seedTurnEndAgent(t, pool, "fix-llm-1", "@llm1", "fixer", "task-llm-1", "running")
+	m := newTurnEndMonitor(pool)
+	sess := ActiveSession{Key: "vm:fix-llm-1", WindowID: "@llm1"}
+	src := stubAgentErrorSource{
+		count: 3, lastID: "e3", at: time.Now().Add(-10 * time.Millisecond),
+		message: "429 Rate limit exceeded", allConnection: false,
+	}
+
+	out := captureLog(t, func() { m.detectAgentErrors(src, sess) })
+	for _, want := range []string{"LLM terminal-error run detected", "window=@llm1", "agent=fix-llm-1", "task=task-llm-1", "count=3", "429 Rate limit exceeded"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("journal missing %q; got: %s", want, out)
+		}
+	}
+
+	var journal int
+	if err := pool.QueryRow(context.Background(), `
+		SELECT count(*) FROM task_context
+		WHERE task_id='task-llm-1' AND content LIKE 'agent-error:%' AND cause='llm_error'`).Scan(&journal); err != nil {
+		t.Fatalf("count journal: %v", err)
+	}
+	if journal != 1 {
+		t.Fatalf("task_context llm_error rows = %d, want 1", journal)
+	}
+	var outbox int
+	if err := pool.QueryRow(context.Background(), `
+		SELECT count(*) FROM agent_outbox WHERE agent_id='pipeline' AND content->>'text' LIKE '%LLM error%'`).Scan(&outbox); err != nil {
+		t.Fatalf("count pipeline outbox: %v", err)
+	}
+	if outbox != 1 {
+		t.Fatalf("pipeline LLM-error notification rows = %d, want 1", outbox)
+	}
+
+	// Same continuous run: no second alert. Recovery opens a fresh episode.
+	out = captureLog(t, func() {
+		m.detectAgentErrors(stubAgentErrorSource{count: 9, lastID: "e9", at: time.Now(), message: "429", allConnection: false}, sess)
+	})
+	if strings.Contains(out, "LLM terminal-error run detected") {
+		t.Fatalf("duplicate alert inside the same run: %s", out)
+	}
+	m.detectAgentErrors(stubAgentErrorSource{count: 0}, sess)
+	out = captureLog(t, func() {
+		m.detectAgentErrors(stubAgentErrorSource{count: 3, lastID: "n3", at: time.Now(), message: "429", allConnection: false}, sess)
+	})
+	if !strings.Contains(out, "LLM terminal-error run detected") {
+		t.Fatalf("new run after recovery did not fire: %s", out)
 	}
 }

@@ -203,11 +203,12 @@ func (m *Monitor) poll() {
 				// tail for a turn close (ADR-0008 F1, shadow: log + count
 				// only). Unchanged tails cannot produce a new closing.
 				m.detectTurnEnd(src, sess)
-				// The LLM-boundary failure class (MAQ-357) is invisible to both
-				// the outbox and the turn-end signal: repeated assistant error
-				// entries, zero tokens. Surface a sustained run before the
-				// freeze bound, without resetting the watchdog's liveness.
-				m.detectConnectionErrors(src, sess)
+				// The LLM-boundary failure class (MAQ-357/MAQ-447) is invisible to
+				// both the outbox and the parser (error entries carry empty
+				// content): repeated assistant error entries, zero tokens.
+				// Surface a sustained run before the freeze bound, without
+				// resetting the watchdog's liveness.
+				m.detectAgentErrors(src, sess)
 			}
 
 			if len(parsed) == 0 {
@@ -233,8 +234,12 @@ func (m *Monitor) poll() {
 
 			// ADR-0008: a batch ending on assistant text is a turn end —
 			// record the sticky signal (pipeline nudge legs + freeze-cause
-			// classifier consume it).
-			if batchEndsWithTurnEnd(parsed) {
+			// classifier consume it). MAQ-447: never stamp a turn end when the
+			// raw transcript tail is a terminal error run — the parser drops
+			// those zero-content entries, so the batch can trail text while
+			// the runner actually died on an error. That false turn end was
+			// what nudged a dead session and re-armed it as a silent success.
+			if batchEndsWithTurnEnd(parsed) && !m.tailIsTerminalError(src, sess) {
 				m.recordTurnEnd(agentID)
 			}
 

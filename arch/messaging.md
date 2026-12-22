@@ -106,7 +106,11 @@ origin delivery.
    records the sticky `agents.last_turn_end_at` (ADR-0008): the completion
    signal the pipeline's one-shot nudge legs and the freeze-cause
    classifier consume (see pipeline.md §Watchdog, turn-end completion
-   contract).
+   contract). MAQ-447: a raw transcript tail in a terminal error run never
+   stamps this signal — error entries carry empty content and are dropped
+   by the parser, so the batch could otherwise trail older text while the
+   runner actually stopped on an error (a false clean close → nudge to a
+   dead session + silent-success respawn).
 
    The same growth tick also inspects the transcript tail for a TURN END
    (assistant message with no pending tool call) on live pipeline agents
