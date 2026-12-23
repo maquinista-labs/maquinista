@@ -371,7 +371,7 @@ func (s *Server) dashListAgents(ctx context.Context, q dashAgentQuery) ([]dashAg
 			FROM task_context tc
 			WHERE tc.task_id = a.task_id AND tc.agent_id = a.id
 			  AND tc.kind = 'observation'
-			  AND tc.content LIKE 'watchdog:%'
+			  AND tc.content LIKE 'watchdog:%%'
 			ORDER BY tc.created_at DESC LIMIT 1
 		) wd ON TRUE
 		LEFT JOIN LATERAL (
