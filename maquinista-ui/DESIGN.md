@@ -15,7 +15,9 @@ than consumer-brand expression.
 ## Colors
 
 The palette is a cool graphite scale with one cyan signal accent. State hues are
-semantic and separate from the accent so "brand" never reads as "healthy".
+semantic and separate from the accent so "brand" never reads as "healthy". The
+semantic tokens below are the canonical values; there is no parallel raw scale
+to drift out of sync.
 
 ### Dark theme (owned default)
 
