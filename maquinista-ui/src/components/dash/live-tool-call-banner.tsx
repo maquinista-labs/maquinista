@@ -61,7 +61,7 @@ export function LiveToolCallBanner({ agentId }: { agentId: string }) {
                   transition={reduceMotion ? { duration: 0 } : { type: "spring", stiffness: 500, damping: 20 }}
                 >
                   {call.status === "done" && (
-                    <span className="text-green-600 dark:text-green-400">✓</span>
+                    <span className="text-status-success">✓</span>
                   )}
                   {call.status === "error" && (
                     <span className="text-destructive">✗</span>

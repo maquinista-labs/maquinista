@@ -259,7 +259,7 @@ export function SpawnAgent() {
               <span className="text-muted-foreground">Checking…</span>
             )}
             {availability.state === "available" && (
-              <span className="text-emerald-500">Available</span>
+              <span className="text-status-success">Available</span>
             )}
             {availability.state === "taken" && (
               <span className="text-destructive">Already taken</span>

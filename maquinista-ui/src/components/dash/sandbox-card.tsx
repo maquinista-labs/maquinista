@@ -166,10 +166,10 @@ export function SandboxCard() {
               className={cn(
                 "h-full rounded-full",
                 budgetPct >= 90
-                  ? "bg-destructive"
+                  ? "bg-status-danger"
                   : budgetPct >= 70
-                    ? "bg-amber-500"
-                    : "bg-emerald-500",
+                    ? "bg-status-warning"
+                    : "bg-status-success",
               )}
               style={{ width: `${Math.max(budgetPct, d.stats.files > 0 ? 2 : 0)}%` }}
             />
