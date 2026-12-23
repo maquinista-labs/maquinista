@@ -98,6 +98,27 @@ describe("agentStatusState", () => {
     );
     expect(agentStatusDot(agent({ status: "frozen" }), now)).toBe("slate");
   });
+
+  it("recognizes the watchdog's dead row as frozen, not failed", () => {
+    expect(
+      agentStatusState(
+        agent({ status: "dead", watchdog_retired: true }),
+        now,
+      ),
+    ).toBe("frozen");
+    expect(
+      agentStatusState(
+        agent({ status: "dead", freeze_cause: "true_freeze" }),
+        now,
+      ),
+    ).toBe("frozen");
+    expect(
+      agentStatusDot(
+        agent({ status: "dead", freeze_cause: "silent_success" }),
+        now,
+      ),
+    ).toBe("slate");
+  });
 });
 
 describe("parseAgentHandle", () => {
@@ -142,6 +163,16 @@ describe("readableAgentIdentity", () => {
     expect(
       readableAgentIdentity(pipelineAgent({ task_ref: null })).title,
     ).toBe("Reviewer · 25512c04 · r7");
+  });
+
+  it("renders round zero instead of dropping it", () => {
+    const handle =
+      "reviewer-25512c04-187e-4deb-9a56-b653d372fec6-r0";
+    expect(
+      readableAgentIdentity(
+        pipelineAgent({ spawned_round: 0, handle }),
+      ).title,
+    ).toBe("Reviewer · MAQ-455 · r0");
   });
 
   it("keeps a non-pipeline agent's given handle", () => {

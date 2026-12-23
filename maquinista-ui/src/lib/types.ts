@@ -64,6 +64,15 @@ export type AgentListItem = {
   /** Review round this leg was spawned against (agents.spawned_round). */
   spawned_round?: number | null;
   /**
+   * Latest watchdog retire observation for this leg (true_freeze /
+   * first_token_stall / silent_success), or null when the watchdog never
+   * retired it. A watchdog retire stamps agents.status=dead, so this is the
+   * signal that separates a frozen session from any other dead row.
+   */
+  freeze_cause?: string | null;
+  /** True when the watchdog retired this leg (freeze_cause is present). */
+  watchdog_retired?: boolean;
+  /**
    * VM substrate info (MAQ-58) — present only for VM-backed rows
    * (runner_type='vm', the monitor's window-ownership marker); null
    * for tmux rows. Derived read-only from the sandbox store, never

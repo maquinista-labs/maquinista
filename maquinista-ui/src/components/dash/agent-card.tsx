@@ -93,13 +93,19 @@ export function agentStatusState(
   now = Date.now(),
 ): AgentState {
   if (a.status === "frozen") return "frozen";
+  const failedTerminal =
+    a.status === "failed" || a.status === "dead" || a.status === "crashed";
+  // The watchdog retires a leg with agents.status='dead', not 'frozen'. Its
+  // task_context observation (exposed as freeze_cause/watchdog_retired) is
+  // the only signal that separates that retirement from a crash or kill.
   if (
-    a.status === "failed" ||
-    a.status === "dead" ||
-    a.status === "crashed"
+    failedTerminal &&
+    (a.watchdog_retired ||
+      (a.freeze_cause != null && a.freeze_cause !== ""))
   ) {
-    return "failed";
+    return "frozen";
   }
+  if (failedTerminal) return "failed";
   if (a.status === "archived" || a.status === "stopped") return "stopped";
 
   // An active row with a kill/stop request did not exit cleanly.
@@ -194,7 +200,11 @@ export function readableAgentIdentity(agent: AgentListItem): {
     agent.spawned_round != null
       ? agent.spawned_round
       : parts.round;
-  const title = [roleLabel(parts.role), task, round ? `r${round}` : null]
+  const title = [
+    roleLabel(parts.role),
+    task,
+    round != null ? `r${round}` : null,
+  ]
     .filter(Boolean)
     .join(" · ");
   return { title, parts, chip: shortTask(parts.task) };
@@ -241,6 +251,12 @@ function relativeTime(iso: string | null, now = Date.now()): string {
 
 function warningExplanation(a: AgentListItem, state: AgentState): string {
   if (state === "frozen") {
+    if (a.freeze_cause === "first_token_stall") {
+      return "The watchdog retired this session after it never produced a first token.";
+    }
+    if (a.freeze_cause === "silent_success") {
+      return "The watchdog retired this session after its turn ended without a completion verb.";
+    }
     return "The watchdog retired this session after it went silent.";
   }
   if (a.stop_requested) {
