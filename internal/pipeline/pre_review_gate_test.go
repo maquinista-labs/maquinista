@@ -24,6 +24,7 @@ func TestPreReviewGate_RedBranchReturnsToImplementorWithoutReviewRound(t *testin
 
 	const taskID = "t-prered"
 	seedReviewTask(t, pool, taskID, "uuid-prered", worktree)
+	execOK(t, pool, `INSERT INTO agents (id, tmux_session, tmux_window) VALUES ('delegated-owner', 's', 'w')`)
 	execOK(t, pool, `UPDATE tasks SET review_rounds = 2, owner_agent_id = 'delegated-owner' WHERE id = $1`, taskID)
 
 	if err := preReviewGatePass(ctx, pool); err != nil {

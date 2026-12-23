@@ -1027,6 +1027,10 @@ func TestRecordSpawnFailure_ClearsDelegatedOwner(t *testing.T) {
 	ctx := context.Background()
 
 	exec(t, pool, `
+		INSERT INTO agents (id, tmux_session, tmux_window)
+		VALUES ('specialist-owner', 's', 'w')
+	`)
+	exec(t, pool, `
 		INSERT INTO tasks (id, title, status, claimed_by, claimed_at, owner_agent_id)
 		VALUES ('SF', 'spawn failure', 'claimed', '@impl', NOW(), 'specialist-owner')
 	`)

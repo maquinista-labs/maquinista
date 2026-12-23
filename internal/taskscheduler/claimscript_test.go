@@ -38,6 +38,11 @@ func TestClaimScript_RespectsDelegatedOwner(t *testing.T) {
 	// The reserved row outranks the free one, so an unfiltered claim would
 	// take it first. The agent also owns a row of its own: it may claim that.
 	exec(t, pool, `
+		INSERT INTO agents (id, tmux_session, tmux_window)
+		VALUES ('specialist-other', 's', 'w'),
+		       ('claimer', 's', 'w')
+	`)
+	exec(t, pool, `
 		INSERT INTO tasks (id, title, status, priority, owner_agent_id)
 		VALUES ('claim-other', 'someone else''s ask', 'ready', 10, 'specialist-other'),
 		       ('claim-mine', 'my own ask', 'ready', 1, 'claimer'),
