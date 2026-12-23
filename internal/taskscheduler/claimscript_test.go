@@ -9,7 +9,7 @@ package taskscheduler
 import (
 	"context"
 	"os"
-	"os/exec"
+	osexec "os/exec"
 	"path/filepath"
 	"testing"
 
@@ -19,10 +19,10 @@ import (
 )
 
 func TestClaimScript_RespectsDelegatedOwner(t *testing.T) {
-	if _, err := exec.LookPath("bash"); err != nil {
+	if _, err := osexec.LookPath("bash"); err != nil {
 		t.Skip("bash not installed")
 	}
-	if _, err := exec.LookPath("psql"); err != nil {
+	if _, err := osexec.LookPath("psql"); err != nil {
 		t.Skip("psql not installed (the claim route shells out to it)")
 	}
 	pool, dsn := dbtest.PgContainerWithInitDSN(t, func(pool *pgxpool.Pool) error {
@@ -44,7 +44,7 @@ func TestClaimScript_RespectsDelegatedOwner(t *testing.T) {
 		       ('claim-free', 'unowned ask', 'ready', 0, NULL)
 	`)
 
-	cmd := exec.Command("bash", script)
+	cmd := osexec.Command("bash", script)
 	cmd.Env = []string{
 		"PATH=" + os.Getenv("PATH"),
 		"DATABASE_URL=" + dsn,
