@@ -14,11 +14,13 @@
 //
 // egressPass turns the monitor signal into a first-class leg failure:
 //
-//  1. the first infra error for an episode retires the leg immediately and
-//     re-drives it once on the same round/episode (reviewer: same round;
-//     fixer: same fix episode; implementor/healer: claim requeued; merger:
-//     same merge episode) — no true-freeze respawn budget is touched;
-//  2. a second infra error in the same episode stops the task as an
+//  1. an infra error for an episode retires the leg immediately and re-drives
+//     it on the same round/episode (reviewer: same round; fixer: same fix
+//     episode; implementor/healer: claim requeued; merger: same merge
+//     episode) — no true-freeze respawn budget is touched. Reviewer, fixer
+//     and merger get one re-drive; the implementor/healer arm uses the
+//     larger ImplementorEgressRetryCap;
+//  2. once that role's infra-error budget is exhausted, the task stops as an
 //     explicit infrastructure failure (status failed + metadata
 //     stop_reason=infra/infra_cause=<cause> + a verdict row naming the
 //     cause), never pending_approval and never a round-cap

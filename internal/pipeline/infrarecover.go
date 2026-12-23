@@ -35,6 +35,15 @@ const infraRecoveredMarker = "infra_recovered_at"
 // still have an artifact to continue from (the worktree) and have never been
 // auto-recovered. The newest verdict row names the arm; only implementor
 // stops start with "watchdog: implementor".
+//
+// The pass must not resurrect a card the bridge already moved on. A fresh
+// intake row for the same issue re-points ticket_issue_map.task_id; the old
+// failed task sharing the issue's sibling worktree would otherwise be claimed
+// alongside the new one. Likewise a card that reached Done is finished. Skip
+// both: a mapping that no longer points at this task (matched by issue id or
+// key from metadata) or a mapping whose last synced column is Done. Tasks
+// with no mapping row at all still recover — mapping is a board concern, not
+// a prerequisite for the worktree continuation.
 const recoverInfraFailedCandidatesSQL = `
 SELECT t.id
 FROM tasks t
@@ -42,6 +51,16 @@ WHERE t.status = 'failed'
   AND t.metadata->>'stop_reason' = 'infra'
   AND NOT (COALESCE(t.metadata, '{}'::jsonb) ? '` + infraRecoveredMarker + `')
   AND t.worktree_path IS NOT NULL AND t.worktree_path <> ''
+  AND NOT EXISTS (
+        SELECT 1 FROM ticket_issue_map m
+        WHERE m.task_id = t.id
+          AND COALESCE(m.last_synced_state, '') = 'Done')
+  AND NOT EXISTS (
+        SELECT 1 FROM ticket_issue_map m
+        WHERE m.task_id <> t.id
+          AND (m.issue_id = t.metadata->>'ticket_issue_id'
+               OR (t.metadata->>'issue_key' IS NOT NULL
+                   AND m.issue_key = t.metadata->>'issue_key')))
   AND COALESCE((
         SELECT tc.content FROM task_context tc
         WHERE tc.task_id = t.id AND tc.kind = 'verdict'

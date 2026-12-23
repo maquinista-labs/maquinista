@@ -20,8 +20,10 @@
 // the fix — the operator must see the failing leg, and a genuinely dead host
 // still retires on the normal state transition. Since MAQ-427 the cause is
 // also the pipeline's hand-off: its infra-error pass retires the leg and
-// re-drives it once, then stops a repeat failure as an explicit
-// infrastructure failure.
+// re-drives it on the same round/episode, then stops the task as an explicit
+// infrastructure failure once the role's infra budget is spent (one re-drive
+// for reviewer/fixer/merger; ImplementorEgressRetryCap for implementor/
+// healer).
 //
 // Detection is tail-based and rides transcript growth, exactly like the
 // turn-end shadow signal: VMSource flags the newest mirror, the detector
@@ -371,24 +373,28 @@ func (m *Monitor) reportLLMErrorRun(sess ActiveSession, count int, lastID string
 		}
 	}
 	// MAQ-427/MAQ-447: the cause is the hand-off to the pipeline's infra-error
-	// pass. It retires the leg immediately and re-drives it once (same
-	// round/episode), then stops a repeat failure as an explicit
-	// infrastructure failure instead of letting the freeze watchdog burn the
-	// respawn budget into a misleading round-cap park.
+	// pass. It retires the leg immediately and re-drives it on the same
+	// round/episode, then stops the task as an explicit infrastructure failure
+	// once the role's budget is spent instead of letting the freeze watchdog
+	// burn the respawn budget into a misleading round-cap park.
 	if _, err := m.pool.Exec(ctx, `
 		INSERT INTO task_context (task_id, agent_id, kind, content, cause)
 		VALUES ($1, $2, 'observation', $3, $4)
 	`, taskID, agentID, note, cause); err != nil {
 		log.Printf("monitor: llm-error journal agent=%s task=%s cause=%s: %v", agentID, taskID, cause, err)
 	}
+	redrive := "The pipeline will retire this leg and re-drive it once; a second infra error stops the task as an infrastructure failure instead of parking it at the round cap."
+	if role == pipeline.WorkerRole || role == pipeline.HealerRole {
+		redrive = "The pipeline will retire this leg and requeue the claim for up to " + itoa(pipeline.ImplementorEgressRetryCap) + " infra re-drives; after that the task stops as an infrastructure failure instead of parking it at the round cap."
+	}
 	if allConnection {
 		pipeline.NotifyTaskf(ctx, m.pool, taskID,
-			"⚠️ LLM connection error — %s: %s is retrying its LLM call inside the sandbox VM — %d consecutive `Connection error` turns with zero tokens. The pipeline will retire this leg and re-drive it once; a second egress loss stops the task as an infrastructure failure instead of parking it at the round cap. Check the VM's serial.log for `egress: host dial`.",
-			pipeline.TaskTitle(ctx, m.pool, taskID), role, count)
+			"⚠️ LLM connection error — %s: %s is retrying its LLM call inside the sandbox VM — %d consecutive `Connection error` turns with zero tokens. %s Check the VM's serial.log for `egress: host dial`.",
+			pipeline.TaskTitle(ctx, m.pool, taskID), role, count, redrive)
 	} else {
 		pipeline.NotifyTaskf(ctx, m.pool, taskID,
-			"⚠️ LLM error — %s: %s stopped on %d consecutive assistant errors with zero tokens (%s). The pipeline will retire this leg and re-drive it once; a second error stops the task as an infrastructure failure instead of nudging a dead session or parking it at the round cap.",
-			pipeline.TaskTitle(ctx, m.pool, taskID), role, count, message)
+			"⚠️ LLM error — %s: %s stopped on %d consecutive assistant errors with zero tokens (%s). %s",
+			pipeline.TaskTitle(ctx, m.pool, taskID), role, count, message, redrive)
 	}
 }
 

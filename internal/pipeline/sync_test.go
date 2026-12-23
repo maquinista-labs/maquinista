@@ -515,3 +515,15 @@ func TestSync_IssueLinkNoProbeKeepsRetrying(t *testing.T) {
 		t.Errorf("pr_url_synced = %v, want %q", got, pr)
 	}
 }
+
+// TestDerivedStateFor_InfraFailedIsBacklog (MAQ-466 review): the derived
+// board helper is stopReason-aware so sync and the bridge's reclaim check
+// agree that a failed infra stop settles in Backlog, not Needs Human.
+func TestDerivedStateFor_InfraFailedIsBacklog(t *testing.T) {
+	if got, ok := DerivedStateFor("failed", false, "infra"); !ok || got != ColBacklog {
+		t.Fatalf("DerivedStateFor(failed, infra) = (%v, %v), want Backlog", got, ok)
+	}
+	if got, ok := DerivedStateFor("failed", false, ""); !ok || got != ColNeedsHuman {
+		t.Fatalf("DerivedStateFor(failed, no stop_reason) = (%v, %v), want Needs Human", got, ok)
+	}
+}

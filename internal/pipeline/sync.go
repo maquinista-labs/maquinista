@@ -20,13 +20,19 @@ import (
 const syncInterval = 10 * time.Second
 
 // DerivedState maps tasks.status → the canonical column it mirrors, taking
-// whether the task has a recorded PR (hasPR). The bool is false for unmapped
-// statuses (skip). Review-loop statuses (EX-03) derive directly:
-// `changes_requested` and `ready_to_merge` are written by the dispatch
-// loop's verdict transitions, `review` by the done-path branch. An
-// operator's explicit pending_state (set via the map row) still wins over
-// every derived value until synced.
-//
+// whether the task has a recorded PR (hasPR). It is the stopReason-less
+// wrapper kept for existing callers/tests; new code should prefer
+// DerivedStateFor so an infrastructure stop's terminal-but-not-human board
+// state is derived in one place.
+func DerivedState(status string, hasPR bool) (Column, bool) {
+	return DerivedStateFor(status, hasPR, "")
+}
+
+// DerivedStateFor is DerivedState plus the task's metadata stop_reason. A
+// failed infrastructure stop is terminal for the leg but not for the work:
+// it derives Backlog (MAQ-466), never Needs Human, while an ordinary failed
+// task still reaches the human gate. Both the sync loop and the bridge's
+// reclaim check use this helper so they cannot disagree about a settled card.
 // A `ready_to_merge` task whose PR is not recorded yet derives In Review,
 // not Ready to Merge (MAQ-326 finding B): the column promises a mergeable
 // PR, and the vigia flagged exactly that lie — a Ready-to-Merge card with
@@ -34,9 +40,8 @@ const syncInterval = 10 * time.Second
 // artifact does not exist until the outbox drainer stamps pr_url; the
 // derived column advances the moment it does. Every ready_to_merge task
 // owes an open_pr intent (the outbox invariant), so the wait is bounded —
-// and a task stuck past it is the MAQ-318 belt's business, not the
-// board's.
-func DerivedState(status string, hasPR bool) (Column, bool) {
+// and a task stuck past it is the MAQ-318 belt's business, not the board's.
+func DerivedStateFor(status string, hasPR bool, stopReason string) (Column, bool) {
 	switch status {
 	case "ready", "claimed":
 		return ColInProgress, true
@@ -44,7 +49,12 @@ func DerivedState(status string, hasPR bool) (Column, bool) {
 		return ColInReview, true
 	case "changes_requested":
 		return ColChangesRequested, true
-	case "pending_approval", "failed":
+	case "pending_approval":
+		return ColNeedsHuman, true
+	case "failed":
+		if stopReason == "infra" {
+			return ColBacklog, true
+		}
 		return ColNeedsHuman, true
 	case "ready_to_merge":
 		if !hasPR {
@@ -143,15 +153,7 @@ func ReconcileOnce(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider,
 		var wantCol Column
 		if pend == "" || pend == last {
 			// Nothing unsynced is pending: the derived value may fill in.
-			d, ok := DerivedState(status, hasPR)
-			// MAQ-466: an infrastructure stop is terminal for the task but
-			// not for the work. It must never look like the human gate, and
-			// leaving it In Progress (the old skip) stranded the card where
-			// neither the promoter nor the bridge could see it. Park it in
-			// Backlog so a fresh intake can run it without hand repair.
-			if status == "failed" && stopReason == "infra" {
-				d, ok = ColBacklog, true
-			}
+			d, ok := DerivedStateFor(status, hasPR, stopReason)
 			if !ok || d.String() == last {
 				continue // unmapped status, or already mirrored
 			}

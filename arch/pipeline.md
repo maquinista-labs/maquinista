@@ -466,8 +466,8 @@ running bot.
 one successfully pushed; a row is due when they differ and
 `next_attempt_at` ≤ now.
 
-Mapping (`DerivedState`), task status (+ whether a PR is recorded) →
-canonical column:
+Mapping (`DerivedStateFor`), task status (+ whether a PR is recorded, +
+`metadata.stop_reason`) → canonical column:
 
 | tasks.status | Column |
 |---|---|
@@ -1152,8 +1152,13 @@ round verifies + delivers instead of re-reviewing from scratch.
     the stale In Progress the old skip left behind). The dispatch tick's
     `recoverInfraFailedPass` also re-arms a failed implementor infra stop
     once (metadata `infra_recovered_at` + an `infra_recovery` ledger
-    checkpoint, so the old retry budget cannot immediately fail the fresh
-    leg); later failures follow the terminal Backlog path.
+    checkpoint, so the old retry budget — egress, general LLM, first-token
+    stall AND true-freeze respawn counters — cannot immediately fail the
+    fresh leg). It skips a card whose `ticket_issue_map` no longer points at
+    the failed task (a fresh intake row owns it) or whose last synced column
+    is Done, so an already-reclaimed card cannot be resurrected alongside
+    its replacement in the shared issue worktree. Later failures follow the
+    terminal Backlog path.
   The signal is fresh-gated (5m) so a stale observation cannot retire a leg
   that recovered while the daemon was down. The nudge legs also exclude a
   fresh infra-error observation: a dead session must not receive a
