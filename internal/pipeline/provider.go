@@ -26,6 +26,11 @@ const (
 	ColNeedsHuman
 	ColReadyToMerge
 	ColDone
+	// ColBacklog is the board's parking lane for a terminal infrastructure
+	// failure (MAQ-466). The task is dead but the work is not: the promoter
+	// reads Backlog, and the bridge reads Todo, so this is the only column
+	// that lets a failed infra card re-enter intake without a hand repair.
+	ColBacklog
 )
 
 // String returns the canonical column name. These are the stored values, so
@@ -44,6 +49,8 @@ func (c Column) String() string {
 		return "Ready to Merge"
 	case ColDone:
 		return "Done"
+	case ColBacklog:
+		return "Backlog"
 	default:
 		return ""
 	}
@@ -51,7 +58,7 @@ func (c Column) String() string {
 
 // columnFromName resolves a stored canonical name back to its Column.
 func columnFromName(name string) (Column, bool) {
-	for c := ColInProgress; c <= ColDone; c++ {
+	for c := ColInProgress; c <= ColBacklog; c++ {
 		if c.String() == name {
 			return c, true
 		}

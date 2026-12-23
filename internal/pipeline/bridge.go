@@ -220,15 +220,16 @@ func claimIssue(ctx context.Context, pool *pgxpool.Pool, iss Issue, teamID, proj
 	oldTaskID := ""
 	oldTaskStatus := ""
 	if reclaimStale {
-		var mappedStatus, mappedPending, mappedLast string
+		var mappedStatus, mappedPending, mappedLast, mappedStopReason string
 		var mappedSince time.Time
 		err := tx.QueryRow(ctx, `
 			SELECT m.task_id, t.status, t.status_since,
-			       COALESCE(m.pending_state, ''), COALESCE(m.last_synced_state, '')
+			       COALESCE(m.pending_state, ''), COALESCE(m.last_synced_state, ''),
+			       COALESCE(t.metadata->>'stop_reason', '')
 			FROM   ticket_issue_map m
 			JOIN   tasks t ON t.id = m.task_id
 			WHERE  m.issue_id = $1
-			FOR UPDATE OF m`, iss.ID).Scan(&oldTaskID, &mappedStatus, &mappedSince, &mappedPending, &mappedLast)
+			FOR UPDATE OF m`, iss.ID).Scan(&oldTaskID, &mappedStatus, &mappedSince, &mappedPending, &mappedLast, &mappedStopReason)
 		switch {
 		case err == nil:
 			if taskStatusOwnsPipeline(mappedStatus) {
@@ -256,7 +257,7 @@ func claimIssue(ctx context.Context, pool *pgxpool.Pool, iss Issue, teamID, proj
 			// re-claiming it on every tick would clone the parked task.
 			if mappedStatus != "done" {
 				syncSettled := mappedPending != "" && mappedPending == mappedLast
-				if d, ok := DerivedState(mappedStatus, false); ok {
+				if d, ok := DerivedStateFor(mappedStatus, false, mappedStopReason); ok {
 					syncSettled = syncSettled && mappedLast == d.String()
 				}
 				boardMoved := !iss.UpdatedAt.IsZero() && iss.UpdatedAt.After(mappedSince)

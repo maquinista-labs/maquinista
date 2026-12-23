@@ -9,6 +9,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestEgressPass_RedrivesOnceThenStopsInfra(t *testing.T) {
@@ -134,8 +135,22 @@ func TestEgressPass_ImplementorRequeuesThenStops(t *testing.T) {
 	if claimedBy != nil {
 		t.Fatalf("claimed_by after requeue = %q, want NULL", *claimedBy)
 	}
+	var failures int
+	var backoff *time.Time
+	if err := pool.QueryRow(ctx, `
+		SELECT spawn_failures, spawn_backoff_until FROM tasks WHERE id = 'ei'
+	`).Scan(&failures, &backoff); err != nil {
+		t.Fatal(err)
+	}
+	if failures != 1 {
+		t.Fatalf("spawn_failures after egress requeue = %d, want 1 (backoff ladder must tick)", failures)
+	}
+	if backoff == nil || !backoff.After(time.Now()) {
+		t.Fatalf("spawn_backoff_until after egress requeue = %v, want a future instant", backoff)
+	}
 
-	// Fresh claim, same leg class loses egress again: stop as infra failure.
+	// A fresh leg loses egress again: implementor infra retries keep using the
+	// backoff ladder instead of stopping the task on the second leg.
 	execOK(t, pool, `UPDATE tasks SET status = 'claimed', claimed_by = 'implementor-ei-r2', claimed_at = NOW() WHERE id = 'ei'`)
 	seedImplementor(t, pool, "implementor-ei-r2", "ei", "NOW() - interval '2 minutes'")
 	execOK(t, pool, `
@@ -148,8 +163,31 @@ func TestEgressPass_ImplementorRequeuesThenStops(t *testing.T) {
 	if err := egressPass(ctx, pool, "sess", nil); err != nil {
 		t.Fatalf("egressPass 2: %v", err)
 	}
+	if got := taskCol(t, pool, "ei", "status"); got != "ready" {
+		t.Fatalf("task after second egress loss = %q, want ready (implementor retry ladder)", got)
+	}
+
+	// Exhaust the implementor budget: the retire rows above are two; three
+	// more make the next loss terminal.
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, agent_id, kind, content, cause, created_at)
+		SELECT 'ei', 'seed', 'observation', 'watchdog: implementor — prior infra retry', $1, NOW()
+		FROM generate_series(1, 3)
+	`, CauseEgressLoss)
+	execOK(t, pool, `UPDATE tasks SET status = 'claimed', claimed_by = 'implementor-ei-r3', claimed_at = NOW() WHERE id = 'ei'`)
+	seedImplementor(t, pool, "implementor-ei-r3", "ei", "NOW() - interval '2 minutes'")
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, agent_id, kind, content, cause, created_at)
+		VALUES ('ei', 'implementor-ei-r3', 'observation',
+		        'connection-error: implementor accumulated 6 consecutive assistant "Connection error" entries with zero tokens',
+		        $1, NOW())
+	`, CauseEgressLoss)
+
+	if err := egressPass(ctx, pool, "sess", nil); err != nil {
+		t.Fatalf("egressPass 3: %v", err)
+	}
 	if got := taskCol(t, pool, "ei", "status"); got != "failed" {
-		t.Fatalf("task after second egress loss = %q, want failed (infra stop, not a respawn loop)", got)
+		t.Fatalf("task after exhausted implementor egress budget = %q, want failed (infra stop)", got)
 	}
 	var infraCause string
 	if err := pool.QueryRow(ctx, `SELECT metadata->>'infra_cause' FROM tasks WHERE id = 'ei'`).Scan(&infraCause); err != nil {
@@ -317,8 +355,8 @@ func TestEgressPass_MergerReDrivesEpisodeThenCleansUpOnStop(t *testing.T) {
 
 // TestEgressPass_LLMErrorReDrivesThenStops pins the MAQ-447 hand-off: a
 // non-connection terminal error run (429/provider failure) is an infra-error
-// victim too. The first loss re-drives the implementor once; the second in
-// the same episode stops the task as infrastructure failure with
+// victim too. Implementor losses use the retry ladder; once its budget is
+// exhausted the task stops as infrastructure failure with
 // infra_cause=llm_error, never a nudge/silent-success respawn loop.
 func TestEgressPass_LLMErrorReDrivesThenStops(t *testing.T) {
 	pool := testPool(t)
@@ -343,7 +381,7 @@ func TestEgressPass_LLMErrorReDrivesThenStops(t *testing.T) {
 		t.Fatalf("task after first llm error = %q, want ready (claim requeued)", got)
 	}
 
-	// Fresh leg, same episode loses on another terminal error: stop as infra.
+	// A fresh leg loses on another terminal error: still re-drivable.
 	execOK(t, pool, `UPDATE tasks SET status = 'claimed', claimed_by = 'implementor-el-r2', claimed_at = NOW() WHERE id = 'el'`)
 	seedImplementor(t, pool, "implementor-el-r2", "el", "NOW() - interval '2 minutes'")
 	execOK(t, pool, `
@@ -356,8 +394,30 @@ func TestEgressPass_LLMErrorReDrivesThenStops(t *testing.T) {
 	if err := egressPass(ctx, pool, "sess", nil); err != nil {
 		t.Fatalf("egressPass 2: %v", err)
 	}
+	if got := taskCol(t, pool, "el", "status"); got != "ready" {
+		t.Fatalf("task after second llm error = %q, want ready (implementor retry ladder)", got)
+	}
+
+	// Exhaust the implementor infra budget, then lose once more.
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, agent_id, kind, content, cause, created_at)
+		SELECT 'el', 'seed', 'observation', 'watchdog: implementor — prior infra retry', $1, NOW()
+		FROM generate_series(1, 3)
+	`, CauseLLMError)
+	execOK(t, pool, `UPDATE tasks SET status = 'claimed', claimed_by = 'implementor-el-r3', claimed_at = NOW() WHERE id = 'el'`)
+	seedImplementor(t, pool, "implementor-el-r3", "el", "NOW() - interval '2 minutes'")
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, agent_id, kind, content, cause, created_at)
+		VALUES ('el', 'implementor-el-r3', 'observation',
+		        'agent-error: implementor accumulated 5 consecutive assistant entries with stopReason=error and zero tokens; last error: Provider returned an empty response',
+		        $1, NOW())
+	`, CauseLLMError)
+
+	if err := egressPass(ctx, pool, "sess", nil); err != nil {
+		t.Fatalf("egressPass 3: %v", err)
+	}
 	if got := taskCol(t, pool, "el", "status"); got != "failed" {
-		t.Fatalf("task after second llm error = %q, want failed (infra stop)", got)
+		t.Fatalf("task after exhausted implementor llm budget = %q, want failed (infra stop)", got)
 	}
 	var infraCause string
 	if err := pool.QueryRow(ctx, `SELECT metadata->>'infra_cause' FROM tasks WHERE id = 'el'`).Scan(&infraCause); err != nil {

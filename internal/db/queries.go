@@ -1508,7 +1508,12 @@ func ReopenFailedTask(pool *pgxpool.Pool, taskID, reopenedBy, note string) (bool
 		       done_at             = NULL,
 		       attempt             = 0,
 		       spawn_failures      = 0,
-		       spawn_backoff_until = NULL
+		       spawn_backoff_until = NULL,
+		       -- A reopen starts a normal life: an old infra classification
+		       -- must not make a later ordinary failure look like an infra
+		       -- stop (Backlog derivation / one-shot recovery, MAQ-466 r3).
+		       metadata            = COALESCE(metadata, '{}'::jsonb)
+		                              - 'stop_reason' - 'infra_cause'
 		WHERE  id = $1
 		  AND  status = 'failed'
 	`, taskID)

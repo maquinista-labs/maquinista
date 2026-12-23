@@ -289,6 +289,12 @@ func RunDispatch(ctx context.Context, pool *pgxpool.Pool, cfg DispatchConfig, sp
 		if err := orphanSweepPass(ctx, pool); err != nil {
 			log.Printf("pipeline: dispatch: orphan sweep pass: %v", err)
 		}
+		// MAQ-466: a failed implementor infra stop is terminal for that leg but
+		// not for the work. Re-arm it once so the scheduler can claim a fresh
+		// leg instead of leaving the card stranded where no loop reads it.
+		if err := recoverInfraFailedPass(ctx, pool); err != nil {
+			log.Printf("pipeline: dispatch: infra-failure recovery pass: %v", err)
+		}
 		// MAQ-362: prove the review candidate compiles (build + vet) on the
 		// host BEFORE any reviewer leg spawns. Red trees go back to
 		// implementation without spending a review round; infra trouble parks

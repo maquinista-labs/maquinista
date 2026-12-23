@@ -536,9 +536,9 @@ func stallClassLabel(cause string) string {
 	case pipeline.CauseFirstTokenStall:
 		return "first_token_stall (never streamed; infrastructure retry — no lost work)"
 	case pipeline.CauseEgressLoss:
-		return "egress_loss (guest upstream LLM egress lost; one re-drive, then an explicit infrastructure stop — not a review verdict)"
+		return "egress_loss (guest upstream LLM egress lost; bounded re-drive ladder, then an explicit infrastructure stop — not a review verdict)"
 	case pipeline.CauseLLMError:
-		return "llm_error (terminal model/provider error before the completion verb; one re-drive, then an explicit infrastructure stop — not a review verdict)"
+		return "llm_error (terminal model/provider error before the completion verb; bounded re-drive ladder, then an explicit infrastructure stop — not a review verdict)"
 	case pipeline.CauseTrueFreeze:
 		return "true_freeze (streamed then went silent; silent-worker retire)"
 	case pipeline.CauseSilentSuccess:

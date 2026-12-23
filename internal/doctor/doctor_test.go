@@ -14,6 +14,7 @@ package doctor
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strconv"
 	"strings"
 	"testing"
@@ -28,11 +29,17 @@ import (
 
 func testPool(t *testing.T) *pgxpool.Pool {
 	t.Helper()
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := db.RunMigrations(pool); err != nil {
-		t.Fatalf("RunMigrations: %v", err)
-	}
-	return pool
+	// Route migration through PgContainerWithInit, not a bare PgContainer:
+	// the full chain is the long pole, and a postmaster that exits mid-run
+	// surfaces as "unexpected EOF" on whichever migration was in flight
+	// (observed at 063). The init seam retries once on a replacement
+	// container, so an infra hiccup cannot red the doctor suite (MAQ-456).
+	return dbtest.PgContainerWithInit(t, func(pool *pgxpool.Pool) error {
+		if _, err := db.RunMigrations(pool); err != nil {
+			return fmt.Errorf("RunMigrations: %w", err)
+		}
+		return nil
+	})
 }
 
 func seedAgent(t *testing.T, p *pgxpool.Pool, a UnregisteredAgent, session, status string) {

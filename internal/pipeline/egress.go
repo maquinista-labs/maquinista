@@ -14,11 +14,13 @@
 //
 // egressPass turns the monitor signal into a first-class leg failure:
 //
-//  1. the first infra error for an episode retires the leg immediately and
-//     re-drives it once on the same round/episode (reviewer: same round;
-//     fixer: same fix episode; implementor/healer: claim requeued; merger:
-//     same merge episode) — no true-freeze respawn budget is touched;
-//  2. a second infra error in the same episode stops the task as an
+//  1. an infra error for an episode retires the leg immediately and re-drives
+//     it on the same round/episode (reviewer: same round; fixer: same fix
+//     episode; implementor/healer: claim requeued; merger: same merge
+//     episode) — no true-freeze respawn budget is touched. Reviewer, fixer
+//     and merger get one re-drive; the implementor/healer arm uses the
+//     larger ImplementorEgressRetryCap;
+//  2. once that role's infra-error budget is exhausted, the task stops as an
 //     explicit infrastructure failure (status failed + metadata
 //     stop_reason=infra/infra_cause=<cause> + a verdict row naming the
 //     cause), never pending_approval and never a round-cap
@@ -184,9 +186,16 @@ func disposeEgressVictim(ctx context.Context, pool *pgxpool.Pool, v egressVictim
 	if err != nil {
 		return err
 	}
-	if spent >= EgressRetryCap {
+	cap := EgressRetryCap
+	if v.role == WorkerRole || v.role == HealerRole {
+		// Implementor deaths are admission/VM failures first. Give them the
+		// same multi-step ladder the spawn-failure path uses; the ready
+		// requeue below also books the exponential spawn backoff.
+		cap = ImplementorEgressRetryCap
+	}
+	if spent >= cap {
 		note := fmt.Sprintf("%s — %s; %d infra re-drive(s) already spent (cap %d), stopping as infrastructure failure — no VERDICT landed",
-			prefix, detail, spent, EgressRetryCap)
+			prefix, detail, spent, cap)
 		human := fmt.Sprintf("the %s %s after %d re-drive(s) — stopped the task for an infrastructure failure (not a needs-human verdict). No VERDICT was delivered.",
 			label, humanDetail, spent)
 		applied, err := RetireFrozenAgentCause(ctx, pool, v.agentID, v.taskID, "retired; stopped as an infrastructure failure", note, human, cause, func(tx pgx.Tx) error {
@@ -197,7 +206,7 @@ func disposeEgressVictim(ctx context.Context, pool *pgxpool.Pool, v egressVictim
 				}
 			case mergerRole:
 				if err := closeMergerEpisodeTx(ctx, tx, v.agentID, v.taskID, mergerMarker,
-					fmt.Sprintf("%s stopped the task as an infrastructure failure after %d re-drive(s) (cap %d) — no VERDICT landed", detail, spent, EgressRetryCap)); err != nil {
+					fmt.Sprintf("%s stopped the task as an infrastructure failure after %d re-drive(s) (cap %d) — no VERDICT landed", detail, spent, cap)); err != nil {
 					return err
 				}
 			}
@@ -208,7 +217,7 @@ func disposeEgressVictim(ctx context.Context, pool *pgxpool.Pool, v egressVictim
 		}
 		if applied {
 			log.Printf("pipeline: egress: retired %s on task=%s role=%s round=%d cause=%s — infra re-drive cap (%d) exhausted, stopped as infra failure",
-				v.agentID, v.taskID, v.role, v.round, cause, EgressRetryCap)
+				v.agentID, v.taskID, v.role, v.round, cause, cap)
 			killReviewerPane(sessionName, v.session, v.window, killWindow)
 		}
 		return nil
@@ -248,7 +257,7 @@ func disposeEgressVictim(ctx context.Context, pool *pgxpool.Pool, v egressVictim
 			}
 			return nil
 		case WorkerRole, HealerRole:
-			return requeueClaimedTx(ctx, tx, v.taskID)
+			return requeueImplementorEgressTx(ctx, tx, v.taskID, spent)
 		case mergerRole:
 			// The retired leg still owns the task lock. Release it in this
 			// retire tx so mergerSpawnPass can acquire it on the next tick
@@ -262,20 +271,34 @@ func disposeEgressVictim(ctx context.Context, pool *pgxpool.Pool, v egressVictim
 		return err
 	}
 	if applied {
-		log.Printf("pipeline: egress: retired %s on task=%s role=%s round=%d cause=%s — infra error, re-driving once (budget %d/%d)",
-			v.agentID, v.taskID, v.role, v.round, cause, spent+1, EgressRetryCap)
+		log.Printf("pipeline: egress: retired %s on task=%s role=%s round=%d cause=%s — infra error, re-driving (budget %d/%d)",
+			v.agentID, v.taskID, v.role, v.round, cause, spent+1, cap)
 		killReviewerPane(sessionName, v.session, v.window, killWindow)
 	}
 	return nil
 }
 
-// requeueClaimedTx releases a claimed task inside an egress retire's tx so
-// the scheduler re-derives the implementor phase on its next wake. Guarded
-// on the status: a raced transition writes nothing.
-func requeueClaimedTx(ctx context.Context, tx pgx.Tx, taskID string) error {
+// requeueImplementorEgressTx releases a claimed implementor/healer task back
+// to ready inside the egress retire's tx, behind the same exponential spawn
+// backoff the spawn-failure ladder uses (MAQ-466). spent is the number of
+// prior infra retries in this episode, so the delay doubles even though a
+// successful claim resets tasks.spawn_failures (the visible counter still
+// ticks, and the claim query honors spawn_backoff_until). Guarded on the
+// status: a raced transition writes nothing.
+func requeueImplementorEgressTx(ctx context.Context, tx pgx.Tx, taskID string, spent int) error {
+	const (
+		base = "30 seconds"
+		cap  = "15 minutes"
+	)
 	_, err := tx.Exec(ctx, `
-		UPDATE tasks SET status = 'ready', claimed_by = NULL, claimed_at = NULL, owner_agent_id = NULL
+		UPDATE tasks
+		SET status = 'ready',
+		    claimed_by = NULL,
+		    claimed_at = NULL,
+		    owner_agent_id = NULL,
+		    spawn_failures = spawn_failures + 1,
+		    spawn_backoff_until = NOW() + LEAST($2::interval * POWER(2, $3::double precision), $4::interval)
 		WHERE id = $1 AND status = 'claimed'
-	`, taskID)
+	`, taskID, base, spent, cap)
 	return err
 }

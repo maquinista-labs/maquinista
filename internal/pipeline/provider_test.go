@@ -12,6 +12,7 @@ func TestColumn_String(t *testing.T) {
 		ColChangesRequested: "Changes Requested",
 		ColNeedsHuman:       "Needs Human",
 		ColDone:             "Done",
+		ColBacklog:          "Backlog",
 	}
 	for col, name := range want {
 		if got := col.String(); got != name {
@@ -131,5 +132,6 @@ func fullCols() map[Column]string {
 		ColChangesRequested: "s-cr",
 		ColNeedsHuman:       "s-nh",
 		ColDone:             "s-d",
+		ColBacklog:          "s-b",
 	}
 }
