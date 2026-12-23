@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { AgentListItem } from "@/lib/types";
-import { agentStatusDot } from "./agent-card";
+import { agentStatusDot, agentStatusLabel } from "./agent-card";
 
 function agent(partial: Partial<AgentListItem> = {}): AgentListItem {
   return {
@@ -60,5 +60,14 @@ describe("agentStatusDot", () => {
     expect(agentStatusDot(agent({ last_seen: null }), now)).toBe(
       "gray",
     );
+  });
+});
+
+describe("agentStatusLabel", () => {
+  it("gives every dot colour a text equivalent", () => {
+    expect(agentStatusLabel("green")).toBe("live");
+    expect(agentStatusLabel("amber")).toBe("stale");
+    expect(agentStatusLabel("red")).toBe("stopped");
+    expect(agentStatusLabel("gray")).toBe("offline");
   });
 });

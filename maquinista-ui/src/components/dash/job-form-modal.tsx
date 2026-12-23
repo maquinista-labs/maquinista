@@ -141,7 +141,11 @@ export function JobFormModal() {
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder="e.g. daily-digest"
-              className="mt-1 w-full rounded-md border border-border bg-background px-2 py-1 text-sm"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+              autoComplete="off"
+              className="mt-1 w-full rounded-md border border-border bg-background px-2 py-1 text-base sm:text-sm"
             />
           </label>
 
@@ -152,7 +156,11 @@ export function JobFormModal() {
               value={cronExpr}
               onChange={(e) => setCronExpr(e.target.value)}
               placeholder="0 8 * * *"
-              className="mt-1 w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-sm"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+              autoComplete="off"
+              className="mt-1 w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-base sm:text-sm"
             />
           </label>
           <p className="text-xs text-muted-foreground">
@@ -166,7 +174,7 @@ export function JobFormModal() {
               data-testid="job-timezone"
               value={timezone}
               onChange={(e) => setTimezone(e.target.value)}
-              className="mt-1 w-full rounded-md border border-border bg-background px-2 py-1 text-sm"
+              className="mt-1 w-full rounded-md border border-border bg-background px-2 py-1 text-base sm:text-sm"
             >
               {TIMEZONES.map((tz) => (
                 <option key={tz} value={tz}>
@@ -182,7 +190,7 @@ export function JobFormModal() {
               data-testid="job-soul-template"
               value={soulTemplateId}
               onChange={(e) => setSoulTemplateId(e.target.value)}
-              className="mt-1 w-full rounded-md border border-border bg-background px-2 py-1 text-sm"
+              className="mt-1 w-full rounded-md border border-border bg-background px-2 py-1 text-base sm:text-sm"
             >
               <option value="">— select —</option>
               {tplList.map((t) => (
@@ -201,7 +209,9 @@ export function JobFormModal() {
               onChange={(e) => setPrompt(e.target.value)}
               rows={3}
               placeholder="What should the agent do on each run?"
-              className="mt-1 w-full rounded-md border border-border bg-background px-2 py-1 text-sm"
+              enterKeyHint="enter"
+              autoCapitalize="sentences"
+              className="mt-1 w-full rounded-md border border-border bg-background px-2 py-1 text-base sm:text-sm"
             />
           </label>
 
@@ -221,7 +231,8 @@ export function JobFormModal() {
                 onChange={(e) => setContextMarkdown(e.target.value)}
                 rows={4}
                 placeholder="Optional markdown injected before the prompt on each run."
-                className="mt-1 w-full rounded-md border border-border bg-background px-2 py-1 text-sm"
+                autoCapitalize="sentences"
+                className="mt-1 w-full rounded-md border border-border bg-background px-2 py-1 text-base sm:text-sm"
               />
             </label>
           )}
@@ -233,7 +244,11 @@ export function JobFormModal() {
               value={agentCwd}
               onChange={(e) => setAgentCwd(e.target.value)}
               placeholder="/home/user/project"
-              className="mt-1 w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-sm"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+              autoComplete="off"
+              className="mt-1 w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-base sm:text-sm"
             />
           </label>
         </div>

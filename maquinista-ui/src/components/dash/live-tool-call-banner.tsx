@@ -1,6 +1,6 @@
 "use client";
 
-import { AnimatePresence, motion } from "framer-motion";
+import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import { useAgentLive, formatElapsed } from "@/lib/use-agent-live";
 
 const TOOL_EMOJI: Record<string, string> = {
@@ -22,6 +22,7 @@ function toolEmoji(name: string): string {
 
 export function LiveToolCallBanner({ agentId }: { agentId: string }) {
   const calls = useAgentLive(agentId);
+  const reduceMotion = useReducedMotion();
 
   return (
     <AnimatePresence initial={false}>
@@ -29,20 +30,20 @@ export function LiveToolCallBanner({ agentId }: { agentId: string }) {
         <motion.div
           data-testid="live-tool-banner"
           className="flex flex-col gap-1 rounded-lg border border-border bg-muted/50 px-3 py-2 text-xs font-mono text-muted-foreground overflow-hidden"
-          initial={{ opacity: 0, height: 0, marginBottom: 0 }}
-          animate={{ opacity: 1, height: "auto", marginBottom: 8 }}
-          exit={{ opacity: 0, height: 0, marginBottom: 0 }}
-          transition={{ type: "spring", stiffness: 400, damping: 32 }}
+          initial={reduceMotion ? false : { opacity: 0, height: 0, marginBottom: 0 }}
+          animate={reduceMotion ? undefined : { opacity: 1, height: "auto", marginBottom: 8 }}
+          exit={reduceMotion ? undefined : { opacity: 0, height: 0, marginBottom: 0 }}
+          transition={reduceMotion ? { duration: 0 } : { type: "spring", stiffness: 400, damping: 32 }}
         >
           <AnimatePresence initial={false}>
             {calls.map((call, i) => (
               <motion.div
                 key={call.id}
                 className="flex items-center gap-2"
-                initial={{ opacity: 0, x: -8 }}
-                animate={{ opacity: 1, x: 0 }}
-                exit={{ opacity: 0, x: 8 }}
-                transition={{ type: "spring", stiffness: 400, damping: 32, delay: i * 0.03 }}
+                initial={reduceMotion ? false : { opacity: 0, x: -8 }}
+                animate={reduceMotion ? undefined : { opacity: 1, x: 0 }}
+                exit={reduceMotion ? undefined : { opacity: 0, x: 8 }}
+                transition={reduceMotion ? { duration: 0 } : { type: "spring", stiffness: 400, damping: 32, delay: i * 0.03 }}
               >
                 <span>{toolEmoji(call.toolName)}</span>
                 <span className="font-medium text-foreground">{call.toolName}</span>
@@ -57,7 +58,7 @@ export function LiveToolCallBanner({ agentId }: { agentId: string }) {
                 <motion.span
                   initial={false}
                   animate={call.status !== "running" ? { scale: 1, opacity: 1 } : { scale: 0, opacity: 0 }}
-                  transition={{ type: "spring", stiffness: 500, damping: 20 }}
+                  transition={reduceMotion ? { duration: 0 } : { type: "spring", stiffness: 500, damping: 20 }}
                 >
                   {call.status === "done" && (
                     <span className="text-green-600 dark:text-green-400">✓</span>
@@ -70,8 +71,8 @@ export function LiveToolCallBanner({ agentId }: { agentId: string }) {
                 {call.status === "running" && (
                   <motion.span
                     className="text-muted-foreground"
-                    animate={{ opacity: [1, 0.3, 1] }}
-                    transition={{ duration: 1.2, repeat: Infinity, ease: "easeInOut" }}
+                    animate={reduceMotion ? { opacity: 1 } : { opacity: [1, 0.3, 1] }}
+                    transition={reduceMotion ? { duration: 0 } : { duration: 1.2, repeat: Infinity, ease: "easeInOut" }}
                   >
                     ···
                   </motion.span>

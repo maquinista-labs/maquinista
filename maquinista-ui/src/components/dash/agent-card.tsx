@@ -43,6 +43,16 @@ function dotClass(c: DotColor) {
   }[c];
 }
 
+/** Text equivalent for the colour-only status dot (WCAG 2.2 use-of-colour). */
+export function agentStatusLabel(c: DotColor): string {
+  return {
+    green: "live",
+    amber: "stale",
+    red: "stopped",
+    gray: "offline",
+  }[c];
+}
+
 function relativeTime(iso: string | null, now = Date.now()): string {
   if (!iso) return "never";
   const diff = (now - new Date(iso).getTime()) / 1000;
@@ -61,9 +71,9 @@ export function AgentCard({ agent }: { agent: AgentListItem }) {
       data-testid={`agent-card-${agent.id}`}
       data-status={agent.status}
       data-dot={dot}
-      className="block focus-visible:outline-none"
+      className="block rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
     >
-      <Card className="relative flex flex-col gap-2 p-4 transition-colors hover:bg-accent/40 focus-visible:ring-2 focus-visible:ring-ring">
+      <Card className="relative flex flex-col gap-2 p-4 transition-colors hover:bg-accent/40">
         <div className="flex items-center gap-2">
           <span
             aria-hidden
@@ -73,6 +83,9 @@ export function AgentCard({ agent }: { agent: AgentListItem }) {
               dotClass(dot),
             )}
           />
+          <span className="sr-only" data-testid="agent-status-label">
+            Status: {agentStatusLabel(dot)}
+          </span>
           <span
             data-testid="agent-card-title"
             data-agent-id={agent.id}

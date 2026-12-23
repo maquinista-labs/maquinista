@@ -127,4 +127,30 @@
   html {
     @apply font-sans;
   }
+
+  /* WCAG 2.2 AA / ADR-0028: phone operators get 44px hit areas and 16px
+     form text (prevents iOS focus-zoom now that pinch-zoom is allowed). */
+  @media (max-width: 639px) {
+    input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"]),
+    textarea,
+    select {
+      font-size: 1rem !important;
+    }
+    button,
+    [role="button"] {
+      min-height: 2.75rem;
+      min-width: 2.75rem;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
 }

@@ -60,18 +60,26 @@ export function KpiStrip({ initial }: { initial?: KPIs }) {
   ];
 
   return (
-    <div data-testid="kpi-strip" className="mb-4">
-      <div className="grid grid-cols-3 gap-2 sm:grid-cols-6">
+    <div data-testid="kpi-strip" className="mb-4 min-w-0">
+      {/* Phone: a horizontal rail keeps all six tiles reachable without
+          page-level horizontal scroll or clipped values. Desktop keeps the
+          original six-column grid. */}
+      <div
+        data-testid="kpi-rail"
+        className="flex snap-x snap-mandatory gap-2 overflow-x-auto overscroll-x-contain pb-1 sm:grid sm:snap-none sm:grid-cols-6 sm:overflow-visible sm:pb-0"
+      >
         {tiles.map((t) => (
           <Card
             key={t.testid}
             data-testid={t.testid}
-            className="p-2 text-center"
+            className="min-w-[7.5rem] shrink-0 snap-start p-2 text-center sm:min-w-0"
           >
-            <div className="text-[10px] uppercase tracking-wider text-muted-foreground">
+            <div className="truncate text-[10px] uppercase tracking-wider text-muted-foreground">
               {t.label}
             </div>
-            <div className="text-lg font-semibold tabular-nums">{t.value}</div>
+            <div className="truncate text-lg font-semibold tabular-nums">
+              {t.value}
+            </div>
           </Card>
         ))}
       </div>

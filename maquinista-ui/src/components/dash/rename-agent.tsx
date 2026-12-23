@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useQueryClient } from "@tanstack/react-query";
 import { PencilIcon } from "lucide-react";
@@ -32,6 +32,7 @@ export function RenameAgent({
   const [open, setOpen] = useState(false);
   const [value, setValue] = useState(currentHandle ?? "");
   const [busy, setBusy] = useState(false);
+  const inputRef = useRef<HTMLInputElement | null>(null);
   const router = useRouter();
   const queryClient = useQueryClient();
 
@@ -57,6 +58,7 @@ export function RenameAgent({
         toast.error(
           `Handle ${body.handle ?? handle} is already taken — pick another.`,
         );
+        inputRef.current?.focus();
         return;
       }
       if (!res.ok) {
@@ -103,15 +105,23 @@ export function RenameAgent({
           <label className="text-sm text-muted-foreground">
             Handle
             <input
+              ref={inputRef}
               data-testid="rename-agent-input"
               autoFocus
               value={value}
               onChange={(e) => setValue(e.target.value)}
               placeholder="e.g. coder"
-              className="mt-1 w-full rounded-md border border-border bg-background px-2 py-1 text-sm"
+              aria-invalid={!valid ? true : undefined}
+              aria-describedby={!valid ? "rename-agent-invalid" : "rename-agent-hint"}
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+              autoComplete="off"
+              className="mt-1 w-full rounded-md border border-border bg-background px-2 py-1 text-base sm:text-sm"
             />
           </label>
           <p
+            id="rename-agent-hint"
             className="text-xs text-muted-foreground"
             data-testid="rename-agent-hint"
           >
@@ -121,6 +131,7 @@ export function RenameAgent({
           </p>
           {!valid && (
             <p
+              id="rename-agent-invalid"
               data-testid="rename-agent-invalid"
               className="text-xs text-destructive"
             >
