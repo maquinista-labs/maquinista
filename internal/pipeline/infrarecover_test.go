@@ -6,6 +6,7 @@ package pipeline
 import (
 	"context"
 	"testing"
+	"time"
 )
 
 func TestRecoverInfraFailedPass_ReopensImplementorOnce(t *testing.T) {
@@ -194,6 +195,88 @@ func TestRecoverInfraFailedPass_SkipsReclaimedCard(t *testing.T) {
 	}
 	if got := taskCol(t, pool, "irn", "status"); got != "ready" {
 		t.Fatalf("fresh intake task status = %q, want ready (untouched)", got)
+	}
+}
+
+// TestRecoverInfraFailedTask_RechecksMappingUnderLock (MAQ-466 review round 2):
+// candidate selection and the recovery UPDATE are separate statements, so a
+// concurrent claimIssue repoint between them must not resurrect the old task.
+// The bridge holds `FOR UPDATE` on the mapping row while it repoints; the
+// recovery locks the same row and re-checks it, so it must wait for that
+// transaction (and then skip) rather than racing past a stale prefilter.
+func TestRecoverInfraFailedTask_RechecksMappingUnderLock(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	seedReviewTask(t, pool, "irc", "uuid-irc", "/tmp/wt-irc")
+	execOK(t, pool, `
+		UPDATE tasks
+		SET status = 'failed',
+		    metadata = metadata || '{"stop_reason":"infra","infra_cause":"egress_loss"}'::jsonb
+		WHERE id = 'irc'
+	`)
+	execOK(t, pool, `INSERT INTO tasks (id, title, status) VALUES ('ircn', 'fresh intake', 'ready')`)
+	execOK(t, pool, `
+		INSERT INTO ticket_issue_map (issue_id, issue_key, team_id, task_id)
+		VALUES ('uuid-irc', 'MAQ-903', 'team-maq', 'irc')
+	`)
+
+	// Simulate the bridge's reclaim transaction: lock the mapping row, insert
+	// the fresh task (already done above), and repoint the map — all before
+	// committing so the recovery cannot see the new mapping yet.
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	var mappedTask string
+	if err := tx.QueryRow(ctx, `
+		SELECT task_id FROM ticket_issue_map WHERE issue_id = 'uuid-irc' FOR UPDATE
+	`).Scan(&mappedTask); err != nil {
+		t.Fatal(err)
+	}
+	if mappedTask != "irc" {
+		t.Fatalf("locked mapping task = %q, want irc", mappedTask)
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE ticket_issue_map SET task_id = 'ircn' WHERE issue_id = 'uuid-irc'
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	type result struct {
+		recovered bool
+		err       error
+	}
+	done := make(chan result, 1)
+	go func() {
+		recovered, err := recoverInfraFailedTask(ctx, pool, "irc")
+		done <- result{recovered: recovered, err: err}
+	}()
+
+	// The recovery must block on the bridge's mapping-row lock instead of
+	// re-arming the old task from its stale candidate snapshot.
+	select {
+	case got := <-done:
+		t.Fatalf("recovery finished before the concurrent reclaim committed: %+v", got)
+	case <-time.After(250 * time.Millisecond):
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-done:
+		if got.err != nil {
+			t.Fatalf("recoverInfraFailedTask: %v", got.err)
+		}
+		if got.recovered {
+			t.Fatal("recovery re-armed a task whose mapping was repointed to a fresh intake task")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("recovery did not finish after the reclaim committed")
+	}
+	if got := taskCol(t, pool, "irc", "status"); got != "failed" {
+		t.Fatalf("reclaimed old task status = %q, want failed", got)
 	}
 }
 

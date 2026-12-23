@@ -21,8 +21,10 @@ package pipeline
 
 import (
 	"context"
+	"errors"
 	"log"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -114,6 +116,52 @@ func recoverInfraFailedTask(ctx context.Context, pool *pgxpool.Pool, taskID stri
 	}
 	defer tx.Rollback(ctx)
 
+	// Re-check the reclaim guard inside this transaction, and lock the mapping
+	// rows that could invalidate it. The candidate query's plain SELECT is only
+	// a prefilter: claimIssue repoints ticket_issue_map.task_id under a
+	// `FOR UPDATE OF m` lock, so locking the same rows here means either the
+	// repoint commits first (we see the new task_id and skip) or our recovery
+	// commits first (claimIssue then sees a live task and declines to reclaim).
+	// Without this, a repoint between candidate selection and the UPDATE could
+	// resurrect the old task alongside the fresh intake task.
+	var issueID, issueKey *string
+	err = tx.QueryRow(ctx, `
+		SELECT metadata->>'ticket_issue_id', metadata->>'issue_key'
+		FROM tasks WHERE id = $1
+	`, taskID).Scan(&issueID, &issueKey)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	rows, err := tx.Query(ctx, `
+		SELECT task_id, COALESCE(last_synced_state, '')
+		FROM ticket_issue_map
+		WHERE task_id = $1
+		   OR ($2::text IS NOT NULL AND issue_id = $2)
+		   OR ($3::text IS NOT NULL AND issue_key = $3)
+		FOR UPDATE
+	`, taskID, issueID, issueKey)
+	if err != nil {
+		return false, err
+	}
+	for rows.Next() {
+		var mappedTaskID, lastSynced string
+		if err := rows.Scan(&mappedTaskID, &lastSynced); err != nil {
+			rows.Close()
+			return false, err
+		}
+		if mappedTaskID != taskID || lastSynced == "Done" {
+			rows.Close()
+			return false, nil // bridge reclaimed the card / finished it while we selected
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+
 	tag, err := tx.Exec(ctx, `
 		UPDATE tasks
 		SET status = 'ready',
@@ -129,6 +177,16 @@ func recoverInfraFailedTask(ctx context.Context, pool *pgxpool.Pool, taskID stri
 		  AND status = 'failed'
 		  AND metadata->>'stop_reason' = 'infra'
 		  AND NOT (COALESCE(metadata, '{}'::jsonb) ? '`+infraRecoveredMarker+`')
+		  AND NOT EXISTS (
+		        SELECT 1 FROM ticket_issue_map m
+		        WHERE m.task_id = tasks.id
+		          AND COALESCE(m.last_synced_state, '') = 'Done')
+		  AND NOT EXISTS (
+		        SELECT 1 FROM ticket_issue_map m
+		        WHERE m.task_id <> tasks.id
+		          AND (m.issue_id = tasks.metadata->>'ticket_issue_id'
+		               OR (tasks.metadata->>'issue_key' IS NOT NULL
+		                   AND m.issue_key = tasks.metadata->>'issue_key')))
 	`, taskID)
 	if err != nil {
 		return false, err
