@@ -7,7 +7,10 @@ import {
 } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { AgentCard } from "@/components/dash/agent-card";
+import {
+  AgentCard,
+  AgentStatusLegend,
+} from "@/components/dash/agent-card";
 import { Button } from "@/components/ui/button";
 import {
   AGENT_RENDER_CAP,
@@ -270,6 +273,8 @@ export function AgentsListClient({
           </p>
         )}
       </div>
+
+      <AgentStatusLegend />
 
       {q.isError && (
         <p

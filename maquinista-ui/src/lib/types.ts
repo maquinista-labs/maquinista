@@ -57,6 +57,12 @@ export type AgentListItem = {
   unread_inbox_count: number;
   /** persona slug from agent_settings, e.g. "planner" or "main". */
   persona: string | null;
+  /** Task id behind a pipeline leg (agents.task_id), or null. */
+  task_id?: string | null;
+  /** Human ticket key for the task (e.g. MAQ-455), when the bridge mapped it. */
+  task_ref?: string | null;
+  /** Review round this leg was spawned against (agents.spawned_round). */
+  spawned_round?: number | null;
   /**
    * VM substrate info (MAQ-58) — present only for VM-backed rows
    * (runner_type='vm', the monitor's window-ownership marker); null
