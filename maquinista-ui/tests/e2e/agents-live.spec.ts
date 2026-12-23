@@ -122,8 +122,10 @@ test.describe("agents list — live data", () => {
     await expect(card).toHaveAttribute("data-dot", "red");
   });
 
-  test("amber when last_seen is older than 30 s", async ({ page }) => {
-    const oldSeen = new Date(Date.now() - 60_000);
+  test("amber when a live pane has been quiet for 10 minutes", async ({
+    page,
+  }) => {
+    const oldSeen = new Date(Date.now() - 11 * 60_000);
     await insertAgent({ id: "sleepy", lastSeen: oldSeen });
     await page.goto("/agents");
     const card = page.getByTestId("agent-card-sleepy");

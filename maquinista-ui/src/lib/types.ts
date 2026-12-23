@@ -57,6 +57,21 @@ export type AgentListItem = {
   unread_inbox_count: number;
   /** persona slug from agent_settings, e.g. "planner" or "main". */
   persona: string | null;
+  /** Task id behind a pipeline leg (agents.task_id), or null. */
+  task_id?: string | null;
+  /** Human ticket key for the task (e.g. MAQ-455), when the bridge mapped it. */
+  task_ref?: string | null;
+  /** Review round this leg was spawned against (agents.spawned_round). */
+  spawned_round?: number | null;
+  /**
+   * Latest watchdog retire observation for this leg (true_freeze /
+   * first_token_stall / silent_success), or null when the watchdog never
+   * retired it. A watchdog retire stamps agents.status=dead, so this is the
+   * signal that separates a frozen session from any other dead row.
+   */
+  freeze_cause?: string | null;
+  /** True when the watchdog retired this leg (freeze_cause is present). */
+  watchdog_retired?: boolean;
   /**
    * VM substrate info (MAQ-58) — present only for VM-backed rows
    * (runner_type='vm', the monitor's window-ownership marker); null

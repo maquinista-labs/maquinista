@@ -98,6 +98,16 @@ type dashAgent struct {
 	LastOutboxAt       any     `json:"last_outbox_at"`
 	UnreadInboxCount   int64   `json:"unread_inbox_count"`
 	Persona            *string `json:"persona"`
+	TaskID             *string `json:"task_id"`
+	TaskRef            *string `json:"task_ref"`
+	SpawnedRound       *int    `json:"spawned_round"`
+	// FreezeCause is the latest watchdog retire observation for this leg
+	// (true_freeze / first_token_stall / silent_success), or null when the
+	// watchdog never retired it. The retire itself stamps agents.status=dead,
+	// so without this signal a watchdog kill is indistinguishable from any
+	// other dead row.
+	FreezeCause        *string `json:"freeze_cause"`
+	WatchdogRetired    bool    `json:"watchdog_retired"`
 	VM                 any     `json:"vm"`
 }
 
@@ -338,7 +348,8 @@ func (s *Server) dashListAgents(ctx context.Context, q dashAgentQuery) ([]dashAg
 	rows, err := s.pool.Query(ctx, fmt.Sprintf(`
 		WITH page AS (
 			SELECT a.id, a.handle, a.owner_user_id, a.runner_type, a.model, a.role, a.status,
-			       a.stop_requested, a.tmux_window, a.started_at, a.last_seen
+			       a.stop_requested, a.tmux_window, a.started_at, a.last_seen,
+			       a.task_id, a.spawned_round
 			FROM agents a
 			WHERE %s
 			ORDER BY a.last_seen DESC NULLS LAST, a.id DESC
@@ -346,10 +357,23 @@ func (s *Server) dashListAgents(ctx context.Context, q dashAgentQuery) ([]dashAg
 		)
 		SELECT a.id, a.handle, a.owner_user_id, a.runner_type, a.model, a.role, a.status,
 		       a.stop_requested, a.tmux_window, a.started_at, a.last_seen,
+		       a.task_id, a.spawned_round,
+		       COALESCE(m.issue_key, t.metadata->>'issue_key'),
+		       wd.cause, COALESCE(wd.retired, false),
 		       lo.content, lo.created_at,
 		       COALESCE(ic.unread_count, 0), st.persona
 		FROM page a
+		LEFT JOIN tasks t ON t.id = a.task_id
+		LEFT JOIN ticket_issue_map m ON m.task_id = a.task_id
 		LEFT JOIN agent_settings st ON st.agent_id = a.id
+		LEFT JOIN LATERAL (
+			SELECT tc.cause, TRUE AS retired
+			FROM task_context tc
+			WHERE tc.task_id = a.task_id AND tc.agent_id = a.id
+			  AND tc.kind = 'observation'
+			  AND tc.content LIKE 'watchdog:%%'
+			ORDER BY tc.created_at DESC LIMIT 1
+		) wd ON TRUE
 		LEFT JOIN LATERAL (
 			SELECT content, created_at FROM agent_outbox o
 			WHERE o.agent_id = a.id
@@ -372,6 +396,8 @@ func (s *Server) dashListAgents(ctx context.Context, q dashAgentQuery) ([]dashAg
 		var content []byte
 		if err := rows.Scan(&a.ID, &a.Handle, &a.OwnerUserID, &a.Runner, &a.Model, &a.Role,
 			&a.Status, &a.StopRequested, &a.TmuxWindow, &started, &lastSeen,
+			&a.TaskID, &a.SpawnedRound, &a.TaskRef,
+			&a.FreezeCause, &a.WatchdogRetired,
 			&content, &lastOutboxAt, &a.UnreadInboxCount, &a.Persona); err != nil {
 			return nil, 0, "", err
 		}
