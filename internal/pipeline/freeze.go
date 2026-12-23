@@ -176,6 +176,12 @@ const (
 	// same infra-error pass re-drives once and then stops the task as an
 	// infrastructure failure. Never consumes the true-freeze respawn budget.
 	CauseLLMError = "llm_error"
+	// CauseInfraRecovery is a budget checkpoint, not a leg failure: the
+	// failed→ready recovery pass stamps it when it re-arms an implementor
+	// infra stop (MAQ-466). The infra-error counters only look at rows newer
+	// than the newest checkpoint, so a recovered task gets a fresh retry
+	// ladder instead of immediately re-exhausting an old episode's budget.
+	CauseInfraRecovery = "infra_recovery"
 )
 
 // FreezeCauseOf classifies a frozen agent from its monitor-written
@@ -350,6 +356,15 @@ func CountStallRetries(ctx context.Context, pool *pgxpool.Pool, taskID, prefix s
 // persistent leg/route failure rather than a transient slice.
 const EgressRetryCap = 1
 
+// ImplementorEgressRetryCap is the implementor/healer infra-error budget. It
+// is deliberately larger than the review-leg cap: an implementor outage is
+// an admission/VM problem before it is a task problem, and one or two lost
+// legs should not strand a card. Each retry re-enters the ready queue behind
+// the same exponential spawn backoff the spawn-failure ladder uses; only
+// after this many losses does the task stop as an infra failure (whose card
+// the sync loop parks in Backlog, MAQ-466).
+const ImplementorEgressRetryCap = 5
+
 // CountEgressRetries counts prior egress-loss watchdog retires for one arm
 // episode (round-scoped prefix for reviewer/fixer, task for implementor).
 // The cap is separate from both the true-freeze budget and the first-token
@@ -357,10 +372,14 @@ const EgressRetryCap = 1
 func CountEgressRetries(ctx context.Context, pool *pgxpool.Pool, taskID, prefix string) (int, error) {
 	var n int
 	err := pool.QueryRow(ctx, `
-		SELECT COUNT(*) FROM task_context
-		WHERE task_id = $1 AND kind = 'observation'
-		  AND content LIKE $2 || '%' AND cause = $3
-	`, taskID, prefix, CauseEgressLoss).Scan(&n)
+		SELECT COUNT(*) FROM task_context tc
+		WHERE tc.task_id = $1 AND tc.kind = 'observation'
+		  AND tc.content LIKE $2 || '%' AND tc.cause = $3
+		  AND tc.created_at > COALESCE((
+		        SELECT MAX(rc.created_at) FROM task_context rc
+		        WHERE rc.task_id = $1 AND rc.kind = 'observation' AND rc.cause = $4
+		      ), '-infinity'::timestamptz)
+	`, taskID, prefix, CauseEgressLoss, CauseInfraRecovery).Scan(&n)
 	return n, err
 }
 
@@ -371,10 +390,14 @@ func CountEgressRetries(ctx context.Context, pool *pgxpool.Pool, taskID, prefix 
 func CountInfraErrorRetries(ctx context.Context, pool *pgxpool.Pool, taskID, prefix string) (int, error) {
 	var n int
 	err := pool.QueryRow(ctx, `
-		SELECT COUNT(*) FROM task_context
-		WHERE task_id = $1 AND kind = 'observation'
-		  AND content LIKE $2 || '%' AND cause IN ($3, $4)
-	`, taskID, prefix, CauseEgressLoss, CauseLLMError).Scan(&n)
+		SELECT COUNT(*) FROM task_context tc
+		WHERE tc.task_id = $1 AND tc.kind = 'observation'
+		  AND tc.content LIKE $2 || '%' AND tc.cause IN ($3, $4)
+		  AND tc.created_at > COALESCE((
+		        SELECT MAX(rc.created_at) FROM task_context rc
+		        WHERE rc.task_id = $1 AND rc.kind = 'observation' AND rc.cause = $5
+		      ), '-infinity'::timestamptz)
+	`, taskID, prefix, CauseEgressLoss, CauseLLMError, CauseInfraRecovery).Scan(&n)
 	return n, err
 }
 

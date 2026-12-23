@@ -60,6 +60,29 @@ func TestSync_DerivedState(t *testing.T) {
 	}
 }
 
+// TestSync_InfraFailedParksBacklog (MAQ-466): an infrastructure stop is not
+// a human gate and must not be left In Progress. The card goes to Backlog so
+// the promoter/bridge can re-run it without a hand repair.
+func TestSync_InfraFailedParksBacklog(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	fake := &fakeTickets{cols: fullCols()}
+	seedMappedTask(t, pool, "tsk-infra", "failed", "uuid-infra", "", ColInProgress.String(), 0, -5)
+	execOK(t, pool, `UPDATE tasks SET metadata = '{"stop_reason":"infra","infra_cause":"egress_loss"}' WHERE id = 'tsk-infra'`)
+
+	n, err := ReconcileOnce(ctx, pool, fake, "team-maq")
+	if err != nil || n != 1 {
+		t.Fatalf("pushed=%d err=%v, want 1/nil", n, err)
+	}
+	if len(fake.updates) != 1 || fake.updates[0].issueID != "uuid-infra" || fake.updates[0].columnID != "s-b" {
+		t.Fatalf("updates = %+v, want one push of uuid-infra to Backlog (s-b)", fake.updates)
+	}
+	pend, last, _, _, _ := mapRow(t, pool, "uuid-infra")
+	if pend == nil || *pend != ColBacklog.String() || last == nil || *last != ColBacklog.String() {
+		t.Fatalf("pend=%v last=%v, want both %q", pend, last, ColBacklog.String())
+	}
+}
+
 func TestSync_PushesDueRow(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()

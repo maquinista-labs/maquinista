@@ -140,15 +140,18 @@ func ReconcileOnce(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider,
 		if err := rows.Scan(&issueID, &pend, &last, &attempts, &nextAttempt, &status, &hasPR, &stopReason); err != nil {
 			return 0, fmt.Errorf("pipeline: sync scan: %w", err)
 		}
-		// MAQ-361: an infrastructure stop is terminal and distinct from
-		// Needs Human — never mirror it into the human gate column.
-		if status == "failed" && stopReason == "infra" {
-			continue
-		}
 		var wantCol Column
 		if pend == "" || pend == last {
 			// Nothing unsynced is pending: the derived value may fill in.
 			d, ok := DerivedState(status, hasPR)
+			// MAQ-466: an infrastructure stop is terminal for the task but
+			// not for the work. It must never look like the human gate, and
+			// leaving it In Progress (the old skip) stranded the card where
+			// neither the promoter nor the bridge could see it. Park it in
+			// Backlog so a fresh intake can run it without hand repair.
+			if status == "failed" && stopReason == "infra" {
+				d, ok = ColBacklog, true
+			}
 			if !ok || d.String() == last {
 				continue // unmapped status, or already mirrored
 			}

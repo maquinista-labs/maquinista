@@ -476,7 +476,9 @@ canonical column:
 | `changes_requested` | Changes Requested |
 | `ready_to_merge` with `pr_url` | Ready to Merge |
 | `ready_to_merge` without `pr_url` | In Review (MAQ-326: the column promises a mergeable PR — a card saying Ready to Merge with no PR in any repo is exactly the drift the vigia flags; the approval is banked but the artifact does not exist until the drainer stamps `pr_url`, at which point the derived column advances) |
-| `pending_approval`, `failed` | Needs Human |
+| `pending_approval` | Needs Human |
+| `failed` with `metadata.stop_reason=infra` | Backlog (MAQ-466: terminal for the leg, not for the work — the promoter reads Backlog and a fresh intake row can re-run it) |
+| `failed` otherwise | Needs Human |
 | `done` | Done |
 | anything else | (skipped) |
 
@@ -1038,9 +1040,8 @@ false needs-human park):
     (`CountStallRetries` + `MAQUINISTA_WATCHDOG_RESPAWN_CAP`). Below the
     cap the task requeues / re-issues its round for a fresh leg; at the cap
     it stops with status `failed` + metadata `stop_reason=infra` and an
-    explicit infra verdict note — never `pending_approval` / Needs Human,
-    and the board mirror skips that infra stop instead of putting it in
-    the human gate.
+    explicit infra verdict note — never `pending_approval` / Needs Human.
+    The board mirror parks that stop in Backlog, not the human gate (MAQ-466).
   - **Review rounds:** a reviewer respawn whose predecessor was a stall
     RE-ISSUES the same round (`dispatchReviewerRound` →
     `reviewerStallReuseRound`: newest reviewer-freeze observation is a
@@ -1125,25 +1126,34 @@ round verifies + delivers instead of re-reviewing from scratch.
   provider rejection, empty response — is `cause=llm_error` (MAQ-447).
   `egressPass` runs after the verdict passes and turns either signal into a
   leg transition immediately, instead of waiting out the freeze bound:
-  - the first error in an episode retires the leg and re-drives it once on
-    the same round/episode (reviewer re-issues the round, fixer re-arms the
-    fix row, implementor/healer requeues the claim, merger re-arms the merge
+  - the first error in an episode retires the leg and re-drives it on the
+    same round/episode (reviewer re-issues the round, fixer re-arms the fix
+    row, implementor/healer requeues the claim, merger re-arms the merge
     episode). The merger retire also releases the task's `merger_locks` row
     in the same tx, so the fresh leg can acquire it on the next dispatch
     tick instead of waiting out `MAQUINISTA_MERGER_LOCK_STALE`. Infra-error
     retires never spend the true-freeze respawn budget, and egress + general
     LLM errors share one re-drive budget so alternating classes cannot chain
-    fresh legs forever.
-  - a second error in the same episode (reviewer/fixer round prefix,
-    implementor task prefix, merger entry/attempt) stops the task as an
-    explicit infrastructure failure: status `failed`, metadata
-    `stop_reason=infra` / `infra_cause=<cause>`, and a verdict row that
-    names the error class and says no VERDICT landed. The merger arm also
-    consumes its episode marker and fails the pending `merge_queue` entry
-    (and drops the lock) so a terminal stop leaves nothing to re-spawn or
-    churn. This is deliberately distinct from the round-cap
-    `request_changes` park — an error-frozen reviewer never read the diff,
-    so no review verdict may be fabricated.
+    fresh legs forever. Reviewer/fixer/merger keep `EgressRetryCap` (one
+    re-drive); the implementor/healer arm uses
+    `ImplementorEgressRetryCap` (five) and requeues behind the same
+    exponential `spawn_failures`/`spawn_backoff_until` ladder as a failed
+    spawn (MAQ-466 — admission/VM outages must not strand a card after two
+    legs).
+  - when that episode budget is exhausted the task stops as an explicit
+    infrastructure failure: status `failed`, metadata `stop_reason=infra` /
+    `infra_cause=<cause>`, and a verdict row that names the error class and
+    says no VERDICT landed. The merger arm also consumes its episode marker
+    and fails the pending `merge_queue` entry (and drops the lock) so a
+    terminal stop leaves nothing to re-spawn or churn. This is deliberately
+    distinct from the round-cap `request_changes` park — an error-frozen
+    reviewer never read the diff, so no review verdict may be fabricated.
+    The sync loop mirrors this stop to **Backlog** (never Needs Human, never
+    the stale In Progress the old skip left behind). The dispatch tick's
+    `recoverInfraFailedPass` also re-arms a failed implementor infra stop
+    once (metadata `infra_recovered_at` + an `infra_recovery` ledger
+    checkpoint, so the old retry budget cannot immediately fail the fresh
+    leg); later failures follow the terminal Backlog path.
   The signal is fresh-gated (5m) so a stale observation cannot retire a leg
   that recovered while the daemon was down. The nudge legs also exclude a
   fresh infra-error observation: a dead session must not receive a
