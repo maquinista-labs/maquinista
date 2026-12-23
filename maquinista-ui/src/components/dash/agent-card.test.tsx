@@ -65,6 +65,18 @@ describe("agentStatusState", () => {
     expect(agentStatusState(agent({ status: "idle" }), now)).toBe("idle");
   });
 
+  it("treats an idle row with no live pane as failed, not live", () => {
+    expect(
+      agentStatusState(agent({ status: "idle", tmux_window: null }), now),
+    ).toBe("failed");
+  });
+
+  it("treats a fresh live row without last_seen as running", () => {
+    expect(
+      agentStatusState(agent({ status: "working", last_seen: null }), now),
+    ).toBe("running");
+  });
+
   it("is stopped for clean exits and archived rows", () => {
     expect(agentStatusState(agent({ status: "stopped" }), now)).toBe(
       "stopped",
@@ -181,6 +193,17 @@ describe("readableAgentIdentity", () => {
         agent({ id: "seed-coder", handle: "coder" }),
       ).title,
     ).toBe("coder");
+  });
+
+  it("falls back to the id when the handle is blank", () => {
+    expect(
+      readableAgentIdentity(
+        agent({
+          id: "reviewer-25512c04-187e-4deb-9a56-b653d372fec6-r7",
+          handle: "",
+        }),
+      ).title,
+    ).toBe("Reviewer · 25512c04 · r7");
   });
 });
 

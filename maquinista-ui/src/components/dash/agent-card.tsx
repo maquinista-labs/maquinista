@@ -111,15 +111,15 @@ export function agentStatusState(
   // An active row with a kill/stop request did not exit cleanly.
   if (a.stop_requested) return "failed";
 
-  // The daemon's own idle status means the pane is alive but quiet.
-  if (a.status === "idle") return "idle";
-
   // A live status without a pane binding is a dead leg, not a running one.
   // Spawn/provision rows are the exception: they have not drawn a pane yet.
   const spawning = a.status === "spawning" || a.status === "provisioning";
   if (!hasLivePane(a) && !spawning) return "failed";
 
-  if (!a.last_seen) return spawning ? "running" : "stopped";
+  // The daemon's own idle status means the pane is alive but quiet.
+  if (a.status === "idle") return "idle";
+
+  if (!a.last_seen) return "running";
   const ageMs = now - new Date(a.last_seen).getTime();
   if (Number.isFinite(ageMs) && ageMs >= AGENT_IDLE_AFTER_MS) return "idle";
   return "running";
@@ -189,9 +189,10 @@ export function readableAgentIdentity(agent: AgentListItem): {
   parts: AgentHandleParts | null;
   chip: string | null;
 } {
-  const parts = parseAgentHandle(agent.handle ?? agent.id);
+  const givenHandle = agent.handle?.trim() ? agent.handle : agent.id;
+  const parts = parseAgentHandle(givenHandle);
   if (!parts) {
-    return { title: agent.handle ?? agent.id, parts: null, chip: null };
+    return { title: givenHandle, parts: null, chip: null };
   }
 
   const task =
