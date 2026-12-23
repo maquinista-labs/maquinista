@@ -311,6 +311,32 @@ func PgContainerWithInitDSN(t *testing.T, init func(*pgxpool.Pool) error) (*pgxp
 	return pool, dsn
 }
 
+// RunWithInit provisions a fresh initialized database and runs fn against it,
+// retrying the whole fn body once when fn returns a container-gone error.
+// PgContainerWithInit only covers setup; a test body that polls for long
+// enough can straddle a mid-test postmaster exit, and the next query then reds
+// the package with "connection refused" even though provisioning succeeded.
+// fn must return infra errors instead of calling t.Fatal so this seam can see
+// them; ordinary assertion failures are returned unchanged.
+func RunWithInit(t *testing.T, init func(*pgxpool.Pool) error, fn func(*pgxpool.Pool) error) {
+	t.Helper()
+	var lastErr error
+	for attempt := 1; attempt <= 2; attempt++ {
+		pool := PgContainerWithInit(t, init)
+		err := fn(pool)
+		if err == nil {
+			return
+		}
+		lastErr = err
+		if attempt == 1 && IsGone(err) {
+			pool.Close()
+			continue
+		}
+		break
+	}
+	t.Fatalf("database-backed test run failed after retry: %v", lastErr)
+}
+
 // abandonSharedContainer discards the pool whose init failed and replaces the
 // shared container before the retry. An EOF can leave the old postmaster
 // reachable for admin connections while migration clients still get severed;

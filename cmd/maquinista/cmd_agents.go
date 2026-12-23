@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"text/tabwriter"
@@ -11,7 +13,10 @@ import (
 	"github.com/spf13/cobra"
 )
 
-var agentsWatch bool
+var (
+	agentsWatch bool
+	agentsJSON  bool
+)
 
 var agentsCmd = &cobra.Command{
 	Use:   "agents",
@@ -24,6 +29,9 @@ var agentsCmd = &cobra.Command{
 		if agentsWatch {
 			return watchAgents()
 		}
+		if agentsJSON {
+			return printAgentsJSON()
+		}
 
 		return printAgents()
 	},
@@ -31,6 +39,7 @@ var agentsCmd = &cobra.Command{
 
 func init() {
 	agentsCmd.Flags().BoolVar(&agentsWatch, "watch", false, "refresh every 2s")
+	agentsCmd.Flags().BoolVar(&agentsJSON, "json", false, "print the delegation directory as JSON (handles, roles, repos)")
 	rootCmd.AddCommand(agentsCmd)
 }
 
@@ -68,6 +77,59 @@ func printAgents() error {
 	}
 	w.Flush()
 	return nil
+}
+
+// agentDirectoryEntry is the coordinator-facing fleet directory: the fields
+// needed to choose a specialist (handle/id, role, project repo) without
+// scraping the human table.
+type agentDirectoryEntry struct {
+	ID       string  `json:"id"`
+	Handle   string  `json:"handle,omitempty"`
+	Role     string  `json:"role"`
+	SoulRole string  `json:"soul_role,omitempty"`
+	Status   string  `json:"status"`
+	TaskID   string  `json:"task_id,omitempty"`
+	RepoRoot string  `json:"repo_root,omitempty"`
+	LastSeen *string `json:"last_seen,omitempty"`
+}
+
+func printAgentsJSON() error {
+	rows, err := pool.Query(context.Background(), `
+		SELECT a.id, COALESCE(a.handle, ''), a.role, COALESCE(s.role, ''),
+		       a.status, COALESCE(a.task_id::text, ''),
+		       COALESCE(NULLIF(a.workspace_repo_root, ''), NULLIF(a.cwd, ''), ''),
+		       a.last_seen
+		FROM agents a
+		LEFT JOIN agent_souls s ON s.agent_id = a.id
+		WHERE a.task_id IS NULL
+		  AND a.status <> 'archived'
+		  AND a.role NOT IN ('notifier', 'hook')
+		ORDER BY COALESCE(a.handle, a.id)
+	`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	out := []agentDirectoryEntry{}
+	for rows.Next() {
+		var e agentDirectoryEntry
+		var lastSeen *time.Time
+		if err := rows.Scan(&e.ID, &e.Handle, &e.Role, &e.SoulRole,
+			&e.Status, &e.TaskID, &e.RepoRoot, &lastSeen); err != nil {
+			return err
+		}
+		if lastSeen != nil {
+			s := lastSeen.UTC().Format(time.RFC3339)
+			e.LastSeen = &s
+		}
+		out = append(out, e)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(out)
 }
 
 func watchAgents() error {

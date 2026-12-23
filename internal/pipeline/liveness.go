@@ -50,17 +50,41 @@ const livenessKind = "liveness"
 // dropped, and claims the alert in the same statement (the marker INSERT is
 // the exactly-once guard — only the winner returns the row). $1 = liveness
 // bound in seconds, $2 = the marker kind. The anchor is the newest of: the
-// task's last agent-row start, its last non-marker task_context write, and
-// its creation — a dropped dispatch begins when activity stops.
+// task's last agent-row start, its last non-marker task_context write, its
+// creation, and — for an owner-addressed row — the recorded A2A delegation
+// delivery (enqueued, claimed, or processed). A dropped dispatch begins when
+// activity stops; a delegated hand-off that never lands therefore stalls on
+// its own delivery timestamp rather than being excluded from the belt. The
+// delivery key is the one DelegateTask recorded in
+// tasks.metadata->>'delegation_msg_id' (a caller-supplied --external-msg-id is
+// not derivable from task id + owner); the derived default remains the
+// fallback for rows delegated before that stamp existed.
 const livenessScanSQL = `
 WITH cand AS (
-    SELECT t.id, t.status,
+    SELECT t.id, t.status, COALESCE(t.owner_agent_id, '') AS owner,
            GREATEST(
              COALESCE((SELECT MAX(a.started_at) FROM agents a
                        WHERE a.task_id = t.id), t.created_at),
              COALESCE((SELECT MAX(c.created_at) FROM task_context c
-                       WHERE c.task_id = t.id AND c.kind <> $2), t.created_at)
-           ) AS anchor
+                       WHERE c.task_id = t.id AND c.kind <> $2), t.created_at),
+             COALESCE((SELECT MAX(GREATEST(ai.enqueued_at,
+                                          COALESCE(ai.claimed_at, ai.enqueued_at),
+                                          COALESCE(ai.processed_at, ai.enqueued_at)))
+                       FROM agent_inbox ai
+                       WHERE NULLIF(t.owner_agent_id, '') IS NOT NULL
+                         AND ai.agent_id = t.owner_agent_id
+                         AND ai.origin_channel = 'a2a'
+                         AND ai.external_msg_id = COALESCE(NULLIF(t.metadata->>'delegation_msg_id', ''),
+                                                          'delegate:' || t.id || ':' || t.owner_agent_id)), t.created_at)
+           ) AS anchor,
+           (SELECT ai.status FROM agent_inbox ai
+             WHERE NULLIF(t.owner_agent_id, '') IS NOT NULL
+               AND ai.agent_id = t.owner_agent_id
+               AND ai.origin_channel = 'a2a'
+               AND ai.external_msg_id = COALESCE(NULLIF(t.metadata->>'delegation_msg_id', ''),
+                                                 'delegate:' || t.id || ':' || t.owner_agent_id)
+             ORDER BY ai.enqueued_at DESC, ai.id DESC
+             LIMIT 1) AS delegation_status
     FROM tasks t
     WHERE t.metadata->>'ticket_issue_id' IS NOT NULL
       AND t.status IN ('ready', 'claimed', 'review', 'changes_requested')
@@ -70,8 +94,16 @@ WITH cand AS (
 ), claim AS (
     INSERT INTO task_context (task_id, kind, content)
     SELECT c.id, $2,
-           'dispatch-liveness: state ' || c.status || ' with no live agent and no spawn attempt since ' ||
-           c.anchor::text || ' (liveness bound ' || make_interval(secs => $1)::text || ') — the expected dispatch leg never materialized'
+           CASE WHEN c.owner <> '' THEN
+             'delegation-liveness: ' || c.status || ' task owned by ' || c.owner ||
+             ' has no live agent and its A2A delegation hand-off ' ||
+             COALESCE('is ' || c.delegation_status, 'was never recorded') ||
+             ' since ' || c.anchor::text || ' (liveness bound ' ||
+             make_interval(secs => $1)::text || ') — the expected specialist leg never materialized'
+           ELSE
+             'dispatch-liveness: state ' || c.status || ' with no live agent and no spawn attempt since ' ||
+             c.anchor::text || ' (liveness bound ' || make_interval(secs => $1)::text || ') — the expected dispatch leg never materialized'
+           END
     FROM cand c
     WHERE c.anchor < NOW() - make_interval(secs => $1)
       AND NOT EXISTS (

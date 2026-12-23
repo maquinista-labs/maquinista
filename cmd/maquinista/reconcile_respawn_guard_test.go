@@ -10,8 +10,6 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/maquinista-labs/maquinista/internal/config"
-	"github.com/maquinista-labs/maquinista/internal/db"
-	"github.com/maquinista-labs/maquinista/internal/dbtest"
 	"github.com/maquinista-labs/maquinista/internal/sandbox"
 )
 
@@ -81,10 +79,7 @@ func seedMAQ463Agent(t *testing.T, pool *pgxpool.Pool, id, status string) {
 }
 
 func TestReconcileNeverRespawnsStoppedRows(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := db.RunMigrations(pool); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	pool := migratedPool(t)
 	parkMAQ463Coordinator(t, pool)
 	seedMAQ463Agent(t, pool, "user-parked", "stopped")
 	prov := &maq463FakeProvider{attempts: map[string]int{}}
@@ -107,10 +102,7 @@ func TestReconcileNeverRespawnsStoppedRows(t *testing.T) {
 }
 
 func TestReconcileRespawnBreakerTripsAtFive(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := db.RunMigrations(pool); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	pool := migratedPool(t)
 	parkMAQ463Coordinator(t, pool)
 	seedMAQ463Agent(t, pool, "broken-boot", "running")
 	prov := &maq463FakeProvider{fail: true, attempts: map[string]int{}}

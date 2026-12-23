@@ -494,6 +494,7 @@ func redispatchUndelivered(ctx context.Context, pool *pgxpool.Pool, intent db.Ou
 		tag, err := tx.Exec(ctx, `
 			UPDATE tasks
 			SET    status = 'ready', claimed_by = NULL, claimed_at = NULL,
+			       owner_agent_id = NULL,
 			       done_at = NULL, pr_state = NULL
 			WHERE  id = $1 AND status = 'ready_to_merge'
 		`, intent.TaskID)

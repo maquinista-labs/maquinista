@@ -5,16 +5,17 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/maquinista-labs/maquinista/internal/db"
 	"github.com/maquinista-labs/maquinista/internal/dbtest"
 	"github.com/maquinista-labs/maquinista/internal/soul"
 )
 
 func TestSpawnSubagent_RequiresAllowDelegation(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := db.RunMigrations(pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := dbtest.PgContainerWithInit(t, func(pool *pgxpool.Pool) error {
+		_, err := db.RunMigrations(pool)
+		return err
+	})
 	ctx := context.Background()
 	if _, err := pool.Exec(ctx, `INSERT INTO agents (id, tmux_session, tmux_window) VALUES ('parent','s','p')`); err != nil {
 		t.Fatal(err)
@@ -31,10 +32,10 @@ func TestSpawnSubagent_RequiresAllowDelegation(t *testing.T) {
 }
 
 func TestSpawnSubagent_CreatesAgentAndConversation(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := db.RunMigrations(pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := dbtest.PgContainerWithInit(t, func(pool *pgxpool.Pool) error {
+		_, err := db.RunMigrations(pool)
+		return err
+	})
 	ctx := context.Background()
 	if _, err := pool.Exec(ctx, `INSERT INTO agents (id, tmux_session, tmux_window) VALUES ('parent','s','p')`); err != nil {
 		t.Fatal(err)
@@ -111,10 +112,10 @@ func TestSpawnSubagent_CreatesAgentAndConversation(t *testing.T) {
 
 func TestSpawnSubagent_ReturnsTimeoutErrOnWait(t *testing.T) {
 	// Smoke-test WaitForResult's timeout path: no outbox, small timeout.
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := db.RunMigrations(pool); err != nil {
-		t.Fatal(err)
-	}
+	pool := dbtest.PgContainerWithInit(t, func(pool *pgxpool.Pool) error {
+		_, err := db.RunMigrations(pool)
+		return err
+	})
 	ctx := context.Background()
 	if _, err := pool.Exec(ctx, `INSERT INTO agents (id, tmux_session, tmux_window) VALUES ('parent','s','p')`); err != nil {
 		t.Fatal(err)

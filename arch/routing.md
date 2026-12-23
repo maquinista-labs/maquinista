@@ -168,6 +168,13 @@ Agent-to-agent messages bypass the routing ladder. The relay parses
 `agent_inbox` with `origin_channel='a2a'`. The target agent is resolved
 by `agents.id OR LOWER(agents.handle)`.
 
+The coordinator's task dispatch uses the same target resolution through
+`a2a.DelegateTask` / `SendToAgent` (CLI `maquinista delegate`): immediate
+fire-and-forget delivery instead of waiting for its outbox turn, still on the
+same `kind='a2a'` conversation and loop guard. `maquinista agents --json`
+is the discovery read over the same `agents` table (handle, role,
+`soul_role`, project `repo_root`).
+
 See [messaging.md](messaging.md) for the full relay flow.
 
 ## TODO

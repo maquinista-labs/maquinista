@@ -150,6 +150,50 @@ origin delivery.
 This means the dashboard shows agent responses immediately once the outbox
 row exists, even if the relay and dispatcher are not running.
 
+## A2A send and task delegation (MAQ-449)
+
+Besides the relay's outbox mention fanout, agents (notably the coordinator)
+can dispatch immediately through two typed surfaces:
+
+- `a2a.SendToAgent(from, to, text, externalMsgID)` inserts one `agent_inbox`
+  row with `from_kind='agent'`, `origin_channel='a2a'` on a `kind='a2a'`
+  conversation. The external message id is the idempotency key; a replay
+  returns the original row only when that row targets the same agent. Because
+  the key is unique per origin channel, reusing a caller-supplied id for a
+  different target is refused (`ErrExternalMsgIDConflict`) instead of
+  replaying another agent's delivery. The same `a2a.GuardDelivery` pair cap
+  applies.
+- `a2a.DelegateTask` (CLI: `maquinista delegate --to <handle> --task <id>`)
+  requires the sender's `allow_delegation=true`, accepts only a fresh,
+  unclaimed `ready` task, makes the target the task's durable
+  `owner_agent_id` (refusing a different existing owner), sends the task id in
+  the A2A text, records a `delegation` `task_context` row, and stores the
+  actual delivery key in `tasks.metadata->>'delegation_msg_id'` so downstream
+  readers can resolve a caller-supplied `--external-msg-id`. The owner stamp
+  lands only after the inbox delivery exists: a failed send leaves no owner to
+  roll back, and a task pre-stamped with `--owner-agent` has that stamp
+  released when no prior delivery exists. The task row's `FOR UPDATE` lock
+  makes concurrent claims converge on one winner (`ErrTaskOwned` for the
+  loser). Terminal tasks and tasks whose PR is already merged/closed are
+  refused (`ErrTaskTerminal`) rather than reopened through delegation, and an
+  in-flight/claimed task is refused (`ErrTaskNotReady`). Both endpoints are
+  canonicalized, so a handle keys the gate, conversation, loop guard, and
+  audit row exactly like the id-keyed relay rows. The coordinator discovers
+  candidates with `maquinista agents --json`.
+
+Owner-addressed `ready` tasks are reserved for this hand-off: the task
+scheduler's claim pass skips them (and journals the skip), so the specialist
+that received the A2A message is not raced by an autonomous implementor. An
+explicit requeue/reopen clears the live owner; the liveness belt then keys the
+reserved row on its recorded delegation delivery rather than excluding it, so
+a hand-off that never lands still becomes loud. The belt reads the key from
+`metadata->>'delegation_msg_id'`, falling back to the derived
+`delegate:<task>:<owner>` for delegations recorded before that stamp existed.
+
+Task progress is not an A2A message loop: the origin projector writes the
+lifecycle transitions back to the task's origin thread (see
+[pipeline.md](pipeline.md)).
+
 ## A2A loop guard (ADR-0012 F-3 / S-2a)
 
 A2A deliveries from one agent to another (relay mention fanout with

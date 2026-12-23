@@ -274,7 +274,7 @@ func disposeEgressVictim(ctx context.Context, pool *pgxpool.Pool, v egressVictim
 // on the status: a raced transition writes nothing.
 func requeueClaimedTx(ctx context.Context, tx pgx.Tx, taskID string) error {
 	_, err := tx.Exec(ctx, `
-		UPDATE tasks SET status = 'ready', claimed_by = NULL, claimed_at = NULL
+		UPDATE tasks SET status = 'ready', claimed_by = NULL, claimed_at = NULL, owner_agent_id = NULL
 		WHERE id = $1 AND status = 'claimed'
 	`, taskID)
 	return err

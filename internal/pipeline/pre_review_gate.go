@@ -256,6 +256,7 @@ func recordPreReviewGateRejection(ctx context.Context, pool *pgxpool.Pool, taskI
 	tag, err := tx.Exec(ctx, `
 		UPDATE tasks
 		SET    status = $2, claimed_by = NULL, claimed_at = NULL,
+		       owner_agent_id = NULL,
 		       done_at = NULL, pr_state = NULL
 		WHERE  id = $1 AND status = 'review'
 		  AND NOT EXISTS (

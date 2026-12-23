@@ -301,7 +301,16 @@ LOCKED`, `uq_agents_task_live` keeps replicas honest), releases stale
 `stopped`/`archived` rows of previous attempts to `dead` inside the claim
 TX (freeing the unique-live slot for the fresh spawn), flips the task to
 `claimed`, then the cmd-side `ensureTaskWorker` adapter spawns the
-implementor:
+implementor. Owner-addressed `ready` rows (`owner_agent_id` non-empty) are
+skipped by the claim pass and journaled: they are reserved for the
+coordinator's `a2a.DelegateTask` hand-off, so an autonomous implementor can
+never double-dispatch the same ask while the specialist is working it
+(MAQ-449). The shell `maquinista-claim` path applies the same reservation
+(owner empty or equal to the caller). Every automatic requeue/reopen into
+`ready` — the pre-review gate rejection and spawn-failure backoff included —
+clears that live owner alongside `claimed_by`/`claimed_at`; delegation
+cannot start on a non-`ready` or already-claimed row, and a failed first
+hand-off releases a pre-set owner, so a reserved row always has a way out.
 
 - worktree guard: the task must have a usable `worktree_path` — SpawnFresh
   does not stat; a bad path fails the spawn with a readable error and
@@ -352,7 +361,8 @@ implementor:
   database round-trip speed (MAQ-342: ~33.5k attempts / 7 min, log storm,
   zero progress). Migration `055` adds `tasks.spawn_failures` +
   `tasks.spawn_backoff_until`; the claim pass skips tasks inside their
-  window, the failure path bumps the counter and sets
+  window, the failure path bumps the counter, clears the lease and any
+  delegated owner, and sets
   `NOW() + LEAST(30s * 2^n, 15m)`, and a successful dispatch resets both.
   After `spawnFailureParkThreshold` (5) consecutive failures — ~8 min of a
   broken ladder — the task parks `pending_approval` with a verdict note and
@@ -1167,17 +1177,22 @@ with no live agent and nothing spawning, forever. `dispatchLivenessPass`
 for exactly that: a pipeline task sitting in `ready`/`claimed`/`review`/
 `changes_requested` with NO live agent row and no spawn attempt since the
 last piece of leg activity (anchor = newest of last agent-row start, last
-non-marker `task_context` write, task creation), past the spawn grace
-(`MAQUINISTA_WATCHDOG_SPAWN` — the same window a newborn may legitimately
-take to boot), fires ONE needs-human note on the Pipeline topic. Exactly-once
-per drop episode rides the claimParkFanout anchor-and-marker pattern: the
-single-statement claim inserts a `liveness` marker only when no newer
-marker exists, and any fresh activity re-arms the alarm for the NEXT drop.
+non-marker `task_context` write, task creation, and — for an owner-addressed
+row — the recorded A2A delegation delivery's enqueue/claim/process time,
+resolved by `metadata->>'delegation_msg_id'` with the derived
+`delegate:<task>:<owner>` fallback), past the spawn grace (`MAQUINISTA_WATCHDOG_SPAWN` — the same window a newborn
+may legitimately take to boot), fires ONE needs-human note on the Pipeline
+topic. Exactly-once per drop episode rides the claimParkFanout anchor-and-marker
+pattern: the single-statement claim inserts a `liveness` marker only when no
+newer marker exists, and any fresh activity re-arms the alarm for the NEXT drop.
 Notify-only by design — the auto-recovery is the transitions' job (MAQ-54
 made the silent-success re-arm one); the belt exists so a dropped dispatch
 is loud, not so it becomes a second dispatcher. `ready_to_merge` and the
 terminal/parked states are excluded: waiting for the approve verb there is
-the designed resting state.
+the designed resting state. A `ready` row with a durable `owner_agent_id` is
+NOT excluded: its hand-off is keyed on the recorded delegation delivery, so a
+specialist that never consumed the A2A message (or died after consuming it
+without claiming the task) still fires the belt (MAQ-449).
 
 ## State machine first (recovery flows through transitions)
 
