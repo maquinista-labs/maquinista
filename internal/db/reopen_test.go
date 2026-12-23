@@ -94,3 +94,39 @@ func TestReopenFailedTask_OnlyFailed(t *testing.T) {
 		t.Errorf("attempt = %d, want 2 (no-op must not reset anything)", attempt)
 	}
 }
+
+// TestReopenFailedTask_ClearsInfraClassification (MAQ-466 review r3): a
+// reopen starts an ordinary life. Keeping stop_reason=infra would make a
+// later ordinary failure look like an infrastructure stop to the Backlog
+// derivation and the one-shot infra recovery.
+func TestReopenFailedTask_ClearsInfraClassification(t *testing.T) {
+	pool := migratedPool(t)
+	if _, err := pool.Exec(context.Background(), `
+		INSERT INTO tasks (id, title, status, metadata)
+		VALUES ('reopen3', 'task reopen3', 'failed',
+		        '{"stop_reason":"infra","infra_cause":"egress_loss","keep":"yes"}')
+	`); err != nil {
+		t.Fatalf("seed failed task: %v", err)
+	}
+
+	changed, err := ReopenFailedTask(pool, "reopen3", "otavio", "operator resolve")
+	if err != nil {
+		t.Fatalf("ReopenFailedTask: %v", err)
+	}
+	if !changed {
+		t.Fatal("ReopenFailedTask reported no change, want reopened")
+	}
+	var stopReason, infraCause, keep *string
+	if err := pool.QueryRow(context.Background(), `
+		SELECT metadata->>'stop_reason', metadata->>'infra_cause', metadata->>'keep'
+		FROM tasks WHERE id='reopen3'
+	`).Scan(&stopReason, &infraCause, &keep); err != nil {
+		t.Fatal(err)
+	}
+	if stopReason != nil || infraCause != nil {
+		t.Errorf("infra classification survived reopen: stop_reason=%v infra_cause=%v", stopReason, infraCause)
+	}
+	if keep == nil || *keep != "yes" {
+		t.Errorf("unrelated metadata was dropped: keep=%v", keep)
+	}
+}

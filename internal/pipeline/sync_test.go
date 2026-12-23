@@ -527,3 +527,31 @@ func TestDerivedStateFor_InfraFailedIsBacklog(t *testing.T) {
 		t.Fatalf("DerivedStateFor(failed, no stop_reason) = (%v, %v), want Needs Human", got, ok)
 	}
 }
+
+// TestSync_DoesNotRegressDoneMapping (MAQ-466 review r3): a failed infra task
+// whose card already reached Done must not be derived back to Backlog. The
+// derivation would first yank the card out of Done, then overwrite
+// last_synced_state, defeating the infra recovery's Done guard and letting a
+// finished card be re-armed/promoted into duplicate work.
+func TestSync_DoesNotRegressDoneMapping(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	fake := &fakeTickets{cols: fullCols()}
+	seedMappedTask(t, pool, "tsk-infra-done", "failed", "uuid-infra-done", "", ColDone.String(), 0, -5)
+	execOK(t, pool, `UPDATE tasks SET metadata = '{"stop_reason":"infra","infra_cause":"egress_loss"}' WHERE id = 'tsk-infra-done'`)
+
+	n, err := ReconcileOnce(ctx, pool, fake, "team-maq")
+	if err != nil || n != 0 {
+		t.Fatalf("pushed=%d err=%v, want 0/nil (Done is terminal)", n, err)
+	}
+	if len(fake.updates) != 0 {
+		t.Fatalf("finished card was regressed: %+v", fake.updates)
+	}
+	pend, last, _, _, _ := mapRow(t, pool, "uuid-infra-done")
+	if pend != nil {
+		t.Errorf("pending_state = %v, want unchanged NULL", pend)
+	}
+	if last == nil || *last != ColDone.String() {
+		t.Errorf("last_synced_state = %v, want unchanged %q", last, ColDone.String())
+	}
+}

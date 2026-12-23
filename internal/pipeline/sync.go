@@ -157,6 +157,16 @@ func ReconcileOnce(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider,
 			if !ok || d.String() == last {
 				continue // unmapped status, or already mirrored
 			}
+			// Done is terminal for the mirror. A failed outline task can
+			// still look like a Backlog candidate (DerivedStateFor) after the
+			// card already reached Done; pushing that derivation would both
+			// hide the finished card and overwrite last_synced_state, which
+			// is exactly what the infra recovery's Done guard reads. Never
+			// regress a finished mapping — a reopened task needs an explicit
+			// transition, not an automatic derivation (MAQ-466 review r3).
+			if last == ColDone.String() {
+				continue
+			}
 			wantCol = d
 			derivedUpdates = append(derivedUpdates, [2]string{issueID, d.String()})
 		} else {

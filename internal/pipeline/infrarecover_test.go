@@ -172,7 +172,7 @@ func TestRecoverInfraFailedPass_SkipsReclaimedCard(t *testing.T) {
 	execOK(t, pool, `
 		UPDATE tasks
 		SET status = 'failed',
-		    metadata = '{"stop_reason":"infra","infra_cause":"egress_loss"}'
+		    metadata = metadata || '{"stop_reason":"infra","infra_cause":"egress_loss"}'::jsonb
 		WHERE id = 'iro'
 	`)
 	execOK(t, pool, `
