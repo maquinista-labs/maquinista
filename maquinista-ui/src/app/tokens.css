@@ -8,50 +8,19 @@
  * signal accent, and status hues that stay legible at 11–13 px.
  *
  * Layering:
- *   1. `@theme`          — raw ops scale, type, spacing, elevation, radii.
- *   2. `@theme inline`   — semantic aliases consumed by shadcn/Tailwind classes.
+ *   1. `@theme`          — type, spacing, elevation, radii.
+ *   2. `@theme inline`   — semantic colour aliases consumed by Tailwind classes.
  *   3. `:root, .dark`    — dark theme values (the owned default).
  *      `.light`           — explicit light theme values.
  *
- * Component code should use semantic utilities (`bg-card`, `text-status-success`,
- * `border-border`) and never palette literals (MAQ-451 W-14). Theme colours for
- * the document/PWA metadata mirror these values in `src/lib/design-tokens.ts`.
+ * Colours live only as semantic values below; there is no decorative raw
+ * palette to drift out of sync. Component code should use semantic utilities
+ * (`bg-card`, `text-status-success`, `border-border`) and never palette
+ * literals (MAQ-451 W-14). Theme colours for the document/PWA metadata mirror
+ * these values in `src/lib/design-tokens.ts`.
  */
 
 @theme {
-  /* ---- Ops palette -------------------------------------------------------
-   * Cool graphite neutrals for dense data; cyan carries focus/primary; status
-   * hues are deliberately separate from the accent so state never reads as
-   * "brand". These are raw scale values — prefer the semantic aliases below.
-   */
-  --color-ops-graphite-950: #0b1117;
-  --color-ops-graphite-900: #131b24;
-  --color-ops-graphite-850: #18222d;
-  --color-ops-graphite-800: #1c2836;
-  --color-ops-graphite-700: #263543;
-  --color-ops-graphite-600: #3a4b5d;
-  --color-ops-graphite-500: #5d7085;
-  --color-ops-graphite-400: #8296aa;
-  --color-ops-graphite-300: #aab9c8;
-  --color-ops-graphite-200: #d5dee7;
-  --color-ops-graphite-100: #e8eef4;
-  --color-ops-graphite-50: #f7f9fb;
-
-  --color-ops-cyan-500: #06a7c9;
-  --color-ops-cyan-400: #38bdf8;
-  --color-ops-cyan-300: #7dd3fc;
-
-  --color-ops-green-700: #047857;
-  --color-ops-green-400: #34d399;
-  --color-ops-amber-700: #b45309;
-  --color-ops-amber-400: #fbbf24;
-  --color-ops-rose-700: #b91c1c;
-  --color-ops-rose-400: #fb7185;
-  --color-ops-blue-700: #1d4ed8;
-  --color-ops-blue-400: #60a5fa;
-  --color-ops-violet-700: #6d28d9;
-  --color-ops-violet-400: #a78bfa;
-
   /* ---- Typography --------------------------------------------------------
    * Inter for UI/headings, JetBrains Mono for IDs, commands and transcript
    * tool calls. Micro/caption sizes exist because the operator screens pack
@@ -156,6 +125,11 @@
   --radius-4xl: calc(var(--radius) * 2.6);
 }
 
+/* Theme-invariant radius; the Tailwind scale in `@theme inline` derives from it. */
+:root {
+  --radius: 0.5rem;
+}
+
 /*
  * Dark is the owned default: even before next-themes adds a class, the canvas
  * is the ops graphite, never a white flash. `.light` is the explicit opt-out;
@@ -209,8 +183,6 @@
   --backend-vm-foreground: #1b1030;
 
   --overlay: rgb(0 0 0 / 0.6);
-
-  --radius: 0.5rem;
 }
 
 .light {
@@ -260,6 +232,4 @@
   --backend-vm-foreground: #ffffff;
 
   --overlay: rgb(15 23 42 / 0.35);
-
-  --radius: 0.5rem;
 }

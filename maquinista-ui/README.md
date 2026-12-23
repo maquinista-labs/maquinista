@@ -21,7 +21,8 @@ The written plan and offline mockup board live in `docs/design/`:
   single self-contained board with labeled A/B/C variants for the primary screens; open it
   locally, no network required.
 
-Design final before code: this card changes no `src/**` files.
+The plan above is design-only: that card changes no `src/**` files;
+implementation cards (for example MAQ-453 tokens) do.
 
 ## Design tokens
 

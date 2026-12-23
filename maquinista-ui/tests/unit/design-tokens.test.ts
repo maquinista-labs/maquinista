@@ -50,8 +50,10 @@ describe("design tokens (MAQ-453, ADR-0028 UI-3)", () => {
     expect(m.theme_color).toBe(THEME_COLORS.dark.theme);
     expect(tokens).toContain(`--background: ${THEME_COLORS.dark.background};`);
     expect(tokens).toContain(`--background: ${THEME_COLORS.light.background};`);
-    expect(layout).toContain("THEME_COLORS.light.theme");
+    // Viewport metadata is server-rendered before the active theme is known;
+    // it must match the dark-first default rather than the OS preference.
     expect(layout).toContain("THEME_COLORS.dark.theme");
+    expect(layout).not.toContain("THEME_COLORS.light.theme");
   });
 
   it("ships DESIGN.md with the brisar pattern sections and receipts", () => {
