@@ -5,6 +5,7 @@
 - **Deciders:** repo owner
 - **Scope:** who moves a card from Backlog into the intake (workflow state `Todo` + label `pipeline`), at what cadence, and with what authority over capacity — the bridge intake loop (`internal/pipeline/bridge.go`), the `TicketProvider` seam (`provider.go`, `linear.go`), the capacity knobs (`SANDBOX_MAX_VMS`, `cmd/maquinista/vm_hibernate.go`), and the external Hermes jobs that perform the promotion today (`maq-promote-hourly`, skill `maquinista-backlog-triage`). NOT in scope: prioritization/triage judgment (stays a Hermes/LLM job), card authoring, the merge gate, sandbox admission control itself (P6), notification routing.
 - **Depends on:** ADR-0005 (Linear-driven PR iteration pipeline), ADR-0006 (`TicketProvider` seam), ADR-0016 (repo-generic pipeline; the registry seam), ADR-0022 (bounded VM lifetime — the capacity invariants this reuses)
+- **Amended by:** ADR-0033 — chain edges + successor-on-Done blocked guard on `promoteBacklog` and intake; p0 returns to "No priority".
 - **Executes:** in-session implementation behind the flags (M0→M2 below); no Linear cards minted for this ADR.
 
 ## Context

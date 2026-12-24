@@ -30,7 +30,7 @@ Status lifecycle: Proposed → Accepted → Deprecated/Superseded.
 | [0020](0020-edge-delivery-topology.md) | Edge & delivery topology — public HTTPS via cloudflared named tunnel, fixed k8s UI tier, movable engine tier | Proposed |
 | [0021](0021-task-worktree-guest-boundary.md) | The task worktree does not cross the guest boundary — pipeline roles stay host-bound through P7; SpawnFresh provider-aware with a default-deny pin | Accepted (2026-12-07) |
 | [0022](0022-sandbox-disk-lifecycle.md) | Bounded sandbox VM lifetime, client-configurable gate workspace root, per-round disk diet | Accepted (2026-12-10) |
-| [0023](0023-backlog-promotion-in-engine.md) | Backlog promotion inside the engine — capacity-triggered admission behind `MAQUINISTA_PROMOTE`, idle-fill for p3, starvation counters | Proposed |
+| [0023](0023-backlog-promotion-in-engine.md) | Backlog promotion inside the engine — capacity-triggered admission behind `MAQUINISTA_PROMOTE`, idle-fill for p3, starvation counters | Proposed (amended by 0033 — chain edges + blocked guard) |
 | [0024](0024-post-merge-deploy.md) | Post-merge deploy via systemd path unit + hourly binary-freshness alarm; retires the external deploy-sync cron | Accepted (2026-12-14) |
 | [0025](0025-worker-names-and-addressing.md) | Worker names and cross-conversation addressing — durable `(task, role)` aliases over ephemeral pipeline legs | Proposed |
 | [0026](0026-scheduled-tasks.md) | Scheduled tasks — engine-owned cadence, M0 admission reuse (single board admission writer), unattended microVM runs, RT-01 guard rails | Proposed |
@@ -39,3 +39,4 @@ Status lifecycle: Proposed → Accepted → Deprecated/Superseded.
 | [0029](0029-fleet-pulse-and-paged-agents-list.md) | Fleet pulse replaces cost KPIs — server-paged, filtered, searchable agents list; readable identity, honest status, chat prompt rendering | Proposed |
 | [0031](0031-objective-round-completion-gates.md) | Objective round-completion gates — sound dirty-tree veto at done, pseudo-assertion + assertion-removal tripwires at merge, shadow-mode first (arXiv 2612.31933) | Proposed |
 | [0032](0032-transcript-persistence.md) | Transcript persistence — full agent conversations stored in Postgres, UI-visible post-mortem; `MAQUINISTA_TRANSCRIPT_PERSIST` default off, compaction deferred | Accepted (2026-12-24) |
+| [0033](0033-legible-chain-edges-and-successor-promotion.md) | Legible chain edges + successor-on-Done promotion — native Linear `blocks`/`blocked by` relations gate `promoteBacklog`; hard fail-closed on unreadable relations; VG-4/VG-5 migrate off manual p0 | Proposed (design gate; impl card separate) |
