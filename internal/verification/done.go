@@ -33,14 +33,14 @@ const (
 // tracked modification exists (untracked files are deliberately ignored:
 // they cannot vanish from the PR because they were never part of it).
 type DoneVerdict struct {
-	Worktree      string
-	Verdict       string
-	DirtyFiles    []string
-	Bypass        string
-	EpisodeStart  time.Time
-	WorktreeHead  string
+	Worktree       string
+	Verdict        string
+	DirtyFiles     []string
+	Bypass         string
+	EpisodeStart   time.Time
+	WorktreeHead   string
 	RecordedPRHead string
-	Err           string
+	Err            string
 }
 
 // DirtyTrackedFiles runs the exact ADR-0031 D1 probe:
@@ -58,14 +58,18 @@ func DirtyTrackedFiles(worktree string) ([]string, error) {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		// porcelain v1: XY <path>, and a rename is `old -> new`; the path
-		// the operator needs is always the destination.
-		path := strings.TrimSpace(line)
-		if len(path) > 2 {
-			path = strings.TrimSpace(path[2:])
+		// porcelain v1: XY SP PATH. Keep the path verbatim (it may start
+		// or end with spaces); only strip the two status columns and the
+		// separator. A rename is `old -> new`; the operator needs the
+		// destination.
+		path := line
+		if len(path) > 3 {
+			path = path[3:]
+		} else if len(path) > 2 {
+			path = path[2:]
 		}
 		if i := strings.LastIndex(path, " -> "); i >= 0 {
-			path = strings.TrimSpace(path[i+4:])
+			path = path[i+4:]
 		}
 		if path != "" {
 			files = append(files, path)
@@ -83,8 +87,9 @@ func WorktreeHead(worktree string) string {
 	return strings.TrimSpace(string(out))
 }
 
-// HEADCommitTime returns the HEAD commit's author time (the D2 silent-success
-// signal). Errors degrade to the zero time, which never bypasses.
+// HEADCommitTime returns the HEAD commit's committer time (the D2
+// silent-success signal). Errors degrade to the zero time, which never
+// bypasses.
 func HEADCommitTime(worktree string) time.Time {
 	out, err := exec.Command("git", "-C", worktree, "log", "-1", "--format=%ct", "HEAD").Output()
 	if err != nil {

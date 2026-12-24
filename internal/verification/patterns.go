@@ -11,6 +11,7 @@ package verification
 
 import (
 	"regexp"
+	"sort"
 	"strings"
 )
 
@@ -18,11 +19,11 @@ import (
 // weekly precision review (acceptance AC4: a human must be able to point at
 // the candidate, not guess which hunk was meant).
 type PatternHit struct {
-	Rule    string // "D3a", "D3b", "D4"
-	File    string
-	Line    int
-	Text    string
-	Detail  string
+	Rule   string // "D3a", "D3b", "D4"
+	File   string
+	Line   int
+	Text   string
+	Detail string
 }
 
 // PRReplay is one PR's hypothetical verdict. Blocked is true when any hit
@@ -36,9 +37,9 @@ type PRReplay struct {
 // Only ADDED lines feed D3 (the new test text a PR would merge); D4 compares
 // removed and added assertion/test witnesses per file.
 func ReplayDiff(diff string) PRReplay {
-	added, removed := parseUnifiedDiff(diff)
+	added, removed, context := parseUnifiedDiffFull(diff)
 	hits := make([]PatternHit, 0)
-	hits = append(hits, detectPseudoAssertions(added))
+	hits = append(hits, detectPseudoAssertions(added, context))
 	hits = append(hits, detectAssertionRemoval(added, removed))
 	return PRReplay{Hits: hits, Blocked: len(hits) > 0}
 }
@@ -52,26 +53,46 @@ type diffLine struct {
 }
 
 func parseUnifiedDiff(diff string) (added, removed []diffLine) {
+	added, removed, _ = parseUnifiedDiffFull(diff)
+	return added, removed
+}
+
+func parseUnifiedDiffFull(diff string) (added, removed, context []diffLine) {
 	var file string
 	newLine, oldLine := 0, 0
+	inHunk := false
 	for _, raw := range strings.Split(diff, "\n") {
-		switch {
-		case strings.HasPrefix(raw, "+++ b/"):
-			file = strings.TrimPrefix(raw, "+++ b/")
+		if strings.HasPrefix(raw, "diff --git ") {
+			inHunk = false
 			continue
-		case strings.HasPrefix(raw, "--- a/"):
-			continue
-		case strings.HasPrefix(raw, "@@"):
-			// @@ -oldStart[,oldCount] +newStart[,newCount] @@
+		}
+		if !inHunk {
+			switch {
+			case strings.HasPrefix(raw, "+++ b/"):
+				file = strings.TrimPrefix(raw, "+++ b/")
+				continue
+			case strings.HasPrefix(raw, "--- a/"):
+				file = strings.TrimPrefix(raw, "--- a/")
+				continue
+			case strings.HasPrefix(raw, "+++ /dev/null"), strings.HasPrefix(raw, "--- /dev/null"):
+				// A deleted file keeps the path from its `--- a/` header; a
+				// new file gets it from `+++ b/`. Either way /dev/null itself
+				// is not a path we can report.
+				continue
+			case strings.HasPrefix(raw, "@@"):
+				// @@ -oldStart[,oldCount] +newStart[,newCount] @@
+				oldLine, newLine = parseHunkHeader(raw)
+				inHunk = true
+				continue
+			}
+			continue // metadata before the first hunk (index, mode, ...)
+		}
+		if strings.HasPrefix(raw, "@@") {
+			// Consecutive hunks in the same file.
 			oldLine, newLine = parseHunkHeader(raw)
 			continue
 		}
 		if file == "" || raw == "" {
-			continue
-		}
-		if strings.HasPrefix(raw, "diff ") || strings.HasPrefix(raw, "index ") ||
-			strings.HasPrefix(raw, "new file ") || strings.HasPrefix(raw, "deleted file ") ||
-			strings.HasPrefix(raw, "similarity ") || strings.HasPrefix(raw, "rename ") {
 			continue
 		}
 		switch raw[0] {
@@ -82,11 +103,12 @@ func parseUnifiedDiff(diff string) (added, removed []diffLine) {
 			removed = append(removed, diffLine{File: file, Line: oldLine, Text: raw[1:]})
 			oldLine++
 		case ' ':
+			context = append(context, diffLine{File: file, Line: newLine, Text: raw[1:]})
 			newLine++
 			oldLine++
 		}
 	}
-	return added, removed
+	return added, removed, context
 }
 
 func parseHunkHeader(s string) (oldStart, newStart int) {
@@ -173,18 +195,34 @@ var (
 )
 
 // detectPseudoAssertions returns D3a and D3b hits from added test lines.
-func detectPseudoAssertions(added []diffLine) []PatternHit {
+// context carries the unchanged lines of the same diff so a read added next
+// to a pre-existing comparison is not reported as unverified.
+func detectPseudoAssertions(added []diffLine, context ...[]diffLine) []PatternHit {
 	hits := make([]PatternHit, 0)
 	// Group added lines by file so a read can look ahead for its witness
 	// without crossing into another test file.
 	byFile := map[string][]diffLine{}
+	allByFile := map[string][]diffLine{}
 	for _, l := range added {
 		if isTestFile(l.File) {
 			byFile[l.File] = append(byFile[l.File], l)
+			allByFile[l.File] = append(allByFile[l.File], l)
 		}
 	}
+	if len(context) > 0 {
+		for _, l := range context[0] {
+			if isTestFile(l.File) {
+				allByFile[l.File] = append(allByFile[l.File], l)
+			}
+		}
+	}
+	for file := range allByFile {
+		sort.Slice(allByFile[file], func(i, j int) bool {
+			return allByFile[file][i].Line < allByFile[file][j].Line
+		})
+	}
 	for file, lines := range byFile {
-		for i, l := range lines {
+		for _, l := range lines {
 			text := l.Text
 			// D3b first: a constant-true / same-operand assertion is a hit
 			// regardless of file reads.
@@ -202,8 +240,9 @@ func detectPseudoAssertions(added []diffLine) []PatternHit {
 				continue
 			}
 			// If the read is already part of an assertion/comparison on the
-			// same line, it is not a pseudo-assertion.
-			if compareRe.MatchString(text) && readAssignRe.FindStringSubmatch(text) == nil {
+			// same line, it is not a pseudo-assertion. Precision over recall:
+			// an unrelated operator on the same line only costs us a miss.
+			if compareRe.MatchString(text) {
 				continue
 			}
 			m := readAssignRe.FindStringSubmatch(text)
@@ -219,14 +258,20 @@ func detectPseudoAssertions(added []diffLine) []PatternHit {
 				continue
 			}
 			witness := false
-			// Look ahead up to 20 added lines in the same file (and stop at
-			// the next test declaration: a later test comparing its own value
-			// must not absolve this read).
-			for j := i + 1; j < len(lines) && j <= i+20; j++ {
-				if testDeclRe.MatchString(lines[j].Text) {
+			// Look ahead up to 20 lines in the same file, including
+			// unchanged context lines (and stop at the next test
+			// declaration: a later test comparing its own value must not
+			// absolve this read).
+			all := allByFile[file]
+			start := 0
+			for start < len(all) && all[start].Line <= l.Line {
+				start++
+			}
+			for j := start; j < len(all) && all[j].Line <= l.Line+20; j++ {
+				if testDeclRe.MatchString(all[j].Text) {
 					break
 				}
-				next := lines[j].Text
+				next := all[j].Text
 				if strings.Contains(next, readVar) && compareRe.MatchString(next) {
 					witness = true
 					break

@@ -131,3 +131,42 @@ func TestReplayDiff_NonTestFilesIgnored(t *testing.T) {
 		t.Fatalf("production file produced hits=%v", hitRules(r))
 	}
 }
+
+func TestReplayDiff_AssertionRemovalInDeletedTestFile(t *testing.T) {
+	diff := `diff --git a/foo_test.go b/foo_test.go
+deleted file mode 100644
+--- a/foo_test.go
++++ /dev/null
+@@ -1,5 +0,0 @@
+-package foo
+-
+-func TestWitness(t *testing.T) {
+-	assert.Equal(t, want, got)
+-}
+`
+	r := ReplayDiff(diff)
+	if !hasRule(r, "D4") {
+		t.Fatalf("hits=%v, want D4 for a deleted test file", hitRules(r))
+	}
+	if r.Hits[0].File != "foo_test.go" {
+		t.Fatalf("hit file=%q, want foo_test.go", r.Hits[0].File)
+	}
+}
+
+func TestReplayDiff_ReadComparedInContextIsClean(t *testing.T) {
+	diff := "diff --git a/foo_test.go b/foo_test.go\n" +
+		"--- a/foo_test.go\n" +
+		"+++ b/foo_test.go\n" +
+		"@@ -1,6 +1,7 @@\n" +
+		" package foo\n" +
+		" \n" +
+		" func TestReadCompares(t *testing.T) {\n" +
+		"+\tdata, _ := os.ReadFile(\"fixture.txt\")\n" +
+		" \tif string(data) != \"want\" {\n" +
+		" \t\tt.Fatal(\"content differs\")\n" +
+		" \t}\n"
+	r := ReplayDiff(diff)
+	if hasRule(r, "D3a") {
+		t.Fatalf("hits=%v, want no D3a when the read is compared in context", hitRules(r))
+	}
+}

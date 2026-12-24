@@ -545,9 +545,10 @@ and worktree HEAD == the latest recorded `pr_head`. Untracked files are
 ignored by design. D3/D4 are similarly log-only: `maquinista verify replay`
 re-runs the pseudo-assertion / assertion-removal patterns over the last N
 merged PR diffs (`gh pr list --state merged` + `gh pr diff`), and
-`maquinista verify summary` prints the weekly D1 counters plus per-hit
-`file:line` false-positive candidates for human precision review. Nothing in
-VG-2 blocks a done, a PR or a merge.
+`maquinista verify summary` prints the weekly D1 counters, names each
+`would_refuse` task with its dirty files, and lists per-hit `file:line` D3/D4
+candidates for human precision review. Nothing in VG-2 blocks a done, a PR
+or a merge.
 
 **Pre-review compile gate (MAQ-362).** Before the spawn pass, a host gate
 proves the review candidate's fetched branch tip compiles — the guest

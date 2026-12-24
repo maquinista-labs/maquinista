@@ -243,7 +243,14 @@ func runVerifySummary() error {
 	}
 	printCandidates(results)
 	if d1.falsePositiveCandidates() {
-		fmt.Println("D1 false-positive candidates: inspect the would_refuse shadow_done rows (task_context kind=shadow_done).")
+		fmt.Println("D1 false-positive candidates (would_refuse; human eyeball required):")
+		for _, c := range d1.refusalCandidates {
+			files := strings.Join(c.DirtyFiles, ", ")
+			if files == "" {
+				files = "(dirty file list unavailable)"
+			}
+			fmt.Printf("  task %s  worktree %s  files: %s\n", c.TaskID, c.Worktree, files)
+		}
 	}
 	if d1.wouldRefuse == 0 && hits == 0 {
 		fmt.Println("No hypothetical refusals or pattern hits: nothing to eyeball in this window.")
@@ -252,11 +259,22 @@ func runVerifySummary() error {
 }
 
 type shadowRow struct {
-	Verdict string `json:"verdict"`
+	Verdict    string   `json:"verdict"`
+	Worktree   string   `json:"worktree"`
+	Bypass     string   `json:"bypass"`
+	DirtyFiles []string `json:"dirty_files"`
+}
+
+type shadowCandidate struct {
+	TaskID     string
+	Worktree   string
+	Bypass     string
+	DirtyFiles []string
 }
 
 type doneCounts struct {
 	total, clean, wouldRefuse, bypassed int
+	refusalCandidates                   []shadowCandidate
 }
 
 func (d doneCounts) falsePositiveCandidates() bool { return d.wouldRefuse > 0 }
@@ -264,7 +282,7 @@ func (d doneCounts) falsePositiveCandidates() bool { return d.wouldRefuse > 0 }
 func shadowDoneCounts(pool *pgxpool.Pool, days int) (doneCounts, error) {
 	var d doneCounts
 	rows, err := pool.Query(context.Background(), `
-		SELECT content FROM task_context
+		SELECT task_id, content FROM task_context
 		WHERE kind = 'shadow_done' AND created_at >= NOW() - make_interval(days => $1)
 	`, days)
 	if err != nil {
@@ -272,16 +290,23 @@ func shadowDoneCounts(pool *pgxpool.Pool, days int) (doneCounts, error) {
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var content string
-		if err := rows.Scan(&content); err != nil {
+		var taskID, content string
+		if err := rows.Scan(&taskID, &content); err != nil {
 			return d, err
 		}
+		row := parseShadowRow(content)
 		d.total++
-		switch shadowVerdict(content) {
+		switch row.Verdict {
 		case verification.DoneClean:
 			d.clean++
 		case verification.DoneWouldRefuse:
 			d.wouldRefuse++
+			d.refusalCandidates = append(d.refusalCandidates, shadowCandidate{
+				TaskID:     taskID,
+				Worktree:   row.Worktree,
+				Bypass:     row.Bypass,
+				DirtyFiles: row.DirtyFiles,
+			})
 		case verification.DoneBypassed:
 			d.bypassed++
 		}
@@ -289,20 +314,39 @@ func shadowDoneCounts(pool *pgxpool.Pool, days int) (doneCounts, error) {
 	return d, rows.Err()
 }
 
-// shadowVerdict tolerates both record shapes: the Go sink writes JSON, the
-// pane script writes a compact `verdict=...` line.
-func shadowVerdict(content string) string {
-	if strings.HasPrefix(strings.TrimSpace(content), "{") {
+// parseShadowRow tolerates both record shapes: the Go sink writes JSON, the
+// pane script writes a compact `verdict=... dirty_files=[...]` line.
+func parseShadowRow(content string) shadowRow {
+	trimmed := strings.TrimSpace(content)
+	if strings.HasPrefix(trimmed, "{") {
 		var row shadowRow
-		if err := json.Unmarshal([]byte(content), &row); err == nil {
-			return row.Verdict
+		if err := json.Unmarshal([]byte(trimmed), &row); err == nil {
+			return row
 		}
-		return ""
+		return shadowRow{}
 	}
-	for _, tok := range strings.Fields(content) {
-		if strings.HasPrefix(tok, "verdict=") {
-			return strings.TrimPrefix(tok, "verdict=")
+	var row shadowRow
+	for _, tok := range strings.Fields(trimmed) {
+		switch {
+		case strings.HasPrefix(tok, "verdict="):
+			row.Verdict = strings.TrimPrefix(tok, "verdict=")
+		case strings.HasPrefix(tok, "bypass="):
+			row.Bypass = strings.TrimPrefix(tok, "bypass=")
 		}
 	}
-	return ""
+	if i := strings.Index(trimmed, "dirty_files=["); i >= 0 {
+		rest := trimmed[i+len("dirty_files=["):]
+		if j := strings.Index(rest, "]"); j >= 0 {
+			for _, p := range strings.Split(rest[:j], ";") {
+				if p = strings.TrimSpace(p); p != "" {
+					row.DirtyFiles = append(row.DirtyFiles, p)
+				}
+			}
+		}
+	}
+	return row
+}
+
+func shadowVerdict(content string) string {
+	return parseShadowRow(content).Verdict
 }

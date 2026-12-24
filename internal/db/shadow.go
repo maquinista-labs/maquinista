@@ -8,10 +8,12 @@ package db
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/maquinista-labs/maquinista/internal/verification"
 )
@@ -59,18 +61,18 @@ func ShadowDoneCheck(ctx context.Context, pool *pgxpool.Pool, taskID, agentID st
 		SELECT content FROM task_context
 		WHERE task_id = $1 AND kind = 'pr_head'
 		ORDER BY created_at DESC, id DESC LIMIT 1
-	`, taskID).Scan(&prHead); err != nil {
+	`, taskID).Scan(&prHead); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		log.Printf("verification: shadow done %s: PR head read failed: %v", taskID, err)
 	}
 
 	v := verification.EvaluateDone(wt, episode, deref(prHead))
 	row := map[string]any{
-		"verdict":        v.Verdict,
-		"worktree":       v.Worktree,
-		"dirty_files":    v.DirtyFiles,
-		"bypass":         v.Bypass,
-		"episode_start":  v.EpisodeStart.Format(time.RFC3339),
-		"worktree_head":  v.WorktreeHead,
+		"verdict":          v.Verdict,
+		"worktree":         v.Worktree,
+		"dirty_files":      v.DirtyFiles,
+		"bypass":           v.Bypass,
+		"episode_start":    v.EpisodeStart.Format(time.RFC3339),
+		"worktree_head":    v.WorktreeHead,
 		"recorded_pr_head": v.RecordedPRHead,
 	}
 	if v.Err != "" {
