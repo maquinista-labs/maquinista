@@ -89,13 +89,25 @@ Transcript events with `role=assistant` and `contentType∈{text,thinking}`
 are passed to `OutboxWriter`, which appends them to `agent_outbox`.
 
 That filter means `agent_outbox` is an **emission log**, not a transcript:
-tool calls, tool results, and non-assistant turns are never persisted, and
-the session JSONL lives only on the (bounded-lifetime) VM/box disk
-(ADR-0022). Durable persistence of the full session files is decided in
-ADR-0032 (`transcripts` table, host-side capture at leg end / stop
-transitions, `MAQUINISTA_TRANSCRIPT_PERSIST` default off, gateway + UI read
-path) — **not yet implemented**; until it lands, a stopped/reaped leg's
-full conversation is unrecoverable.
+tool calls, tool results, and non-assistant turns never reach it, and the
+session JSONL lives only on the (bounded-lifetime) VM/box disk (ADR-0022).
+
+**ADR-0032 transcript persistence (implemented).** The monitor also sweeps
+terminal agents (`stopped`, `archived`, `dead`, `failed`, `frozen`, plus
+pipeline-role rows released to `idle` by the done verb) and copies every
+host-side transcript file into the `transcripts` table
+(`internal/monitor/capture.go`, migration 074). Sources: the firecracker
+mirror `<RunDir>/<agentID>/transcript/*.jsonl` (and the run dir named by
+the VM handle), claude/openclaude `~/.claude/projects/<project>/<session>.jsonl`,
+pi `$PI_CODING_AGENT_DIR/sessions/<cwd-slug>/<ts>_<uuid>.jsonl`, and
+brisar-bridge `<BRISAR_TRANSCRIPT_DIR>/<agent>.jsonl` (+ `.prev.jsonl`).
+Capture is host-side only (no guest cooperation, ADR-0021), is idempotent
+per `(agent_id, path, sha256)`, and skips a file that has not grown since
+its last captured version. It no-ops unless
+`MAQUINISTA_TRANSCRIPT_PERSIST=on` (**default off**). The gateway exposes
+`GET /agents/:id/transcripts` + `/:tid` for the UI Transcript view; the
+chat tab remains the inbox/outbox emission log. Compaction/retention is a
+later ADR; opencode's SQLite session store is not yet captured.
 
 **VM mirrors are consumed on persist, not on read (MAQ-443).** A tmux pane's
 scrollback remains re-readable, but a VM mirror is only a byte offset away

@@ -131,6 +131,12 @@ type Config struct {
 	// managed with `maquinista gateway token add|list|revoke`.
 	GatewayListen string
 
+	// TranscriptPersist enables ADR-0032 host-side transcript capture into
+	// the transcripts table (default OFF). Configure via
+	// MAQUINISTA_TRANSCRIPT_PERSIST=on. When off the capture hook no-ops;
+	// no behavior change until the operator flips it.
+	TranscriptPersist bool
+
 	// Dashboard is the public UI link configuration used by the Telegram
 	// /dashboard command. The UI itself runs outside the agent (MAQ-89).
 	Dashboard DashboardConfig
@@ -377,6 +383,7 @@ func Load(envFile ...string) (*Config, error) {
 		MailboxDispatcher:     parseBoolEnv(os.Getenv("MAILBOX_DISPATCHER")),
 		MaxAgentsPerUser:      maxAgentsPerUser,
 		GatewayListen:         strings.TrimSpace(os.Getenv("MAQUINISTA_GATEWAY_LISTEN")),
+		TranscriptPersist:     parseBoolEnv(os.Getenv("MAQUINISTA_TRANSCRIPT_PERSIST")),
 		Dashboard:             loadDashboardConfig(),
 	}, nil
 }

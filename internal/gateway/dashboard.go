@@ -289,6 +289,18 @@ func (s *Server) routeDashboard(w http.ResponseWriter, r *http.Request, client *
 			act(func(w http.ResponseWriter, r *http.Request, c *Client) error {
 				return s.handleDashAgentDelete(w, r, c, id)
 			})
+		case method == http.MethodGet && sub == "transcripts":
+			read(func(w http.ResponseWriter, r *http.Request, c *Client) error {
+				return s.handleDashAgentTranscripts(w, r, c, id)
+			})
+		case method == http.MethodGet && strings.HasPrefix(sub, "transcripts/"):
+			tid := strings.TrimPrefix(sub, "transcripts/")
+			if tid == "" || strings.Contains(tid, "/") {
+				return false
+			}
+			read(func(w http.ResponseWriter, r *http.Request, c *Client) error {
+				return s.handleDashAgentTranscriptContent(w, r, c, id, tid)
+			})
 		case method == http.MethodGet && sub == "workspaces":
 			read(func(w http.ResponseWriter, r *http.Request, c *Client) error {
 				return s.handleDashWorkspacesList(w, r, c, id)

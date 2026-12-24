@@ -65,6 +65,11 @@ type Monitor struct {
 	// MAQ-443: the startup VM reconciliation runs once, whether the monitor
 	// is driven by Run or a test calls poll directly.
 	reconcileOnce sync.Once
+
+	// ADR-0032: terminal transcript capture is throttled independently of
+	// the poll interval so a fleet of historical terminal rows is not swept
+	// every two seconds.
+	lastCaptureSweep time.Time
 }
 
 // New creates a new Monitor.
@@ -163,7 +168,9 @@ func (m *Monitor) Run(ctx context.Context) {
 }
 
 func (m *Monitor) poll() {
-	m.reconcileVMHistory(context.Background())
+	ctx := context.Background()
+	m.reconcileVMHistory(ctx)
+	m.captureTerminalTranscripts(ctx)
 	m.pollCount++
 	logSummary := m.pollCount%30 == 0 // ~1 min at 2s interval
 
