@@ -117,9 +117,10 @@ import (
 var sweepOrphans = firecracker.SweepOrphans
 
 // Kind marks cards this doctor files. The operator_cards table carries
-// cards from several producers (ADR-0017 watcher legs land later); every
-// query here filters on this kind so the doctor never touches foreign
-// cards.
+// cards from several producers (ADR-0017 watcher legs land later); the
+// session detection/filing queries filter on this kind so the doctor never
+// claims a foreign card. The MAQ-477 agent-gone janitor is deliberately
+// kind-agnostic: liveness of the subject agent is a generic premise.
 const Kind = "doctor_unregistered_session"
 
 // liveStatusSQL is the canonical live set (same as
@@ -553,6 +554,13 @@ func SweepOnce(ctx context.Context, pool *pgxpool.Pool, cfg Config) (Result, err
 				log.Printf("doctor: orphan sweep: %d orphan run dir(s) cleaned, %s reclaimed in total", res.Orphans, humanBytes(res.OrphanBytes))
 			}
 		}
+		// MAQ-477 agent-bound janitor — every open card whose subject agent
+		// left the live set is stale debt, whatever its kind. Agent liveness is
+		// host-side state common to all backends, so it runs even where the
+		// session sweep below has no premise.
+		if err := resolveAgentBoundCards(ctx, pool, cfg, &res); err != nil {
+			return res, err
+		}
 		log.Printf("doctor: sandbox backend firecracker — session binding is the VM mirror's job (monitor VMSource); D5 sweep disabled (a card here would misdiagnose P4 env-withholding as a lost spawn and re-spawning cannot heal it)")
 		return res, nil
 	}
@@ -705,6 +713,12 @@ func SweepOnce(ctx context.Context, pool *pgxpool.Pool, cfg Config) (Result, err
 	// + best-effort board closure; a healed card lingering open would be
 	// its own false alarm.
 	if err := resolveHealed(ctx, pool, cfg, &res); err != nil {
+		return res, err
+	}
+	// MAQ-477 agent-bound janitor: after the session sweep so a late-healed
+	// session keeps its doctor:healed stamp, then every other agent-bound card
+	// kind gets the same agent-gone transition.
+	if err := resolveAgentBoundCards(ctx, pool, cfg, &res); err != nil {
 		return res, err
 	}
 	return res, nil

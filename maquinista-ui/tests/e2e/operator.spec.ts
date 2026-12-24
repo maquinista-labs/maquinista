@@ -1,11 +1,13 @@
-// Operator queue E2E tests (ADR-0017 OC-3) — the dashboard answers "what do
-// I owe the machine" from the local watcher mirror, never Linear.
-// Requires a live Postgres fixture (skipped otherwise).
+// Operator queue E2E tests (ADR-0017 OC-3, MAQ-477) — the dashboard answers
+// "what do I owe the machine" from the same deduplicated source the Fleet
+// Pulse needs-human tile counts. Requires a live Postgres fixture (skipped
+// otherwise).
 
 import { expect, test } from "@playwright/test";
 
 import {
   cleanTables,
+  insertOpenOperatorCard,
   insertOperatorCard,
   pgUrlFromState,
 } from "./support/db";
@@ -81,5 +83,36 @@ test.describe("operator page", () => {
       "aging re-ping",
     );
     await expect(page.getByTestId("operator-card-MAQ-99")).not.toBeVisible();
+  });
+
+  // MAQ-477: the Needs-human pill counts the union the Operator page renders.
+  // One open operator card without a queue row is a row on both surfaces, not
+  // a phantom pill count above an empty page.
+  test("Needs human pill equals the Operator rows across card + queue sources", async ({
+    page,
+  }) => {
+    await insertOperatorCard({
+      issueId: "op-queue-477",
+      issueKey: "MAQ-476",
+      title: "Queue-backed decision",
+      queuedAt: new Date(Date.now() - 3 * 86_400_000),
+      entryAnnouncedAt: new Date(Date.now() - 3 * 86_400_000),
+      lastPingAt: new Date(Date.now() - 3 * 86_400_000),
+    });
+    await insertOpenOperatorCard({
+      kind: "first_token_stall",
+      dedupKey: "stalled-agent-477",
+      agentId: "stalled-agent-477",
+    });
+
+    await page.goto("/agents");
+    const pill = page.getByTestId("fleet-needs-human");
+    await expect(pill).toContainText("2");
+    await pill.click();
+    await expect(page).toHaveURL(/\/operator$/);
+
+    const rows = page.locator('[data-testid^="operator-card-"]');
+    await expect(rows).toHaveCount(2);
+    await expect(rows.filter({ hasText: "first_token_stall" })).toHaveCount(1);
   });
 });

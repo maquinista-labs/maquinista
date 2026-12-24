@@ -317,17 +317,23 @@ export type JobsList = {
   webhooks: WebhookHandler[];
 };
 
-// --- operator queue (ADR-0017 OC-3) --------------------------------------
-// One active human-action card, mirrored from the watcher's local
-// operator_queue_state table (migration 057). The dashboard never calls
-// Linear: the watcher syncs labels/state and this view reads the mirror.
+// --- operator queue (ADR-0017 OC-3, MAQ-477) ------------------------------
+// One deduplicated human-action row from the shared needs-human source: the
+// watcher's operator_queue_state mirror, an open operator_cards row, or a
+// parked pending_approval task. The dashboard never calls Linear.
 export type OperatorEventKind =
   | "queue-entry"
   | "aging re-ping"
-  | "observed";
+  | "observed"
+  | "pending approval"
+  | "card open";
 
 export type OperatorCard = {
-  /** Provider issue id — stable key for the mirror row. */
+  /** Dataset leg the row came from (MAQ-477): the watcher mirror, an open
+   * operator card, or a parked task. */
+  source?: "queue" | "card" | "task";
+  /** Provider issue id (or the synthetic task/card key when unmapped) — stable
+   * key for the row. */
   issue_id: string;
   /** Board identifier, e.g. "MAQ-60". */
   issue_key: string;

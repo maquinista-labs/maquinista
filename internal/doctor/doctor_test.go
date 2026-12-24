@@ -675,6 +675,79 @@ func TestSweep_AgentGoneResolvesCard(t *testing.T) {
 	}
 }
 
+// MAQ-477: the janitor is kind-agnostic. A first_token_stall card (filed by
+// the sidecar give-up path, never touched by the session sweep's kind filter)
+// whose agent is dead must auto-resolve. This test fails on origin/main:
+// there, resolveHealed binds WHERE oc.kind = doctor_unregistered_session.
+func TestSweep_DeadAgentResolvesAnyAgentBoundCard(t *testing.T) {
+	p := testPool(t)
+	ctx := context.Background()
+	const agentID = "implementor-maq477-dead"
+	seedAgent(t, p, UnregisteredAgent{
+		ID: agentID, Role: "implementor", Runner: "pi",
+		Session: "maquinista", Window: "@477", WindowNm: agentID,
+	}, "old-session", "dead")
+	if _, err := p.Exec(ctx, `
+		INSERT INTO operator_cards (kind, dedup_key, agent_id, detail)
+		VALUES ($1, $2, $3, 'never streamed')
+	`, pipeline.StallCardKind, agentID, agentID); err != nil {
+		t.Fatalf("seed stall card: %v", err)
+	}
+
+	res, err := SweepOnce(ctx, p, Config{Grace: DefaultGrace})
+	if err != nil {
+		t.Fatalf("SweepOnce: %v", err)
+	}
+	if res.Gone != 1 {
+		t.Fatalf("gone = %d, want 1 (agent-bound janitor)", res.Gone)
+	}
+	var status, resolvedBy string
+	if err := p.QueryRow(ctx, `
+		SELECT status, resolved_by FROM operator_cards
+		WHERE kind = $1 AND dedup_key = $2`,
+		pipeline.StallCardKind, agentID).Scan(&status, &resolvedBy); err != nil {
+		t.Fatalf("read stall card: %v", err)
+	}
+	if status != "resolved" || resolvedBy != resolvedGone {
+		t.Fatalf("stall card = %s/%s, want resolved/%s", status, resolvedBy, resolvedGone)
+	}
+}
+
+// MAQ-477 negative: a live agent still owns its card — the janitor must not
+// resolve a card whose subject is in the canonical live set.
+func TestSweep_LiveAgentKeepsAgentBoundCard(t *testing.T) {
+	p := testPool(t)
+	ctx := context.Background()
+	const agentID = "implementor-maq477-live"
+	seedAgent(t, p, UnregisteredAgent{
+		ID: agentID, Role: "implementor", Runner: "pi",
+		Session: "maquinista", Window: "@478", WindowNm: agentID,
+	}, "live-session", "running")
+	if _, err := p.Exec(ctx, `
+		INSERT INTO operator_cards (kind, dedup_key, agent_id, detail)
+		VALUES ($1, $2, $3, 'still working')
+	`, pipeline.StallCardKind, agentID, agentID); err != nil {
+		t.Fatalf("seed stall card: %v", err)
+	}
+
+	res, err := SweepOnce(ctx, p, Config{Grace: DefaultGrace})
+	if err != nil {
+		t.Fatalf("SweepOnce: %v", err)
+	}
+	if res.Gone != 0 {
+		t.Fatalf("gone = %d, want 0 (live agent owns its card)", res.Gone)
+	}
+	var status string
+	if err := p.QueryRow(ctx, `
+		SELECT status FROM operator_cards WHERE kind = $1 AND dedup_key = $2`,
+		pipeline.StallCardKind, agentID).Scan(&status); err != nil {
+		t.Fatalf("read stall card: %v", err)
+	}
+	if status != "open" {
+		t.Fatalf("live-agent card status = %q, want open", status)
+	}
+}
+
 // Board filing failure is not an alert failure: the card row stays
 // issue-less, the local alert shipped, the retry lands on a later sweep.
 func TestSweep_FileFailureRetriesNextSweep(t *testing.T) {

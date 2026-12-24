@@ -360,6 +360,34 @@ export async function insertOperatorCard(args: {
   });
 }
 
+/** insertOpenOperatorCard writes one open operator_cards row — the local
+ * system of record the doctor/sidecar write. Used by the Needs-human pill
+ * reconciliation spec (MAQ-477): a card without a queue row must appear both
+ * in the pill and on the Operator page. */
+export async function insertOpenOperatorCard(args: {
+  kind?: string;
+  dedupKey: string;
+  agentId?: string;
+  issueId?: string | null;
+  issueKey?: string | null;
+}): Promise<void> {
+  const {
+    kind = "first_token_stall",
+    dedupKey,
+    agentId = dedupKey,
+    issueId = null,
+    issueKey = null,
+  } = args;
+  await withDb(async (c) => {
+    await c.query(
+      `INSERT INTO operator_cards
+         (kind, dedup_key, agent_id, issue_id, issue_key, status)
+       VALUES ($1,$2,$3,$4,$5,'open')`,
+      [kind, dedupKey, agentId, issueId, issueKey],
+    );
+  });
+}
+
 /** insertScheduledJob writes one scheduled_jobs row. */
 export async function insertScheduledJob(args: {
   name: string;

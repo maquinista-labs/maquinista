@@ -127,8 +127,12 @@ All routes are thin SELECT/UPDATE wrappers; `dashboard:read` for GETs and
   `needs_human`, `in_review`, `merge_queue`, `failed_24h` — computed in
   one SQL round trip from `agents`, `tasks`, `operator_cards`,
   `operator_queue_state` and the watchdog `task_context` ledger.
-  `needs_human` deduplicates sources by ticket identity, and the watchdog
-  subquery is backed by a partial `(created_at)` index (migration 070).
+  `needs_human` reads the same `dashNeedsHumanSourceCTE`
+  (`internal/gateway/dashboard_needs_human.go`) that `GET /operator`
+  renders — one deduplicated union of parked tasks, open operator cards and
+  active queue rows, so the tile count equals the page's row count. The
+  watchdog subquery is backed by a partial `(created_at)` index
+  (migration 070).
   Cost/token aggregates are gone from the fleet payload; the raw
   `agent_turn_costs` columns stay untouched in the DB. SSE
   `agent_status`/`task_events` events refresh the counts. The UI's In

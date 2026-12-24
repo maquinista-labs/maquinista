@@ -94,8 +94,12 @@ Every stall writes a `task_context` observation row with cause
 never-streamed freeze retires — one label for the whole class). A give-up
 adds the loud surfaces: one Pipeline note and one ADR-0017 operator card
 (`first_token_stall`, deduped per agent while open). The card resolves when
-the leg recovers (a later watch window sees growth) or when any guarded
-retire kills the agent (a dead leg cannot produce its first token).
+the leg recovers (a later watch window sees growth), when any guarded
+retire kills the agent (a dead leg cannot produce its first token), or when
+the doctor's kind-agnostic agent-bound janitor sees the row leave the live
+set (MAQ-477; `internal/doctor/cardjanitor.go`). The janitor covers every
+agent-bound card kind, so no producer-specific stale card can inflate the
+dashboard Needs-human pill.
 Downstream semantics — the freeze respawn budget does NOT count stall rows
 (MAQ-343: infrastructure retries requeue instead of parking), and a
 stalled reviewer's respawn re-issues the round without burning one — live in

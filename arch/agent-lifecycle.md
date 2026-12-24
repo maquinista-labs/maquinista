@@ -108,7 +108,11 @@ pipeline-healer claims). The card names the handle, pane/window, the
 expected spawn path, and the class diagnosis. Cards auto-resolve when the
 premise heals (`session_id` registers, or the row leaves the live set) —
 `resolved_by` records `doctor:healed` / `doctor:agent-gone`, and the board
-copy closes to Done best-effort.
+copy closes to Done best-effort. Since MAQ-477 the same agent-gone predicate
+runs for **every** open card bound to an agent (`internal/doctor/cardjanitor.go`),
+not just the doctor kind: the card's premise dies when its agent leaves the
+live set, whatever producer filed it (for example the sidecar's
+`first_token_stall` cards).
 
 **Tier-1: the deterministic heal seam (MAQ-273).** Since MAQ-273 the card
 is the ESCALATION path, not the first response. Before filing, each

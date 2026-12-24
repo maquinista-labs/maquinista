@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -51,6 +52,54 @@ func TestDashboardOperatorQueue(t *testing.T) {
 	labels, _ := card["labels"].([]any)
 	if len(labels) != 2 || labels[0] != "operator" || labels[1] != "pipeline/heal" {
 		t.Fatalf("labels = %v; want operator + pipeline/heal", card["labels"])
+	}
+}
+
+// MAQ-477: the Needs-human pill and the Operator page it deep-links to must
+// render the same rows. Seed one open operator card that never became a queue
+// row plus one queue row: the pill is 2 and the page shows exactly 2 rows.
+func TestDashboardNeedsHumanPillMatchesOperatorRows(t *testing.T) {
+	pool := setup(t)
+	defer pool.Close()
+
+	mustExec(t, pool, `
+		INSERT INTO operator_cards (kind, dedup_key, agent_id, issue_id, status)
+		VALUES ('first_token_stall', 'stalled-agent', 'stalled-agent', NULL, 'open')
+	`)
+	mustExec(t, pool, `
+		INSERT INTO operator_queue_state
+			(issue_id, issue_key, title, url, board_state,
+			 operator_label, active, queued_at, last_seen_at)
+		VALUES ('queue-card-477', 'MAQ-477', 'Ship the reconciliation',
+		        'https://example.test/MAQ-477', 'Todo',
+		        TRUE, TRUE, NOW() - INTERVAL '1 hour', NOW())
+	`)
+
+	token, _, srv := harness(t, pool, []string{ScopeDashboardRead})
+	resp, fleet := doJSON(t, http.MethodGet, srv.URL+"/api/fleet", token, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/fleet = %d (%v); want 200", resp.StatusCode, fleet)
+	}
+	pill, _ := fleet["needs_human"].(float64)
+
+	resp, body := doJSON(t, http.MethodGet, srv.URL+"/api/operator", token, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/operator = %d (%v); want 200", resp.StatusCode, body)
+	}
+	cards, ok := body["cards"].([]any)
+	if !ok {
+		t.Fatalf("cards = %v; want an array", body["cards"])
+	}
+	if int(pill) != len(cards) || len(cards) != 2 {
+		t.Fatalf("pill = %v, operator rows = %d (cards %v); want both 2", pill, len(cards), cards)
+	}
+	sources := map[string]bool{}
+	for _, raw := range cards {
+		card, _ := raw.(map[string]any)
+		sources[fmt.Sprint(card["source"])] = true
+	}
+	if !sources["card"] || !sources["queue"] {
+		t.Fatalf("operator sources = %v; want card + queue legs", sources)
 	}
 }
 

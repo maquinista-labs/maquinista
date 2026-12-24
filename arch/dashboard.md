@@ -150,10 +150,18 @@ gateway when fanning a message out to member agents.
 `operator`-labelled cards into `operator_queue_state`; the page reads that
 table through the gateway and never calls the Linear API.
 
-- **Rows** — `operator_label = TRUE AND active = TRUE AND closed_at IS NULL`,
-  sorted by `queued_at` ascending (longest-waiting debt first). A task with an
-  active MAQ-445 `operator_snoozed_until` is joined out until the deferral
-  expires; snooze never mutates the board card.
+- **Rows** — the shared needs-human source used by the Fleet Pulse tile
+  (`dashNeedsHumanSourceCTE`,
+  `internal/gateway/dashboard_needs_human.go`): `pending_approval` tasks,
+  open `operator_cards` (with or without a filed issue), and active
+  `operator_queue_state` rows, deduplicated by ticket identity and sorted by
+  `queued_at` ascending (longest-waiting debt first). A task with an active
+  MAQ-445 `operator_snoozed_until` is filtered from both surfaces until the
+  deferral expires; snooze never mutates the board card. The pill count is
+  exactly this view's row count (MAQ-477).
+- **Source labels** — non-queue rows carry a `card` or `task` label so the
+  page shows which leg of the union produced a decision; the watcher mirror
+  keeps its existing `operator` / `pipeline/heal` labels.
 - **Fields** — board ID (`issue_key`), title, Linear link, age from the queue
   anchor, and the last watcher-ledger event.
 - **Empty state** — explicit **"no human action pending"**; an empty queue is
