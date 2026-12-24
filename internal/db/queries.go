@@ -505,16 +505,25 @@ func ClaimByID(pool *pgxpool.Pool, taskID, agentID string) (*Task, error) {
 // This is THE guarded done transition (ADR-0008): scripts/maquinista-done
 // mirrors its SQL in the pane, and the MAQ-303 guest completion channel
 // (internal/completion) calls it over the vsock envelope — one guarded code
-// path, two transports. Keep the pane script's release + retire statements
-// in lockstep with this function. The claim guard matches both claimed_by
-// spellings: the task scheduler writes '@'+agentID while AGENT_ID env (and
-// every VM instance id) is bare.
+// path, two transports. ADR-0031 VG-1 adds the dirty-tree veto in front:
+// a tracked-dirty worktree returns DoneRefusedError before the transaction
+// (the D2 branch-moved/PR-head-match bypass stays a normal done). Keep the
+// pane script's probe + refusal + release + retire statements in lockstep
+// with this function. The claim guard matches both claimed_by spellings: the
+// task scheduler writes '@'+agentID while AGENT_ID env (and every VM
+// instance id) is bare.
 func MarkDone(pool *pgxpool.Pool, taskID, agentID, summary string) error {
 	ctx := context.Background()
-	// ADR-0031 VG-2 shadow mode: log the hypothetical D1 verdict before the
-	// guarded transition. This is purely observational — the transition below
-	// is unchanged and never consults the verdict.
+	// ADR-0031 VG-1/VG-2: record the shadow verdict, then enforce the D1
+	// dirty-tree veto (with the D2 silent-success bypass). A tracked-dirty
+	// tree refuses the done verb before the transaction: no result row, no
+	// release, no retire. The caller turns the typed refusal into the
+	// refused ack/nudge; the agent's round cap/freeze machinery is untouched.
 	ShadowDoneCheck(ctx, pool, taskID, agentID)
+	refusal, bypass := doneGateForClaim(ctx, pool, taskID, agentID)
+	if refusal != nil {
+		return refusal
+	}
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("beginning done tx: %w", err)
@@ -543,6 +552,20 @@ func MarkDone(pool *pgxpool.Pool, taskID, agentID, summary string) error {
 	}
 	if tag.RowsAffected() == 0 {
 		return tx.Commit(ctx) // raced or replayed: nothing owed
+	}
+
+	// D2: the tree was dirty but the branch already carried fresh work
+	// (commit at/after the episode start, or HEAD == the recorded PR head).
+	// The done transition proceeds (pipeline tasks land in 'review', whose
+	// dispatch leg syncs the worktree to the PR head); the ledger records
+	// the silent success instead of a refusal/nudge.
+	if bypass != nil {
+		if _, err = tx.Exec(ctx, `
+			INSERT INTO task_context (task_id, agent_id, kind, content)
+			VALUES ($1, $2, 'verdict', $3)
+		`, taskID, agentID, SilentSuccessNote(*bypass)); err != nil {
+			return fmt.Errorf("recording silent success: %w", err)
+		}
 	}
 
 	if _, err = tx.Exec(ctx, `

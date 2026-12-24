@@ -31,6 +31,7 @@ import (
 	"context"
 	"encoding/json"
 	"log"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -147,11 +148,19 @@ func FireNudge(ctx context.Context, pool *pgxpool.Pool, agentID, taskID, role st
 // dedup is the second exactly-once guard; a nudge the agent never drives is
 // dropped by the retire's undriven-prompt deletion.
 func enqueueNudge(ctx context.Context, pool *pgxpool.Pool, agentID, taskID, role string) error {
+	return enqueueNudgePrompt(ctx, pool, agentID, taskID, role, nudgePromptBody(ctx, pool, role, taskID))
+}
+
+// enqueueNudgePrompt is enqueueNudge with a caller-supplied prompt body. The
+// done-refusal nudge names the dirty files, so it cannot use the generic
+// turn-end prompt; everything else (per-round mailbox dedup, system sender)
+// stays identical.
+func enqueueNudgePrompt(ctx context.Context, pool *pgxpool.Pool, agentID, taskID, role, prompt string) error {
 	content, err := json.Marshal(map[string]any{
 		"type":    "nudge",
 		"task_id": taskID,
 		"role":    role,
-		"prompt":  nudgePromptBody(ctx, pool, role, taskID),
+		"prompt":  prompt,
 	})
 	if err != nil {
 		return err
@@ -198,4 +207,55 @@ func NudgePrompt(role, taskID, doneVerb string) string {
 
 func nudgePromptBody(ctx context.Context, q queryRow, role, taskID string) string {
 	return NudgePrompt(role, taskID, doneVerb(ctx, q, taskID))
+}
+
+// DoneRefusalPrompt is the D1 refusal nudge (ADR-0031 VG-1): the done verb
+// was refused because tracked files are still uncommitted. It names every
+// dirty file so the agent can commit exactly the work that exists only on
+// disk, then repeats the normal completion contract. It never completes on
+// the agent's behalf and never resets the task.
+func DoneRefusalPrompt(role, taskID, doneVerb string, dirty []string) string {
+	if doneVerb == "" {
+		doneVerb = "maquinista-done"
+	}
+	list := strings.Join(dirty, "\n  - ")
+	if list == "" {
+		list = "(worktree reported dirty tracked files)"
+	} else {
+		list = "\n  - " + list
+	}
+	return "⚠️ Done refused (automated dirty-tree gate, ADR-0031): the done verb was NOT accepted because the task worktree has tracked modifications that are not committed. " +
+		"Review sees the branch, not your working tree, so this work would be lost. Commit it (or revert it), push, then run the completion verb again.\n" +
+		"Dirty tracked files:" + list + "\n" +
+		"Finish with: " + doneVerb + " " + taskID + " \"<summary>\""
+}
+
+// FireDoneRefusalNudge fires the one-shot ADR-0008 nudge for the D1 refusal
+// that db.MarkDone already recorded in task context. The task transition is
+// the caller's job (it was refused); this only sends the nudge. Best-effort:
+// a nudge/mailbox failure is logged, never turned into a different verdict.
+// Returns fired=false when the round's one-shot guard was already consumed.
+func FireDoneRefusalNudge(ctx context.Context, pool *pgxpool.Pool, taskID, agentID string, dirty []string) bool {
+	if pool == nil || taskID == "" || agentID == "" {
+		return false
+	}
+	role := "implementor"
+	_ = pool.QueryRow(ctx, `SELECT COALESCE(role, 'implementor') FROM agents WHERE id = $1`, agentID).Scan(&role)
+	consumed, err := ConsumeTurnEnd(ctx, pool, agentID)
+	if err != nil {
+		log.Printf("pipeline: done refusal nudge consume %s: %v", agentID, err)
+		return false
+	}
+	if !consumed {
+		return false
+	}
+	prompt := DoneRefusalPrompt(role, taskID, doneVerb(ctx, pool, taskID), dirty)
+	if err := enqueueNudgePrompt(ctx, pool, agentID, taskID, role, prompt); err != nil {
+		log.Printf("pipeline: done refusal nudge %s on %s: %v", agentID, taskID, err)
+		return false
+	}
+	log.Printf("pipeline: nudge: %s %s on %s — done refused (dirty tracked tree); one-shot refusal nudge sent", role, agentID, taskID)
+	notifyTaskf(ctx, pool, taskID, "⛔ Done refused — %s: %s %s tried to complete with tracked files still uncommitted (%s). One-shot refusal nudge sent; the task stays claimed (ADR-0031 VG-1).",
+		taskTitle(ctx, pool, taskID), role, agentID, strings.Join(dirty, ", "))
+	return true
 }

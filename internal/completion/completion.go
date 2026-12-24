@@ -33,6 +33,7 @@ package completion
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"sync"
@@ -147,22 +148,33 @@ func (h *Handler) readTask(ctx context.Context, taskID string) (taskRow, error) 
 // path shared with scripts/maquinista-done) and records the envelope's PR
 // url when carried. The ack reports the task's post-transition status so a
 // lost-ack retry (duplicate envelope) still learns where the task landed.
-// The dedupe key is consumed only once the task is known to exist — a
-// refused envelope (unknown task) must not swallow a corrected retry.
+// The dedupe key is consumed only after the guarded transition lands — a
+// refused envelope (unknown task or dirty-tree veto) must not swallow a
+// corrected retry.
 func (h *Handler) handleDone(ctx context.Context, agentID string, env protocol.DoneEnvelope, key dedupeKey) []byte {
 	if _, err := h.readTask(ctx, env.Task); err != nil {
 		return refusedAck(fmt.Sprintf("task %q: not found", env.Task))
-	}
-	if h.seen.mark(key) {
-		return mustJSON(protocol.DoneAck{OK: true, Duplicate: true})
 	}
 	summary := env.Proof
 	if env.PR != "" {
 		summary += "\nPR: " + env.PR
 	}
 	if err := db.MarkDone(h.pool, env.Task, agentID, summary); err != nil {
+		// ADR-0031 VG-1: a tracked-dirty worktree refuses the done verb. The
+		// task is untouched (still claimed, same round); the refusal is
+		// returned to the guest AND named in the ADR-0008 nudge. The dedupe
+		// key is deliberately NOT consumed so the corrected retry (same seq)
+		// processes once the agent commits.
+		var refusal *db.DoneRefusedError
+		if errors.As(err, &refusal) {
+			pipeline.FireDoneRefusalNudge(ctx, h.pool, env.Task, agentID, refusal.DirtyFiles)
+			return refusedAck(err.Error())
+		}
 		log.Printf("completion: done transition failed for %s (agent %s): %v", env.Task, agentID, err)
 		return refusedAck(fmt.Sprintf("done transition failed: %v", err))
+	}
+	if h.seen.mark(key) {
+		return mustJSON(protocol.DoneAck{OK: true, Duplicate: true})
 	}
 	if env.PR != "" {
 		fired, err := db.RecordGuestPRURL(ctx, h.pool, env.Task, env.PR)

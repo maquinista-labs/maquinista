@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
-# Run tests. On pass: mark done — ticket tasks re-enter 'review' so the
-# pipeline's dispatch loop mints a fresh reviewer (the done-path branch of
-# db.MarkDone; this script is the pane completion route and mirrors that
-# function's result/claim/release/retire statements).
+# Run tests. On pass: enforce the ADR-0031 dirty-tree veto, then mark done.
+# A tracked-dirty worktree refuses the verb (task stays claimed, dirty files
+# land in task context, one-shot refusal nudge fires). A dirty tree whose
+# branch already carries fresh work (commit >= episode start or HEAD == PR
+# head) is a silent-success bypass: done proceeds to review, no nudge.
+# Ticket tasks re-enter 'review' so the pipeline's dispatch loop mints a
+# fresh reviewer (the done-path branch of db.MarkDone; this script is the
+# pane completion route and mirrors that function's result/claim/release/
+# retire statements).
 # On fail: write failure to context, reset to ready (releasing both the
 # execution claim and any delegated owner), or — at max attempts — mark
 # failed. Both terminal branches retire every remaining non-dead agent row
@@ -33,14 +38,20 @@ TEST_CMD="${MINUANO_TEST_CMD:-$TEST_CMD}"
 echo "▶ Running: $TEST_CMD"
 TEST_OUTPUT=$($TEST_CMD 2>&1) && EXIT_CODE=0 || EXIT_CODE=$?
 
-# ADR-0031 VG-2 shadow mode: compute the hypothetical dirty-tree verdict
-# (D1 + D2 bypasses) and record it as a task_context row. Log-only: it never
-# changes status, claims, or the merge queue. All git/psql failures are
-# swallowed so instrumentation can never break the pane completion route.
-shadow_done_verdict() {
+# ADR-0031 VG-1/VG-2: compute the dirty-tree verdict (D1 + D2 bypasses),
+# record the shadow row, and expose the verdict to the enforcement below.
+# All git/psql failures are swallowed so instrumentation can never break the
+# pane completion route; the gate itself only refuses on a positive
+# tracked-dirty read (sound by construction).
+DONE_VERDICT=clean
+DONE_BYPASS=""
+DONE_DIRTY=""
+DONE_WORKTREE=""
+evaluate_done_verdict() {
   local wt dirty head pr_head claim_epoch fix_epoch episode commit_epoch verdict bypass content
   wt=$(psql "$DB" -t -A -c "SELECT COALESCE(worktree_path,'') FROM tasks WHERE id='$TASK_ID'" 2>/dev/null || true)
   [ -z "$wt" ] && return 0
+  DONE_WORKTREE="$wt"
   # Keep only the path (porcelain v1 is `XY SP PATH`); for a rename/copy
   # report the destination. The summary names these files to a human, so a
   # leading status column would be noise.
@@ -71,6 +82,9 @@ shadow_done_verdict() {
       fi
     fi
   fi
+  DONE_VERDICT="$verdict"
+  DONE_BYPASS="$bypass"
+  DONE_DIRTY="$dirty"
   content="verdict=$verdict bypass=$bypass dirty_files=[$(printf '%s' "$dirty" | tr '\n' ';')]"
   psql "$DB" -q -v task_id="$TASK_ID" -v agent_id="$AGENT_ID" -v content="$content" >/dev/null 2>&1 <<'SQL' || true
 INSERT INTO task_context (task_id, agent_id, kind, content)
@@ -78,10 +92,64 @@ VALUES (:'task_id', :'agent_id', 'shadow_done', :'content');
 SQL
 }
 
+# ADR-0031 VG-1 D1: refuse the done verb on a tracked-dirty tree. The task
+# stays claimed (same round), the refusal + dirty file list land in task
+# context, and the one-shot ADR-0008 nudge names the files. The agent commits
+# then retries; the normal round cap/freeze machinery is untouched.
+refuse_dirty_done() {
+  local role prompt content dirty_list
+  role=$(psql "$DB" -t -A -c "SELECT COALESCE(role,'implementor') FROM agents WHERE id='$AGENT_ID'" 2>/dev/null || true)
+  role=${role:-implementor}
+  dirty_list=$(printf '%s\n' "$DONE_DIRTY" | sed 's/^/  - /')
+  prompt="⚠️ Done refused (automated dirty-tree gate, ADR-0031): the done verb was NOT accepted because the task worktree has tracked modifications that are not committed. Review sees the branch, not your working tree, so this work would be lost. Commit it (or revert it), push, then run the completion verb again.
+Dirty tracked files:
+$dirty_list
+Finish with: ${DONE_WORKTREE:+$DONE_WORKTREE/}scripts/maquinista-done $TASK_ID \"<summary>\""
+  content="done refused: tracked modifications not committed; dirty_files=[$(printf '%s' "$DONE_DIRTY" | tr '\n' ';')]"
+  psql "$DB" -q -v task_id="$TASK_ID" -v agent_id="$AGENT_ID" -v role="$role" -v prompt="$prompt" -v content="$content" >/dev/null 2>&1 <<'SQL' || true
+INSERT INTO task_context (task_id, agent_id, kind, content)
+VALUES (:'task_id', :'agent_id', 'done_refused', :'content');
+WITH consumed AS (
+  UPDATE agents SET turn_end_nudged = TRUE
+  WHERE id = :'agent_id' AND NOT turn_end_nudged AND status <> 'dead'
+  RETURNING id
+)
+INSERT INTO agent_inbox (agent_id, from_kind, from_id, origin_channel, external_msg_id, content)
+SELECT :'agent_id', 'system', 'pipeline', 'task',
+       'nudge:' || :'task_id' || ':' || :'agent_id',
+       jsonb_build_object('type','nudge','task_id',:'task_id','role',:'role','prompt',:'prompt')
+FROM consumed
+ON CONFLICT (origin_channel, external_msg_id) DO NOTHING;
+SQL
+}
+
 if [ "$EXIT_CODE" -eq 0 ]; then
   # Safely quote the summary for SQL
   QUOTED_SUMMARY=$(psql "$DB" -t -A -c "SELECT quote_literal(E'$(printf '%s' "$SUMMARY" | sed "s/'/''/g")')")
-  shadow_done_verdict || true
+  evaluate_done_verdict || true
+
+  if [ "$DONE_VERDICT" = "would_refuse" ]; then
+    # Mirror db.MarkDone's doneGateForClaim: only the live claim is refused;
+    # a stale/replayed pane invocation must keep the existing no-op semantics.
+    CLAIMED_BY=$(psql "$DB" -t -A -c "SELECT COALESCE(claimed_by,'') FROM tasks WHERE id='$TASK_ID'" 2>/dev/null || true)
+    if [ "$CLAIMED_BY" = "$AGENT_ID" ] || [ "$CLAIMED_BY" = "@$AGENT_ID" ]; then
+      refuse_dirty_done
+      echo "✗ Done refused: $TASK_ID has uncommitted tracked files (ADR-0031 VG-1):"
+      printf '%s\n' "$DONE_DIRTY" | sed 's/^/    /'
+      exit 1
+    fi
+  fi
+
+  SILENT_CTE=""
+  if [ "$DONE_VERDICT" = "bypassed" ]; then
+    SILENT_NOTE="silent_success: worktree dirty at done but the branch already carries fresh work ($DONE_BYPASS); done accepted, routed to review (no nudge, no refusal)"
+    QUOTED_SILENT=$(psql "$DB" -t -A -c "SELECT quote_literal(E'$(printf '%s' "$SILENT_NOTE" | sed "s/'/''/g")')")
+    SILENT_CTE=",
+    silent AS (
+      INSERT INTO task_context (task_id, agent_id, kind, content)
+      SELECT id, '$AGENT_ID', 'verdict', $QUOTED_SILENT FROM flipped
+    )"
+  fi
 
   # The claim guard fires first: if it matches no row (replay after the
   # first run already flipped the task, or a claim race), every CTE below
@@ -98,7 +166,7 @@ if [ "$EXIT_CODE" -eq 0 ]; then
     ctx AS (
       INSERT INTO task_context (task_id, agent_id, kind, content)
       SELECT id, '$AGENT_ID', 'result', $QUOTED_SUMMARY FROM flipped
-    ),
+    )$SILENT_CTE,
     caller AS (
       UPDATE agents SET task_id=NULL, status='idle', last_seen=NOW()
       WHERE id='$AGENT_ID' AND EXISTS (SELECT 1 FROM flipped)
