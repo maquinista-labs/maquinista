@@ -72,7 +72,10 @@ shadow_done_verdict() {
     fi
   fi
   content="verdict=$verdict bypass=$bypass dirty_files=[$(printf '%s' "$dirty" | tr '\n' ';')]"
-  psql "$DB" -q -v content="$content" -c "INSERT INTO task_context (task_id, agent_id, kind, content) VALUES ('$TASK_ID', '$AGENT_ID', 'shadow_done', :'content');" >/dev/null 2>&1 || true
+  psql "$DB" -q -v task_id="$TASK_ID" -v agent_id="$AGENT_ID" -v content="$content" >/dev/null 2>&1 <<'SQL' || true
+INSERT INTO task_context (task_id, agent_id, kind, content)
+VALUES (:'task_id', :'agent_id', 'shadow_done', :'content');
+SQL
 }
 
 if [ "$EXIT_CODE" -eq 0 ]; then

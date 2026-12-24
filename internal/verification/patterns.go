@@ -39,8 +39,8 @@ type PRReplay struct {
 func ReplayDiff(diff string) PRReplay {
 	added, removed, context := parseUnifiedDiffFull(diff)
 	hits := make([]PatternHit, 0)
-	hits = append(hits, detectPseudoAssertions(added, context))
-	hits = append(hits, detectAssertionRemoval(added, removed))
+	hits = append(hits, detectPseudoAssertions(added, context)...)
+	hits = append(hits, detectAssertionRemoval(added, removed)...)
 	return PRReplay{Hits: hits, Blocked: len(hits) > 0}
 }
 

@@ -105,7 +105,7 @@ func HEADCommitTime(worktree string) time.Time {
 // EvaluateDone computes the D1 verdict including the D2 bypasses. It is the
 // only place the shadow semantics live; both done sinks feed it the same
 // three inputs (worktree, episode start, recorded PR head).
-func EvaluateDone(worktree, episodeStart time.Time, recordedPRHead string) DoneVerdict {
+func EvaluateDone(worktree string, episodeStart time.Time, recordedPRHead string) DoneVerdict {
 	v := DoneVerdict{
 		Worktree:       worktree,
 		Verdict:        DoneClean,
