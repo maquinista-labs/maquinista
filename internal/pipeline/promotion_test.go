@@ -1,0 +1,367 @@
+package pipeline
+
+// ADR-0023 M0 admission tests: counters with the flag off, capacity from the
+// live-leg source, burst/repeat/idle-fill policy, durable audit rows, and the
+// starvation alarm's exactly-once episode.
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+type fakeLegLister struct {
+	legs []string
+	err  error
+}
+
+func (f fakeLegLister) LiveLegs() ([]string, error) { return f.legs, f.err }
+
+func promoteCfg() TicketsConfig {
+	return TicketsConfig{
+		TeamID: "team-maq",
+		Promote: PromoteConfig{
+			Enabled:      true,
+			Interval:     60 * time.Second,
+			BurstCap:     3,
+			RepeatWindow: 24 * time.Hour,
+			IdleFill:     30 * time.Minute,
+			Alarm:        2 * time.Hour,
+			MaxLive:      8,
+		},
+		LiveLegs: fakeLegLister{legs: []string{"vm-a", "vm-b"}},
+	}
+}
+
+func backlogIssue(n, priority int, desc string) Issue {
+	iss := seedIssue(n)
+	iss.Priority = priority
+	iss.Description = desc
+	iss.CreatedAt = time.Now().Add(-time.Duration(n) * time.Minute)
+	return iss
+}
+
+func promotionHeartbeat(t *testing.T, pool *pgxpool.Pool) (candidates, promoted, free int, hold string) {
+	t.Helper()
+	err := pool.QueryRow(context.Background(), `
+		SELECT promote_candidates, promote_promoted, promote_free_slots, promote_hold_reason
+		FROM bridge_heartbeat WHERE id = 1`).Scan(&candidates, &promoted, &free, &hold)
+	if err != nil {
+		t.Fatalf("promotion heartbeat: %v", err)
+	}
+	return
+}
+
+func countPromotions(t *testing.T, pool *pgxpool.Pool) int {
+	t.Helper()
+	var n int
+	if err := pool.QueryRow(context.Background(), `SELECT COUNT(*) FROM promotions`).Scan(&n); err != nil {
+		t.Fatalf("count promotions: %v", err)
+	}
+	return n
+}
+
+// TestPromoteBacklog_FlagOffObservesOnly is the M0 contract: with the flag
+// off, the pass reports candidates/free slots but writes neither the board nor
+// the promotions table.
+func TestPromoteBacklog_FlagOffObservesOnly(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+
+	cfg := promoteCfg()
+	cfg.Promote.Enabled = false
+	prov := &fakeTickets{backlog: []Issue{backlogIssue(10, 1, "a ready spec")}}
+
+	res, err := promoteBacklog(ctx, pool, prov, cfg, 0, time.Now())
+	if err != nil {
+		t.Fatalf("promoteBacklog: %v", err)
+	}
+	if res.Candidates != 1 || res.Promoted != 0 || res.FreeSlots != 6 {
+		t.Fatalf("result = %+v, want candidates=1 promoted=0 free=6", res)
+	}
+	if len(prov.promotes) != 0 {
+		t.Fatalf("provider promotions = %v, want none with the flag off", prov.promotes)
+	}
+	if n := countPromotions(t, pool); n != 0 {
+		t.Fatalf("promotions rows = %d, want 0", n)
+	}
+
+	recordPromotionTick(ctx, pool, res)
+	candidates, promoted, free, hold := promotionHeartbeat(t, pool)
+	if candidates != 1 || promoted != 0 || free != 6 || hold != "" {
+		t.Fatalf("heartbeat = (%d,%d,%d,%q), want (1,0,6,\"\")", candidates, promoted, free, hold)
+	}
+}
+
+// TestPromoteBacklog_PromotesInPriorityOrderUnderBurstCap pins the admission
+// decision: p1 before p2, oldest first, at most the burst cap, each move
+// audited with actor=engine.
+func TestPromoteBacklog_PromotesInPriorityOrderUnderBurstCap(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+
+	cfg := promoteCfg()
+	cfg.Promote.BurstCap = 2
+	prov := &fakeTickets{backlog: []Issue{
+		backlogIssue(20, 2, "p2 spec"),
+		backlogIssue(21, 1, "p1 newer"),
+		backlogIssue(22, 1, "p1 older"),
+		backlogIssue(23, 2, "another p2"),
+	}}
+
+	res, err := promoteBacklog(ctx, pool, prov, cfg, 0, time.Now())
+	if err != nil {
+		t.Fatalf("promoteBacklog: %v", err)
+	}
+	if res.Promoted != 2 {
+		t.Fatalf("promoted = %d, want 2 (burst cap)", res.Promoted)
+	}
+	if len(prov.promotes) != 2 {
+		t.Fatalf("provider promotions = %v, want 2", prov.promotes)
+	}
+	// seedIssue(22) has the smaller n => older CreatedAt among the p1 pair.
+	if prov.promotes[0].issueID != "uuid-22" || prov.promotes[0].columnID != TodoStateName {
+		t.Fatalf("first promotion = %+v, want oldest p1 uuid-22 -> Todo", prov.promotes[0])
+	}
+	if prov.promotes[1].issueID != "uuid-21" {
+		t.Fatalf("second promotion = %+v, want uuid-21", prov.promotes[1])
+	}
+	var actors []string
+	rows, err := pool.Query(ctx, `SELECT actor FROM promotions ORDER BY id`)
+	if err != nil {
+		t.Fatalf("promotions rows: %v", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var a string
+		if err := rows.Scan(&a); err != nil {
+			t.Fatalf("scan actor: %v", err)
+		}
+		actors = append(actors, a)
+	}
+	if len(actors) != 2 || actors[0] != "engine" || actors[1] != "engine" {
+		t.Fatalf("actors = %v, want two engine rows", actors)
+	}
+}
+
+// TestPromoteBacklog_RepeatWindowIsDurable: a promoted card is held for the
+// window, then becomes eligible when the row ages past it.
+func TestPromoteBacklog_RepeatWindowIsDurable(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+
+	cfg := promoteCfg()
+	cfg.Promote.BurstCap = 1
+	prov := &fakeTickets{backlog: []Issue{backlogIssue(30, 1, "ready")}}
+	now := time.Now()
+
+	if _, err := promoteBacklog(ctx, pool, prov, cfg, 0, now); err != nil {
+		t.Fatalf("first pass: %v", err)
+	}
+	if n := countPromotions(t, pool); n != 1 {
+		t.Fatalf("promotions = %d, want 1", n)
+	}
+
+	res, err := promoteBacklog(ctx, pool, prov, cfg, 0, now.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("second pass: %v", err)
+	}
+	if res.Promoted != 0 || res.HoldReason != PromoteHoldRepeatWindow {
+		t.Fatalf("second pass = %+v, want hold %q", res, PromoteHoldRepeatWindow)
+	}
+	if len(prov.promotes) != 1 {
+		t.Fatalf("provider promotes = %d, want the repeat window to block a second move", len(prov.promotes))
+	}
+
+	// Age the audit row past the 24h window.
+	if _, err := pool.Exec(ctx, `UPDATE promotions SET promoted_at = NOW() - INTERVAL '25 hours'`); err != nil {
+		t.Fatalf("age promotion: %v", err)
+	}
+	res, err = promoteBacklog(ctx, pool, prov, cfg, 0, now.Add(26*time.Hour))
+	if err != nil {
+		t.Fatalf("third pass: %v", err)
+	}
+	if res.Promoted != 1 {
+		t.Fatalf("third pass promoted = %d, want 1 after the window", res.Promoted)
+	}
+}
+
+// TestPromoteBacklog_NoCapacityHolds: a full engine admits nothing and names
+// the reason.
+func TestPromoteBacklog_NoCapacityHolds(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+
+	cfg := promoteCfg()
+	cfg.LiveLegs = fakeLegLister{legs: []string{"a", "b", "c", "d", "e", "f", "g", "h"}}
+	prov := &fakeTickets{backlog: []Issue{backlogIssue(40, 1, "ready")}}
+
+	res, err := promoteBacklog(ctx, pool, prov, cfg, 0, time.Now())
+	if err != nil {
+		t.Fatalf("promoteBacklog: %v", err)
+	}
+	if res.FreeSlots != 0 || res.HoldReason != PromoteHoldNoCapacity || res.Promoted != 0 {
+		t.Fatalf("result = %+v, want 0 free/no_capacity/no promote", res)
+	}
+}
+
+// TestPromoteBacklog_IdleFillPromotesOldestP3: after the empty-intake window,
+// p3 fills the slots the p1/p2 lane left free.
+func TestPromoteBacklog_IdleFillPromotesOldestP3(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+
+	// The idle anchor lives on the heartbeat; seed it 31m in the past.
+	recordPromotionTick(ctx, pool, PromoteResult{IntakeEmptySince: timePtr(time.Now().Add(-31 * time.Minute))})
+
+	cfg := promoteCfg()
+	prov := &fakeTickets{backlog: []Issue{
+		backlogIssue(51, 3, "p3 newer"),
+		backlogIssue(50, 3, "p3 older"),
+	}}
+
+	res, err := promoteBacklog(ctx, pool, prov, cfg, 0, time.Now())
+	if err != nil {
+		t.Fatalf("promoteBacklog: %v", err)
+	}
+	if res.Promoted != 1 {
+		t.Fatalf("promoted = %d, want the oldest p3", res.Promoted)
+	}
+	if prov.promotes[0].issueID != "uuid-50" {
+		t.Fatalf("idle-fill promoted %s, want oldest uuid-50", prov.promotes[0].issueID)
+	}
+
+	// p4 never enters the lane, even when idle.
+	p4 := promoteCfg()
+	p4Prov := &fakeTickets{backlog: []Issue{backlogIssue(52, 4, "p4 shelf")}}
+	rec, err := promoteBacklog(ctx, pool, p4Prov, p4, 0, time.Now())
+	if err != nil {
+		t.Fatalf("p4 pass: %v", err)
+	}
+	if rec.Promoted != 0 || rec.HoldReason != PromoteHoldNoCandidates {
+		t.Fatalf("p4 pass = %+v, want no_candidates", rec)
+	}
+}
+
+// TestPromoteBacklog_CapacityFromLiveLegs: the free-slot count is the motor's
+// own live-leg enumeration minus ready inflight, never a ps/board guess.
+func TestPromoteBacklog_CapacityFromLiveLegs(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+
+	execOK(t, pool, `INSERT INTO tasks (id, title, status) VALUES ('ready-1', 'queued', 'ready')`)
+	cfg := promoteCfg()
+	cfg.LiveLegs = fakeLegLister{legs: []string{"vm-a", "vm-b", "vm-c"}}
+	prov := &fakeTickets{}
+
+	res, err := promoteBacklog(ctx, pool, prov, cfg, 0, time.Now())
+	if err != nil {
+		t.Fatalf("promoteBacklog: %v", err)
+	}
+	// 8 max - 3 live - 1 ready = 4.
+	if res.FreeSlots != 4 {
+		t.Fatalf("free slots = %d, want 4", res.FreeSlots)
+	}
+}
+
+// TestBacklogSpecReady pins the readiness gate: a title-only card is not
+// admissible; a real description is.
+func TestBacklogSpecReady(t *testing.T) {
+	if BacklogSpecReady(Issue{Description: "   "}) {
+		t.Error("empty description accepted")
+	}
+	if BacklogSpecReady(Issue{Description: "TBD"}) {
+		t.Error("placeholder description accepted")
+	}
+	if !BacklogSpecReady(Issue{Description: "## Acceptance\n- the thing works"}) {
+		t.Error("ready spec rejected")
+	}
+}
+
+// TestPromoteStarvationAlarm_ExactlyOncePerEpisode: no candidates with free
+// slots past the window fires one note; the same episode stays silent; a fresh
+// no-candidate episode re-arms.
+func TestPromoteStarvationAlarm_ExactlyOncePerEpisode(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+
+	since := time.Now().Add(-3 * time.Hour)
+	recordPromotionTick(ctx, pool, PromoteResult{
+		Candidates:        0,
+		FreeSlots:         4,
+		HoldReason:        PromoteHoldNoCandidates,
+		NoCandidatesSince: &since,
+	})
+	if err := promoteStarvationPass(ctx, pool, 2*time.Hour); err != nil {
+		t.Fatalf("first alarm pass: %v", err)
+	}
+	notes := outboxPipelineNotes(t, pool)
+	if len(notes) != 1 || !strings.Contains(notes[0], "promotion starved") || !strings.Contains(notes[0], "4 sandbox slot") {
+		t.Fatalf("want one starvation note, got %v", notes)
+	}
+	if err := promoteStarvationPass(ctx, pool, 2*time.Hour); err != nil {
+		t.Fatalf("second alarm pass: %v", err)
+	}
+	if n := len(outboxPipelineNotes(t, pool)); n != 1 {
+		t.Fatalf("same episode fired again, notes = %d", n)
+	}
+
+	// New episode: move the anchor past the previous alarm.
+	newSince := time.Now().Add(-time.Hour)
+	if _, err := pool.Exec(ctx, `
+		UPDATE bridge_heartbeat
+		SET promote_no_candidates_since = $1,
+		    promote_alarm_at = $2
+		WHERE id = 1`, newSince, since.Add(30*time.Minute)); err != nil {
+		t.Fatalf("re-arm episode: %v", err)
+	}
+	// Backdate the new anchor past the alarm window as a fresh episode.
+	if _, err := pool.Exec(ctx, `
+		UPDATE bridge_heartbeat
+		SET promote_no_candidates_since = NOW() - INTERVAL '3 hours'
+		WHERE id = 1`); err != nil {
+		t.Fatalf("backdate new anchor: %v", err)
+	}
+	if err := promoteStarvationPass(ctx, pool, 2*time.Hour); err != nil {
+		t.Fatalf("third alarm pass: %v", err)
+	}
+	if n := len(outboxPipelineNotes(t, pool)); n != 2 {
+		t.Fatalf("fresh episode must fire once more, notes = %d", n)
+	}
+}
+
+// TestPromoteConfigFromEnv pins the documented defaults and the interval
+// floor / idle-fill zero-off switch.
+func TestPromoteConfigFromEnv(t *testing.T) {
+	for _, k := range []string{
+		"MAQUINISTA_PROMOTE", "MAQUINISTA_PROMOTE_INTERVAL", "MAQUINISTA_PROMOTE_BURST_CAP",
+		"MAQUINISTA_PROMOTE_REPEAT_WINDOW", "MAQUINISTA_PROMOTE_DRY_RUN",
+		"MAQUINISTA_PROMOTE_IDLE_FILL", "MAQUINISTA_PROMOTE_ALARM",
+		"SANDBOX_MAX_VMS", "MAQUINISTA_SANDBOX_MAX_LIVE_VMS",
+	} {
+		t.Setenv(k, "")
+	}
+	c := PromoteConfigFromEnv()
+	if c.Enabled || c.DryRun {
+		t.Fatalf("flags default = enabled=%v dry=%v, want both off", c.Enabled, c.DryRun)
+	}
+	if c.Interval != time.Minute || c.BurstCap != 3 || c.RepeatWindow != 24*time.Hour ||
+		c.IdleFill != 30*time.Minute || c.Alarm != 2*time.Hour || c.MaxLive != 8 {
+		t.Fatalf("defaults = %+v", c)
+	}
+
+	t.Setenv("MAQUINISTA_PROMOTE", "on")
+	t.Setenv("MAQUINISTA_PROMOTE_INTERVAL", "5s")
+	t.Setenv("MAQUINISTA_PROMOTE_IDLE_FILL", "0")
+	t.Setenv("SANDBOX_MAX_VMS", "12")
+	c = PromoteConfigFromEnv()
+	if !c.Enabled || c.Interval != 30*time.Second || c.IdleFill != 0 || c.MaxLive != 12 {
+		t.Fatalf("override config = %+v, want on/30s/idle-off/max 12", c)
+	}
+}
+
+func timePtr(t time.Time) *time.Time { return &t }
+

@@ -58,21 +58,34 @@ type linkCall struct {
 // records every IssueArchived call. An empty archived map means every card
 // is live — the pre-MAQ-329 retry semantics.
 type fakeTickets struct {
-	todo     []Issue
-	todoErr  error
-	cols     map[Column]string // canonical column -> provider column id
-	colsErr  error
-	updates  []updCall
-	updErr   error
-	links    []linkCall
-	linkErr  error
-	archived map[string]bool
-	probeErr error
-	probes   []string
+	todo       []Issue
+	todoErr    error
+	backlog    []Issue
+	backlogErr error
+	cols       map[Column]string // canonical column -> provider column id
+	colsErr    error
+	updates    []updCall
+	updErr     error
+	promotes   []updCall
+	promoteErr error
+	links      []linkCall
+	linkErr    error
+	archived   map[string]bool
+	probeErr   error
+	probes     []string
 }
 
 func (f *fakeTickets) IntakeIssues(ctx context.Context, teamID string) ([]Issue, error) {
 	return f.todo, f.todoErr
+}
+
+func (f *fakeTickets) BacklogIssues(ctx context.Context, teamID string) ([]Issue, error) {
+	return f.backlog, f.backlogErr
+}
+
+func (f *fakeTickets) PromoteIssue(ctx context.Context, issueID, toState string) error {
+	f.promotes = append(f.promotes, updCall{issueID: issueID, columnID: toState})
+	return f.promoteErr
 }
 
 func (f *fakeTickets) Columns(ctx context.Context, teamID string) (map[Column]string, error) {
@@ -109,6 +122,14 @@ type bareTickets struct {
 
 func (b *bareTickets) IntakeIssues(ctx context.Context, teamID string) ([]Issue, error) {
 	return nil, nil
+}
+
+func (b *bareTickets) BacklogIssues(ctx context.Context, teamID string) ([]Issue, error) {
+	return nil, ErrUnsupported
+}
+
+func (b *bareTickets) PromoteIssue(ctx context.Context, issueID, toState string) error {
+	return ErrUnsupported
 }
 
 func (b *bareTickets) Columns(ctx context.Context, teamID string) (map[Column]string, error) {

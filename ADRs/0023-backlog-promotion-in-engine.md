@@ -1,6 +1,6 @@
 # ADR-0023: Backlog promotion inside the engine — capacity-triggered admission behind `MAQUINISTA_PROMOTE`
 
-- **Status:** Accepted (2026-12-13) — **implementation deferred**, not scheduled. This ADR fixes the design and the cadence so the work can be picked up cold; no code changes are attached and no card is open for it.
+- **Status:** Accepted (2026-12-13) — **M0 implemented** (MAQ-478): `promoteBacklog` in the bridge tick behind `MAQUINISTA_PROMOTE` (default off), durable `promotions` window, engine-native capacity and heartbeat counters/alarm. M1/M2 (cron shadow, then deletion) are operator follow-ups.
 - **Date:** 2026-12-13
 - **Deciders:** repo owner
 - **Scope:** who moves a card from Backlog into the intake (workflow state `Todo` + label `pipeline`), at what cadence, and with what authority over capacity — the bridge intake loop (`internal/pipeline/bridge.go`), the `TicketProvider` seam (`provider.go`, `linear.go`), the capacity knobs (`SANDBOX_MAX_VMS`, `cmd/maquinista/vm_hibernate.go`), and the external Hermes jobs that perform the promotion today (`maq-promote-hourly`, skill `maquinista-backlog-triage`). NOT in scope: prioritization/triage judgment (stays a Hermes/LLM job), card authoring, the merge gate, sandbox admission control itself (P6), notification routing.

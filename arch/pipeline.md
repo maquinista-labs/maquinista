@@ -154,6 +154,62 @@ provider implementation (`linear.go` for Linear).
   operator work; the belt exists so a dead bridge is loud instead of a
   Todo column that "looks stalled"
 
+## Backlog admission — `promoteBacklog` (ADR-0023 M0)
+
+The ring is engine-owned end to end: on every bridge tick `RunBridge` claims
+the intake first (`claimReady`) and then refills it from **Backlog** with
+`promoteBacklog` (`internal/pipeline/promotion.go`). There is no second
+ticker and no external promoter in the write path; a leg that finishes just
+after a tick is replaced on the next 60 s tick, not after an hourly cron.
+
+**Flags (M0 defaults off).** `MAQUINISTA_PROMOTE` truthy enables board
+writes; unset/false is the pre-merge behavior (nothing moves) while the pass
+still records counters. `MAQUINISTA_PROMOTE_INTERVAL` throttles the pass
+(default 60 s, floor 30 s), `_BURST_CAP` caps admissions per pass (default
+3), `_REPEAT_WINDOW` is the no-repeat window (default 24 h),
+`_DRY_RUN=1` logs the decision and writes nothing, `_IDLE_FILL` is the
+empty-intake window that unlocks p3 (default 30 m, `0` off), and `_ALARM`
+is the starvation alarm window (default 2 h). `SANDBOX_MAX_VMS` is the
+capacity ceiling. Rollback is flipping `MAQUINISTA_PROMOTE` off — the pass
+keeps observing, no card moves.
+
+**Eligibility (ported, not re-invented).** A candidate is state `Backlog` +
+label `pipeline`, a non-empty real description (`BacklogSpecReady`), and
+priority 1 or 2. Idle-fill admits the oldest p3 with the same label/spec only
+after the claimable intake has been empty for `_IDLE_FILL` and only into
+slots left after the p1/p2 pass; p4, p0 and unlabeled cards never enter this
+lane. The 24 h window is durable Postgres state: table `promotions` (migration
+`074`, audit columns issue/key/from/new state/priority/reason/actor/at, actor
+always `engine` inside `promoteBacklog`). A candidate promoted in the window
+is held with `repeat_window`.
+
+**Capacity is engine-native.** `free_slots = SANDBOX_MAX_VMS − live legs −
+ready inflight`. Live legs come from the sandbox provider's own
+`Destroyer.LiveLegs` enumeration — the same authority `vm_hibernate` uses to
+evict, not `ps`/`ssh` reconstructed and not a board read. The daemon's
+`agents` table is the explicit deploy-transition fallback when the backend
+cannot enumerate (tmux), never the old external `MAX(db, linear)` guess. A
+recent p1/p2 `pending_approval` card naming a broken leg path re-expresses the
+script's leg-path hold from engine rows. Admission is `min(free, burst cap)`
+under a Postgres advisory lock, so bridge replicas cannot spend the same slot
+twice.
+
+**Heartbeat + starvation alarm (G7).** `bridge_heartbeat` gains
+`promote_candidates`, `promote_promoted`, `promote_free_slots`,
+`promote_hold_reason` ∈ {`no_candidates`, `leg_path_hold`,
+`repeat_window`, `no_capacity`}, plus the idle-fill and no-candidate episode
+anchors and the alarm ledger. The dashboard liveness view reads these next to
+the existing bridge row. If `no_candidates && free_slots > 0` persists past
+`_ALARM`, one 🆘 note lands on the Pipeline topic per episode (the guarded
+`promote_alarm_at` update is the claim); a later candidate clears the episode
+and a fresh starvation re-arms.
+
+**Rollout.** M0 (this change) lands the pass with flags off and counters on.
+M1 sets `MAQUINISTA_PROMOTE=on` while `maq-promote-hourly` runs
+`--dry-run` as a shadow for ≥24 h; M2 deletes the cron and retires
+`~/.hermes/state/maq_promote.json`. M1/M2 are operator follow-ups, not part of
+this PR.
+
 ## Queue-class labels: `pipeline`, `heal`, `operator` (ADR-0017)
 
 Every active card on team MAQ carries exactly one **queue-class** label.
@@ -1333,6 +1389,14 @@ already own a worktree take the plain verb, unchanged.
 | `MAQUINISTA_WORKSPACE_TMP_DIR` | root for throwaway pipeline trees (merge-gate clone, merge-up worktree) and the gate's TMPDIR/GOTMPDIR (ADR-0022 L2, MAQ-298); per-repo `workspace_tmp_dir` in `MAQUINISTA_REPOS` wins | `os.TempDir()` |
 | `MAQUINISTA_TICKETS_APPROVERS` | ticket-system identities (email or display name, comma-separated) allowed to drive comment verbs; empty = fail-closed | (nobody) |
 | `MAQUINISTA_TICKETS_POLL` | claim-loop interval; also the heartbeat's stall-bound unit (bound = 3× interval, floor 10m — MAQ-93) | `60s` |
+| `MAQUINISTA_PROMOTE` | ADR-0023 backlog admission: truthy enables engine `Backlog → Todo` writes; unset/false observes counters only | off |
+| `MAQUINISTA_PROMOTE_INTERVAL` | admission pass throttle inside the bridge tick (floor 30s) | `60s` |
+| `MAQUINISTA_PROMOTE_BURST_CAP` | maximum promotions per pass | `3` |
+| `MAQUINISTA_PROMOTE_REPEAT_WINDOW` | durable no-repeat window, read from the `promotions` table | `24h` |
+| `MAQUINISTA_PROMOTE_DRY_RUN` | log the admission decision (candidates/slots/chosen ids) and write nothing | off |
+| `MAQUINISTA_PROMOTE_IDLE_FILL` | empty-intake window before p3 idle-fill; `0` disables | `30m` |
+| `MAQUINISTA_PROMOTE_ALARM` | starvation alarm after `no_candidates && free_slots > 0` persists this long; `0` disables | `2h` |
+| `SANDBOX_MAX_VMS` | capacity ceiling for admission (also the VM hibernation cap; `MAQUINISTA_SANDBOX_MAX_LIVE_VMS` is honored as the legacy alias) | `8` |
 | `MAQUINISTA_OPERATOR_AGING` | operator-watcher aging re-ping window (ADR-0017 §2, OC-2): an active operator card unchanged for this long gets one re-ping on the Operator queue topic | `48h` |
 | `MAQUINISTA_OPERATOR_ANOMALY_GRACE` | grace before an untyped `Todo` card (neither `operator` nor `pipeline`/`heal`) is announced as an anomaly (ADR-0017 §4) | `24h` |
 | `MAQUINISTA_WATCHDOG_IDLE` | freeze silence bound: a live pipeline agent with no outbox row AND no transcript growth this long (past the spawn grace) is auto-retired and its work re-dispatched (MAQ-31); the effective value is shown on the dashboard health card (MAQ-343) | `30m` |

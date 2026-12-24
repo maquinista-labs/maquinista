@@ -51,6 +51,12 @@ type TicketsConfig struct {
 	// (neither operator nor a machine queue label) is announced as an
 	// anomaly (default 24h, MAQUINISTA_OPERATOR_ANOMALY_GRACE).
 	OperatorAnomalyGrace time.Duration
+	// Promote is ADR-0023's Backlog admission contract. Flags default off;
+	// the pass still records counters on the bridge heartbeat.
+	Promote PromoteConfig
+	// LiveLegs is the engine-native capacity source (the sandbox provider's
+	// own LiveLegs enumeration). Nil falls back to the daemon's agents table.
+	LiveLegs LegLister
 }
 
 const (
@@ -105,6 +111,7 @@ func FromEnv() TicketsConfig {
 	}
 	cfg.OperatorAging = durationEnv("MAQUINISTA_OPERATOR_AGING", DefaultOperatorAging)
 	cfg.OperatorAnomalyGrace = durationEnv("MAQUINISTA_OPERATOR_ANOMALY_GRACE", DefaultOperatorAnomalyGrace)
+	cfg.Promote = PromoteConfigFromEnv()
 	return cfg
 }
 
@@ -469,8 +476,17 @@ func RunBridge(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider, cfg
 		}
 	}
 	log.Printf("pipeline: bridge polling team %s every %s (project %q, provider %s)", cfg.TeamID, cfg.Interval, cfg.Project, cfg.Provider)
+	if cfg.Promote.Enabled {
+		log.Printf("pipeline: backlog promotion ON (interval %s, burst %d, repeat %s, idle-fill %s, dry-run %v, max-live %d)",
+			cfg.Promote.effectiveInterval(), cfg.Promote.BurstCap, cfg.Promote.RepeatWindow,
+			cfg.Promote.IdleFill, cfg.Promote.DryRun, cfg.Promote.MaxLive)
+	} else {
+		log.Printf("pipeline: backlog promotion OFF (observability only; set MAQUINISTA_PROMOTE=on to admit)")
+	}
 	ticker := time.NewTicker(cfg.Interval)
 	defer ticker.Stop()
+	var lastPromote time.Time
+	promoteUnsupported := false
 	for {
 		// MAQ-93: the heartbeat makes bridge health a fact, not an inference
 		// from board lateness (the MAQ-60 "bridge stall" false positive: an
@@ -480,6 +496,27 @@ func RunBridge(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider, cfg
 		recordBridgeTick(ctx, pool, cfg.Provider, cfg.Interval, seen, claimed, err)
 		if err != nil {
 			log.Printf("pipeline: claim tick: %v", err)
+		}
+		// ADR-0023: claim first, then refill. The interval knob throttles the
+		// admission pass without touching the intake poll. With the flag off
+		// this still records candidates/slots/hold_reason (G7 on day one).
+		if !promoteUnsupported && (lastPromote.IsZero() || time.Since(lastPromote) >= cfg.Promote.effectiveInterval()) {
+			res, perr := promoteBacklog(ctx, pool, prov, cfg, seen, time.Now())
+			if errors.Is(perr, ErrUnsupported) {
+				promoteUnsupported = true
+				log.Printf("pipeline: promotion disabled — provider %s cannot read/promote Backlog: %v", cfg.Provider, perr)
+			} else {
+				if perr != nil {
+					log.Printf("pipeline: promotion tick: %v", perr)
+				}
+				recordPromotionTick(ctx, pool, res)
+				if perr == nil {
+					if aerr := promoteStarvationPass(ctx, pool, cfg.Promote.Alarm); aerr != nil {
+						log.Printf("pipeline: promotion starvation pass: %v", aerr)
+					}
+				}
+			}
+			lastPromote = time.Now()
 		}
 		// ADR-0017 OC-2: the operator-watcher leg rides the same bridge tick.
 		// It is a separate human queue — a watcher failure is logged but does

@@ -85,6 +85,10 @@ type Issue struct {
 	// after the mapped task parked) from a card that merely has not been
 	// mirrored yet. Zero when a provider does not surface timestamps.
 	UpdatedAt time.Time
+	// CreatedAt is the provider's creation stamp. Backlog admission uses it
+	// for deterministic oldest-first ordering (idle-fill p3, then p1/p2).
+	// Zero when a provider does not surface timestamps.
+	CreatedAt time.Time
 	// Labels carries the issue's label names when the provider surfaces them
 	// on intake (ADR-0016 R-01: Linear rides `labels { nodes { name } }` on
 	// the existing query; the `repo:<slug>` pointer travels here). Nil for
@@ -145,6 +149,17 @@ type TicketProvider interface {
 	// the intake queue (for Linear: workflow state "Todo" + label "pipeline").
 	IntakeIssues(ctx context.Context, teamID string) ([]Issue, error)
 
+	// BacklogIssues returns the refill lane (ADR-0023): workflow state
+	// "Backlog" + label "pipeline", with priority/readiness decided by the
+	// caller. Promotion does not re-read Todo here; claimReady owns that.
+	BacklogIssues(ctx context.Context, teamID string) ([]Issue, error)
+
+	// PromoteIssue moves one Backlog card into toState (canonical board state,
+	// e.g. "Todo"). It is a board WRITE: the caller (promoteBacklog) owns the
+	// audit row, repeat window and capacity decision. Providers that cannot
+	// write board state must return ErrUnsupported.
+	PromoteIssue(ctx context.Context, issueID, toState string) error
+
 	// Columns resolves canonical columns to provider column IDs for teamID.
 	// Canonical columns missing on the board are absent from the map; the
 	// sync loop backs off when asked to push one, mirroring a renamed column.
@@ -159,6 +174,11 @@ type TicketProvider interface {
 	// implementation must be safe to call again after a failure.
 	AddIssueLink(ctx context.Context, issueID, url string) error
 }
+
+// ErrUnsupported is returned by an optional provider capability that this
+// deployment cannot implement (e.g. a tracker with no board-write API). The
+// caller logs it once and keeps the capability off.
+var ErrUnsupported = errors.New("pipeline: provider does not support this operation")
 
 // ErrIssueGone is reported by IssueArchivalProbe implementations when the
 // issue no longer exists (deleted) — a permanent, unfixable state for any
