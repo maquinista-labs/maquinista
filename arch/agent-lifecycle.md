@@ -300,7 +300,11 @@ SQL (scripts/maquinista-done), while a VM guest sends the completion
 envelope over vsock port 5005 (see sandbox.md §Completion channel —
 internal/completion performs the same guarded transition host-side). The
 verb semantics — exactly-once, claim-checked, never a red proof — are
-substrate-invariant.
+substrate-invariant. Since ADR-0031 VG-1 both transports also refuse a
+done whose worktree has tracked, uncommitted files (the ADR-0008 nudge
+names them); a dirty tree whose branch already moved (commit ≥ episode
+start, or HEAD == recorded PR head) is a silent-success bypass to review,
+and untracked files never block.
 
 What happens when a turn ends without the verb (the monitor observes turn
 ends via `agents.last_turn_end_at`):

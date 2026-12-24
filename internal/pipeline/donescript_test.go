@@ -15,7 +15,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func scriptEnv(dsn, agentID, testCmd string) []string {
@@ -236,69 +239,179 @@ func TestDoneScript_RetiresTerminalAgents(t *testing.T) {
 
 }
 
-// ADR-0031 VG-2: the pane route records the same shadow verdict as the Go
-// sink, and the guarded transition still lands (log-only).
-func TestDoneScript_LogsShadowVerdict(t *testing.T) {
+// vg1SeedDoneScriptTask creates a claimed pipeline task bound to a fresh repo
+// worktree. The caller can dirty/commit the tree before running the script.
+func vg1SeedDoneScriptTask(t *testing.T, pool *pgxpool.Pool, taskID, agentID string) string {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	wt := t.TempDir()
+	gitRun(t, wt, "init", "-q")
+	gitRun(t, wt, "config", "user.email", "test@example.com")
+	gitRun(t, wt, "config", "user.name", "Test")
+	if err := os.WriteFile(filepath.Join(wt, "tracked.txt"), []byte("base\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, wt, "add", "tracked.txt")
+	gitRun(t, wt, "commit", "-q", "-m", "base")
+
+	execOK(t, pool, `
+		INSERT INTO tasks (id, title, status, claimed_by, metadata, worktree_path, attempt, max_attempts)
+		VALUES ($1, $2, 'claimed', $3, '{"ticket_issue_id":"uuid-ds"}'::jsonb, $4, 1, 3)
+	`, taskID, "done script "+taskID, agentID, wt)
+	execOK(t, pool, `
+		INSERT INTO agents (id, tmux_session, tmux_window, role, task_id, status,
+		                    runner_type, started_at, last_seen, stop_requested)
+		VALUES ($1, 'sess', $1, 'implementor', NULL, 'working',
+		        'pi', NOW(), NOW(), FALSE)
+	`, agentID)
+	return wt
+}
+
+// TestDoneScript_DirtyTreeRefused — ADR-0031 VG-1 D1 for the pane route: the
+// script skips the guarded UPDATE, exits 1, records the dirty file list, and
+// enqueues the one-shot refusal nudge. The task stays claimed.
+func TestVG1_DoneScript_DirtyTreeRefused(t *testing.T) {
 	if _, err := exec.LookPath("bash"); err != nil {
 		t.Skip("bash not installed")
 	}
 	if _, err := exec.LookPath("psql"); err != nil {
 		t.Skip("psql not installed (the pane completion route shells out to it)")
 	}
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not installed")
+	pool, dsn := testPoolDSN(t)
+	script, err := filepath.Abs("../../scripts/maquinista-done")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wt := vg1SeedDoneScriptTask(t, pool, "ds-dirty", "caller-dirty")
+	if err := os.WriteFile(filepath.Join(wt, "tracked.txt"), []byte("dirty\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	err = runDoneScript(t, script, dsn, "ds-dirty", "caller-dirty", "true")
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+		t.Fatalf("dirty done = %v, want exit 1 refusal", err)
+	}
+	if got := taskCol(t, pool, "ds-dirty", "status"); got != "claimed" {
+		t.Errorf("task status = %q, want claimed (no transition on refusal)", got)
+	}
+	var refused int
+	if err := pool.QueryRow(context.Background(), `
+		SELECT COUNT(*) FROM task_context WHERE task_id='ds-dirty' AND kind='done_refused'
+	`).Scan(&refused); err != nil {
+		t.Fatal(err)
+	}
+	if refused != 1 {
+		t.Errorf("done_refused rows = %d, want 1", refused)
+	}
+	var prompt string
+	if err := pool.QueryRow(context.Background(), `
+		SELECT content->>'prompt' FROM agent_inbox
+		WHERE agent_id='caller-dirty' AND external_msg_id='nudge:ds-dirty:caller-dirty'
+	`).Scan(&prompt); err != nil {
+		t.Fatalf("refusal nudge: %v", err)
+	}
+	if !strings.Contains(prompt, "tracked.txt") {
+		t.Errorf("nudge prompt = %q, want dirty file list", prompt)
+	}
+}
+
+// TestDoneScript_CommitAfterEpisodeBypasses — the pane route mirrors D2: a
+// commit at/after the episode start with a still-dirty tree goes to review,
+// with the silent-success verdict and no refusal.
+func TestVG1_DoneScript_CommitAfterEpisodeBypasses(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not installed")
+	}
+	if _, err := exec.LookPath("psql"); err != nil {
+		t.Skip("psql not installed (the pane completion route shells out to it)")
 	}
 	pool, dsn := testPoolDSN(t)
 	script, err := filepath.Abs("../../scripts/maquinista-done")
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	wt := t.TempDir()
-	runGit := func(args ...string) {
-		cmd := exec.Command("git", args...)
-		cmd.Dir = wt
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %s: %v", args, string(out), err)
-		}
-	}
-	runGit("init", "-q")
-	runGit("config", "user.email", "test@example.com")
-	runGit("config", "user.name", "Test")
-	if err := os.WriteFile(filepath.Join(wt, "tracked.txt"), []byte("base\n"), 0o644); err != nil {
+	wt := vg1SeedDoneScriptTask(t, pool, "ds-bypass", "caller-bypass")
+	execOK(t, pool, `UPDATE tasks SET claimed_at=NOW() - interval '1 hour' WHERE id='ds-bypass'`)
+	if err := os.WriteFile(filepath.Join(wt, "tracked.txt"), []byte("episode work\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	runGit("add", "tracked.txt")
-	runGit("commit", "-q", "-m", "base")
-	if err := os.WriteFile(filepath.Join(wt, "tracked.txt"), []byte("dirty\n"), 0o644); err != nil {
+	gitRun(t, wt, "add", "tracked.txt")
+	gitRun(t, wt, "commit", "-q", "-m", "episode work")
+	if err := os.WriteFile(filepath.Join(wt, "tracked.txt"), []byte("dirty after commit\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	execOK(t, pool, `
-		INSERT INTO tasks (id, title, status, claimed_by, metadata, worktree_path, attempt, max_attempts)
-		VALUES ('ds-shadow', 'done script shadow', 'claimed', 'caller-shadow',
-		        '{"ticket_issue_id":"uuid-ds-shadow"}'::jsonb, $1, 1, 3)
-	`, wt)
-	execOK(t, pool, `
-		INSERT INTO agents (id, tmux_session, tmux_window, role, task_id, status,
-		                    runner_type, started_at, last_seen, stop_requested)
-		VALUES ('caller-shadow', 'sess', 'caller-shadow', 'implementor', NULL, 'working',
-		        'pi', NOW(), NOW(), FALSE)
-	`)
-
-	if err := runDoneScript(t, script, dsn, "ds-shadow", "caller-shadow", "true"); err != nil {
-		t.Fatalf("script success branch: %v", err)
+	if err := runDoneScript(t, script, dsn, "ds-bypass", "caller-bypass", "true"); err != nil {
+		t.Fatalf("bypass done = %v, want success", err)
 	}
-	if got := taskCol(t, pool, "ds-shadow", "status"); got != "review" {
-		t.Errorf("task status = %q, want review (shadow must not change behavior)", got)
+	if got := taskCol(t, pool, "ds-bypass", "status"); got != "review" {
+		t.Errorf("task status = %q, want review", got)
 	}
-	var n int
+	var refused int
 	if err := pool.QueryRow(context.Background(), `
-		SELECT COUNT(*) FROM task_context WHERE task_id='ds-shadow' AND kind='shadow_done'
-	`).Scan(&n); err != nil {
+		SELECT COUNT(*) FROM task_context WHERE task_id='ds-bypass' AND kind='done_refused'
+	`).Scan(&refused); err != nil {
 		t.Fatal(err)
 	}
-	if n != 1 {
-		t.Errorf("shadow_done rows = %d, want 1", n)
+	if refused != 0 {
+		t.Errorf("done_refused rows = %d, want 0 on bypass", refused)
+	}
+	var content string
+	if err := pool.QueryRow(context.Background(), `
+		SELECT content FROM task_context WHERE task_id='ds-bypass' AND kind='verdict'
+		ORDER BY id DESC LIMIT 1
+	`).Scan(&content); err != nil {
+		t.Fatalf("silent-success verdict: %v", err)
+	}
+	if !strings.Contains(content, "silent_success") {
+		t.Errorf("verdict = %q, want silent_success", content)
+	}
+}
+
+// TestDoneScript_UntrackedOnlyPasses — untracked files are ignored by the
+// pane route exactly as by the Go gate.
+func TestVG1_DoneScript_UntrackedOnlyPasses(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not installed")
+	}
+	if _, err := exec.LookPath("psql"); err != nil {
+		t.Skip("psql not installed (the pane completion route shells out to it)")
+	}
+	pool, dsn := testPoolDSN(t)
+	script, err := filepath.Abs("../../scripts/maquinista-done")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wt := vg1SeedDoneScriptTask(t, pool, "ds-untracked", "caller-untracked")
+	if err := os.WriteFile(filepath.Join(wt, "scratch.txt"), []byte("untracked\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := runDoneScript(t, script, dsn, "ds-untracked", "caller-untracked", "true"); err != nil {
+		t.Fatalf("untracked-only done = %v, want success", err)
+	}
+	if got := taskCol(t, pool, "ds-untracked", "status"); got != "review" {
+		t.Errorf("task status = %q, want review", got)
+	}
+	var refused int
+	if err := pool.QueryRow(context.Background(), `
+		SELECT COUNT(*) FROM task_context WHERE task_id='ds-untracked' AND kind='done_refused'
+	`).Scan(&refused); err != nil {
+		t.Fatal(err)
+	}
+	if refused != 0 {
+		t.Errorf("done_refused rows = %d, want 0 (untracked ignored)", refused)
+	}
+	var shadow int
+	if err := pool.QueryRow(context.Background(), `
+		SELECT COUNT(*) FROM task_context WHERE task_id='ds-untracked' AND kind='shadow_done'
+	`).Scan(&shadow); err != nil {
+		t.Fatal(err)
+	}
+	if shadow != 1 {
+		t.Errorf("shadow_done rows = %d, want 1", shadow)
 	}
 }

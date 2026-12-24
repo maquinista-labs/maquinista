@@ -533,22 +533,36 @@ branches are frozen (MAQ-364): the old MAQ-42 periodic heal is gone.
 review is part of the done path, not an optional extra. Plain tasks are
 unaffected.
 
-**Shadow-mode completion gates (ADR-0031 VG-2).** Both done sinks
-(`db.MarkDone` and `scripts/maquinista-done`) evaluate the dirty-tree veto
-log-only before the guarded transition and record the result as a
-`task_context` row `kind='shadow_done'` (verdict `clean`, `would_refuse` or
-`bypassed`, plus the tracked dirty file list and D2 bypass reason). The
-transition is never consulted: production behaviour is unchanged. Episode
-start is the task claim, or the newer `fix` context row; bypass detection
-uses the same two signals as dispatch — HEAD commit time ≥ episode start,
-and worktree HEAD == the latest recorded `pr_head`. Untracked files are
-ignored by design. D3/D4 are similarly log-only: `maquinista verify replay`
-re-runs the pseudo-assertion / assertion-removal patterns over the last N
-merged PR diffs (`gh pr list --state merged` + `gh pr diff`), and
-`maquinista verify summary` prints the weekly D1 counters, names each
-`would_refuse` task with its dirty files, and lists per-hit `file:line` D3/D4
-candidates for human precision review. Nothing in VG-2 blocks a done, a PR
-or a merge.
+**Dirty-tree veto at done (ADR-0031 VG-1).** Both done sinks (`db.MarkDone`
+and `scripts/maquinista-done`) evaluate the dirty-tree gate before the
+guarded transition and still record the VG-2 telemetry row
+`task_context` `kind='shadow_done'` (verdict `clean`, `would_refuse` or
+`bypassed`, plus the tracked dirty file list and D2 bypass reason).
+
+- **D1: refuse.** A task with a worktree whose
+  `git status --porcelain --untracked-files=no` reports any tracked file
+  cannot complete: the guarded UPDATE is skipped, the task stays claimed
+  (same round), a `kind='done_refused'` row names the dirty files, and the
+  one-shot ADR-0008 nudge (same `agents.turn_end_nudged` + inbox dedup as
+  every nudge) tells the agent to commit and retry. The Go transport
+  returns the typed refusal over the completion channel; the pane script
+  prints the files and exits non-zero. Untracked files are ignored by
+  design — they were never part of the PR, so the gate stays sound.
+- **D2: silent-success bypass.** If the tree is dirty but the branch
+  already carries fresh work — HEAD commit time ≥ episode start, or
+  worktree HEAD == the latest recorded `pr_head` — the done is accepted:
+  pipeline tasks land in `review` (whose dispatch leg syncs to the PR
+  head) and a `kind='verdict'` row records the `silent_success` reason. No
+  refusal, no nudge.
+
+Episode start is the task claim, or the newer `fix` context row. D3/D4
+remain log-only: `maquinista verify replay` re-runs the pseudo-assertion /
+assertion-removal patterns over the last N merged PR diffs (`gh pr list
+--state merged` + `gh pr diff`), and `maquinista verify summary` prints the
+weekly D1 counters, names each `would_refuse` task with its dirty files,
+and lists per-hit `file:line` D3/D4 candidates for human precision review.
+Only the sound D1 gate blocks anything; D3/D4 still never block a PR or a
+merge.
 
 **Pre-review compile gate (MAQ-362).** Before the spawn pass, a host gate
 proves the review candidate's fetched branch tip compiles — the guest

@@ -360,25 +360,23 @@ func TestLedger_FIFOEviction(t *testing.T) {
 	}
 }
 
-// TestHandleLine_Done_LogsShadowVerdictWithoutChangingBehavior — ADR-0031
-// VG-2: a dirty worktree produces a `shadow_done` result but the guarded
-// transition still lands exactly as before.
-func TestHandleLine_Done_LogsShadowVerdictWithoutChangingBehavior(t *testing.T) {
+// vg1TestWorktree seeds a git worktree with one committed tracked file and
+// returns it plus a runGit helper. The done gate reads the real worktree, so
+// these tests exercise the same probe as production.
+func vg1TestWorktree(t *testing.T) (string, func(args ...string) string) {
+	t.Helper()
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not installed")
 	}
-	pool := testPool(t)
-	h := NewHandler(pool)
-	seedTicketTask(t, pool, "mtask-shadow", "@impl-shadow-r1")
-	seedAgent(t, pool, "impl-shadow-r1")
-
 	wt := t.TempDir()
-	runGit := func(args ...string) {
+	runGit := func(args ...string) string {
 		cmd := exec.Command("git", args...)
 		cmd.Dir = wt
-		if out, err := cmd.CombinedOutput(); err != nil {
+		out, err := cmd.CombinedOutput()
+		if err != nil {
 			t.Fatalf("git %v: %s: %v", args, string(out), err)
 		}
+		return strings.TrimSpace(string(out))
 	}
 	runGit("init", "-q")
 	runGit("config", "user.email", "test@example.com")
@@ -388,31 +386,184 @@ func TestHandleLine_Done_LogsShadowVerdictWithoutChangingBehavior(t *testing.T) 
 	}
 	runGit("add", "tracked.txt")
 	runGit("commit", "-q", "-m", "base")
-	if err := os.WriteFile(filepath.Join(wt, "tracked.txt"), []byte("dirty\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	return wt, runGit
+}
+
+func vg1SetTaskWorktree(t *testing.T, pool *pgxpool.Pool, taskID, wt string) {
+	t.Helper()
 	if _, err := pool.Exec(context.Background(),
-		`UPDATE tasks SET worktree_path=$2 WHERE id=$1`, "mtask-shadow", wt); err != nil {
+		`UPDATE tasks SET worktree_path=$2 WHERE id=$1`, taskID, wt); err != nil {
 		t.Fatalf("set worktree: %v", err)
 	}
+}
 
-	ack := ackOf(t, h.HandleLine("impl-shadow-r1", doneLine("mtask-shadow", "proof", "", 1)))
+// TestHandleLine_Done_CleanTreePasses — the gate's negative control: a clean
+// tracked tree completes exactly as before.
+func TestVG1_HandleLine_Done_CleanTreePasses(t *testing.T) {
+	pool := testPool(t)
+	h := NewHandler(pool)
+	seedTicketTask(t, pool, "mtask-clean", "@impl-clean-r1")
+	seedAgent(t, pool, "impl-clean-r1")
+	wt, _ := vg1TestWorktree(t)
+	vg1SetTaskWorktree(t, pool, "mtask-clean", wt)
+
+	ack := ackOf(t, h.HandleLine("impl-clean-r1", doneLine("mtask-clean", "proof", "", 1)))
 	if !ack.OK || ack.Status != "review" {
 		t.Fatalf("ack = %+v, want ok status=review", ack)
 	}
-	if status, _, _ := taskState(t, pool, "mtask-shadow"); status != "review" {
-		t.Fatalf("status = %s, want review", status)
+	if contextRows(t, pool, "mtask-clean", "done_refused") != 0 {
+		t.Fatal("clean tree must not record a done refusal")
 	}
-	if contextRows(t, pool, "mtask-shadow", "shadow_done") != 1 {
-		t.Fatal("want exactly one shadow_done row")
+}
+
+// TestHandleLine_Done_TrackedDirtyRefused — ADR-0031 VG-1 D1: a tracked-dirty
+// worktree refuses the done verb, leaves the claim in place, records the
+// dirty list, and fires the refusal nudge. The same envelope seq then
+// processes after the work is committed (the refusal does not burn dedupe).
+func TestVG1_HandleLine_Done_TrackedDirtyRefused(t *testing.T) {
+	pool := testPool(t)
+	h := NewHandler(pool)
+	// Create + commit the worktree BEFORE the task claim, so the base commit
+	// cannot accidentally satisfy the D2 "commit after episode start" bypass.
+	wt, runGit := vg1TestWorktree(t)
+	seedTicketTask(t, pool, "mtask-dirty", "@impl-dirty-r1")
+	seedAgent(t, pool, "impl-dirty-r1")
+	if err := os.WriteFile(filepath.Join(wt, "tracked.txt"), []byte("uncommitted\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	vg1SetTaskWorktree(t, pool, "mtask-dirty", wt)
+
+	ack := ackOf(t, h.HandleLine("impl-dirty-r1", doneLine("mtask-dirty", "proof", "", 1)))
+	if ack.OK || !strings.Contains(ack.Error, "tracked.txt") {
+		t.Fatalf("ack = %+v, want refusal naming tracked.txt", ack)
+	}
+	if status, claimedBy, _ := taskState(t, pool, "mtask-dirty"); status != "claimed" || claimedBy != "@impl-dirty-r1" {
+		t.Fatalf("task = (%s, %q), want claimed by the caller", status, claimedBy)
+	}
+	if contextRows(t, pool, "mtask-dirty", "done_refused") != 1 {
+		t.Fatal("want one done_refused context row")
+	}
+	if contextRows(t, pool, "mtask-dirty", "result") != 0 {
+		t.Fatal("a refused done must not write a result row")
+	}
+	var prompt string
+	if err := pool.QueryRow(context.Background(), `
+		SELECT content->>'prompt' FROM agent_inbox
+		WHERE agent_id='impl-dirty-r1' AND external_msg_id='nudge:mtask-dirty:impl-dirty-r1'
+	`).Scan(&prompt); err != nil {
+		t.Fatalf("refusal nudge: %v", err)
+	}
+	if !strings.Contains(prompt, "tracked.txt") {
+		t.Fatalf("nudge prompt = %q, want the dirty file list", prompt)
+	}
+
+	// Commit and retry the SAME envelope seq: the refusal did not consume it.
+	runGit("add", "tracked.txt")
+	runGit("commit", "-q", "-m", "persist the work")
+	retry := ackOf(t, h.HandleLine("impl-dirty-r1", doneLine("mtask-dirty", "proof", "", 1)))
+	if !retry.OK || retry.Status != "review" {
+		t.Fatalf("retry ack = %+v, want ok status=review", retry)
+	}
+}
+
+// TestHandleLine_Done_CommitAfterEpisodeBypasses — ADR-0031 VG-1 D2: the tree
+// is dirty but the branch already carries a commit at/after the episode
+// start, so the done routes to review (silent success) instead of a refusal.
+func TestVG1_HandleLine_Done_CommitAfterEpisodeBypasses(t *testing.T) {
+	pool := testPool(t)
+	h := NewHandler(pool)
+	seedTicketTask(t, pool, "mtask-bypass", "@impl-bypass-r1")
+	seedAgent(t, pool, "impl-bypass-r1")
+	wt, runGit := vg1TestWorktree(t)
+	if _, err := pool.Exec(context.Background(),
+		`UPDATE tasks SET claimed_at=NOW() - interval '1 hour' WHERE id='mtask-bypass'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wt, "tracked.txt"), []byte("episode work\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "tracked.txt")
+	runGit("commit", "-q", "-m", "episode work")
+	if err := os.WriteFile(filepath.Join(wt, "tracked.txt"), []byte("dirty after commit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	vg1SetTaskWorktree(t, pool, "mtask-bypass", wt)
+
+	ack := ackOf(t, h.HandleLine("impl-bypass-r1", doneLine("mtask-bypass", "proof", "", 1)))
+	if !ack.OK || ack.Status != "review" {
+		t.Fatalf("ack = %+v, want ok status=review", ack)
+	}
+	if contextRows(t, pool, "mtask-bypass", "done_refused") != 0 {
+		t.Fatal("bypassed work must not be refused")
 	}
 	var content string
 	if err := pool.QueryRow(context.Background(), `
-		SELECT content FROM task_context WHERE task_id='mtask-shadow' AND kind='shadow_done'
+		SELECT content FROM task_context WHERE task_id='mtask-bypass' AND kind='verdict'
+		ORDER BY id DESC LIMIT 1
 	`).Scan(&content); err != nil {
+		t.Fatalf("silent-success verdict: %v", err)
+	}
+	if !strings.Contains(content, "silent_success") || !strings.Contains(content, "commit_after_episode_start") {
+		t.Fatalf("verdict = %q, want silent_success/commit_after_episode_start", content)
+	}
+	var nudges int
+	if err := pool.QueryRow(context.Background(),
+		`SELECT COUNT(*) FROM agent_inbox WHERE agent_id='impl-bypass-r1'`).Scan(&nudges); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(content, `"verdict":"would_refuse"`) || !strings.Contains(content, `"tracked.txt"`) {
-		t.Fatalf("shadow content = %s, want would_refuse with dirty file", content)
+	if nudges != 0 {
+		t.Fatalf("nudges = %d, want 0 on a silent-success bypass", nudges)
+	}
+}
+
+// TestHandleLine_Done_PRHeadMatchBypasses — ADR-0031 VG-1 D2's second
+// signal: a dirty worktree whose HEAD equals the recorded PR head routes to
+// review, no refusal/nudge.
+func TestVG1_HandleLine_Done_PRHeadMatchBypasses(t *testing.T) {
+	pool := testPool(t)
+	h := NewHandler(pool)
+	seedTicketTask(t, pool, "mtask-prhead", "@impl-prhead-r1")
+	seedAgent(t, pool, "impl-prhead-r1")
+	wt, runGit := vg1TestWorktree(t)
+	head := runGit("rev-parse", "HEAD")
+	if _, err := pool.Exec(context.Background(), `
+		INSERT INTO task_context (task_id, agent_id, kind, content)
+		VALUES ('mtask-prhead', 'impl-prhead-r1', 'pr_head', $1)
+	`, head); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wt, "tracked.txt"), []byte("dirty\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	vg1SetTaskWorktree(t, pool, "mtask-prhead", wt)
+
+	ack := ackOf(t, h.HandleLine("impl-prhead-r1", doneLine("mtask-prhead", "proof", "", 1)))
+	if !ack.OK || ack.Status != "review" {
+		t.Fatalf("ack = %+v, want ok status=review", ack)
+	}
+	if contextRows(t, pool, "mtask-prhead", "done_refused") != 0 {
+		t.Fatal("PR-head match must not be refused")
+	}
+}
+
+// TestHandleLine_Done_UntrackedOnlyDoesNotBlock — untracked files were never
+// part of the PR; the gate ignores them (sound by construction).
+func TestVG1_HandleLine_Done_UntrackedOnlyDoesNotBlock(t *testing.T) {
+	pool := testPool(t)
+	h := NewHandler(pool)
+	seedTicketTask(t, pool, "mtask-untracked", "@impl-untracked-r1")
+	seedAgent(t, pool, "impl-untracked-r1")
+	wt, _ := vg1TestWorktree(t)
+	if err := os.WriteFile(filepath.Join(wt, "scratch.txt"), []byte("untracked\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	vg1SetTaskWorktree(t, pool, "mtask-untracked", wt)
+
+	ack := ackOf(t, h.HandleLine("impl-untracked-r1", doneLine("mtask-untracked", "proof", "", 1)))
+	if !ack.OK || ack.Status != "review" {
+		t.Fatalf("ack = %+v, want ok status=review (untracked ignored)", ack)
+	}
+	if contextRows(t, pool, "mtask-untracked", "done_refused") != 0 {
+		t.Fatal("untracked-only dirt must not refuse")
 	}
 }
