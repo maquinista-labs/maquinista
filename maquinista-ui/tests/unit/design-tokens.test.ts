@@ -56,6 +56,50 @@ describe("design tokens (MAQ-453, ADR-0028 UI-3)", () => {
     expect(layout).not.toContain("THEME_COLORS.light.theme");
   });
 
+  it("keeps input/border boundaries at WCAG 3:1 against background and card", () => {
+    const block = (selector: RegExp) => {
+      const match = tokens.match(selector);
+      if (!match) throw new Error(`missing theme block ${selector}`);
+      return match[1];
+    };
+    const value = (theme: string, token: string) => {
+      const match = theme.match(new RegExp(`${token}:\\s*(#[0-9a-fA-F]{6});`));
+      if (!match) throw new Error(`missing ${token}`);
+      return match[1];
+    };
+    const channel = (c: number) => {
+      const s = c / 255;
+      return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+    };
+    const luminance = (hex: string) => {
+      const rgb = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
+      return (
+        0.2126 * channel(rgb[0]) +
+        0.7152 * channel(rgb[1]) +
+        0.0722 * channel(rgb[2])
+      );
+    };
+    const contrast = (a: string, b: string) => {
+      const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+      return (hi + 0.05) / (lo + 0.05);
+    };
+
+    const themes = [
+      block(/:root,\s*\.dark\s*\{([\s\S]*?)\n\}/),
+      block(/\.light\s*\{([\s\S]*?)\n\}/),
+    ];
+
+    for (const theme of themes) {
+      const background = value(theme, "--background");
+      const card = value(theme, "--card");
+      for (const token of ["--border", "--input"]) {
+        const colour = value(theme, token);
+        expect(contrast(colour, background)).toBeGreaterThanOrEqual(3);
+        expect(contrast(colour, card)).toBeGreaterThanOrEqual(3);
+      }
+    }
+  });
+
   it("ships DESIGN.md with the brisar pattern sections and receipts", () => {
     for (const section of [
       "## Colors",

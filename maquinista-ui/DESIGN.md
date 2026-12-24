@@ -1,6 +1,6 @@
 # maquinista-ui — Design Tokens
 
-**Status:** Owned token artifact for `maquinista-ui` (MAQ-453 / ADR-0028 UI-3).
+**Status:** Owned token artifact for `maquinista-ui` (MAQ-453 / ADR-0028 UI-3). The colour layer is adopted across existing components; typography, spacing, elevation, container, and shape tokens are defined here as the owned contract but are only applied incrementally by later mechanical passes.
 **Source of truth:** [`src/app/tokens.css`](./src/app/tokens.css) (Tailwind 4 `@theme`).
 **Concrete theme colours outside CSS:** [`src/lib/design-tokens.ts`](./src/lib/design-tokens.ts).
 **Companion audit:** [`../docs/design/maq451-wig-audit.md`](../docs/design/maq451-wig-audit.md) (W-14/W-15/W-16).
@@ -31,7 +31,7 @@ to drift out of sync.
 | `--secondary` / `--secondary-foreground` | `#1c2836` / `#dbe7f2` | Quiet actions and secondary surfaces. |
 | `--muted` / `--muted-foreground` | `#18222d` / `#94a6b8` | Metadata, timestamps, disabled copy. |
 | `--accent` / `--accent-foreground` | `#17293a` / `#e6f6ff` | Hover/selected rows and highlights. |
-| `--border` / `--input` / `--ring` | `#263543` / `#2d4050` / `#38bdf8` | Structure, form edges, keyboard focus. |
+| `--border` / `--input` / `--ring` | `#5b7186` / `#647c94` / `#38bdf8` | Structure, form edges, keyboard focus. Border and input clear 3:1 against `--background`, `--card`, and `--popover`. |
 | `--status-success` | `#34d399` | Working/fresh/healthy/done. |
 | `--status-warning` | `#fbbf24` | Stale, adopted, near-budget. |
 | `--status-danger` | `#fb7185` | Stopped/error/blocked/destructive. |
@@ -50,7 +50,7 @@ to drift out of sync.
 | `--card` / `--card-foreground` | `#ffffff` / `#0f172a` | Resting panels. |
 | `--primary` / `--primary-foreground` | `#0e7490` / `#ecfeff` | Primary action. |
 | `--muted` / `--muted-foreground` | `#edf2f7` / `#526174` | Metadata and quiet surfaces. |
-| `--border` / `--input` / `--ring` | `#d5dee7` / `#c8d4e0` / `#0891b2` | Structure and focus. |
+| `--border` / `--input` / `--ring` | `#7b8da0` / `#6b7e92` / `#0891b2` | Structure and focus. Border and input clear 3:1 against `--background`, `--card`, and `--muted`. |
 | `--status-success` | `#047857` | Healthy/done. |
 | `--status-warning` | `#b45309` | Stale/caution. |
 | `--status-danger` | `#b91c1c` | Error/destructive. |
