@@ -36,11 +36,11 @@ export const metadata: Metadata = {
 };
 
 // viewport-fit=cover so the bottom nav can reach the notched edge.
-// maximum-scale=1 prevents iOS's focus-zoom on text inputs.
+// Zoom is deliberately unrestricted (WCAG 2.2 reflow/resize); mobile form
+// controls use >=16px text so iOS focus-zoom does not fire.
 export const viewport: Viewport = {
   width: "device-width",
   initialScale: 1,
-  maximumScale: 1,
   viewportFit: "cover",
   themeColor: [
     { media: "(prefers-color-scheme: light)", color: "#ffffff" },

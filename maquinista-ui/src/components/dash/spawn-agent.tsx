@@ -48,6 +48,7 @@ export function SpawnAgent() {
   });
   const router = useRouter();
   const queryClient = useQueryClient();
+  const handleInputRef = useRef<HTMLInputElement | null>(null);
 
   const catalog = useQuery<Catalog, Error>({
     queryKey: ["agents", "new-catalog"],
@@ -158,6 +159,7 @@ export function SpawnAgent() {
           `Handle ${body.handle ?? handle.trim()} is already taken — pick another.`,
         );
         setAvailability({ state: "taken" });
+        handleInputRef.current?.focus();
         return;
       }
       if (!res.ok) {
@@ -209,16 +211,29 @@ export function SpawnAgent() {
             Handle
             <div className="mt-1 flex gap-1">
               <input
+                ref={handleInputRef}
                 data-testid="spawn-agent-handle"
                 autoFocus
                 value={handle}
                 onChange={(e) => setHandle(e.target.value)}
                 placeholder="e.g. fancy-robot-cloud"
-                className="w-full rounded-md border border-border bg-background px-2 py-1 text-sm"
+                aria-invalid={
+                  availability.state === "taken" ||
+                  availability.state === "invalid"
+                    ? true
+                    : undefined
+                }
+                aria-describedby="spawn-agent-availability"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+                autoComplete="off"
+                className="w-full rounded-md border border-border bg-background px-2 py-1 text-base sm:text-sm"
               />
               <button
                 type="button"
                 title="Suggest another name"
+                aria-label="Suggest another handle"
                 onClick={() => setHandle(generateAgentName())}
                 className="flex items-center rounded-md border border-border bg-background px-2 py-1 text-muted-foreground hover:text-foreground"
               >
@@ -233,8 +248,11 @@ export function SpawnAgent() {
           </p>
 
           <div
+            id="spawn-agent-availability"
             data-testid="spawn-agent-availability"
             data-state={availability.state}
+            role="status"
+            aria-live="polite"
             className="text-xs"
           >
             {availability.state === "checking" && (
@@ -259,7 +277,7 @@ export function SpawnAgent() {
               data-testid="spawn-agent-runner"
               value={runner}
               onChange={(e) => setRunner(e.target.value)}
-              className="mt-1 w-full rounded-md border border-border bg-background px-2 py-1 text-sm"
+              className="mt-1 w-full rounded-md border border-border bg-background px-2 py-1 text-base sm:text-sm"
             >
               {runnerList.map((r) => (
                 <option key={r.id} value={r.id}>
@@ -275,7 +293,7 @@ export function SpawnAgent() {
               data-testid="spawn-agent-model"
               value={model}
               onChange={(e) => setModel(e.target.value)}
-              className="mt-1 w-full rounded-md border border-border bg-background px-2 py-1 text-sm"
+              className="mt-1 w-full rounded-md border border-border bg-background px-2 py-1 text-base sm:text-sm"
             >
               {modelList.map((m) => (
                 <option key={m.id} value={m.id}>
@@ -291,7 +309,7 @@ export function SpawnAgent() {
               data-testid="spawn-agent-soul"
               value={soul}
               onChange={(e) => setSoul(e.target.value)}
-              className="mt-1 w-full rounded-md border border-border bg-background px-2 py-1 text-sm"
+              className="mt-1 w-full rounded-md border border-border bg-background px-2 py-1 text-base sm:text-sm"
             >
               {soulList.map((s) => (
                 <option key={s.id} value={s.id}>

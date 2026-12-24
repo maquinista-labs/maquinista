@@ -96,7 +96,7 @@ function OperatorCardView({ card }: { card: OperatorCard }) {
           target="_blank"
           rel="noreferrer noopener"
           data-testid={`operator-key-${card.issue_key}`}
-          className="shrink-0"
+          className="inline-flex min-h-11 min-w-11 shrink-0 items-center sm:min-h-0 sm:min-w-0"
           aria-label={`Open ${card.issue_key} in Linear`}
         >
           <Badge variant="secondary" className="font-mono">
@@ -122,7 +122,7 @@ function OperatorCardView({ card }: { card: OperatorCard }) {
             target="_blank"
             rel="noreferrer noopener"
             data-testid={`operator-title-${card.issue_key}`}
-            className="inline-flex items-center gap-1 font-medium hover:underline"
+            className="inline-flex min-h-11 items-center gap-1 font-medium hover:underline sm:min-h-0"
           >
             <span className="line-clamp-2">{title}</span>
             <ExternalLinkIcon className="h-3 w-3 shrink-0" aria-hidden />

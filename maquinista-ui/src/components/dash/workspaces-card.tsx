@@ -238,19 +238,35 @@ function NewWorkspaceForm({
       className="flex flex-col gap-2 rounded-md border border-dashed border-border p-3"
     >
       <div className="text-sm font-medium">New workspace</div>
+      <label htmlFor="new-workspace-label" className="sr-only">
+        Workspace label
+      </label>
       <input
+        id="new-workspace-label"
         data-testid="new-workspace-label"
         value={label}
         onChange={(e) => setLabel(e.target.value)}
         placeholder="label (e.g. project-b)"
-        className="rounded-md border border-border bg-background px-2 py-1 text-sm"
+        autoCapitalize="none"
+        autoCorrect="off"
+        spellCheck={false}
+        autoComplete="off"
+        className="rounded-md border border-border bg-background px-2 py-1 text-base sm:text-sm"
       />
+      <label htmlFor="new-workspace-repo" className="sr-only">
+        Repository root path
+      </label>
       <input
+        id="new-workspace-repo"
         data-testid="new-workspace-repo"
         value={repoRoot}
         onChange={(e) => setRepoRoot(e.target.value)}
         placeholder="/absolute/path/to/repo"
-        className="rounded-md border border-border bg-background px-2 py-1 text-sm"
+        autoCapitalize="none"
+        autoCorrect="off"
+        spellCheck={false}
+        autoComplete="off"
+        className="rounded-md border border-border bg-background px-2 py-1 text-base sm:text-sm"
       />
       <div className="flex justify-end">
         <Button

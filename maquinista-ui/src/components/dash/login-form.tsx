@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 
 import { Button } from "@/components/ui/button";
@@ -17,6 +17,13 @@ export function LoginForm({
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(initialError);
+  const usernameRef = useRef<HTMLInputElement | null>(null);
+
+  function fail(message: string) {
+    setError(message);
+    // Move focus to the first field the error refers to.
+    usernameRef.current?.focus();
+  }
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
@@ -32,12 +39,13 @@ export function LoginForm({
       if (!res.ok) {
         const body = (await res.json().catch(() => ({}))) as { error?: string };
         setError(body.error ?? `HTTP ${res.status}`);
+        usernameRef.current?.focus();
         return;
       }
       router.replace(next);
       router.refresh();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      fail(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
     }
@@ -51,6 +59,7 @@ export function LoginForm({
     >
       {error && (
         <p
+          id="login-error"
           data-testid="login-error"
           className="rounded border border-destructive/60 bg-destructive/10 p-2 text-sm text-destructive"
         >
@@ -60,9 +69,12 @@ export function LoginForm({
       <label className="flex flex-col gap-1 text-sm">
         <span className="text-muted-foreground">Username</span>
         <input
+          ref={usernameRef}
           data-testid="login-username"
           autoComplete="username"
-          className="rounded-md border border-input bg-background px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-ring"
+          aria-invalid={error ? true : undefined}
+          aria-describedby={error ? "login-error" : undefined}
+          className="rounded-md border border-input bg-background px-3 py-2 text-base outline-none focus:ring-2 focus:ring-ring sm:text-sm"
           value={username}
           onChange={(e) => setUsername(e.target.value)}
           disabled={busy}
@@ -75,7 +87,9 @@ export function LoginForm({
           data-testid="login-password"
           type="password"
           autoComplete="current-password"
-          className="rounded-md border border-input bg-background px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-ring"
+          aria-invalid={error ? true : undefined}
+          aria-describedby={error ? "login-error" : undefined}
+          className="rounded-md border border-input bg-background px-3 py-2 text-base outline-none focus:ring-2 focus:ring-ring sm:text-sm"
           value={password}
           onChange={(e) => setPassword(e.target.value)}
           disabled={busy}

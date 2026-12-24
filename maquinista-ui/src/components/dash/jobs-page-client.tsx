@@ -170,18 +170,18 @@ function ScheduledJobCard({ job: j, onToggle, onRunNow, onDelete }: ScheduledJob
       data-testid={`scheduled-${j.name}`}
       className="p-3"
     >
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <Badge
           variant={j.enabled ? "default" : "outline"}
           className={cn(!j.enabled && "opacity-70")}
         >
           {j.enabled ? "enabled" : "disabled"}
         </Badge>
-        <span className="font-medium">{j.name}</span>
+        <span className="min-w-0 truncate font-medium">{j.name}</span>
         <code className="ml-auto text-xs text-muted-foreground">
           {j.cron_expr}
         </code>
-        <div className="flex gap-1">
+        <div className="flex w-full justify-end gap-1 sm:ml-auto sm:w-auto">
           <Button
             data-testid={`job-toggle-${j.name}`}
             size="sm"
@@ -197,6 +197,7 @@ function ScheduledJobCard({ job: j, onToggle, onRunNow, onDelete }: ScheduledJob
             variant="ghost"
             className="h-6 px-2 text-xs"
             title="Run now"
+            aria-label={`Run ${j.name} now`}
             onClick={() => onRunNow(j.id)}
           >
             <PlayIcon className="h-3 w-3" aria-hidden />
@@ -207,6 +208,7 @@ function ScheduledJobCard({ job: j, onToggle, onRunNow, onDelete }: ScheduledJob
             variant="ghost"
             className="h-6 px-2 text-xs text-destructive hover:text-destructive"
             title="Delete"
+            aria-label={`Delete ${j.name}`}
             onClick={() => onDelete(j.id, j.name)}
           >
             <Trash2Icon className="h-3 w-3" aria-hidden />
@@ -231,7 +233,8 @@ function ScheduledJobCard({ job: j, onToggle, onRunNow, onDelete }: ScheduledJob
       <button
         type="button"
         data-testid={`job-history-toggle-${j.name}`}
-        className="mt-2 flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
+        aria-expanded={showHistory}
+        className="mt-2 flex min-h-11 items-center gap-1 text-xs text-muted-foreground hover:text-foreground sm:min-h-0"
         onClick={() => setShowHistory((v) => !v)}
       >
         {showHistory ? (
@@ -254,26 +257,28 @@ function ScheduledJobCard({ job: j, onToggle, onRunNow, onDelete }: ScheduledJob
             <p className="text-xs text-muted-foreground">No executions yet.</p>
           )}
           {executions.data && executions.data.length > 0 && (
-            <table className="w-full text-xs">
-              <thead>
-                <tr className="text-muted-foreground">
-                  <th className="text-left">Agent</th>
-                  <th className="text-left">Status</th>
-                  <th className="text-left">Started</th>
-                </tr>
-              </thead>
-              <tbody>
-                {executions.data.map((e) => (
-                  <tr key={e.id} className="border-t border-border/50">
-                    <td className="py-0.5 font-mono">{e.agent_id ?? "—"}</td>
-                    <td className="py-0.5">{e.agent_status ?? "—"}</td>
-                    <td className="py-0.5">
-                      {new Date(e.started_at).toLocaleString()}
-                    </td>
+            <div className="w-full overflow-x-auto">
+              <table className="w-full min-w-[24rem] text-xs">
+                <thead>
+                  <tr className="text-muted-foreground">
+                    <th className="text-left">Agent</th>
+                    <th className="text-left">Status</th>
+                    <th className="text-left">Started</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {executions.data.map((e) => (
+                    <tr key={e.id} className="border-t border-border/50">
+                      <td className="py-0.5 font-mono">{e.agent_id ?? "—"}</td>
+                      <td className="py-0.5">{e.agent_status ?? "—"}</td>
+                      <td className="whitespace-nowrap py-0.5">
+                        {new Date(e.started_at).toLocaleString()}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           )}
         </div>
       )}

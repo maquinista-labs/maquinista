@@ -4,7 +4,7 @@ import { useState, useEffect, useRef } from "react";
 import { useQuery } from "@tanstack/react-query";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { AnimatePresence, motion } from "framer-motion";
+import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 
 import { cn } from "@/lib/utils";
 import { useAgentLive, useAgentStatus, formatElapsed } from "@/lib/use-agent-live";
@@ -124,7 +124,7 @@ function SystemPromptDisclosure({
       data-testid="conv-system-prompt"
       className="w-full max-w-[85%] rounded-2xl border border-border/60 bg-muted/30 px-3 py-2 text-sm"
     >
-      <summary className="flex cursor-pointer items-center gap-2 text-xs font-medium text-muted-foreground">
+      <summary className="flex min-h-11 cursor-pointer items-center gap-2 text-xs font-medium text-muted-foreground sm:min-h-0">
         <span>System prompt</span>
         <span className="rounded bg-muted/60 px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-wide">
           {envelope.type}
@@ -196,7 +196,27 @@ export function ConversationView(props: Props) {
   const agentStatus = useAgentStatus(liveAgentId ?? "");
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const stickToBottomRef = useRef(true);
+  const reduceMotion = useReducedMotion();
+
+  // Track whether the reader is at the bottom. New messages only follow the
+  // stream when they were already there; scrolling up preserves position.
   useEffect(() => {
+    const main = document.querySelector(
+      '[data-testid="dash-main"]',
+    ) as HTMLElement | null;
+    if (!main) return;
+    const onScroll = () => {
+      const distance = main.scrollHeight - main.scrollTop - main.clientHeight;
+      stickToBottomRef.current = distance < 120;
+    };
+    onScroll();
+    main.addEventListener("scroll", onScroll, { passive: true });
+    return () => main.removeEventListener("scroll", onScroll);
+  }, []);
+
+  useEffect(() => {
+    if (!stickToBottomRef.current) return;
     // Defer one frame so framer-motion has committed the new element's height
     // before we measure scrollHeight. Target the outer scroll container directly
     // (dash-main) rather than relying on scrollIntoView, which can be confused
@@ -206,11 +226,14 @@ export function ConversationView(props: Props) {
         '[data-testid="dash-main"]',
       ) as HTMLElement | null;
       if (main) {
-        main.scrollTo({ top: main.scrollHeight, behavior: "smooth" });
+        main.scrollTo({
+          top: main.scrollHeight,
+          behavior: reduceMotion ? "auto" : "smooth",
+        });
       }
     });
     return () => cancelAnimationFrame(raf);
-  }, [q.data, liveEvents.length]);
+  }, [q.data, liveEvents.length, reduceMotion]);
 
   if (q.isLoading) {
     return (
@@ -289,10 +312,10 @@ export function ConversationView(props: Props) {
                     key={`db-inbox-${it.id}`}
                     data-testid={`conv-bubble-${it.id}`}
                     className="flex w-full justify-start"
-                    initial={{ opacity: 0, y: 6 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0 }}
-                    transition={{ type: "spring", stiffness: 380, damping: 30, delay: Math.min(index * 0.04, 0.3) }}
+                    initial={reduceMotion ? false : { opacity: 0, y: 6 }}
+                    animate={reduceMotion ? undefined : { opacity: 1, y: 0 }}
+                    exit={reduceMotion ? undefined : { opacity: 0 }}
+                    transition={reduceMotion ? { duration: 0 } : { type: "spring", stiffness: 380, damping: 30, delay: Math.min(index * 0.04, 0.3) }}
                   >
                     <SystemPromptDisclosure envelope={envelope} />
                   </motion.div>
@@ -309,10 +332,10 @@ export function ConversationView(props: Props) {
                   data-testid="conv-user-message"
                   data-bubble-id={it.id}
                   className="flex w-full justify-end"
-                  initial={{ opacity: 0, y: 6 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  exit={{ opacity: 0 }}
-                  transition={{ type: "spring", stiffness: 380, damping: 30, delay: Math.min(index * 0.04, 0.3) }}
+                  initial={reduceMotion ? false : { opacity: 0, y: 6 }}
+                  animate={reduceMotion ? undefined : { opacity: 1, y: 0 }}
+                  exit={reduceMotion ? undefined : { opacity: 0 }}
+                  transition={reduceMotion ? { duration: 0 } : { type: "spring", stiffness: 380, damping: 30, delay: Math.min(index * 0.04, 0.3) }}
                 >
                   <div className="max-w-[70%] rounded-2xl px-3 py-2 text-sm bg-muted/30 text-foreground border border-border/50 text-right">
                     <p className="leading-snug">
@@ -339,10 +362,10 @@ export function ConversationView(props: Props) {
                 data-testid={it.kind === "inbox" ? "conv-agent-message" : "conv-app-message"}
                 data-bubble-id={it.id}
                 className="flex w-full flex-col items-start justify-start"
-                initial={{ opacity: 0, y: 12, scale: 0.96 }}
-                animate={{ opacity: 1, y: 0, scale: 1 }}
-                exit={{ opacity: 0, scale: 0.95, y: -4 }}
-                transition={{ type: "spring", stiffness: 380, damping: 30, delay: Math.min(index * 0.04, 0.3) }}
+                initial={reduceMotion ? false : { opacity: 0, y: 12, scale: 0.96 }}
+                animate={reduceMotion ? undefined : { opacity: 1, y: 0, scale: 1 }}
+                exit={reduceMotion ? undefined : { opacity: 0, scale: 0.95, y: -4 }}
+                transition={reduceMotion ? { duration: 0 } : { type: "spring", stiffness: 380, damping: 30, delay: Math.min(index * 0.04, 0.3) }}
               >
                 <div
                   data-testid={it.kind === "inbox" ? "inbox-attribution" : "app-attribution"}
@@ -372,10 +395,10 @@ export function ConversationView(props: Props) {
               key={`tool-${call.id}`}
               data-testid={`conv-tool-${call.id}`}
               className="flex w-full justify-start"
-              initial={{ opacity: 0, y: 10, scale: 0.97 }}
-              animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={{ opacity: 0, scale: 0.95, y: -4 }}
-              transition={{ type: "spring", stiffness: 380, damping: 30 }}
+              initial={reduceMotion ? false : { opacity: 0, y: 10, scale: 0.97 }}
+              animate={reduceMotion ? undefined : { opacity: 1, y: 0, scale: 1 }}
+              exit={reduceMotion ? undefined : { opacity: 0, scale: 0.95, y: -4 }}
+              transition={reduceMotion ? { duration: 0 } : { type: "spring", stiffness: 380, damping: 30 }}
             >
               <div
                 className={cn(
@@ -399,7 +422,7 @@ export function ConversationView(props: Props) {
                   className="shrink-0"
                   initial={false}
                   animate={call.status !== "running" ? { scale: 1, opacity: 1 } : { scale: 0, opacity: 0 }}
-                  transition={{ type: "spring", stiffness: 500, damping: 20 }}
+                  transition={reduceMotion ? { duration: 0 } : { type: "spring", stiffness: 500, damping: 20 }}
                 >
                   {call.status === "done" && (
                     <span className="text-green-600 dark:text-green-400">✓</span>
@@ -411,8 +434,8 @@ export function ConversationView(props: Props) {
                 {call.status === "running" && (
                   <motion.span
                     className="shrink-0 text-muted-foreground"
-                    animate={{ opacity: [1, 0.3, 1] }}
-                    transition={{ duration: 1.2, repeat: Infinity, ease: "easeInOut" }}
+                    animate={reduceMotion ? { opacity: 1 } : { opacity: [1, 0.3, 1] }}
+                    transition={reduceMotion ? { duration: 0 } : { duration: 1.2, repeat: Infinity, ease: "easeInOut" }}
                   >
                     ···
                   </motion.span>
@@ -429,15 +452,15 @@ export function ConversationView(props: Props) {
           <motion.div
             key="agent-status"
             className="flex w-full justify-start"
-            initial={{ opacity: 0, y: 8 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -4 }}
-            transition={{ type: "spring", stiffness: 380, damping: 30 }}
+            initial={reduceMotion ? false : { opacity: 0, y: 8 }}
+            animate={reduceMotion ? undefined : { opacity: 1, y: 0 }}
+            exit={reduceMotion ? undefined : { opacity: 0, y: -4 }}
+            transition={reduceMotion ? { duration: 0 } : { type: "spring", stiffness: 380, damping: 30 }}
           >
             <div className="flex items-center gap-2 rounded-2xl px-3 py-2 text-sm font-mono bg-muted/50 text-muted-foreground border border-border/60">
               <motion.span
-                animate={{ opacity: [1, 0.3, 1] }}
-                transition={{ duration: 1.2, repeat: Infinity, ease: "easeInOut" }}
+                animate={reduceMotion ? { opacity: 1 } : { opacity: [1, 0.3, 1] }}
+                transition={reduceMotion ? { duration: 0 } : { duration: 1.2, repeat: Infinity, ease: "easeInOut" }}
               >
                 ✻
               </motion.span>

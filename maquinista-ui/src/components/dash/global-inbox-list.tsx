@@ -66,7 +66,7 @@ function InboxRowItem({ r }: { r: GlobalInboxRow }) {
           ) : (
             <Link
               href={href}
-              className="font-medium hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="inline-flex min-h-11 items-center font-medium hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-0"
             >
               {label}
             </Link>
@@ -106,7 +106,10 @@ function InboxRowItem({ r }: { r: GlobalInboxRow }) {
           <div className="mt-2 flex flex-col gap-2">
             <textarea
               data-testid={`inbox-row-compose-${r.id}`}
-              className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-ring resize-none"
+              aria-label={`Reply to ${label}`}
+              enterKeyHint="send"
+              autoCapitalize="sentences"
+              className="w-full rounded-md border border-input bg-background px-3 py-2 text-base outline-none focus:ring-2 focus:ring-ring resize-none sm:text-sm"
               rows={2}
               placeholder={`Reply to ${label}…`}
               value={text}

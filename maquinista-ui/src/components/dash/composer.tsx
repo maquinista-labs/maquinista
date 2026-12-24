@@ -93,7 +93,10 @@ export function Composer({
         <textarea
           ref={inputRef}
           data-testid="composer-input"
-          className="flex-1 resize-none overflow-hidden rounded-md border border-input bg-background px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-ring"
+          aria-label={`Message ${agentId}`}
+          enterKeyHint="send"
+          autoCapitalize="sentences"
+          className="flex-1 resize-none overflow-hidden rounded-md border border-input bg-background px-3 py-2 text-base outline-none focus:ring-2 focus:ring-ring sm:text-sm"
           placeholder={`Message ${agentId}`}
           value={text}
           rows={1}
