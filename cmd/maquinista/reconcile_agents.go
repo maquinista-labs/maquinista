@@ -22,6 +22,7 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/pipeline"
 	"github.com/maquinista-labs/maquinista/internal/sandbox"
 	"github.com/maquinista-labs/maquinista/internal/state"
+	"github.com/maquinista-labs/maquinista/internal/transcriptcapture"
 )
 
 // respawnBreakerLimit is the number of consecutive failed reconcile respawns
@@ -608,6 +609,14 @@ func stringOrEmpty(p *string) string {
 // sweep on tmux_window missed every VM row and tore down newborn legs as
 // "row gone", causing an infinite respawn churn.
 func sweepRetiredVMLegs(ctx context.Context, pool *pgxpool.Pool, prov sandbox.Provider) {
+	sweepRetiredVMLegsWithCapture(ctx, pool, prov, nil)
+}
+
+// sweepRetiredVMLegsWithCapture is sweepRetiredVMLegs with the ADR-0032
+// transition hook: every leg about to be destroyed (or discarded) is captured
+// host-side FIRST, so the VM-destroy cannot beat the throttled monitor sweep.
+// capture may be nil (flag off / tests).
+func sweepRetiredVMLegsWithCapture(ctx context.Context, pool *pgxpool.Pool, prov sandbox.Provider, capture func(agentID, reason string)) {
 	d, ok := prov.(sandbox.Destroyer)
 	if !ok {
 		return // backend without VM legs (tmux)
@@ -669,11 +678,18 @@ func sweepRetiredVMLegs(ctx context.Context, pool *pgxpool.Pool, prov sandbox.Pr
 			continue // a live (or spawnable) row owns this leg
 		}
 		reason := "row gone"
+		captureReason := "archive"
 		if ok {
 			reason = "row " + r.status
 			if r.stopRequested {
 				reason += ", stop_requested"
 			}
+			captureReason = transcriptcapture.Reason(transcriptcapture.Agent{
+				Status: r.status, StopRequested: r.stopRequested,
+			})
+		}
+		if capture != nil {
+			capture(leg, captureReason)
 		}
 		if hib[leg] {
 			// Terminal row + restorable snapshot: collect BOTH the snapshot

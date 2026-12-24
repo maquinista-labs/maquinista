@@ -14,6 +14,7 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/gateway"
 	"github.com/maquinista-labs/maquinista/internal/gh"
 	"github.com/maquinista-labs/maquinista/internal/pipeline"
+	"github.com/maquinista-labs/maquinista/internal/transcriptcapture"
 	"github.com/spf13/cobra"
 )
 
@@ -248,6 +249,11 @@ func gatewayConfig(pool *pgxpool.Pool, addr string) gateway.Config {
 	if err != nil {
 		log.Printf("gateway: config load failed, respawn will skip substrate teardown: %v", err)
 		return cfg
+	}
+	// ADR-0032: stop/archive transitions capture the host-side transcript
+	// before the leg is torn down. Flag-off makes the hook a no-op.
+	cfg.TranscriptCapture = func(ctx context.Context, agentID, reason string) error {
+		return transcriptcapture.CaptureAgent(ctx, mainCfg, pool, agentID, reason)
 	}
 	prov, perr := sandboxProvider(mainCfg, pool)
 	if perr != nil {

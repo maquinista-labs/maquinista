@@ -54,7 +54,7 @@ maquinista-ui (Next.js)          maquinista-router (operator cookie)
 | GET | `/api/agents/:id/inbox` | List inbox rows (paginated) |
 | GET | `/api/agents/:id/outbox` | List outbox rows (paginated) |
 | GET | `/api/agents/:id/timeline` | Merged inbox+outbox conversation view |
-| GET | `/api/agents/:id/transcripts` | Persisted transcript versions (`transcripts`, ADR-0032; metadata only) |
+| GET | `/api/agents/:id/transcripts` | Persisted transcript versions (`transcripts`, ADR-0032; metadata only, bounded `limit`/`offset` paging) |
 | GET | `/api/agents/:id/transcripts/:tid` | One captured runner session JSONL + metadata |
 | POST | `/api/agents/:id/interrupt` | Send interrupt control message |
 | POST | `/api/agents/:id/kill` | Set `stop_requested=TRUE` |

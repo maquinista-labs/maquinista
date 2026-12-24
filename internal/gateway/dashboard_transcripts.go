@@ -7,9 +7,15 @@ package gateway
 import (
 	"errors"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+)
+
+const (
+	defaultTranscriptPageSize = 20
+	maxTranscriptPageSize     = 100
 )
 
 type dashTranscript struct {
@@ -26,15 +32,30 @@ type dashTranscript struct {
 }
 
 // handleDashAgentTranscripts lists persisted transcript versions for an
-// agent, newest first. Content is deliberately omitted from the list.
+// agent, newest first. Content is deliberately omitted from the list. The
+// list is bounded (ADR-0032 R1): a long-running agent can accumulate hundreds
+// of versions, so the UI pages through them instead of rendering every chip.
 func (s *Server) handleDashAgentTranscripts(w http.ResponseWriter, r *http.Request, _ *Client, id string) error {
+	limit := queryInt(r, "limit", defaultTranscriptPageSize)
+	if limit <= 0 {
+		limit = defaultTranscriptPageSize
+	}
+	if limit > maxTranscriptPageSize {
+		limit = maxTranscriptPageSize
+	}
+	offset := queryInt(r, "offset", 0)
+	if offset < 0 {
+		offset = 0
+	}
+
 	rows, err := s.pool.Query(r.Context(), `
 		SELECT id::text, agent_id, task_id, runner, round, path, byte_size,
 		       sha256, captured_at, capture_reason
 		FROM transcripts
 		WHERE agent_id = $1
 		ORDER BY captured_at DESC, id DESC
-	`, id)
+		LIMIT $2 OFFSET $3
+	`, id, limit+1, offset)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return err
@@ -57,8 +78,29 @@ func (s *Server) handleDashAgentTranscripts(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return err
 	}
-	writeJSON(w, map[string]any{"transcripts": out})
+	hasMore := len(out) > limit
+	if hasMore {
+		out = out[:limit]
+	}
+	writeJSON(w, map[string]any{
+		"transcripts": out,
+		"limit":       limit,
+		"offset":      offset,
+		"has_more":    hasMore,
+	})
 	return nil
+}
+
+func queryInt(r *http.Request, key string, fallback int) int {
+	raw := r.URL.Query().Get(key)
+	if raw == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		return fallback
+	}
+	return n
 }
 
 // handleDashAgentTranscriptContent returns one captured transcript's raw

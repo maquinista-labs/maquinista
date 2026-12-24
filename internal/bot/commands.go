@@ -12,6 +12,7 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/git"
 	"github.com/maquinista-labs/maquinista/internal/state"
 	"github.com/maquinista-labs/maquinista/internal/tmux"
+	"github.com/maquinista-labs/maquinista/internal/transcriptcapture"
 )
 
 // handleCommand routes slash commands.
@@ -292,11 +293,27 @@ func (b *Bot) handleTopicClose(msg *tgbotapi.Message) {
 			}
 		}
 		if pool := b.getPool(); pool != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			_, _ = pool.Exec(ctx, `
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			rows, err := pool.Query(ctx, `
 				UPDATE agents SET status='stopped', last_seen=NOW()
 				WHERE tmux_session=$1 AND tmux_window=$2 AND status <> 'dead'
+				RETURNING id
 			`, b.config.TmuxSessionName, windowID)
+			if err == nil {
+				var stopped []string
+				for rows.Next() {
+					var aid string
+					if rows.Scan(&aid) == nil {
+						stopped = append(stopped, aid)
+					}
+				}
+				rows.Close()
+				for _, aid := range stopped {
+					if err := transcriptcapture.CaptureAgent(ctx, b.config, pool, aid, "stop"); err != nil {
+						log.Printf("handleTopicClose: transcript capture %s: %v", aid, err)
+					}
+				}
+			}
 			cancel()
 		}
 	}
@@ -342,6 +359,8 @@ func (b *Bot) handleTopicClose(msg *tgbotapi.Message) {
 					WHERE id=$1
 				`, aid); err != nil {
 					log.Printf("handleTopicClose: archive agent %s: %v", aid, err)
+				} else if err := transcriptcapture.CaptureAgent(ctx, b.config, pool, aid, "archive"); err != nil {
+					log.Printf("handleTopicClose: transcript capture %s: %v", aid, err)
 				}
 				if _, err := pool.Exec(ctx, `
 					DELETE FROM topic_agent_bindings WHERE agent_id=$1 AND binding_type='owner'

@@ -43,6 +43,7 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/sidecar"
 	"github.com/maquinista-labs/maquinista/internal/state"
 	"github.com/maquinista-labs/maquinista/internal/taskscheduler"
+	"github.com/maquinista-labs/maquinista/internal/transcriptcapture"
 	"github.com/maquinista-labs/maquinista/internal/tmux"
 	"github.com/spf13/cobra"
 )
@@ -246,7 +247,9 @@ func runOrchestratorSupervised(ctx context.Context) error {
 			cancel()
 			// MAQ-335: reap VM legs whose agent row died while the daemon was
 			// away — the boot-time half of the leak sweep.
-			sweepRetiredVMLegs(context.Background(), pool, prov)
+			sweepRetiredVMLegsWithCapture(context.Background(), pool, prov, func(agentID, reason string) {
+				_ = transcriptcapture.CaptureAgent(context.Background(), cfg, pool, agentID, reason)
+			})
 		}
 
 		// ADR-0018 D5: the doctor. A live agents row whose session_id stayed
@@ -334,6 +337,12 @@ func runOrchestratorSupervised(ctx context.Context) error {
 	}
 
 	mon := monitor.New(cfg, b.State(), ms, sink, pool)
+	// ADR-0032: the same host-side capture call backs the monitor sweep and
+	// the terminal-transition hooks (pipeline freeze/egress retires, gateway
+	// stop/archive, sidecar stop). Flag-off makes every call a no-op.
+	pipeline.SetTranscriptCapture(func(ctx context.Context, agentID, reason string) error {
+		return transcriptcapture.CaptureAgent(ctx, cfg, pool, agentID, reason)
+	})
 	mon.AddSource(claudeSrc)
 	mon.AddSource(opencodeSrc)
 	mon.AddSource(openclaudeSrc)
@@ -385,6 +394,9 @@ func runOrchestratorSupervised(ctx context.Context) error {
 		// second sandboxProvider call, and no tmux fallback for an
 		// explicit firecracker backend.)
 		sidecarMgr = sidecar.NewManager(pool, cfg.TmuxSessionName, activeInboxMap.Set, prov)
+		sidecarMgr.CaptureTranscript = func(ctx context.Context, agentID, reason string) error {
+			return transcriptcapture.CaptureAgent(ctx, cfg, pool, agentID, reason)
+		}
 		if n, err := sidecarMgr.Boot(ctx); err != nil {
 			log.Printf("sidecar manager: boot error: %v", err)
 		} else {
@@ -947,7 +959,9 @@ func runDashboardAgentReconcile(ctx context.Context, cfg *config.Config, pool *p
 			// MAQ-335: reap VM legs whose row died since the last tick —
 			// the periodic half of the leak sweep (covers retires that
 			// raced the boot sweep and stop-deleted rows between boots).
-			sweepRetiredVMLegs(ctx, pool, prov)
+			sweepRetiredVMLegsWithCapture(ctx, pool, prov, func(agentID, reason string) {
+				_ = transcriptcapture.CaptureAgent(ctx, cfg, pool, agentID, reason)
+			})
 		}
 	}
 }

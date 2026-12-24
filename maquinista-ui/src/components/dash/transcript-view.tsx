@@ -69,18 +69,33 @@ function Turn({ turn }: { turn: TranscriptTurn }) {
   );
 }
 
+const TRANSCRIPT_PAGE_SIZE = 20;
+
+type TranscriptList = {
+  transcripts: TranscriptMeta[];
+  limit: number;
+  offset: number;
+  has_more: boolean;
+};
+
 export function TranscriptView({ agentId }: { agentId: string }) {
   const [selected, setSelected] = useState<string | null>(null);
+  const [page, setPage] = useState(0);
 
-  const list = useQuery<{ transcripts: TranscriptMeta[] }, Error>({
-    queryKey: ["transcripts", agentId],
+  useEffect(() => {
+    setPage(0);
+  }, [agentId]);
+
+  const list = useQuery<TranscriptList, Error>({
+    queryKey: ["transcripts", agentId, page],
     queryFn: async () => {
+      const offset = page * TRANSCRIPT_PAGE_SIZE;
       const res = await fetch(
-        `/api/agents/${encodeURIComponent(agentId)}/transcripts`,
+        `/api/agents/${encodeURIComponent(agentId)}/transcripts?limit=${TRANSCRIPT_PAGE_SIZE}&offset=${offset}`,
         { cache: "no-store" },
       );
       if (!res.ok) throw new Error(`GET transcripts ${res.status}`);
-      return res.json() as Promise<{ transcripts: TranscriptMeta[] }>;
+      return res.json() as Promise<TranscriptList>;
     },
     refetchInterval: 10_000,
   });
@@ -136,7 +151,7 @@ export function TranscriptView({ agentId }: { agentId: string }) {
 
   return (
     <div data-testid="transcript-view" className="flex flex-col gap-3 py-2">
-      <div className="flex flex-wrap gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         {rows.map((row) => (
           <button
             key={row.id}
@@ -145,7 +160,7 @@ export function TranscriptView({ agentId }: { agentId: string }) {
             aria-pressed={selected === row.id}
             onClick={() => setSelected(row.id)}
             className={cn(
-              "rounded-full border px-3 py-1 text-xs",
+              "min-h-11 rounded-full border px-3 py-2 text-xs",
               selected === row.id
                 ? "border-foreground/40 bg-foreground/10"
                 : "border-border/60 text-muted-foreground hover:text-foreground",
@@ -156,6 +171,31 @@ export function TranscriptView({ agentId }: { agentId: string }) {
           </button>
         ))}
       </div>
+      {(page > 0 || list.data?.has_more) && (
+        <div className="flex items-center justify-between gap-2">
+          <button
+            type="button"
+            data-testid="transcript-newer"
+            disabled={page === 0}
+            onClick={() => setPage((p) => Math.max(0, p - 1))}
+            className="min-h-11 rounded-full border border-border/60 px-4 text-xs text-muted-foreground disabled:opacity-40"
+          >
+            Newer versions
+          </button>
+          <span className="text-[11px] text-muted-foreground">
+            Page {page + 1} · {rows.length} of latest {TRANSCRIPT_PAGE_SIZE} per page
+          </span>
+          <button
+            type="button"
+            data-testid="transcript-older"
+            disabled={!list.data?.has_more}
+            onClick={() => setPage((p) => p + 1)}
+            className="min-h-11 rounded-full border border-border/60 px-4 text-xs text-muted-foreground disabled:opacity-40"
+          >
+            Older versions
+          </button>
+        </div>
+      )}
 
       {detail.isLoading && (
         <p className="py-4 text-center text-sm text-muted-foreground">Loading transcript…</p>

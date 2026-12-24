@@ -358,6 +358,12 @@ func forceChangesRequestedToReady(ctx context.Context, pool *pgxpool.Pool, mCfg 
 	if err := tx.Commit(ctx); err != nil {
 		return false, err
 	}
+	// ADR-0032: the force path retires live fixers directly through
+	// retireAgentRowTx, so capture their transcripts here before the caller
+	// tears the panes down.
+	for _, f := range fixers {
+		captureTranscriptAtTransition(ctx, f.agentID, "stop")
+	}
 	for _, f := range fixers {
 		killReviewerPane(mCfg.SessionName, f.session, f.window, mCfg.KillWindow)
 	}

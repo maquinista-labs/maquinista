@@ -42,6 +42,34 @@ func TestDashboardTranscripts(t *testing.T) {
 		t.Fatal("list must not carry content")
 	}
 
+	// R1: the list is bounded and paged. Seed two more versions and ask for
+	// one per page; the first page must report has_more without leaking the
+	// second row.
+	for i := 0; i < 2; i++ {
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO transcripts (agent_id, runner, path, byte_size, sha256, content, capture_reason)
+			VALUES ('atlas', 'pi', $1, 1, $2, 'x', 'stop')
+		`, "/run/atlas/transcript/p"+string(rune('a'+i))+".jsonl", "sha"+string(rune('a'+i))); err != nil {
+			t.Fatalf("seed extra transcript: %v", err)
+		}
+	}
+	resp, body = doJSON(t, http.MethodGet, srv.URL+"/api/agents/atlas/transcripts?limit=1", token, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("paged list = %d (%v)", resp.StatusCode, body)
+	}
+	paged, _ := body["transcripts"].([]any)
+	if len(paged) != 1 || body["has_more"] != true || body["limit"] != float64(1) {
+		t.Fatalf("paged list = %v; want one row, has_more=true", body)
+	}
+	resp, body = doJSON(t, http.MethodGet, srv.URL+"/api/agents/atlas/transcripts?limit=1&offset=1", token, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("offset list = %d (%v)", resp.StatusCode, body)
+	}
+	paged, _ = body["transcripts"].([]any)
+	if len(paged) != 1 || body["offset"] != float64(1) {
+		t.Fatalf("offset list = %v; want one row at offset 1", body)
+	}
+
 	resp, body = doJSON(t, http.MethodGet, srv.URL+"/api/agents/atlas/transcripts/"+id, token, nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("content = %d (%v)", resp.StatusCode, body)

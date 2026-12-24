@@ -97,7 +97,11 @@ terminal agents (`stopped`, `archived`, `dead`, `failed`, `frozen`, plus
 rows released to `idle` by the done verb — `last_task_id` preserves the
 leg's task association after `task_id` is cleared) and copies every
 host-side transcript file into the `transcripts` table
-(`internal/monitor/capture.go`, migrations 074–075). Sources: the firecracker
+(`internal/transcriptcapture/capture.go`, migrations 074–075). The same
+capture call is wired into the terminal transitions — pipeline freeze/egress
+retires, gateway/CLI/bot stop and archive, sidecar stop, and the reconcile
+VM-destroy sweep — so a destroy cannot beat the throttled monitor sweep
+(which remains the backstop). Sources: the firecracker
 mirror `<RunDir>/<agentID>/transcript/*.jsonl` (and the run dir named by
 the VM handle), claude/openclaude `~/.claude/projects/<project>/<session>.jsonl`,
 pi `$PI_CODING_AGENT_DIR/sessions/<cwd-slug>/<ts>_<uuid>.jsonl`, and
@@ -106,8 +110,9 @@ Capture is host-side only (no guest cooperation, ADR-0021), is idempotent
 per `(agent_id, path, sha256)`, and skips a file that has not grown since
 its last captured version. It no-ops unless
 `MAQUINISTA_TRANSCRIPT_PERSIST=on` (**default off**). The gateway exposes
-`GET /agents/:id/transcripts` + `/:tid` for the UI Transcript view; the
-chat tab remains the inbox/outbox emission log. Compaction/retention is a
+`GET /agents/:id/transcripts` + `/:tid` for the UI Transcript view (the list
+is bounded with `limit`/`offset` paging); the chat tab remains the
+inbox/outbox emission log. Compaction/retention is a
 later ADR; opencode's SQLite session store is an **explicit deferred
 follow-up card** (ADR-0032 §Derived Cards), not part of this implementation.
 

@@ -162,3 +162,81 @@ func TestCaptureTerminalTranscripts_IdleTaskAgent(t *testing.T) {
 		t.Fatalf("capture reason = %q, want leg-end", reason)
 	}
 }
+
+// TestCaptureAtStopTransition_MidWrite is ADR-0032's falsify-first assumption
+// (R3): capture at the stop transition must see the mirror bytes written up to
+// that moment, before the VM/pane teardown can reap the disk. A later flush
+// (the runner's final write) becomes a second version on the next sweep — the
+// stop capture is never silently overwritten.
+func TestCaptureAtStopTransition_MidWrite(t *testing.T) {
+	pool := captureTestPool(t)
+	defer pool.Close()
+	ctx := context.Background()
+
+	const agentID = "reviewer-stop-midwrite"
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO agents (id, tmux_session, tmux_window, status, runner_type)
+		VALUES ($1, 's', $2, 'working', 'pi')
+	`, agentID, agentID); err != nil {
+		t.Fatalf("seed agent: %v", err)
+	}
+
+	runDir := t.TempDir()
+	mirrorDir := filepath.Join(runDir, agentID, "transcript")
+	if err := os.MkdirAll(mirrorDir, 0o755); err != nil {
+		t.Fatalf("mkdir mirror: %v", err)
+	}
+	path := filepath.Join(mirrorDir, "session.jsonl")
+	first := `{"type":"message","message":{"role":"user","content":[{"type":"text","text":"start"}]}}` + "\n"
+	second := `{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"mid-write"}]}}` + "\n"
+	if err := os.WriteFile(path, []byte(first+second), 0o644); err != nil {
+		t.Fatalf("write transcript: %v", err)
+	}
+
+	m := captureTestMonitor(t, pool, runDir, true)
+
+	// The stop transition stamps the row, then captures before teardown.
+	if _, err := pool.Exec(ctx, `
+		UPDATE agents SET status='stopped', stop_requested=TRUE, last_seen=NOW() WHERE id=$1
+	`, agentID); err != nil {
+		t.Fatalf("stop transition: %v", err)
+	}
+	if err := m.CaptureAgentTranscript(ctx, agentID, "stop"); err != nil {
+		t.Fatalf("capture at stop: %v", err)
+	}
+
+	var count int
+	var content []byte
+	var reason string
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*) FROM transcripts WHERE agent_id=$1
+	`, agentID).Scan(&count); err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("stop capture rows = %d; want 1", count)
+	}
+	if err := pool.QueryRow(ctx, `
+		SELECT content, capture_reason FROM transcripts WHERE agent_id=$1
+	`, agentID).Scan(&content, &reason); err != nil {
+		t.Fatalf("read stop row: %v", err)
+	}
+	if string(content) != first+second || reason != "stop" {
+		t.Fatalf("stop capture reason=%q content=%q; want complete mid-write file", reason, string(content))
+	}
+
+	// The runner's final flush after the stop transition is a new version.
+	final := second + `{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"flushed"}]}}` + "\n"
+	if err := os.WriteFile(path, []byte(first+final), 0o644); err != nil {
+		t.Fatalf("append flush: %v", err)
+	}
+	if err := m.CaptureTerminalTranscripts(ctx); err != nil {
+		t.Fatalf("sweep after flush: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM transcripts WHERE agent_id=$1`, agentID).Scan(&count); err != nil {
+		t.Fatalf("count after flush: %v", err)
+	}
+	if count != 2 {
+		t.Fatalf("rows after flush = %d; want 2", count)
+	}
+}
