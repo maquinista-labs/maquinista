@@ -2,8 +2,8 @@
 
 | | |
 |--|--|
-| **Status** | Accepted (2026-12-26, owner decision in chat: "let's persist for now") |
-| **Date** | 2026-12-26 |
+| **Status** | Accepted (2026-12-24, owner decision in chat: "let's persist for now") |
+| **Date** | 2026-12-24 |
 | **Deciders** | Otavio (repo owner) |
 | **Scope** | In: durable storage of runner transcript files, capture at leg end / stop transitions, gateway API for transcript reads, UI transcript view. Out: compaction/retention/size caps (deferred, later ADR), transcript search/indexing, replay tooling, live-stream format changes. |
 | **Depends on** | ADR-0002 (executor port — host-side transcript tailing), ADR-0019/0020 (UI tier zero DB cred; reads only via router→gateway), ADR-0021 (host-bound pipeline — capture must not cross the guest boundary), ADR-0022 (bounded sandbox disk lifetime — the reason transcripts vanish today) |
@@ -45,7 +45,7 @@ the moment the VM disk is reclaimed.
 | B | Persist transcript *paths only* (refs), fetch from box on demand | ~0.5d | rejected: violates the storage law and dangles — VM disk is bounded (ADR-0022); the ref outlives the bytes |
 | C | Upload transcripts through the MAQ-382 artifact seam, treat artifacts as the store | ~1.5d | deferred as transport option: artifact hosting is opt-in and externally hosted; DB stays the record |
 | D | **Chosen:** persist full transcript bytes into Postgres (`transcripts` table) from the existing host-side mirror at leg end / stop transitions, behind `MAQUINISTA_TRANSCRIPT_PERSIST` (default **off**), read back via gateway API + UI view | ~3-4d | chosen: honors the storage law, reuses the capture point that already exists (VMSource mirror input), guest boundary untouched |
-| E | Also solve compaction/retention/size caps now | +2-3d | deferred by owner (2026-12-26): "let's persist for now… I can work on compaction later if it gets too expensive" |
+| E | Also solve compaction/retention/size caps now | +2-3d | deferred by owner (2026-12-24): "let's persist for now… I can work on compaction later if it gets too expensive" |
 
 ## Decision
 
@@ -112,4 +112,4 @@ anchor the turn-end contract uses) before copying.
 - arch/runners.md §Transcript tailing (emission filter — the root cause)
 - arch/dashboard.md §Timeline endpoints (`/api/agents/:id/timeline`)
 - ADR-0022 §disk lifecycle (why transcripts vanish)
-- Operator report 2026-12-26 (UI audit: chat tab shows emission log only)
+- Operator report 2026-12-24 (UI audit: chat tab shows emission log only)
