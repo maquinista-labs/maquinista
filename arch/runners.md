@@ -88,6 +88,15 @@ JSONL output for its runner type:
 Transcript events with `role=assistant` and `contentType∈{text,thinking}`
 are passed to `OutboxWriter`, which appends them to `agent_outbox`.
 
+That filter means `agent_outbox` is an **emission log**, not a transcript:
+tool calls, tool results, and non-assistant turns are never persisted, and
+the session JSONL lives only on the (bounded-lifetime) VM/box disk
+(ADR-0022). Durable persistence of the full session files is decided in
+ADR-0032 (`transcripts` table, host-side capture at leg end / stop
+transitions, `MAQUINISTA_TRANSCRIPT_PERSIST` default off, gateway + UI read
+path) — **not yet implemented**; until it lands, a stopped/reaped leg's
+full conversation is unrecoverable.
+
 **VM mirrors are consumed on persist, not on read (MAQ-443).** A tmux pane's
 scrollback remains re-readable, but a VM mirror is only a byte offset away
 from being permanently skipped. `VMSource` therefore defers its watermark:

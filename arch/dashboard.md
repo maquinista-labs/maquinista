@@ -94,6 +94,28 @@ live in the URL, so the Fleet Pulse tiles are real deep-links: Running opens
 `task_status=review|ready_to_merge`, which joins through `agents.task_id`. SSE
 invalidations refetch only the pages currently in the query cache.
 
+## Dataset boundaries: Inbox badge vs Inbox page; chat timeline vs transcript
+
+Two name collisions have bitten operators; both surfaces are correct in
+isolation but read different datasets:
+
+- **Nav "Inbox" badge vs `/inbox` page.** The badge (`useInboxCount`) counts
+  `agent_inbox` rows in `pending`+`processing` state across all agents — mail
+  queued to agents, most of it already delivered work. The `/inbox` page
+  (`GlobalInboxList` → gateway `/api/inbox`) lists **external trigger
+  signals** (webhook + scheduled-job events) pending/in-flight/failed — a
+  different table, usually empty. A full badge with an empty page is the
+  expected result today; reconciling the two (badge counts what the page
+  shows, or the page gains an agent-mail section) is tracked as a UI bug
+  card.
+- **Agent chat tab vs full model transcript.** The chat tab renders
+  `/api/agents/:id/timeline` — merged `agent_inbox`+`agent_outbox` rows,
+  i.e. the emission log (assistant text/thinking only, per
+  arch/runners.md §Transcript tailing). It does **not** show tool calls or
+  other model turns; those live in the runner session JSONL and are not
+  persisted. Full-conversation persistence is decided in ADR-0032; until
+  implemented, a stopped/frozen leg's model interaction is unrecoverable.
+
 ## Web channels and DMs (ADR-0012 F-1 / F-2 / S-3a)
 
 The dashboard ships the web chat surface: `/channels` is the directory +
