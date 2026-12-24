@@ -31,9 +31,9 @@ function Turn({ turn }: { turn: TranscriptTurn }) {
       data-testid="transcript-turn"
       className={cn(
         "rounded-lg border p-3 text-sm",
-        turn.kind === "user" && "border-sky-500/30 bg-sky-500/5",
+        turn.kind === "user" && "border-primary/30 bg-primary/5",
         turn.kind === "assistant" && "border-border/60 bg-card",
-        turn.kind === "thinking" && "border-amber-500/30 bg-amber-500/5",
+        turn.kind === "thinking" && "border-border/60 bg-muted/30",
         isTool && "border-border/40 bg-muted/30",
         turn.kind === "meta" && "border-border/40 bg-transparent",
       )}

@@ -81,4 +81,45 @@ describe("parseTranscript", () => {
     ]);
     expect(turns[2].kind).toBe("result");
   });
+
+  it("renders brisar-bridge flat message lines", () => {
+    const raw = [
+      JSON.stringify({
+        type: "session",
+        session_id: "b1",
+        agent_id: "tenant-1",
+        timestamp: "2026-12-24T10:00:00Z",
+      }),
+      JSON.stringify({
+        type: "message",
+        seq: 1,
+        role: "system",
+        text: "persona marker",
+        timestamp: "2026-12-24T10:00:01Z",
+      }),
+      JSON.stringify({
+        type: "message",
+        seq: 2,
+        role: "user",
+        text: "hello",
+        timestamp: "2026-12-24T10:00:02Z",
+      }),
+      JSON.stringify({
+        type: "message",
+        seq: 3,
+        role: "assistant",
+        text: "hi there",
+        timestamp: "2026-12-24T10:00:03Z",
+      }),
+    ].join("\n");
+
+    const turns = parseTranscript(raw);
+    expect(turns.map((t) => t.kind)).toEqual(["meta", "user", "assistant"]);
+    expect(turns.map((t) => t.role)).toEqual([
+      "system",
+      "user",
+      "assistant",
+    ]);
+    expect(turns[2].text).toBe("hi there");
+  });
 });

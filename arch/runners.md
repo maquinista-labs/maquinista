@@ -94,9 +94,10 @@ session JSONL lives only on the (bounded-lifetime) VM/box disk (ADR-0022).
 
 **ADR-0032 transcript persistence (implemented).** The monitor also sweeps
 terminal agents (`stopped`, `archived`, `dead`, `failed`, `frozen`, plus
-pipeline-role rows released to `idle` by the done verb) and copies every
+rows released to `idle` by the done verb — `last_task_id` preserves the
+leg's task association after `task_id` is cleared) and copies every
 host-side transcript file into the `transcripts` table
-(`internal/monitor/capture.go`, migration 074). Sources: the firecracker
+(`internal/monitor/capture.go`, migrations 074–075). Sources: the firecracker
 mirror `<RunDir>/<agentID>/transcript/*.jsonl` (and the run dir named by
 the VM handle), claude/openclaude `~/.claude/projects/<project>/<session>.jsonl`,
 pi `$PI_CODING_AGENT_DIR/sessions/<cwd-slug>/<ts>_<uuid>.jsonl`, and
@@ -107,7 +108,8 @@ its last captured version. It no-ops unless
 `MAQUINISTA_TRANSCRIPT_PERSIST=on` (**default off**). The gateway exposes
 `GET /agents/:id/transcripts` + `/:tid` for the UI Transcript view; the
 chat tab remains the inbox/outbox emission log. Compaction/retention is a
-later ADR; opencode's SQLite session store is not yet captured.
+later ADR; opencode's SQLite session store is an **explicit deferred
+follow-up card** (ADR-0032 §Derived Cards), not part of this implementation.
 
 **VM mirrors are consumed on persist, not on read (MAQ-443).** A tmux pane's
 scrollback remains re-readable, but a VM mirror is only a byte offset away

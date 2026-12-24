@@ -70,6 +70,18 @@ func TestMarkDone_PipelineTaskGoesToReview(t *testing.T) {
 	if agentID != "agent-1" {
 		t.Fatalf("result author = %q, want agent-1", agentID)
 	}
+
+	// The release preserves the leg's task association for transcript
+	// capture even though task_id itself is cleared.
+	var lastTaskID string
+	if err := pool.QueryRow(context.Background(), `
+		SELECT COALESCE(last_task_id, '') FROM agents WHERE id = 'agent-1'
+	`).Scan(&lastTaskID); err != nil {
+		t.Fatalf("caller task association: %v", err)
+	}
+	if lastTaskID != "pipe-1" {
+		t.Fatalf("last_task_id = %q, want pipe-1", lastTaskID)
+	}
 }
 
 // TestMarkDone_RetiresStaleTaskAgents (MAQ-437): done is a terminal resolve

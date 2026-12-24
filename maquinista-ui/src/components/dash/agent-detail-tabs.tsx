@@ -46,20 +46,43 @@ export function AgentDetailTabs({ agentId }: { agentId: string }) {
 
   return (
     <Tabs defaultValue={initial} className="w-full">
-      <TabsList data-testid="agent-detail-tabs" className="grid grid-cols-5">
-        <TabsTrigger data-testid="tab-conversation" value="conversation">
+      <TabsList
+        data-testid="agent-detail-tabs"
+        className="grid w-full grid-cols-3 gap-1 group-data-horizontal/tabs:h-auto sm:grid-cols-5"
+      >
+        <TabsTrigger
+          data-testid="tab-conversation"
+          value="conversation"
+          className="min-h-11 sm:min-h-0"
+        >
           Chat
         </TabsTrigger>
-        <TabsTrigger data-testid="tab-transcript" value="transcript">
+        <TabsTrigger
+          data-testid="tab-transcript"
+          value="transcript"
+          className="min-h-11 sm:min-h-0"
+        >
           Transcript
         </TabsTrigger>
-        <TabsTrigger data-testid="tab-workspaces" value="workspaces">
+        <TabsTrigger
+          data-testid="tab-workspaces"
+          value="workspaces"
+          className="min-h-11 sm:min-h-0"
+        >
           Workspaces
         </TabsTrigger>
-        <TabsTrigger data-testid="tab-vm" value="vm">
+        <TabsTrigger
+          data-testid="tab-vm"
+          value="vm"
+          className="min-h-11 sm:min-h-0"
+        >
           VM
         </TabsTrigger>
-        <TabsTrigger data-testid="tab-artifacts" value="artifacts">
+        <TabsTrigger
+          data-testid="tab-artifacts"
+          value="artifacts"
+          className="min-h-11 sm:min-h-0"
+        >
           Artifacts
         </TabsTrigger>
       </TabsList>

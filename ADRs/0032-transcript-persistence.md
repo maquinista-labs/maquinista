@@ -56,8 +56,10 @@ the moment the VM disk is reclaimed.
    Postgres. No guest-side cooperation, no new guest API: ADR-0021 boundary
    respected. Capture is idempotent per (agent_id, path, sha256).
 2. **Storage.** New `transcripts` table, one row per session file:
-   `agent_id`, `task_id` (nullable), `runner` (claude/pi/opencode/…),
-   `round`, `path`, `byte_size`, `sha256`, `content bytea`, `captured_at`,
+   `agent_id`, `task_id` (nullable), `runner` (claude/pi/brisar-bridge; the
+   `opencode` session store is explicitly deferred to a follow-up card, not
+   captured by this implementation), `round`, `path`, `byte_size`, `sha256`,
+   `content bytea`, `captured_at`,
    `capture_reason` (leg-end | stop | freeze | archive | manual). The schema
    lands with a migration + `arch/database.md` catalog entry per the
    doc-drift gate. Compaction, retention, and size caps are **explicitly out
@@ -82,6 +84,11 @@ the moment the VM disk is reclaimed.
 - Transcript persistence implementation (capture hook + `transcripts` table +
   gateway endpoints + UI transcript view) — filed as a Linear card gated on
   this ADR's PR merging, `MAQUINISTA_TRANSCRIPT_PERSIST` default off.
+- **Deferred follow-up card:** capture OpenCode's SQLite session store. It is
+  named in this ADR only as a future runner format; the current
+  implementation captures claude/openclaude, pi, and brisar-bridge. Until
+  that card lands, `arch/runners.md` must keep flagging OpenCode as not
+  captured.
 
 ## Effort Estimate
 

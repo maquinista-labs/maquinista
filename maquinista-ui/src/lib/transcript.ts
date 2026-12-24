@@ -103,6 +103,20 @@ function lineToTurns(line: string, index: number): TranscriptTurn[] {
   let role = asString(obj.type);
   let content: unknown = message?.content;
   if (role === "message" && message) role = asString(message.role);
+  // brisar-bridge writes flat {type:"message", role, text} entries with no
+  // nested message object (including role:"system" persona markers).
+  if (!message && obj.type === "message" && typeof obj.text === "string") {
+    const bridgeRole = asString(obj.role) || "message";
+    const text = asString(obj.text);
+    if (!text.trim()) return [];
+    const kind: TranscriptTurn["kind"] =
+      bridgeRole === "assistant"
+        ? "assistant"
+        : bridgeRole === "user"
+          ? "user"
+          : "meta";
+    return [{ id: sourceID, kind, role: bridgeRole, text, at }];
+  }
   if (!message && obj.type !== "user" && obj.type !== "assistant") {
     if (obj.type === "summary") {
       const summary = asString(obj.summary);

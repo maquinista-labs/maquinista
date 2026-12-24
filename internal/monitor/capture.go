@@ -66,18 +66,21 @@ func (m *Monitor) CaptureTerminalTranscripts(ctx context.Context) error {
 		return nil
 	}
 	rows, err := m.pool.Query(ctx, `
-		SELECT id, COALESCE(task_id,''), COALESCE(runner_type,''), spawned_round,
-		       COALESCE(status,''), COALESCE(tmux_window,''),
-		       COALESCE(session_id,''), COALESCE(cwd,''), COALESCE(window_name,''),
+		SELECT id, COALESCE(task_id, last_task_id, ''), COALESCE(runner_type, ''), spawned_round,
+		       COALESCE(status, ''), COALESCE(tmux_window, ''),
+		       COALESCE(session_id, ''), COALESCE(cwd, ''), COALESCE(window_name, ''),
 		       started_at, stop_requested
 		FROM agents
 		WHERE status IN ('stopped','archived','dead','failed','frozen')
-		   -- A pipeline leg that completed via the done verb is released to
-		   -- idle (db.MarkDone), not dead: that IS a leg end. Persistent
-		   -- user agents idle between turns and are only captured when they
-		   -- stop/archive.
-		   OR (status = 'idle' AND role IN
-		       ('reviewer','fixer','merger','implementor','implementer','healer'))
+		   -- A task leg that completed via the done verb is released to idle
+		   -- (db.MarkDone/RecordFailure): last_task_id snapshots the association
+		   -- before task_id is cleared, and that IS a leg end. Ordinary
+		   -- executor rows are covered by the same condition. Persistent user
+		   -- agents idle between turns have no last_task_id and are only
+		   -- captured when they stop/archive.
+		   OR (status = 'idle' AND
+		       (last_task_id IS NOT NULL OR role IN
+		        ('reviewer','fixer','merger','implementor','implementer','healer')))
 		   -- A stop request may race the pane teardown; capture here as well
 		   -- as on the later stopped transition (a grown file adds one row).
 		   OR stop_requested = TRUE
