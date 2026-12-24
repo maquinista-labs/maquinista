@@ -54,6 +54,24 @@ index 1..2 100644
 	}
 }
 
+func TestReplayDiff_ReadAllWithoutComparison(t *testing.T) {
+	diff := `diff --git a/foo_test.go b/foo_test.go
+--- a/foo_test.go
++++ b/foo_test.go
+@@ -1,2 +1,6 @@
+ package foo
++
++func TestReads(t *testing.T) {
++	data, _ := io.ReadAll(r)
++	t.Log(string(data))
++}
+`
+	r := ReplayDiff(diff)
+	if !hasRule(r, "D3a") {
+		t.Fatalf("hits=%v, want D3a for io.ReadAll without comparison", hitRules(r))
+	}
+}
+
 func TestReplayDiff_ReadWithComparisonIsClean(t *testing.T) {
 	diff := `diff --git a/foo_test.go b/foo_test.go
 --- a/foo_test.go
@@ -112,6 +130,36 @@ func TestReplayDiff_AssertionRemoval(t *testing.T) {
 	}
 	if r.Hits[0].File != "foo_test.go" {
 		t.Fatalf("hit file=%q, want foo_test.go", r.Hits[0].File)
+	}
+}
+
+func TestReplayDiff_TestDeclarationRemoval(t *testing.T) {
+	diff := `diff --git a/foo_test.go b/foo_test.go
+--- a/foo_test.go
++++ b/foo_test.go
+@@ -1,4 +1,1 @@
+ package foo
+-func TestWitness(t *testing.T) {
+-	t.Log("removed")
+-}
+`
+	r := ReplayDiff(diff)
+	if !hasRule(r, "D4") {
+		t.Fatalf("hits=%v, want D4 for a deleted test declaration", hitRules(r))
+	}
+}
+
+func TestReplayDiff_TestRenameIsNotRemoval(t *testing.T) {
+	diff := `diff --git a/foo_test.go b/foo_test.go
+--- a/foo_test.go
++++ b/foo_test.go
+@@ -1,1 +1,1 @@
+-func TestOld(t *testing.T) {
++func TestNew(t *testing.T) {
+`
+	r := ReplayDiff(diff)
+	if hasRule(r, "D4") {
+		t.Fatalf("hits=%v, want no D4 when a test is only renamed", hitRules(r))
 	}
 }
 

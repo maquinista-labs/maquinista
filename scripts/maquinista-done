@@ -41,7 +41,12 @@ shadow_done_verdict() {
   local wt dirty head pr_head claim_epoch fix_epoch episode commit_epoch verdict bypass content
   wt=$(psql "$DB" -t -A -c "SELECT COALESCE(worktree_path,'') FROM tasks WHERE id='$TASK_ID'" 2>/dev/null || true)
   [ -z "$wt" ] && return 0
-  dirty=$(git -C "$wt" status --porcelain --untracked-files=no 2>/dev/null || true)
+  # Keep only the path (porcelain v1 is `XY SP PATH`); for a rename/copy
+  # report the destination. The summary names these files to a human, so a
+  # leading status column would be noise.
+  dirty=$(git -C "$wt" status --porcelain --untracked-files=no 2>/dev/null \
+    | awk '{ path=substr($0,4); if (substr($0,1,2) ~ /[RC]/) sub(/.* -> /,"",path); print path }' \
+    || true)
   verdict=clean
   bypass=""
   head=""

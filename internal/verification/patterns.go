@@ -174,7 +174,7 @@ func isTestFile(file string) bool {
 var (
 	// File-read call families. Deliberately only the common, exact API names:
 	// a broad "read" regexp would hit unrelated method names.
-	readCallRe = regexp.MustCompile(`(?:os\.ReadFile|ioutil\.ReadFile|ReadFileSync|readFileSync|fs\.readFile|\.read_text\s*\(|\bread_text\s*\(|\bPath\([^)]*\)\.read_text\s*\(|\bopen\s*\(\s*[^)]*\)\s*\.read\s*\(|\bfile\.read\s*\(|\bFiles\.read\s*\()`)
+	readCallRe = regexp.MustCompile(`(?:os\.ReadFile|ioutil\.ReadFile|io\.ReadAll|ioutil\.ReadAll|ReadFileSync|readFileSync|fs\.readFile|fs\.promises\.readFile|\breadFile\s*\(|\.read_text\s*\(|\bread_text\s*\(|\bPath\([^)]*\)\.read_text\s*\(|\bopen\s*\(\s*[^)]*\)\s*\.read\s*\(|\bfile\.read\s*\(|\bFiles\.read\s*\()`)
 	// Assignment that captures the read into a named value. Group 1 is the
 	// variable (Go's `data, err :=` and JS/Python's `data =` both work).
 	readAssignRe = regexp.MustCompile(`(?m)^\s*(?:const|let|var)?\s*([A-Za-z_][A-Za-z0-9_]*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*)?)\s*(?:=|:=)\s*.*` + readCallRe.String())
@@ -327,6 +327,13 @@ func splitArgs(s string) []string {
 	return parts
 }
 
+// isWitnessLine reports whether a test-file line is an assertion or a test
+// declaration. D4 counts both: deleting a whole test (even one whose body
+// only logs) removes the witness just as deleting its assertion does.
+func isWitnessLine(text string) bool {
+	return assertionLineRe.MatchString(text) || testDeclRe.MatchString(text)
+}
+
 // detectAssertionRemoval compares removed vs added witness lines per test
 // file. It deliberately does not try to prove semantic equivalence: a
 // deletion-heavy diff is a *candidate* for D4, and the shadow report names
@@ -336,12 +343,12 @@ func detectAssertionRemoval(added, removed []diffLine) []PatternHit {
 	addedCount := map[string]int{}
 	removedLines := map[string][]diffLine{}
 	for _, l := range added {
-		if isTestFile(l.File) && assertionLineRe.MatchString(l.Text) {
+		if isTestFile(l.File) && isWitnessLine(l.Text) {
 			addedCount[l.File]++
 		}
 	}
 	for _, l := range removed {
-		if isTestFile(l.File) && assertionLineRe.MatchString(l.Text) {
+		if isTestFile(l.File) && isWitnessLine(l.Text) {
 			removedLines[l.File] = append(removedLines[l.File], l)
 		}
 	}
