@@ -511,6 +511,10 @@ func ClaimByID(pool *pgxpool.Pool, taskID, agentID string) (*Task, error) {
 // every VM instance id) is bare.
 func MarkDone(pool *pgxpool.Pool, taskID, agentID, summary string) error {
 	ctx := context.Background()
+	// ADR-0031 VG-2 shadow mode: log the hypothetical D1 verdict before the
+	// guarded transition. This is purely observational — the transition below
+	// is unchanged and never consults the verdict.
+	ShadowDoneCheck(ctx, pool, taskID, agentID)
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("beginning done tx: %w", err)

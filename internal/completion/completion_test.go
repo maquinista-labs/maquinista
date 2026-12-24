@@ -4,6 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -353,5 +357,62 @@ func TestLedger_FIFOEviction(t *testing.T) {
 	}
 	if len(l.seen) != 2 {
 		t.Fatalf("ledger size = %d, want cap 2", len(l.seen))
+	}
+}
+
+// TestHandleLine_Done_LogsShadowVerdictWithoutChangingBehavior — ADR-0031
+// VG-2: a dirty worktree produces a `shadow_done` result but the guarded
+// transition still lands exactly as before.
+func TestHandleLine_Done_LogsShadowVerdictWithoutChangingBehavior(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	pool := testPool(t)
+	h := NewHandler(pool)
+	seedTicketTask(t, pool, "mtask-shadow", "@impl-shadow-r1")
+	seedAgent(t, pool, "impl-shadow-r1")
+
+	wt := t.TempDir()
+	runGit := func(args ...string) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = wt
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %s: %v", args, string(out), err)
+		}
+	}
+	runGit("init", "-q")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+	if err := os.WriteFile(filepath.Join(wt, "tracked.txt"), []byte("base\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "tracked.txt")
+	runGit("commit", "-q", "-m", "base")
+	if err := os.WriteFile(filepath.Join(wt, "tracked.txt"), []byte("dirty\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(context.Background(),
+		`UPDATE tasks SET worktree_path=$2 WHERE id=$1`, "mtask-shadow", wt); err != nil {
+		t.Fatalf("set worktree: %v", err)
+	}
+
+	ack := ackOf(t, h.HandleLine("impl-shadow-r1", doneLine("mtask-shadow", "proof", "", 1)))
+	if !ack.OK || ack.Status != "review" {
+		t.Fatalf("ack = %+v, want ok status=review", ack)
+	}
+	if status, _, _ := taskState(t, pool, "mtask-shadow"); status != "review" {
+		t.Fatalf("status = %s, want review", status)
+	}
+	if contextRows(t, pool, "mtask-shadow", "shadow_done") != 1 {
+		t.Fatal("want exactly one shadow_done row")
+	}
+	var content string
+	if err := pool.QueryRow(context.Background(), `
+		SELECT content FROM task_context WHERE task_id='mtask-shadow' AND kind='shadow_done'
+	`).Scan(&content); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(content, `"verdict":"would_refuse"`) || !strings.Contains(content, `"tracked.txt"`) {
+		t.Fatalf("shadow content = %s, want would_refuse with dirty file", content)
 	}
 }

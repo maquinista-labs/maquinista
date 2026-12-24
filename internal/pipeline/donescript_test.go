@@ -235,3 +235,70 @@ func TestDoneScript_RetiresTerminalAgents(t *testing.T) {
 	})
 
 }
+
+// ADR-0031 VG-2: the pane route records the same shadow verdict as the Go
+// sink, and the guarded transition still lands (log-only).
+func TestDoneScript_LogsShadowVerdict(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not installed")
+	}
+	if _, err := exec.LookPath("psql"); err != nil {
+		t.Skip("psql not installed (the pane completion route shells out to it)")
+	}
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	pool, dsn := testPoolDSN(t)
+	script, err := filepath.Abs("../../scripts/maquinista-done")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wt := t.TempDir()
+	runGit := func(args ...string) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = wt
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %s: %v", args, string(out), err)
+		}
+	}
+	runGit("init", "-q")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+	if err := os.WriteFile(filepath.Join(wt, "tracked.txt"), []byte("base\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "tracked.txt")
+	runGit("commit", "-q", "-m", "base")
+	if err := os.WriteFile(filepath.Join(wt, "tracked.txt"), []byte("dirty\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	execOK(t, pool, `
+		INSERT INTO tasks (id, title, status, claimed_by, metadata, worktree_path, attempt, max_attempts)
+		VALUES ('ds-shadow', 'done script shadow', 'claimed', 'caller-shadow',
+		        '{"ticket_issue_id":"uuid-ds-shadow"}'::jsonb, $1, 1, 3)
+	`, wt)
+	execOK(t, pool, `
+		INSERT INTO agents (id, tmux_session, tmux_window, role, task_id, status,
+		                    runner_type, started_at, last_seen, stop_requested)
+		VALUES ('caller-shadow', 'sess', 'caller-shadow', 'implementor', NULL, 'working',
+		        'pi', NOW(), NOW(), FALSE)
+	`)
+
+	if err := runDoneScript(t, script, dsn, "ds-shadow", "caller-shadow", "true"); err != nil {
+		t.Fatalf("script success branch: %v", err)
+	}
+	if got := taskCol(t, pool, "ds-shadow", "status"); got != "review" {
+		t.Errorf("task status = %q, want review (shadow must not change behavior)", got)
+	}
+	var n int
+	if err := pool.QueryRow(context.Background(), `
+		SELECT COUNT(*) FROM task_context WHERE task_id='ds-shadow' AND kind='shadow_done'
+	`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Errorf("shadow_done rows = %d, want 1", n)
+	}
+}
