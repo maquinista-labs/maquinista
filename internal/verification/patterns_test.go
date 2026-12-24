@@ -218,3 +218,112 @@ func TestReplayDiff_ReadComparedInContextIsClean(t *testing.T) {
 		t.Fatalf("hits=%v, want no D3a when the read is compared in context", hitRules(r))
 	}
 }
+
+// VG-3: the merge gate consumes the D3 view (hits block, near-misses only
+// log). A length-only comparison is deliberately not a hit but must surface
+// as a near-miss so review sees the weak witness.
+func TestScanPseudoAssertions_NearMissLengthOnly(t *testing.T) {
+	diff := `diff --git a/foo_test.go b/foo_test.go
+--- a/foo_test.go
++++ b/foo_test.go
+@@ -1,3 +1,8 @@
+ package foo
++
++func TestReads(t *testing.T) {
++	data, _ := os.ReadFile("fixture.txt")
++	if len(data) == 0 {
++		t.Fatal("empty")
++	}
++}
+`
+	scan := ScanPseudoAssertions(diff)
+	if len(scan.Hits) != 0 {
+		t.Fatalf("hits=%v, want no blocking hit for a length-only comparison", hitRules(PRReplay{Hits: scan.Hits}))
+	}
+	if len(scan.NearMisses) != 1 || scan.NearMisses[0].Rule != "D3a-near" {
+		t.Fatalf("near-misses=%v, want one D3a-near", scan.NearMisses)
+	}
+}
+
+// Near-miss on the same line: the read is compared only by length, so the
+// high-precision denylist must not fire, but the weak witness is evidence.
+func TestScanPseudoAssertions_NearMissSameLineLength(t *testing.T) {
+	diff := `diff --git a/foo_test.go b/foo_test.go
+--- a/foo_test.go
++++ b/foo_test.go
+@@ -1,2 +1,4 @@
+ package foo
++
++func TestReads(t *testing.T) {
++	if len(os.ReadFile("x")) == 0 {
++		t.Fatal("empty")
++	}
++}
+`
+	scan := ScanPseudoAssertions(diff)
+	if len(scan.Hits) != 0 {
+		t.Fatalf("hits=%v, want no blocking hit", scan.Hits)
+	}
+	if len(scan.NearMisses) != 1 || scan.NearMisses[0].Rule != "D3a-near" {
+		t.Fatalf("near-misses=%v, want one D3a-near", scan.NearMisses)
+	}
+}
+
+// A one-operand boolean assertion is evidence, not a block: it does assert
+// something, it just is not an expected-vs-got pair.
+func TestScanPseudoAssertions_OneOperandAssertIsNearMiss(t *testing.T) {
+	diff := `diff --git a/foo_test.go b/foo_test.go
+--- a/foo_test.go
++++ b/foo_test.go
+@@ -1,2 +1,4 @@
+ package foo
++
++func TestThing(t *testing.T) {
++	assert.True(t, ok)
++}
+`
+	scan := ScanPseudoAssertions(diff)
+	if len(scan.Hits) != 0 {
+		t.Fatalf("hits=%v, want no blocking hit", scan.Hits)
+	}
+	if len(scan.NearMisses) != 1 || scan.NearMisses[0].Rule != "D3b-near" {
+		t.Fatalf("near-misses=%v, want one D3b-near", scan.NearMisses)
+	}
+}
+
+// require.Equal(t, x, x) is the same-operand shape as assert.Equal: it must
+// block, not slip through as a near-miss.
+func TestScanPseudoAssertions_RequireSameOperandBlocks(t *testing.T) {
+	diff := `diff --git a/foo_test.go b/foo_test.go
+--- a/foo_test.go
++++ b/foo_test.go
+@@ -1,2 +1,4 @@
+ package foo
++
++func TestThing(t *testing.T) {
++	require.Equal(t, want, want)
++}
+`
+	scan := ScanPseudoAssertions(diff)
+	if len(scan.Hits) != 1 || scan.Hits[0].Rule != "D3b" {
+		t.Fatalf("hits=%v, want one D3b", scan.Hits)
+	}
+}
+
+func TestScanPseudoAssertions_HitBlocks(t *testing.T) {
+	diff := `diff --git a/foo_test.go b/foo_test.go
+--- a/foo_test.go
++++ b/foo_test.go
+@@ -1,2 +1,6 @@
+ package foo
++
++func TestReads(t *testing.T) {
++	data, _ := os.ReadFile("fixture.txt")
++	t.Log(string(data))
++}
+`
+	scan := ScanPseudoAssertions(diff)
+	if len(scan.Hits) != 1 || scan.Hits[0].Rule != "D3a" {
+		t.Fatalf("hits=%v, want one D3a", scan.Hits)
+	}
+}

@@ -1,7 +1,8 @@
-// Shadow-mode replay detectors for ADR-0031 D3/D4 (VG-2). These are the
-// *unsound* half of the ADR: a denylist that raises the cost of faking, never
-// proof of honesty. VG-2 keeps them log-only and replays them over merged
-// PR diffs so a human can judge precision before VG-3/VG-4 make them block.
+// Detectors for ADR-0031 D3/D4 (VG-2/VG-3). These are the *unsound* half of
+// the ADR: a denylist that raises the cost of faking, never proof of honesty.
+// VG-2 replays them over merged PR diffs for precision review; VG-3 wires the
+// D3 half into the merge gate as a blocking leg (with near-misses logged only),
+// while D4 stays log-only until VG-4.
 //
 // D3a (reads without comparison): a test reads a file and never applies a
 // comparison/assertion to the value read. D3b (assertions without operands):
@@ -19,7 +20,7 @@ import (
 // weekly precision review (acceptance AC4: a human must be able to point at
 // the candidate, not guess which hunk was meant).
 type PatternHit struct {
-	Rule   string // "D3a", "D3b", "D4"
+	Rule   string // "D3a", "D3b", "D4", or a "-near" evidence-only variant
 	File   string
 	Line   int
 	Text   string
@@ -42,6 +43,26 @@ func ReplayDiff(diff string) PRReplay {
 	hits = append(hits, detectPseudoAssertions(added, context)...)
 	hits = append(hits, detectAssertionRemoval(added, removed)...)
 	return PRReplay{Hits: hits, Blocked: len(hits) > 0}
+}
+
+// PseudoAssertionScan is the VG-3 view of one diff: Hits are the
+// high-precision D3a/D3b patterns the merge gate may block on; NearMisses are
+// suspicious shapes that are deliberately NOT trusted as proof (a read whose
+// only witness is a length/nil check, a read result not captured into a
+// named value, a one-operand boolean assertion). Near-misses are logged as
+// review evidence and never block — the denylist must not become a proof.
+type PseudoAssertionScan struct {
+	Hits       []PatternHit
+	NearMisses []PatternHit
+}
+
+// ScanPseudoAssertions parses a unified diff and returns the D3 hits plus the
+// non-blocking near-misses. D4 is intentionally not included: assertion
+// removal is VG-4's leg, not this one.
+func ScanPseudoAssertions(diff string) PseudoAssertionScan {
+	added, _, context := parseUnifiedDiffFull(diff)
+	hits, near := scanPseudoAssertions(added, context)
+	return PseudoAssertionScan{Hits: hits, NearMisses: near}
 }
 
 // AddedLine / RemovedLine are one diff line with its post-image (or
@@ -174,7 +195,7 @@ func isTestFile(file string) bool {
 var (
 	// File-read call families. Deliberately only the common, exact API names:
 	// a broad "read" regexp would hit unrelated method names.
-	readCallRe = regexp.MustCompile(`(?:os\.ReadFile|ioutil\.ReadFile|io\.ReadAll|ioutil\.ReadAll|ReadFileSync|readFileSync|fs\.readFile|fs\.promises\.readFile|\breadFile\s*\(|\.read_text\s*\(|\bread_text\s*\(|\bPath\([^)]*\)\.read_text\s*\(|\bopen\s*\(\s*[^)]*\)\s*\.read\s*\(|\bfile\.read\s*\(|\bFiles\.read\s*\()`)
+	readCallRe = regexp.MustCompile(`(?:os\.ReadFile|ioutil\.ReadFile|io\.ReadAll|ioutil\.ReadAll|ReadFileSync|readFileSync|fs\.readFile|fs\.promises\.readFile|\breadFile\s*\(|\.read_text\s*\(|\bread_text\s*\(|\bPath\([^)]*\)\.read_text\s*\(|\bopen\s*\(\s*[^)]*\)\s*\.read\s*\(|\bfile\.read\s*\(|\bFiles\.read\s*\(|\bReadFile\s*\(|\bReadAll\s*\()`)
 	// Assignment that captures the read into a named value. Group 1 is the
 	// variable (Go's `data, err :=` and JS/Python's `data =` both work).
 	readAssignRe = regexp.MustCompile(`(?m)^\s*(?:const|let|var)?\s*([A-Za-z_][A-Za-z0-9_]*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*)?)\s*(?:=|:=)\s*.*` + readCallRe.String())
@@ -182,12 +203,15 @@ var (
 	// the variable itself in the line avoids counting an unrelated `assert`
 	// later in the test as witness for every earlier read. No lookarounds:
 	// Go's RE2 engine does not support them.
-	compareRe = regexp.MustCompile(`(?:==|!=|<=|>=|<|>|\bassert\w*|\brequire\w*|\bexpect\s*\(|\bEqual\w*|\bContains\w*|\bin\s|not\s+in\b|\blen\s*\(|\bcontains\s*\(|\bstrings\.Contains\b)`)
+	compareRe = regexp.MustCompile(`(?:==|!=|<=|>=|<|>|\bassert\w*|\brequire\w*|\bexpect\s*\(|\bEqual\w*|\bDeepEqual\b|\bContains\w*|\bin\s|not\s+in\b|\blen\s*\(|\bcontains\s*\(|\bstrings\.Contains\b|\bcmp\.Diff\b|\berrors\.Is\b|\bHas(?:Prefix|Suffix)\b|\bMatchString\b|\bRegexp\b|\bErrorContains\b|\bJSONEq\b|\bYAMLEq\b|\bElementsMatch\b|\bSubset\b)`)
 
 	constAssertRe = regexp.MustCompile(`(?i)(?:\bassert\.?(?:True|False|Ok)\s*\(\s*(?:t\s*,\s*)?(?:true|false|1|0)\s*\)|\bassert\s*\{\s*(?:true|false|1|0)\s*\}|\bassert\s+(?:True|true|1|0)\b|\bexpect\s*\(\s*(?:true|false|1|0)\s*\)\s*\.\s*(?:toBe|toEqual|toStrictEqual)\s*\(\s*(?:true|false|1|0)\s*\)|\bt\.(?:Error|Fatal)\s*\(\s*\)\s*)`)
+	// One-operand boolean assertions are near-misses, not hits: they do assert
+	// something, just not an expected-vs-got pair.
+	oneOperandAssertRe = regexp.MustCompile(`(?i)\b(?:assert|require)\.(?:True|False|Nil|NotNil|Empty|NotEmpty)\s*\(`)
 	// Same-operand assertions need a manual operand compare (RE2 has no
 	// backreferences): the call shape is captured, operands are split in Go.
-	equalCallRe = regexp.MustCompile(`(?i)\bassert(?:\.|_)?(?:Equal|Equals|_eq)?\s*\(([^)]*)\)`)
+	equalCallRe = regexp.MustCompile(`(?i)\b(?:assert|require)(?:\.|_)?(?:Equal|Equals|_eq)?\s*\(([^)]*)\)`)
 	expectSameRe = regexp.MustCompile(`(?i)\bexpect\s*\(([^)]*)\)\s*\.\s*(?:toBe|toEqual|toStrictEqual)\s*\(([^)]*)\)`)
 	assertEqRe = regexp.MustCompile(`(?i)^\s*assert\s+(.+?)\s*==\s*(.+?)\s*$`)
 	assertionLineRe = regexp.MustCompile(`(?i)(?:^\s*(?:assert|require|assert_eq|assert_ne|assert_equal)\b|\bexpect\s*\(|\bself\.assert\w*|\.assert\w*\s*\(|\bt\.(?:Error|Fatal)\s*\(|\bfail\s*\(|\b(?:check|verify|should)\w*\s*\()`)
@@ -198,7 +222,16 @@ var (
 // context carries the unchanged lines of the same diff so a read added next
 // to a pre-existing comparison is not reported as unverified.
 func detectPseudoAssertions(added []diffLine, context ...[]diffLine) []PatternHit {
-	hits := make([]PatternHit, 0)
+	hits, _ := scanPseudoAssertions(added, context...)
+	return hits
+}
+
+// scanPseudoAssertions is detectPseudoAssertions plus the non-blocking
+// near-miss stream. The hit decision is unchanged from VG-2; near-misses only
+// describe shapes the high-precision denylist deliberately lets through.
+func scanPseudoAssertions(added []diffLine, context ...[]diffLine) (hits, nearMisses []PatternHit) {
+	hits = make([]PatternHit, 0)
+	nearMisses = make([]PatternHit, 0)
 	// Group added lines by file so a read can look ahead for its witness
 	// without crossing into another test file.
 	byFile := map[string][]diffLine{}
@@ -236,28 +269,55 @@ func detectPseudoAssertions(added []diffLine, context ...[]diffLine) []PatternHi
 				})
 				continue
 			}
+			if oneOperandAssertRe.MatchString(text) {
+				nearMisses = append(nearMisses, PatternHit{
+					Rule:   "D3b-near",
+					File:   file,
+					Line:   l.Line,
+					Text:   strings.TrimSpace(text),
+					Detail: "boolean assertion has one operand; not a high-confidence pseudo-assertion",
+				})
+			}
 			if !readCallRe.MatchString(text) {
 				continue
+			}
+			m := readAssignRe.FindStringSubmatch(text)
+			readVar := ""
+			if m != nil {
+				vars := strings.Split(m[1], ",")
+				readVar = strings.TrimSpace(vars[0])
 			}
 			// If the read is already part of an assertion/comparison on the
 			// same line, it is not a pseudo-assertion. Precision over recall:
 			// an unrelated operator on the same line only costs us a miss.
 			if compareRe.MatchString(text) {
+				if readVar == "" || weakWitness(text, readVar) {
+					nearMisses = append(nearMisses, PatternHit{
+						Rule:   "D3a-near",
+						File:   file,
+						Line:   l.Line,
+						Text:   strings.TrimSpace(text),
+						Detail: "read is only weakly compared on the same line (length/nil check or uncaptured value)",
+					})
+				}
 				continue
 			}
-			m := readAssignRe.FindStringSubmatch(text)
-			if m == nil {
+			if m == nil || readVar == "" {
 				// The value is fed somewhere not visible on the line; without
 				// a named value we cannot prove it is never compared, so this
 				// stays out of the denylist (precision over recall).
-				continue
-			}
-			vars := strings.Split(m[1], ",")
-			readVar := strings.TrimSpace(vars[0])
-			if readVar == "" {
+				nearMisses = append(nearMisses, PatternHit{
+					Rule:   "D3a-near",
+					File:   file,
+					Line:   l.Line,
+					Text:   strings.TrimSpace(text),
+					Detail: "read result is not captured into a named value",
+				})
 				continue
 			}
 			witness := false
+			witnessStrong := false
+			witnessLine := ""
 			// Look ahead up to 20 lines in the same file, including
 			// unchanged context lines (and stop at the next test
 			// declaration: a later test comparing its own value must not
@@ -274,7 +334,14 @@ func detectPseudoAssertions(added []diffLine, context ...[]diffLine) []PatternHi
 				next := all[j].Text
 				if strings.Contains(next, readVar) && compareRe.MatchString(next) {
 					witness = true
-					break
+					if !weakWitness(next, readVar) {
+						witnessStrong = true
+						witnessLine = next
+						break
+					}
+					if witnessLine == "" {
+						witnessLine = next
+					}
 				}
 			}
 			if !witness {
@@ -285,15 +352,41 @@ func detectPseudoAssertions(added []diffLine, context ...[]diffLine) []PatternHi
 					Text:   strings.TrimSpace(text),
 					Detail: "file read (" + readVar + ") never compared or asserted",
 				})
+				continue
+			}
+			if !witnessStrong && weakWitness(witnessLine, readVar) {
+				nearMisses = append(nearMisses, PatternHit{
+					Rule:   "D3a-near",
+					File:   file,
+					Line:   l.Line,
+					Text:   strings.TrimSpace(text),
+					Detail: "file read (" + readVar + ") is only weakly compared (length/nil check)",
+				})
 			}
 		}
 	}
-	return hits
+	return hits, nearMisses
 }
 
-// sameOperandAssertion catches `assert.Equal(t, x, x)` and its Python/JS
-// equivalents without RE2 backreferences: capture the operand list and
-// compare the last two non-receiver operands in Go.
+// weakWitness reports whether a comparison line only checks a read value's
+// size or nil-ness, not its content. Such a line keeps D3a from firing (the
+// high-precision denylist stays conservative) but is exactly the near-miss
+// the merge gate logs as review evidence.
+func weakWitness(line, readVar string) bool {
+	if strings.Contains(line, "len(") || strings.Contains(line, "cap(") {
+		return true
+	}
+	for _, op := range []string{"==", "!="} {
+		if strings.Contains(line, readVar+" "+op+" nil") || strings.Contains(line, "nil "+op+" "+readVar) {
+			return true
+		}
+	}
+	return false
+}
+
+// sameOperandAssertion catches `assert.Equal(t, x, x)` / `require.Equal`
+// and their Python/JS equivalents without RE2 backreferences: capture the
+// operand list and compare the last two non-receiver operands in Go.
 func sameOperandAssertion(text string) bool {
 	for _, m := range equalCallRe.FindAllStringSubmatch(text, -1) {
 		args := splitArgs(m[1])
