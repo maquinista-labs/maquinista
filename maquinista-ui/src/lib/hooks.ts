@@ -14,8 +14,9 @@ async function fetchInboxCount(): Promise<number> {
 // pending, processing, failed, or dead). Agent mail queued to agents is a
 // separate count on the Agents page (FleetPulse), not this badge.
 // Query key ["inbox","count"] is invalidated by useDashStream when
-// agent_inbox_new fires; the 5s poll catches status transitions (e.g.
-// pending -> processed) that do not emit a NOTIFY.
+// agent_inbox_new fires. The trigger also fires on status updates, so the
+// 5s poll is a fallback for missed/throttled notifications and keeps the
+// badge fresh without waiting for an SSE reconnect.
 export function useInboxCount(initialCount?: number) {
   return useQuery({
     queryKey: ["inbox", "count"],

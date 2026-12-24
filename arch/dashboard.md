@@ -95,8 +95,9 @@ and disagree:
   `?status=processed` (the job-runs / trigger flow contract is unchanged).
   The badge is SSR-hydrated from `/api/inbox/count` in the dash layout,
   cached under `["inbox","count"]`, invalidated by the
-  `agent_inbox_new` SSE event, and polls every 5 s to catch status
-  transitions that do not emit a NOTIFY.
+  `agent_inbox_new` SSE event, and polls every 5 s as a fallback for
+  missed or throttled notifications (the trigger also fires on status
+  updates).
 - **Agent mail — queued TO agents.** `agent_inbox` rows in
   `pending`/`processing` across all `from_kind` values (user, agent,
   system, scheduled, webhook) are already-delivered work queued to agents,

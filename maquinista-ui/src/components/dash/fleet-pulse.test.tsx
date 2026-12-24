@@ -35,7 +35,7 @@ beforeEach(() => {
 });
 
 describe("FleetPulse", () => {
-  it("renders the five work-state counts and no cost fields", () => {
+  it("renders the six fleet tiles and no cost fields", () => {
     renderWithQuery(<FleetPulse initial={counts} />);
     expect(screen.getByTestId("fleet-pulse")).toBeInTheDocument();
     expect(screen.getByTestId("fleet-running")).toHaveTextContent("Running");
