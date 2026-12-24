@@ -27,6 +27,7 @@ const counts: FleetPulseCounts = {
   in_review: 2,
   merge_queue: 1,
   failed_24h: 4,
+  agent_mail_count: 6,
 };
 
 beforeEach(() => {
@@ -38,6 +39,8 @@ describe("FleetPulse", () => {
     renderWithQuery(<FleetPulse initial={counts} />);
     expect(screen.getByTestId("fleet-pulse")).toBeInTheDocument();
     expect(screen.getByTestId("fleet-running")).toHaveTextContent("Running");
+    expect(screen.getByTestId("fleet-agent-mail")).toHaveTextContent("Agent mail");
+    expect(screen.getByTestId("fleet-agent-mail")).toHaveTextContent("6");
     expect(screen.getByTestId("fleet-running")).toHaveTextContent("3");
     expect(screen.getByTestId("fleet-needs-human")).toHaveTextContent("Needs human");
     expect(screen.getByTestId("fleet-in-review")).toHaveTextContent("In review");
@@ -60,6 +63,7 @@ describe("FleetPulse", () => {
     renderWithQuery(<FleetPulse initial={counts} />);
     const expected: Array<[string, string]> = [
       ["fleet-running", "/agents?state=running,idle"],
+      ["fleet-agent-mail", "/agents"],
       ["fleet-needs-human", "/operator"],
       ["fleet-in-review", "/agents?task_status=review"],
       ["fleet-merge-queue", "/agents?task_status=ready_to_merge"],

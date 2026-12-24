@@ -168,7 +168,7 @@ export type EgressAuditRow = {
 export type InboxRow = {
   id: string;
   agent_id: string;
-  from_kind: "user" | "agent" | "system";
+  from_kind: "user" | "agent" | "system" | "scheduled" | "webhook";
   from_id: string | null;
   status:
     | "pending"
@@ -242,6 +242,8 @@ export type FleetPulse = {
   in_review: number;
   merge_queue: number;
   failed_24h: number;
+  /** Pending+processing agent_inbox rows across all agents (not the Inbox badge). */
+  agent_mail_count?: number;
 };
 
 export type ChannelMember = {

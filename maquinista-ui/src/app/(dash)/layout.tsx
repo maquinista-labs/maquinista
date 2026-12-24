@@ -1,5 +1,6 @@
 import { BottomNav } from "@/components/dash/bottom-nav";
 import { DashHeader } from "@/components/dash/header";
+import { serverGetJSON } from "@/lib/server-api";
 
 // The (dash) route group wraps every operator-facing page with the
 // sticky header + bottom nav. Non-dashboard surfaces (e.g. Phase 6
@@ -8,11 +9,21 @@ import { DashHeader } from "@/components/dash/header";
 
 // Per-route title resolution is via a simple prop; Phase 3 can
 // replace this with dynamic titles once agent detail lands.
-export default function DashLayout({
+export default async function DashLayout({
   children,
 }: {
   children: React.ReactNode;
 }) {
+  // Hydrate the nav badge with the same count the /inbox page lists so the
+  // first paint agrees with the page. A gateway hiccup must not break the
+  // whole shell — the client hook retries/fetches once mounted.
+  let inboxCount: number | undefined;
+  try {
+    const body = await serverGetJSON<{ count: number }>("/api/inbox/count");
+    inboxCount = typeof body.count === "number" ? body.count : undefined;
+  } catch {
+    inboxCount = undefined;
+  }
   return (
     <div className="flex h-full flex-col">
       <a
@@ -31,7 +42,7 @@ export default function DashLayout({
       >
         {children}
       </main>
-      <BottomNav />
+      <BottomNav initialInboxCount={inboxCount} />
     </div>
   );
 }

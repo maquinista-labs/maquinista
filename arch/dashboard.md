@@ -47,7 +47,7 @@ maquinista-ui (Next.js)          maquinista-router (operator cookie)
 |--------|-------|--------------|
 | GET | `/api/health` | Process + pool health, plus the freeze-watchdog bounds in force (`idle_ms` / `spawn_ms` / `respawn_cap`) shown on the agents page (MAQ-343) |
 | GET | `/api/agents` | List agents, server-paged by `(last_seen, id)`; `limit` (default 30, max 100), `cursor`/`before`, `state=`, `role=`, `q=`, `task_status=` filters, `seen_since=` active window (`7d`/`24h`/RFC3339); returns `agents`, `next_cursor`, filtered `total` (ADR-0029 / MAQ-457, UI window MAQ-459, task-centric tiles MAQ-458) |
-| GET | `/api/fleet` | Fleet Pulse work-state counts (running, needs human, in review, merge queue, failed 24h); no cost aggregates (ADR-0029 D1 / MAQ-458) |
+| GET | `/api/fleet` | Fleet Pulse work-state counts (running, needs human, in review, merge queue, failed 24h) plus `agent_mail_count` (pending+processing agent_inbox backlog across all agents); no cost aggregates (ADR-0029 D1 / MAQ-458, MAQ-474) |
 | POST | `/api/agents` | Spawn new agent |
 | GET | `/api/agents/:id` | Single agent detail |
 | POST | `/api/agents/:id/inbox` | Send message to agent |
@@ -71,12 +71,39 @@ maquinista-ui (Next.js)          maquinista-router (operator cookie)
 | GET | `/api/agents/:id/artifacts` | Published bundles for the agent (artifact/v1, ADR-0012 S-1a) |
 | GET | `/api/artifacts/:id` | Artifact metadata + URL stub/hosting state |
 | GET | `/api/artifacts/:id/html` | Inline HTML bundle, served with the sandbox CSP for the iframe viewer |
+| GET | `/api/inbox` | External signal feed (scheduled + webhook `agent_inbox` rows, default statuses pending/processing/failed/dead; `?status=` can request history incl. processed) |
+| GET | `/api/inbox/count` | Bottom-nav Inbox badge — same external-signal predicate as `/api/inbox` (MAQ-474) |
 | GET/POST | `/api/channels` | List / create web channels |
 | GET | `/api/channels/:ref` | Channel detail by slug or id (members, joined state) |
 | GET | `/api/channels/:ref/timeline` | Channel chat timeline (latest N per direction, rendered oldest-first) |
 | POST | `/api/channels/:ref/messages` | Send a channel message into every member agent's inbox |
 | POST | `/api/channels/:ref/join`, `/leave` | Add / remove the operator membership |
 | POST/DELETE | `/api/channels/:ref/members[/:kind/:memberId]` | Add / remove an agent or user member |
+
+## Dataset boundaries (MAQ-474)
+
+Two different `agent_inbox` questions used to share the "Inbox" nav label
+and disagree:
+
+- **Inbox badge + `/inbox` page — external signals.** Both read the same
+  dataset: `agent_inbox` rows with `from_kind` in `scheduled`/`webhook`
+  (i.e. `NOT IN ('user','agent','system')`) and status in
+  `pending`/`processing`/`failed`/`dead`. `GET /inbox` and
+  `GET /inbox/count` share the predicate, so a hidden badge means the page
+  is empty, and 0 means no external trigger needs attention. `processed`
+  history is excluded by default and only returned with an explicit
+  `?status=processed` (the job-runs / trigger flow contract is unchanged).
+  The badge is SSR-hydrated from `/api/inbox/count` in the dash layout,
+  cached under `["inbox","count"]`, invalidated by the
+  `agent_inbox_new` SSE event, and polls every 5 s to catch status
+  transitions that do not emit a NOTIFY.
+- **Agent mail — queued TO agents.** `agent_inbox` rows in
+  `pending`/`processing` across all `from_kind` values (user, agent,
+  system, scheduled, webhook) are already-delivered work queued to agents,
+  not the operator's external-signal inbox. The total lives on the Fleet
+  Pulse **Agent mail** tile (`/api/fleet` → `agent_mail_count`, also
+  invalidated by `agent_inbox_new` and task/fleet events); per-agent
+  backlog stays on each agents card as `unread_inbox_count`.
 
 ## Agents list paging (ADR-0029 OS-4, MAQ-459)
 

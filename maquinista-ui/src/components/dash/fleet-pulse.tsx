@@ -39,6 +39,13 @@ export function FleetPulse({ initial }: { initial?: FleetPulseCounts }) {
       testId: "fleet-running",
     },
     {
+      key: "agent_mail",
+      label: "Agent mail",
+      count: f.agent_mail_count ?? 0,
+      href: "/agents",
+      testId: "fleet-agent-mail",
+    },
+    {
       key: "needs_human",
       label: "Needs human",
       count: f.needs_human,
@@ -70,7 +77,7 @@ export function FleetPulse({ initial }: { initial?: FleetPulseCounts }) {
 
   return (
     <div data-testid="fleet-pulse" className="mb-4 min-w-0">
-      <div className="grid grid-cols-3 gap-2 sm:grid-cols-5">
+      <div className="grid grid-cols-3 gap-2 sm:grid-cols-6">
         {tiles.map((t) => {
           const zero = t.count === 0;
           return (

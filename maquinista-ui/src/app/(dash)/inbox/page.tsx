@@ -25,7 +25,8 @@ export default async function InboxPage() {
     <section className="mx-auto max-w-screen-sm px-4 py-6">
       <h2 className="mb-1 text-xl font-semibold">Inbox</h2>
       <p className="mb-4 text-sm text-muted-foreground">
-        Webhook and scheduled job triggers — pending, in-flight, or failed.
+        External signals only — webhook and scheduled job triggers that are
+        pending, in-flight, or failed. Agent mail is counted on the Agents page.
       </p>
       {error ? (
         <p

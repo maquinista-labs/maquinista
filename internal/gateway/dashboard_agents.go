@@ -1237,6 +1237,10 @@ type dashFleetPulse struct {
 	InReview   int64 `json:"in_review"`
 	MergeQueue int64 `json:"merge_queue"`
 	Failed24h  int64 `json:"failed_24h"`
+	// AgentMail is the pending+processing agent_inbox backlog across every
+	// agent (all from_kinds). It is mail queued TO agents, not the external
+	// signal feed the bottom-nav Inbox badge counts (MAQ-474).
+	AgentMail int64 `json:"agent_mail_count"`
 }
 
 // dashFleetPulseSQL computes the four work-state counts that do not need
@@ -1277,7 +1281,9 @@ const dashFleetPulseSQL = dashNeedsHumanSourceCTE + `
 		         AND tc.created_at >= NOW() - INTERVAL '24 hours')))
 			+ (SELECT COUNT(*) FROM task_context
 			   WHERE kind = 'observation' AND content LIKE 'watchdog:%'
-			     AND created_at >= NOW() - INTERVAL '24 hours') AS failed_24h
+			     AND created_at >= NOW() - INTERVAL '24 hours') AS failed_24h,
+		(SELECT COUNT(*) FROM agent_inbox
+		 WHERE status IN ('pending','processing')) AS agent_mail
 `
 
 // dashFleetRunning counts the statuses the rest of the daemon treats as live
@@ -1313,6 +1319,7 @@ func (s *Server) handleDashFleet(w http.ResponseWriter, r *http.Request, _ *Clie
 	var out dashFleetPulse
 	if err := s.pool.QueryRow(r.Context(), dashFleetPulseSQL).Scan(
 		&out.NeedsHuman, &out.InReview, &out.MergeQueue, &out.Failed24h,
+		&out.AgentMail,
 	); err != nil {
 		writeNoStore(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return err
@@ -1392,6 +1399,16 @@ func (s *Server) handleDashLegacyKPIs(w http.ResponseWriter, r *http.Request, _ 
 	return nil
 }
 
+// dashExternalInboxStatuses is the default /inbox status set: external signals
+// that still need attention or have failed. Historical 'processed' rows are
+// only returned when explicitly requested with ?status=processed.
+var dashExternalInboxStatuses = []string{"pending", "processing", "failed", "dead"}
+
+// dashExternalInboxPredicate mirrors GET /inbox's default WHERE clause so the
+// bottom-nav badge can never drift from the page it labels (MAQ-474).
+const dashExternalInboxPredicate = `status IN ('pending','processing','failed','dead')
+	AND from_kind NOT IN ('user','agent','system')`
+
 func (s *Server) handleDashGlobalInbox(w http.ResponseWriter, r *http.Request, _ *Client) error {
 	limit := parseLimit(r.URL.Query().Get("limit"), 100, 200)
 	valid := map[string]bool{"pending": true, "processing": true, "processed": true, "failed": true, "dead": true}
@@ -1407,10 +1424,10 @@ func (s *Server) handleDashGlobalInbox(w http.ResponseWriter, r *http.Request, _
 		// empty, then listGlobalInbox fell back to its own default (which
 		// excludes the historical 'processed' rows). Keep that behaviour.
 		if len(statuses) == 0 {
-			statuses = []string{"pending", "processing", "failed", "dead"}
+			statuses = append(statuses, dashExternalInboxStatuses...)
 		}
 	} else {
-		statuses = []string{"pending", "processing", "processed", "failed", "dead"}
+		statuses = append(statuses, dashExternalInboxStatuses...)
 	}
 	rows, err := s.pool.Query(r.Context(), `
 		SELECT i.id, i.agent_id, a.handle, i.from_kind, i.from_id, i.status,
@@ -1449,8 +1466,8 @@ func (s *Server) handleDashGlobalInbox(w http.ResponseWriter, r *http.Request, _
 func (s *Server) handleDashInboxCount(w http.ResponseWriter, r *http.Request, _ *Client) error {
 	var n int
 	if err := s.pool.QueryRow(r.Context(), `
-		SELECT COUNT(*)::int FROM agent_inbox WHERE status IN ('pending','processing')
-	`).Scan(&n); err != nil {
+		SELECT COUNT(*)::int FROM agent_inbox WHERE `+dashExternalInboxPredicate,
+	).Scan(&n); err != nil {
 		writeNoStore(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return err
 	}

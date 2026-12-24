@@ -9,13 +9,19 @@ async function fetchInboxCount(): Promise<number> {
   return body.count;
 }
 
-// useInboxCount returns the total number of pending+processing inbox
-// rows across all agents. Query key ["inbox","count"] is invalidated
-// automatically by useDashStream when agent_inbox_new fires.
-export function useInboxCount() {
+// useInboxCount returns the number of actionable external signals — the
+// exact same dataset the /inbox page lists (scheduled/webhook rows in
+// pending, processing, failed, or dead). Agent mail queued to agents is a
+// separate count on the Agents page (FleetPulse), not this badge.
+// Query key ["inbox","count"] is invalidated by useDashStream when
+// agent_inbox_new fires; the 5s poll catches status transitions (e.g.
+// pending -> processed) that do not emit a NOTIFY.
+export function useInboxCount(initialCount?: number) {
   return useQuery({
     queryKey: ["inbox", "count"],
     queryFn: fetchInboxCount,
-    staleTime: 15_000,
+    initialData: initialCount,
+    staleTime: 5_000,
+    refetchInterval: 5_000,
   });
 }
