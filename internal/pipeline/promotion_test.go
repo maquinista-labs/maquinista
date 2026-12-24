@@ -246,8 +246,10 @@ func TestPromoteBacklog_IdleFillPromotesOldestP3(t *testing.T) {
 	}
 }
 
-// TestPromoteBacklog_CapacityFromLiveLegs: the free-slot count is the motor's
-// own live-leg enumeration minus ready inflight, never a ps/board guess.
+// TestPromoteBacklog_CapacityFromLiveLegs: the reported free-slot count is
+// the motor's own live-leg enumeration, never a ps/board guess. Ready inflight
+// is subtracted from the admission limit, not from the reported free slots
+// (ADR-0023 Layer 1.5).
 func TestPromoteBacklog_CapacityFromLiveLegs(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
@@ -261,9 +263,36 @@ func TestPromoteBacklog_CapacityFromLiveLegs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("promoteBacklog: %v", err)
 	}
-	// 8 max - 3 live - 1 ready = 4.
-	if res.FreeSlots != 4 {
-		t.Fatalf("free slots = %d, want 4", res.FreeSlots)
+	// 8 max - 3 live = 5 free; the 1 ready task is inflight for admission.
+	if res.FreeSlots != 5 {
+		t.Fatalf("free slots = %d, want 5", res.FreeSlots)
+	}
+}
+
+// TestPromoteBacklog_InflightClampsAdmission: a ready task consumes a slot the
+// promoter must not spend, even though the motor still reports the slot free.
+func TestPromoteBacklog_InflightClampsAdmission(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+
+	execOK(t, pool, `INSERT INTO tasks (id, title, status) VALUES ('ready-1', 'queued', 'ready')`)
+	cfg := promoteCfg()
+	cfg.Promote.BurstCap = 5 // do not let the burst cap mask the inflight clamp
+	cfg.LiveLegs = fakeLegLister{legs: []string{"vm-a", "vm-b", "vm-c"}}
+	prov := &fakeTickets{backlog: []Issue{
+		backlogIssue(70, 1, "one"),
+		backlogIssue(71, 1, "two"),
+		backlogIssue(72, 1, "three"),
+		backlogIssue(73, 1, "four"),
+		backlogIssue(74, 1, "five"),
+	}}
+
+	res, err := promoteBacklog(ctx, pool, prov, cfg, 0, time.Now())
+	if err != nil {
+		t.Fatalf("promoteBacklog: %v", err)
+	}
+	if res.FreeSlots != 5 || res.Promoted != 4 {
+		t.Fatalf("result = %+v, want free_slots=5 promoted=4 (5 free - 1 ready)", res)
 	}
 }
 

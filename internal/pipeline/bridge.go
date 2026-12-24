@@ -485,9 +485,15 @@ func RunBridge(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider, cfg
 	}
 	ticker := time.NewTicker(cfg.Interval)
 	defer ticker.Stop()
-	var lastPromote time.Time
+	// nextPromote is anchored to the tick's start, not to the instant the
+	// promotion pass finishes. With the default equal to the bridge interval,
+	// stamping "now" after the pass would make the next tick look a few ms
+	// early and push promotion to every second tick (120 s), defeating the
+	// 60 s refill contract.
+	var nextPromote time.Time
 	promoteUnsupported := false
 	for {
+		tickStart := time.Now()
 		// MAQ-93: the heartbeat makes bridge health a fact, not an inference
 		// from board lateness (the MAQ-60 "bridge stall" false positive: an
 		// operator card in Todo is the designed resting state, not an outage).
@@ -500,8 +506,8 @@ func RunBridge(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider, cfg
 		// ADR-0023: claim first, then refill. The interval knob throttles the
 		// admission pass without touching the intake poll. With the flag off
 		// this still records candidates/slots/hold_reason (G7 on day one).
-		if !promoteUnsupported && (lastPromote.IsZero() || time.Since(lastPromote) >= cfg.Promote.effectiveInterval()) {
-			res, perr := promoteBacklog(ctx, pool, prov, cfg, seen, time.Now())
+		if !promoteUnsupported && (nextPromote.IsZero() || !tickStart.Before(nextPromote)) {
+			res, perr := promoteBacklog(ctx, pool, prov, cfg, seen, tickStart)
 			if errors.Is(perr, ErrUnsupported) {
 				promoteUnsupported = true
 				log.Printf("pipeline: promotion disabled — provider %s cannot read/promote Backlog: %v", cfg.Provider, perr)
@@ -516,7 +522,7 @@ func RunBridge(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider, cfg
 					}
 				}
 			}
-			lastPromote = time.Now()
+			nextPromote = tickStart.Add(cfg.Promote.effectiveInterval())
 		}
 		// ADR-0017 OC-2: the operator-watcher leg rides the same bridge tick.
 		// It is a separate human queue — a watcher failure is logged but does

@@ -183,16 +183,16 @@ lane. The 24 h window is durable Postgres state: table `promotions` (migration
 always `engine` inside `promoteBacklog`). A candidate promoted in the window
 is held with `repeat_window`.
 
-**Capacity is engine-native.** `free_slots = SANDBOX_MAX_VMS − live legs −
-ready inflight`. Live legs come from the sandbox provider's own
-`Destroyer.LiveLegs` enumeration — the same authority `vm_hibernate` uses to
-evict, not `ps`/`ssh` reconstructed and not a board read. The daemon's
-`agents` table is the explicit deploy-transition fallback when the backend
-cannot enumerate (tmux), never the old external `MAX(db, linear)` guess. A
-recent p1/p2 `pending_approval` card naming a broken leg path re-expresses the
-script's leg-path hold from engine rows. Admission is `min(free, burst cap)`
-under a Postgres advisory lock, so bridge replicas cannot spend the same slot
-twice.
+**Capacity is engine-native.** `free_slots = SANDBOX_MAX_VMS − live legs`.
+Live legs come from the sandbox provider's own `Destroyer.LiveLegs`
+enumeration — the same authority `vm_hibernate` uses to evict, not
+`ps`/`ssh` reconstructed and not a board read. The daemon's `agents` table is
+the explicit deploy-transition fallback when the backend cannot enumerate
+(tmux), never the old external `MAX(db, linear)` guess. Admission is
+`min(free − ready inflight, burst cap)` under a Postgres advisory lock, so
+bridge replicas cannot spend the same slot twice. A recent p1/p2
+`pending_approval` card naming a broken leg path re-expresses the script's
+leg-path hold from engine rows.
 
 **Heartbeat + starvation alarm (G7).** `bridge_heartbeat` gains
 `promote_candidates`, `promote_promoted`, `promote_free_slots`,

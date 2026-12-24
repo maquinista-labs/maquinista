@@ -246,6 +246,22 @@ func promoteBacklog(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider
 		return res, nil
 	}
 
+	// ADR-0023 Layer 1.5: free is the motor's raw slot count; work already
+	// queued for a leg (status=ready) is inflight and must be subtracted
+	// before this pass can spend the same slot.
+	inflight, err := readyInflight(ctx, pool)
+	if err != nil {
+		return res, fmt.Errorf("promotion inflight: %w", err)
+	}
+	limit := free - inflight
+	if limit <= 0 {
+		res.HoldReason = PromoteHoldNoCapacity
+		return res, nil
+	}
+	if p.BurstCap < limit {
+		limit = p.BurstCap
+	}
+
 	// One writer at a time across bridge replicas. Counters-only (flag off)
 	// passes read without the lock; a writer acquires it before the candidate
 	// snapshot so two replicas cannot both spend the same slot.
@@ -297,11 +313,6 @@ func promoteBacklog(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider
 	idleFill := p.IdleFill > 0 && priorEmpty != nil && now.Sub(*priorEmpty) >= p.IdleFill
 	if idleFill {
 		res.Candidates += rawP3
-	}
-
-	limit := free
-	if p.BurstCap < limit {
-		limit = p.BurstCap
 	}
 
 	chosen := make([]Issue, 0, limit)
@@ -461,11 +472,13 @@ func unlockPromote(ctx context.Context, conn *pgxpool.Conn) {
 	conn.Release()
 }
 
-// engineFreeSlots computes free = max live VMs - live legs - pending ready
-// work. Live legs come from the sandbox provider's own enumeration (the same
-// source vm_hibernate evicts against). If the backend cannot enumerate (tmux,
-// or a deploy transition where the provider handle is not wired), fall back
-// to the daemon's agents table — an engine-owned fact, never ps or the board.
+// engineFreeSlots computes free = max live VMs - live legs. Live legs come
+// from the sandbox provider's own enumeration (the same source vm_hibernate
+// evicts against). If the backend cannot enumerate (tmux, or a deploy
+// transition where the provider handle is not wired), fall back to the
+// daemon's agents table — an engine-owned fact, never ps or the board.
+// Ready-but-not-yet-running work is inflight and is subtracted separately by
+// the admission decision (readyInflight), not from this reported slot count.
 func engineFreeSlots(ctx context.Context, pool *pgxpool.Pool, cfg TicketsConfig, now time.Time) (int, error) {
 	maxLive := cfg.Promote.MaxLive
 	if maxLive <= 0 {
@@ -489,17 +502,23 @@ func engineFreeSlots(ctx context.Context, pool *pgxpool.Pool, cfg TicketsConfig,
 		}
 	}
 
-	var inflight int
-	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM tasks WHERE status = 'ready'`).Scan(&inflight); err != nil {
-		return 0, err
-	}
-
-	free := maxLive - live - inflight
+	free := maxLive - live
 	if free < 0 {
 		free = 0
 	}
 	_ = now
 	return free, nil
+}
+
+// readyInflight is the number of claimed/queued task rows that have not yet
+// become live legs. It is the ADR-0023 Layer 1.5 subtraction between the
+// motor's free-slot count and the number of admissions one pass may make.
+func readyInflight(ctx context.Context, pool *pgxpool.Pool) (int, error) {
+	var inflight int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM tasks WHERE status = 'ready'`).Scan(&inflight); err != nil {
+		return 0, err
+	}
+	return inflight, nil
 }
 
 // legPathHold is the engine-native form of the external promoter's rule: a
