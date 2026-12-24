@@ -33,9 +33,55 @@ TEST_CMD="${MINUANO_TEST_CMD:-$TEST_CMD}"
 echo "▶ Running: $TEST_CMD"
 TEST_OUTPUT=$($TEST_CMD 2>&1) && EXIT_CODE=0 || EXIT_CODE=$?
 
+# ADR-0031 VG-2 shadow mode: compute the hypothetical dirty-tree verdict
+# (D1 + D2 bypasses) and record it as a task_context row. Log-only: it never
+# changes status, claims, or the merge queue. All git/psql failures are
+# swallowed so instrumentation can never break the pane completion route.
+shadow_done_verdict() {
+  local wt dirty head pr_head claim_epoch fix_epoch episode commit_epoch verdict bypass content
+  wt=$(psql "$DB" -t -A -c "SELECT COALESCE(worktree_path,'') FROM tasks WHERE id='$TASK_ID'" 2>/dev/null || true)
+  [ -z "$wt" ] && return 0
+  # Keep only the path (porcelain v1 is `XY SP PATH`); for a rename/copy
+  # report the destination. The summary names these files to a human, so a
+  # leading status column would be noise.
+  dirty=$(git -C "$wt" status --porcelain --untracked-files=no 2>/dev/null \
+    | awk '{ path=substr($0,4); if (substr($0,1,2) ~ /[RC]/) sub(/.* -> /,"",path); print path }' \
+    || true)
+  verdict=clean
+  bypass=""
+  head=""
+  if [ -n "$dirty" ]; then
+    head=$(git -C "$wt" rev-parse HEAD 2>/dev/null || true)
+    pr_head=$(psql "$DB" -t -A -c "SELECT COALESCE(content,'') FROM task_context WHERE task_id='$TASK_ID' AND kind='pr_head' ORDER BY created_at DESC, id DESC LIMIT 1" 2>/dev/null || true)
+    if [ -n "$pr_head" ] && [ -n "$head" ] && [ "$head" = "$pr_head" ]; then
+      verdict=bypassed
+      bypass=worktree_head_matches_pr_head
+    else
+      claim_epoch=$(psql "$DB" -t -A -c "SELECT COALESCE(EXTRACT(EPOCH FROM claimed_at),0)::bigint FROM tasks WHERE id='$TASK_ID'" 2>/dev/null || echo 0)
+      fix_epoch=$(psql "$DB" -t -A -c "SELECT COALESCE(EXTRACT(EPOCH FROM (SELECT MAX(created_at) FROM task_context WHERE task_id='$TASK_ID' AND kind='fix')),0)::bigint" 2>/dev/null || echo 0)
+      claim_epoch=${claim_epoch:-0}
+      fix_epoch=${fix_epoch:-0}
+      episode=$(( claim_epoch > fix_epoch ? claim_epoch : fix_epoch ))
+      commit_epoch=$(git -C "$wt" log -1 --format=%ct HEAD 2>/dev/null || true)
+      if [ -n "$commit_epoch" ] && [ "$episode" -gt 0 ] && [ "$commit_epoch" -ge "$episode" ]; then
+        verdict=bypassed
+        bypass=commit_after_episode_start
+      else
+        verdict=would_refuse
+      fi
+    fi
+  fi
+  content="verdict=$verdict bypass=$bypass dirty_files=[$(printf '%s' "$dirty" | tr '\n' ';')]"
+  psql "$DB" -q -v task_id="$TASK_ID" -v agent_id="$AGENT_ID" -v content="$content" >/dev/null 2>&1 <<'SQL' || true
+INSERT INTO task_context (task_id, agent_id, kind, content)
+VALUES (:'task_id', :'agent_id', 'shadow_done', :'content');
+SQL
+}
+
 if [ "$EXIT_CODE" -eq 0 ]; then
   # Safely quote the summary for SQL
   QUOTED_SUMMARY=$(psql "$DB" -t -A -c "SELECT quote_literal(E'$(printf '%s' "$SUMMARY" | sed "s/'/''/g")')")
+  shadow_done_verdict || true
 
   # The claim guard fires first: if it matches no row (replay after the
   # first run already flipped the task, or a claim race), every CTE below

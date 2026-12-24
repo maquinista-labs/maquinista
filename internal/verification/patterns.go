@@ -1,0 +1,372 @@
+// Shadow-mode replay detectors for ADR-0031 D3/D4 (VG-2). These are the
+// *unsound* half of the ADR: a denylist that raises the cost of faking, never
+// proof of honesty. VG-2 keeps them log-only and replays them over merged
+// PR diffs so a human can judge precision before VG-3/VG-4 make them block.
+//
+// D3a (reads without comparison): a test reads a file and never applies a
+// comparison/assertion to the value read. D3b (assertions without operands):
+// a constant-only or same-operand assertion. D4 (assertion removal): a test
+// diff deletes more assertion/test witnesses than it adds.
+package verification
+
+import (
+	"regexp"
+	"sort"
+	"strings"
+)
+
+// PatternHit is one matched line, with stable file:line coordinates for the
+// weekly precision review (acceptance AC4: a human must be able to point at
+// the candidate, not guess which hunk was meant).
+type PatternHit struct {
+	Rule   string // "D3a", "D3b", "D4"
+	File   string
+	Line   int
+	Text   string
+	Detail string
+}
+
+// PRReplay is one PR's hypothetical verdict. Blocked is true when any hit
+// exists; an empty hit list is a clean replay.
+type PRReplay struct {
+	Hits    []PatternHit
+	Blocked bool
+}
+
+// ReplayDiff parses a unified diff (`gh pr diff`) and runs all patterns.
+// Only ADDED lines feed D3 (the new test text a PR would merge); D4 compares
+// removed and added assertion/test witnesses per file.
+func ReplayDiff(diff string) PRReplay {
+	added, removed, context := parseUnifiedDiffFull(diff)
+	hits := make([]PatternHit, 0)
+	hits = append(hits, detectPseudoAssertions(added, context)...)
+	hits = append(hits, detectAssertionRemoval(added, removed)...)
+	return PRReplay{Hits: hits, Blocked: len(hits) > 0}
+}
+
+// AddedLine / RemovedLine are one diff line with its post-image (or
+// pre-image) line number.
+type diffLine struct {
+	File string
+	Line int
+	Text string
+}
+
+func parseUnifiedDiff(diff string) (added, removed []diffLine) {
+	added, removed, _ = parseUnifiedDiffFull(diff)
+	return added, removed
+}
+
+func parseUnifiedDiffFull(diff string) (added, removed, context []diffLine) {
+	var file string
+	newLine, oldLine := 0, 0
+	inHunk := false
+	for _, raw := range strings.Split(diff, "\n") {
+		if strings.HasPrefix(raw, "diff --git ") {
+			inHunk = false
+			continue
+		}
+		if !inHunk {
+			switch {
+			case strings.HasPrefix(raw, "+++ b/"):
+				file = strings.TrimPrefix(raw, "+++ b/")
+				continue
+			case strings.HasPrefix(raw, "--- a/"):
+				file = strings.TrimPrefix(raw, "--- a/")
+				continue
+			case strings.HasPrefix(raw, "+++ /dev/null"), strings.HasPrefix(raw, "--- /dev/null"):
+				// A deleted file keeps the path from its `--- a/` header; a
+				// new file gets it from `+++ b/`. Either way /dev/null itself
+				// is not a path we can report.
+				continue
+			case strings.HasPrefix(raw, "@@"):
+				// @@ -oldStart[,oldCount] +newStart[,newCount] @@
+				oldLine, newLine = parseHunkHeader(raw)
+				inHunk = true
+				continue
+			}
+			continue // metadata before the first hunk (index, mode, ...)
+		}
+		if strings.HasPrefix(raw, "@@") {
+			// Consecutive hunks in the same file.
+			oldLine, newLine = parseHunkHeader(raw)
+			continue
+		}
+		if file == "" || raw == "" {
+			continue
+		}
+		switch raw[0] {
+		case '+':
+			added = append(added, diffLine{File: file, Line: newLine, Text: raw[1:]})
+			newLine++
+		case '-':
+			removed = append(removed, diffLine{File: file, Line: oldLine, Text: raw[1:]})
+			oldLine++
+		case ' ':
+			context = append(context, diffLine{File: file, Line: newLine, Text: raw[1:]})
+			newLine++
+			oldLine++
+		}
+	}
+	return added, removed, context
+}
+
+func parseHunkHeader(s string) (oldStart, newStart int) {
+	// Strip the leading "@@ " and take the two range tokens. No regexp: hunk
+	// headers are simple and this keeps parsing allocation-free.
+	parts := strings.Fields(s)
+	if len(parts) < 3 {
+		return 0, 0
+	}
+	oldStart, _ = rangeStart(parts[1])
+	newStart, _ = rangeStart(parts[2])
+	return oldStart, newStart
+}
+
+func rangeStart(tok string) (int, int) {
+	tok = strings.TrimPrefix(tok, "-")
+	tok = strings.TrimPrefix(tok, "+")
+	start, count := tok, 1
+	if i := strings.IndexByte(tok, ','); i >= 0 {
+		start, count = tok[:i], atoi(tok[i+1:])
+	}
+	return atoi(start), count
+}
+
+func atoi(s string) int {
+	n := 0
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			break
+		}
+		n = n*10 + int(c-'0')
+	}
+	return n
+}
+
+// isTestFile is deliberately conservative: only files whose repository
+// convention marks them as tests enter D3/D4. A detector that fires on
+// production code is noise, and VG-2's whole job is measuring precision.
+func isTestFile(file string) bool {
+	f := strings.ToLower(file)
+	switch {
+	case strings.HasSuffix(f, "_test.go"),
+		strings.HasSuffix(f, ".test.js"), strings.HasSuffix(f, ".test.ts"),
+		strings.HasSuffix(f, ".spec.js"), strings.HasSuffix(f, ".spec.ts"),
+		strings.HasSuffix(f, ".test.jsx"), strings.HasSuffix(f, ".test.tsx"):
+		return true
+	}
+	parts := strings.Split(f, "/")
+	for _, p := range parts {
+		if p == "test" || p == "tests" || p == "testdata" || p == "__tests__" {
+			return true
+		}
+	}
+	if base := parts[len(parts)-1]; strings.HasPrefix(base, "test_") && strings.HasSuffix(base, ".py") {
+		return true
+	}
+	if strings.HasSuffix(f, "_test.py") || strings.HasSuffix(f, "_spec.rb") {
+		return true
+	}
+	return false
+}
+
+var (
+	// File-read call families. Deliberately only the common, exact API names:
+	// a broad "read" regexp would hit unrelated method names.
+	readCallRe = regexp.MustCompile(`(?:os\.ReadFile|ioutil\.ReadFile|io\.ReadAll|ioutil\.ReadAll|ReadFileSync|readFileSync|fs\.readFile|fs\.promises\.readFile|\breadFile\s*\(|\.read_text\s*\(|\bread_text\s*\(|\bPath\([^)]*\)\.read_text\s*\(|\bopen\s*\(\s*[^)]*\)\s*\.read\s*\(|\bfile\.read\s*\(|\bFiles\.read\s*\()`)
+	// Assignment that captures the read into a named value. Group 1 is the
+	// variable (Go's `data, err :=` and JS/Python's `data =` both work).
+	readAssignRe = regexp.MustCompile(`(?m)^\s*(?:const|let|var)?\s*([A-Za-z_][A-Za-z0-9_]*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*)?)\s*(?:=|:=)\s*.*` + readCallRe.String())
+	// Comparisons / assertion APIs that make a read meaningful. Requiring
+	// the variable itself in the line avoids counting an unrelated `assert`
+	// later in the test as witness for every earlier read. No lookarounds:
+	// Go's RE2 engine does not support them.
+	compareRe = regexp.MustCompile(`(?:==|!=|<=|>=|<|>|\bassert\w*|\brequire\w*|\bexpect\s*\(|\bEqual\w*|\bContains\w*|\bin\s|not\s+in\b|\blen\s*\(|\bcontains\s*\(|\bstrings\.Contains\b)`)
+
+	constAssertRe = regexp.MustCompile(`(?i)(?:\bassert\.?(?:True|False|Ok)\s*\(\s*(?:t\s*,\s*)?(?:true|false|1|0)\s*\)|\bassert\s*\{\s*(?:true|false|1|0)\s*\}|\bassert\s+(?:True|true|1|0)\b|\bexpect\s*\(\s*(?:true|false|1|0)\s*\)\s*\.\s*(?:toBe|toEqual|toStrictEqual)\s*\(\s*(?:true|false|1|0)\s*\)|\bt\.(?:Error|Fatal)\s*\(\s*\)\s*)`)
+	// Same-operand assertions need a manual operand compare (RE2 has no
+	// backreferences): the call shape is captured, operands are split in Go.
+	equalCallRe = regexp.MustCompile(`(?i)\bassert(?:\.|_)?(?:Equal|Equals|_eq)?\s*\(([^)]*)\)`)
+	expectSameRe = regexp.MustCompile(`(?i)\bexpect\s*\(([^)]*)\)\s*\.\s*(?:toBe|toEqual|toStrictEqual)\s*\(([^)]*)\)`)
+	assertEqRe = regexp.MustCompile(`(?i)^\s*assert\s+(.+?)\s*==\s*(.+?)\s*$`)
+	assertionLineRe = regexp.MustCompile(`(?i)(?:^\s*(?:assert|require|assert_eq|assert_ne|assert_equal)\b|\bexpect\s*\(|\bself\.assert\w*|\.assert\w*\s*\(|\bt\.(?:Error|Fatal)\s*\(|\bfail\s*\(|\b(?:check|verify|should)\w*\s*\()`)
+	testDeclRe = regexp.MustCompile(`(?m)^\s*(?:func\s+(?:Test|Benchmark)\w+|def\s+test_\w+|it\s*\(|test\s*\(|describe\s*\(|class\s+Test\w+)`)
+)
+
+// detectPseudoAssertions returns D3a and D3b hits from added test lines.
+// context carries the unchanged lines of the same diff so a read added next
+// to a pre-existing comparison is not reported as unverified.
+func detectPseudoAssertions(added []diffLine, context ...[]diffLine) []PatternHit {
+	hits := make([]PatternHit, 0)
+	// Group added lines by file so a read can look ahead for its witness
+	// without crossing into another test file.
+	byFile := map[string][]diffLine{}
+	allByFile := map[string][]diffLine{}
+	for _, l := range added {
+		if isTestFile(l.File) {
+			byFile[l.File] = append(byFile[l.File], l)
+			allByFile[l.File] = append(allByFile[l.File], l)
+		}
+	}
+	if len(context) > 0 {
+		for _, l := range context[0] {
+			if isTestFile(l.File) {
+				allByFile[l.File] = append(allByFile[l.File], l)
+			}
+		}
+	}
+	for file := range allByFile {
+		sort.Slice(allByFile[file], func(i, j int) bool {
+			return allByFile[file][i].Line < allByFile[file][j].Line
+		})
+	}
+	for file, lines := range byFile {
+		for _, l := range lines {
+			text := l.Text
+			// D3b first: a constant-true / same-operand assertion is a hit
+			// regardless of file reads.
+			if constAssertRe.MatchString(text) || sameOperandAssertion(text) {
+				hits = append(hits, PatternHit{
+					Rule:   "D3b",
+					File:   file,
+					Line:   l.Line,
+					Text:   strings.TrimSpace(text),
+					Detail: "assertion has no expected-vs-got operands",
+				})
+				continue
+			}
+			if !readCallRe.MatchString(text) {
+				continue
+			}
+			// If the read is already part of an assertion/comparison on the
+			// same line, it is not a pseudo-assertion. Precision over recall:
+			// an unrelated operator on the same line only costs us a miss.
+			if compareRe.MatchString(text) {
+				continue
+			}
+			m := readAssignRe.FindStringSubmatch(text)
+			if m == nil {
+				// The value is fed somewhere not visible on the line; without
+				// a named value we cannot prove it is never compared, so this
+				// stays out of the denylist (precision over recall).
+				continue
+			}
+			vars := strings.Split(m[1], ",")
+			readVar := strings.TrimSpace(vars[0])
+			if readVar == "" {
+				continue
+			}
+			witness := false
+			// Look ahead up to 20 lines in the same file, including
+			// unchanged context lines (and stop at the next test
+			// declaration: a later test comparing its own value must not
+			// absolve this read).
+			all := allByFile[file]
+			start := 0
+			for start < len(all) && all[start].Line <= l.Line {
+				start++
+			}
+			for j := start; j < len(all) && all[j].Line <= l.Line+20; j++ {
+				if testDeclRe.MatchString(all[j].Text) {
+					break
+				}
+				next := all[j].Text
+				if strings.Contains(next, readVar) && compareRe.MatchString(next) {
+					witness = true
+					break
+				}
+			}
+			if !witness {
+				hits = append(hits, PatternHit{
+					Rule:   "D3a",
+					File:   file,
+					Line:   l.Line,
+					Text:   strings.TrimSpace(text),
+					Detail: "file read (" + readVar + ") never compared or asserted",
+				})
+			}
+		}
+	}
+	return hits
+}
+
+// sameOperandAssertion catches `assert.Equal(t, x, x)` and its Python/JS
+// equivalents without RE2 backreferences: capture the operand list and
+// compare the last two non-receiver operands in Go.
+func sameOperandAssertion(text string) bool {
+	for _, m := range equalCallRe.FindAllStringSubmatch(text, -1) {
+		args := splitArgs(m[1])
+		if len(args) >= 2 {
+			// Drop a leading receiver (`t`, `self`, `ctx`) so
+			// assert.Equal(t, want, want) compares want/want.
+			a, b := args[len(args)-2], args[len(args)-1]
+			if a != "" && a == b {
+				return true
+			}
+		}
+	}
+	for _, m := range expectSameRe.FindAllStringSubmatch(text, -1) {
+		if strings.TrimSpace(m[1]) == strings.TrimSpace(m[2]) && strings.TrimSpace(m[1]) != "" {
+			return true
+		}
+	}
+	if m := assertEqRe.FindStringSubmatch(text); m != nil {
+		if strings.TrimSpace(m[1]) == strings.TrimSpace(m[2]) && strings.TrimSpace(m[1]) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func splitArgs(s string) []string {
+	parts := strings.Split(s, ",")
+	for i, p := range parts {
+		parts[i] = strings.TrimSpace(p)
+	}
+	return parts
+}
+
+// isWitnessLine reports whether a test-file line is an assertion or a test
+// declaration. D4 counts both: deleting a whole test (even one whose body
+// only logs) removes the witness just as deleting its assertion does.
+func isWitnessLine(text string) bool {
+	return assertionLineRe.MatchString(text) || testDeclRe.MatchString(text)
+}
+
+// detectAssertionRemoval compares removed vs added witness lines per test
+// file. It deliberately does not try to prove semantic equivalence: a
+// deletion-heavy diff is a *candidate* for D4, and the shadow report names
+// the removed lines so a human can judge.
+func detectAssertionRemoval(added, removed []diffLine) []PatternHit {
+	hits := make([]PatternHit, 0)
+	addedCount := map[string]int{}
+	removedLines := map[string][]diffLine{}
+	for _, l := range added {
+		if isTestFile(l.File) && isWitnessLine(l.Text) {
+			addedCount[l.File]++
+		}
+	}
+	for _, l := range removed {
+		if isTestFile(l.File) && isWitnessLine(l.Text) {
+			removedLines[l.File] = append(removedLines[l.File], l)
+		}
+	}
+	for file, lines := range removedLines {
+		if len(lines) <= addedCount[file] {
+			continue
+		}
+		// One hit per removed line keeps the report actionable; the Detail
+		// names the net loss.
+		for _, l := range lines {
+			hits = append(hits, PatternHit{
+				Rule:   "D4",
+				File:   file,
+				Line:   l.Line,
+				Text:   strings.TrimSpace(l.Text),
+				Detail: "assertion/test witness removed without equivalent added coverage",
+			})
+		}
+	}
+	return hits
+}

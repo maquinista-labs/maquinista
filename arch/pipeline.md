@@ -533,6 +533,23 @@ branches are frozen (MAQ-364): the old MAQ-42 periodic heal is gone.
 review is part of the done path, not an optional extra. Plain tasks are
 unaffected.
 
+**Shadow-mode completion gates (ADR-0031 VG-2).** Both done sinks
+(`db.MarkDone` and `scripts/maquinista-done`) evaluate the dirty-tree veto
+log-only before the guarded transition and record the result as a
+`task_context` row `kind='shadow_done'` (verdict `clean`, `would_refuse` or
+`bypassed`, plus the tracked dirty file list and D2 bypass reason). The
+transition is never consulted: production behaviour is unchanged. Episode
+start is the task claim, or the newer `fix` context row; bypass detection
+uses the same two signals as dispatch — HEAD commit time ≥ episode start,
+and worktree HEAD == the latest recorded `pr_head`. Untracked files are
+ignored by design. D3/D4 are similarly log-only: `maquinista verify replay`
+re-runs the pseudo-assertion / assertion-removal patterns over the last N
+merged PR diffs (`gh pr list --state merged` + `gh pr diff`), and
+`maquinista verify summary` prints the weekly D1 counters, names each
+`would_refuse` task with its dirty files, and lists per-hit `file:line` D3/D4
+candidates for human precision review. Nothing in VG-2 blocks a done, a PR
+or a merge.
+
 **Pre-review compile gate (MAQ-362).** Before the spawn pass, a host gate
 proves the review candidate's fetched branch tip compiles — the guest
 rootfs has no Go toolchain (ADR-0021) and the review sandbox is read-only,
