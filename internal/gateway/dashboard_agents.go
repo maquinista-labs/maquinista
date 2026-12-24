@@ -1245,11 +1245,11 @@ type dashFleetPulse struct {
 // set alone would count a leg with no FC process. The dashboard's snapshot
 // marker (dashHibernatedVMs) is the authoritative liveness correction.
 //
-// needs_human deduplicates sources by ticket identity: a parked task that
-// also has an open operator card or an active operator-queue row is still
-// one human decision, not two. Tasks/cards without a ticket mapping fall
-// back to their own row id, so doctor cards that are not tied to a ticket
-// remain individually visible.
+// needs_human reads the shared dashNeedsHumanSourceCTE
+// (dashboard_needs_human.go), the same source the Operator page renders. A
+// parked task that also has an open operator card or an active operator-queue
+// row is one human decision, not two; the pill count is therefore exactly the
+// number of rows the Needs-human tile deep-links to.
 //
 // failed_24h counts failures as events, not one row per task: a failed task
 // transition plus each watchdog retirement observation. An infra stop writes
@@ -1263,28 +1263,9 @@ type dashFleetPulse struct {
 // park-needs-human and silent-success dispositions; there are no
 // informational watchdog rows in this ledger. The partial index in
 // migration 070 keeps the 24h scan off the full ledger.
-const dashFleetPulseSQL = `
+const dashFleetPulseSQL = dashNeedsHumanSourceCTE + `
 	SELECT
-		(SELECT COUNT(*) FROM (
-			SELECT DISTINCT key FROM (
-				SELECT COALESCE('issue:' || NULLIF(m.issue_id, ''), 'task:' || t.id) AS key
-				FROM tasks t
-				LEFT JOIN ticket_issue_map m ON m.task_id = t.id
-				WHERE t.status = 'pending_approval'
-				UNION ALL
-				SELECT 'issue:' || NULLIF(oc.issue_id, '') AS key
-				FROM operator_cards oc
-				WHERE oc.status = 'open' AND NULLIF(oc.issue_id, '') IS NOT NULL
-				UNION ALL
-				SELECT 'card:' || oc.id AS key
-				FROM operator_cards oc
-				WHERE oc.status = 'open' AND NULLIF(oc.issue_id, '') IS NULL
-				UNION ALL
-				SELECT 'issue:' || q.issue_id AS key
-				FROM operator_queue_state q
-				WHERE q.operator_label = TRUE AND q.active = TRUE AND q.closed_at IS NULL
-			) sources
-		) deduped) AS needs_human,
+		(SELECT COUNT(*) FROM needs_human) AS needs_human,
 		(SELECT COUNT(*) FROM tasks WHERE status = 'review') AS in_review,
 		(SELECT COUNT(*) FROM tasks WHERE status = 'ready_to_merge') AS merge_queue,
 		(SELECT COUNT(*) FROM tasks t
