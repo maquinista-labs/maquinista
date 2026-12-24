@@ -1,0 +1,308 @@
+package main
+
+// ADR-0031 VG-2: shadow-mode metrics for the round-completion gates.
+// `maquinista verify replay` re-runs D3/D4 over the last N merged PR diffs
+// and prints per-PR hypothetical verdicts; `maquinista verify summary` adds
+// the D1 counters recorded by the done sinks. Nothing here touches a task,
+// PR or merge queue — this is the log-only half of the ADR, meant to measure
+// precision before VG-3/VG-4 make any detector blocking.
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"strings"
+	"text/tabwriter"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/maquinista-labs/maquinista/internal/gh"
+	"github.com/maquinista-labs/maquinista/internal/verification"
+	"github.com/spf13/cobra"
+)
+
+var (
+	verifyReplayLimit = 30
+	verifyReplayJSON  = false
+	verifySummaryDays = 7
+)
+
+var verifyCmd = &cobra.Command{
+	Use:   "verify",
+	Short: "Shadow-mode verification gates (ADR-0031 VG-2)",
+}
+
+var verifyReplayCmd = &cobra.Command{
+	Use:   "replay",
+	Short: "Replay D3/D4 patterns over the last N merged PR diffs (log-only)",
+	Long: "Fetch the last N merged pull requests with gh, run the pseudo-assertion\n" +
+		"(D3a), assertion-without-operands (D3b) and assertion-removal (D4)\n" +
+		"patterns over each diff, and print the hypothetical merge verdict.\n" +
+		"Every hit is a false-positive candidate for human review; this command\n" +
+		"never blocks or mutates anything.",
+	RunE: func(cmd *cobra.Command, args []string) error {
+		return runVerifyReplay()
+	},
+}
+
+var verifySummaryCmd = &cobra.Command{
+	Use:   "summary",
+	Short: "Compact D1 + D3/D4 shadow report for the precision review",
+	Long: "Count the shadow_done verdicts recorded by the done sinks in the last\n" +
+		"`days` window, then replay the D3/D4 patterns over the last N merged PR\n" +
+		"diffs. Prints the counts and names every false-positive candidate with\n" +
+		"file:line so a human can judge precision before any gate blocks.",
+	RunE: func(cmd *cobra.Command, args []string) error {
+		return runVerifySummary()
+	},
+}
+
+func init() {
+	verifyReplayCmd.Flags().IntVar(&verifyReplayLimit, "limit", 30, "number of merged PRs to replay (default 30)")
+	verifyReplayCmd.Flags().BoolVar(&verifyReplayJSON, "json", false, "emit machine-readable JSON instead of the human report")
+	verifySummaryCmd.Flags().IntVar(&verifySummaryDays, "days", 7, "shadow_done lookback window in days (default 7)")
+	verifySummaryCmd.Flags().IntVar(&verifyReplayLimit, "limit", 30, "number of merged PRs to replay (default 30)")
+	verifyCmd.AddCommand(verifyReplayCmd, verifySummaryCmd)
+	rootCmd.AddCommand(verifyCmd)
+}
+
+type replayPR struct {
+	Number   int
+	Title    string
+	URL      string
+	MergedAt string
+	Diff     string
+	Hits     []verification.PatternHit
+	Blocked  bool
+	Err      string
+}
+
+func runVerifyReplay() error {
+	results, err := collectReplay(context.Background(), verifyReplayLimit)
+	if err != nil {
+		return err
+	}
+	if verifyReplayJSON {
+		return printReplayJSON(results)
+	}
+	printReplayReport(results)
+	return nil
+}
+
+func collectReplay(ctx context.Context, limit int) ([]replayPR, error) {
+	if limit <= 0 {
+		limit = 30
+	}
+	g := gh.New()
+	prs, err := g.MergedPRs(ctx, limit)
+	if err != nil {
+		return nil, fmt.Errorf("listing merged PRs: %w", err)
+	}
+	results := make([]replayPR, 0, len(prs))
+	for _, pr := range prs {
+		r := replayPR{Number: pr.Number, Title: pr.Title, URL: pr.URL, MergedAt: pr.MergedAt}
+		diff, derr := g.PRDiff(ctx, pr.Number)
+		if derr != nil {
+			r.Err = derr.Error()
+			results = append(results, r)
+			continue
+		}
+		r.Diff = diff
+		rr := verification.ReplayDiff(diff)
+		r.Hits = rr.Hits
+		r.Blocked = rr.Blocked
+		results = append(results, r)
+	}
+	return results, nil
+}
+
+func printReplayReport(results []replayPR) {
+	blocked, hits, errors := replayCounts(results)
+	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(w, "PR\tMERGED\tHYPOTHETICAL VERDICT\tHITS")
+	for _, r := range results {
+		fmt.Fprintf(w, "#%d\t%s\t%s\t%d\n", r.Number, shortMerged(r.MergedAt), verdictWord(r), len(r.Hits))
+	}
+	w.Flush()
+
+	for _, r := range results {
+		if r.Err != "" {
+			fmt.Printf("\nPR #%d — replay error: %s\n", r.Number, r.Err)
+			continue
+		}
+		if !r.Blocked {
+			continue
+		}
+		fmt.Printf("\nPR #%d — %s\n", r.Number, r.Title)
+		for _, h := range r.Hits {
+			fmt.Printf("  %s %s:%d  %s\n    %s\n", h.Rule, h.File, h.Line, h.Detail, h.Text)
+		}
+	}
+	fmt.Printf("\nSummary: %d merged PRs replayed, %d hypothetical block(s), %d pattern hit(s), %d replay error(s).\n",
+		len(results), blocked, hits, errors)
+	printCandidates(results)
+}
+
+func printCandidates(results []replayPR) {
+	candidates := 0
+	for _, r := range results {
+		candidates += len(r.Hits)
+	}
+	if candidates == 0 {
+		fmt.Println("No false-positive candidates: the pattern set matched nothing in this window.")
+		return
+	}
+	fmt.Println("False-positive candidates (human eyeball required before any gate goes live):")
+	for _, r := range results {
+		for _, h := range r.Hits {
+			fmt.Printf("  PR #%d  %s  %s:%d  %s\n", r.Number, h.Rule, h.File, h.Line, h.Text)
+		}
+	}
+}
+
+func replayCounts(results []replayPR) (blocked, hits, errors int) {
+	for _, r := range results {
+		if r.Err != "" {
+			errors++
+		} else if r.Blocked {
+			blocked++
+			hits += len(r.Hits)
+		}
+	}
+	return blocked, hits, errors
+}
+
+func printReplayJSON(results []replayPR) error {
+	payload := make([]map[string]any, 0, len(results))
+	for _, r := range results {
+		hits := make([]map[string]any, 0, len(r.Hits))
+		for _, h := range r.Hits {
+			hits = append(hits, map[string]any{
+				"rule": h.Rule, "file": h.File, "line": h.Line,
+				"text": h.Text, "detail": h.Detail,
+			})
+		}
+		payload = append(payload, map[string]any{
+			"number": r.Number, "title": r.Title, "url": r.URL,
+			"merged_at": r.MergedAt, "hypothetical": verdictWord(r),
+			"hits": hits, "error": r.Err,
+		})
+	}
+	out, err := json.MarshalIndent(payload, "", "  ")
+	if err != nil {
+		return err
+	}
+	fmt.Println(string(out))
+	return nil
+}
+
+func verdictWord(r replayPR) string {
+	if r.Err != "" {
+		return "replay-error"
+	}
+	if r.Blocked {
+		return "would-block"
+	}
+	return "clean"
+}
+
+func shortMerged(s string) string {
+	if len(s) >= 10 {
+		return s[:10]
+	}
+	return s
+}
+
+// runVerifySummary is the weekly report from ADR-0031: done attempts and D1
+// outcome counts from task_context, plus the D3/D4 replay hit counts. The
+// candidate list is the precision input; it never claims a hit is a true
+// positive.
+func runVerifySummary() error {
+	if err := connectDB(); err != nil {
+		return err
+	}
+	days := verifySummaryDays
+	if days <= 0 {
+		days = 7
+	}
+	d1, err := shadowDoneCounts(pool, days)
+	if err != nil {
+		return fmt.Errorf("reading shadow_done rows: %w", err)
+	}
+	results, rerr := collectReplay(context.Background(), verifyReplayLimit)
+	blocked, hits, errors := replayCounts(results)
+
+	fmt.Printf("ADR-0031 VG-2 shadow summary (last %d day(s))\n", days)
+	fmt.Printf("  done attempts on worktree tasks: %d\n", d1.total)
+	fmt.Printf("  hypothetical refusals (D1):      %d\n", d1.wouldRefuse)
+	fmt.Printf("  bypassed (D2):                   %d\n", d1.bypassed)
+	fmt.Printf("  clean:                           %d\n", d1.clean)
+	fmt.Printf("  D3/D4 replay: %d merged PRs, %d hypothetical block(s), %d pattern hit(s), %d replay error(s)\n",
+		len(results), blocked, hits, errors)
+	if rerr != nil {
+		fmt.Printf("  replay error: %v\n", rerr)
+	}
+	printCandidates(results)
+	if d1.falsePositiveCandidates() {
+		fmt.Println("D1 false-positive candidates: inspect the would_refuse shadow_done rows (task_context kind=shadow_done).")
+	}
+	if d1.wouldRefuse == 0 && hits == 0 {
+		fmt.Println("No hypothetical refusals or pattern hits: nothing to eyeball in this window.")
+	}
+	return nil
+}
+
+type shadowRow struct {
+	Verdict string `json:"verdict"`
+}
+
+type doneCounts struct {
+	total, clean, wouldRefuse, bypassed int
+}
+
+func (d doneCounts) falsePositiveCandidates() bool { return d.wouldRefuse > 0 }
+
+func shadowDoneCounts(pool *pgxpool.Pool, days int) (doneCounts, error) {
+	var d doneCounts
+	rows, err := pool.Query(context.Background(), `
+		SELECT content FROM task_context
+		WHERE kind = 'shadow_done' AND created_at >= NOW() - make_interval(days => $1)
+	`, days)
+	if err != nil {
+		return d, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var content string
+		if err := rows.Scan(&content); err != nil {
+			return d, err
+		}
+		d.total++
+		switch shadowVerdict(content) {
+		case verification.DoneClean:
+			d.clean++
+		case verification.DoneWouldRefuse:
+			d.wouldRefuse++
+		case verification.DoneBypassed:
+			d.bypassed++
+		}
+	}
+	return d, rows.Err()
+}
+
+// shadowVerdict tolerates both record shapes: the Go sink writes JSON, the
+// pane script writes a compact `verdict=...` line.
+func shadowVerdict(content string) string {
+	if strings.HasPrefix(strings.TrimSpace(content), "{") {
+		var row shadowRow
+		if err := json.Unmarshal([]byte(content), &row); err == nil {
+			return row.Verdict
+		}
+		return ""
+	}
+	for _, tok := range strings.Fields(content) {
+		if strings.HasPrefix(tok, "verdict=") {
+			return strings.TrimPrefix(tok, "verdict=")
+		}
+	}
+	return ""
+}
