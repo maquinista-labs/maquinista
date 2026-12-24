@@ -1845,8 +1845,16 @@ func fixerPassWith(ctx context.Context, pool *pgxpool.Pool, g GhRunner, spawn Re
 			if handleUniqueLiveBlocker(ctx, pool, c.taskID, err, idleAfter, "fixer") {
 				continue
 			}
-			// Includes the cross-process unique-live loss; next tick no-ops.
+			// Includes the cross-process unique-live loss; the bounded ledger
+			// parks the task after maxAttempts instead of looping every tick
+			// (symmetric with the reviewer spawn arm).
 			log.Printf("pipeline: dispatch: spawn fixer %s for %s: %v", agentID, c.taskID, err)
+			parked, ferr := recordDispatchFailureFor(ctx, pool, c.taskID, agentID, err, maxAttempts, fan, "changes_requested", "fixer")
+			if ferr != nil {
+				log.Printf("pipeline: dispatch: record dispatch failure %s: %v", c.taskID, ferr)
+			} else if parked {
+				log.Printf("pipeline: dispatch: fixer dispatch failed %d times on %s — parked pending_approval", maxAttempts, c.taskID)
+			}
 			continue
 		}
 		clearDispatchFailures(ctx, pool, c.taskID)

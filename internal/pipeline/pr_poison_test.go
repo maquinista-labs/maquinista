@@ -182,3 +182,69 @@ func TestFixerPass_PoisonedPRURLParksAfterBoundedRetries(t *testing.T) {
 		t.Fatalf("park escalation rows = %d, want exactly 1", n)
 	}
 }
+
+// TestPRFromPullURL_ToleratesSuffixesButRejectsPoison ensures a trailing
+// path/query/fragment cannot smuggle a non-positive number past the parser
+// (and the recorder guard that shares the same shape).
+func TestPRFromPullURL_ToleratesSuffixesButRejectsPoison(t *testing.T) {
+	for _, url := range []string{
+		"https://github.com/acme/repo/pull/0/files",
+		"https://github.com/acme/repo/pull/0?x=1",
+		"https://github.com/acme/repo/pull/-1#discussion_r1",
+	} {
+		if n, err := prFromPullURL(url); err == nil || !errors.Is(err, ErrPRNumberNotPositive) {
+			t.Fatalf("prFromPullURL(%q) = (%d,%v), want the non-positive sentinel", url, n, err)
+		}
+	}
+	if n, err := prFromPullURL("https://github.com/acme/repo/pull/272/files"); err != nil || n != 272 {
+		t.Fatalf("prFromPullURL(valid suffix) = (%d,%v), want (272,nil)", n, err)
+	}
+}
+
+func TestValidatePRURLNumber_RejectsPoisonWithSuffix(t *testing.T) {
+	for _, url := range []string{
+		"https://github.com/acme/repo/pull/0/files",
+		"https://github.com/acme/repo/pull/0?x=1",
+		"https://github.com/acme/repo/pull/-1#discussion_r1",
+	} {
+		if err := db.ValidatePRURLNumber(url); err == nil {
+			t.Fatalf("ValidatePRURLNumber(%q) accepted a poisoned PR number", url)
+		}
+	}
+	if err := db.ValidatePRURLNumber("https://github.com/acme/repo/pull/272/files"); err != nil {
+		t.Fatalf("ValidatePRURLNumber(valid suffix) = %v, want nil", err)
+	}
+}
+
+// TestFixerPass_SpawnFailureParksAfterBoundedRetries is the reviewer-arm
+// ledger's fixer-spawn symmetry: a persistently failing fixer spawn parks
+// pending_approval after maxAttempts instead of retrying forever.
+func TestFixerPass_SpawnFailureParksAfterBoundedRetries(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	worktree := seedOutboxWorktree(t)
+	seedFixEpisode(t, pool, "tpr-fix-spawn", "uuid-tpr-fix-spawn", worktree, 1)
+	gh := &fakeGh{}
+	sp := &fakeSpawner{t: t, pool: pool, failErr: errors.New("spawn refused")}
+
+	const maxAttempts = 2
+	for i := 1; i <= maxAttempts; i++ {
+		if err := fixerPassWith(ctx, pool, gh, sp, DefaultImplementorIdleAfter, maxAttempts, parkFanout{}); err != nil {
+			t.Fatalf("fixerPassWith %d: %v", i, err)
+		}
+		want := "changes_requested"
+		if i == maxAttempts {
+			want = "pending_approval"
+		}
+		if got := taskCol(t, pool, "tpr-fix-spawn", "status"); got != want {
+			t.Fatalf("status after %d failures = %q, want %q", i, got, want)
+		}
+	}
+	if sp.attempts != maxAttempts {
+		t.Fatalf("spawn attempts = %d, want %d", sp.attempts, maxAttempts)
+	}
+	if n := count(t, pool, `SELECT count(*) FROM task_context
+		WHERE task_id='tpr-fix-spawn' AND kind='observation' AND content LIKE 'dispatch_failure:%'`); n != 1 {
+		t.Fatalf("park escalation rows = %d, want exactly 1", n)
+	}
+}

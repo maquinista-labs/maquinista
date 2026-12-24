@@ -222,13 +222,14 @@ func ReadyToMergeWithoutIntent(ctx context.Context, pool *pgxpool.Pool) ([]strin
 	return out, rows.Err()
 }
 
-var prURLNumberRe = regexp.MustCompile(`/pull/(-?\d+)/?$`)
+var prURLNumberRe = regexp.MustCompile(`/pull/(-?\d+)(?:[/?#].*)?$`)
 
 // ValidatePRURLNumber rejects the poisoned-PR shape (MAQ-485): a URL that
 // names a pull request whose number is not positive (e.g. /pull/0). URLs
-// without a /pull/<n> suffix are left untouched for backward compatibility
-// with callers that record non-GitHub links; the guest and open-PR paths
-// have their own stricter URL parsing.
+// without a /pull/<n> path segment are left untouched for backward
+// compatibility with callers that record non-GitHub links; the guest and
+// open-PR paths have their own stricter URL parsing. A trailing path,
+// query, or fragment (e.g. /pull/0/files, /pull/0?x=1) is still checked.
 func ValidatePRURLNumber(url string) error {
 	m := prURLNumberRe.FindStringSubmatch(url)
 	if m == nil {

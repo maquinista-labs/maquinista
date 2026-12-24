@@ -154,12 +154,14 @@ func MergeConfigFromEnv() MergeConfig {
 	return cfg
 }
 
-var prURLNum = regexp.MustCompile(`/pull/(-?\d+)/?$`)
+var prURLNum = regexp.MustCompile(`/pull/(-?\d+)(?:[/?#].*)?$`)
 
 // ErrPRNumberNotPositive marks the poisoned-PR class (MAQ-485): a pull URL
-// whose number is 0 or negative is never a real PR. Callers that can heal
-// (the dispatch sweep) test for this sentinel; everything else treats it as
-// an ordinary parse failure.
+// whose number is 0 or negative is never a real PR. The parser tolerates a
+// trailing path/query/fragment (e.g. /pull/5/files) so a poisoned number
+// cannot slip through behind a suffix. Callers that can heal (the dispatch
+// sweep) test for this sentinel; everything else treats it as an ordinary
+// parse failure.
 var ErrPRNumberNotPositive = errors.New("PR number must be positive")
 
 // prFromPullURL extracts the PR number from a GitHub pull URL.
