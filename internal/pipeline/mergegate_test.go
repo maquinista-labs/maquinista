@@ -56,6 +56,62 @@ const gateNestedPassingTest = "package router\n\nimport \"testing\"\n\nfunc Test
 
 const gatePassingTest = "package main\n\nimport \"testing\"\n\nfunc TestGatePasses(t *testing.T) {\n\tif GateSym != \"main\" {\n\t\tt.Fatal(\"unexpected symbol\")\n\t}\n}\n"
 
+// VG-3 fixtures: a read-only pseudo-assertion (passes go test, witnesses
+// nothing), a clean content comparison, and a near-miss whose only witness is
+// a length check (logged as evidence, never blocking).
+const gatePseudoAssertionTest = `package main
+
+import (
+	"os"
+	"testing"
+)
+
+func TestPseudoRead(t *testing.T) {
+	data, err := os.ReadFile("go.mod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Log(string(data))
+}
+`
+
+const gateCleanReadTest = `package main
+
+import (
+	"os"
+	"strings"
+	"testing"
+)
+
+func TestReadCompares(t *testing.T) {
+	data, err := os.ReadFile("go.mod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "module maqgate") {
+		t.Fatal("go.mod content differs")
+	}
+}
+`
+
+const gateNearMissReadTest = `package main
+
+import (
+	"os"
+	"testing"
+)
+
+func TestReadLengthOnly(t *testing.T) {
+	data, err := os.ReadFile("go.mod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) == 0 {
+		t.Fatal("go.mod is empty")
+	}
+}
+`
+
 // gateSub / gateSubTest: a second package used to prove deleted packages
 // drop out of the test-leg selection.
 const gateSub = "package sub\n\nconst SubSym = \"s\"\n"
@@ -849,6 +905,76 @@ func TestRunMergeGate_UndeclaredNonGoVacuousAndLoud(t *testing.T) {
 	for _, want := range []string{"no go.mod", "passes vacuously", ReposEnv} {
 		if !strings.Contains(logs, want) {
 			t.Errorf("vacuous-pass log %q missing %q", logs, want)
+		}
+	}
+	assertNoGateLeak(t, repo)
+}
+
+// TestRunMergeGate_PseudoAssertionBlocks (ADR-0031 VG-3 AC1): a branch whose
+// test reads a file and never compares the content passes build+test but must
+// be blocked into a fixer round, with the matched line in the rejection
+// context.
+func TestRunMergeGate_PseudoAssertionBlocks(t *testing.T) {
+	repo, base := gateRepoAtBase(t,
+		map[string]string{"go.mod": gateGoMod, "main.go": gateMain},
+		map[string]string{"pseudo_test.go": gatePseudoAssertionTest})
+
+	passed, step, gateCmd, out, err := runMergeGate(context.Background(), repo, "HEAD", base)
+	if err != nil {
+		t.Fatalf("pseudo-assertion hit must be a deterministic rejection, not infra: %v", err)
+	}
+	if passed {
+		t.Fatal("read-only pseudo-assertion passed the merge gate")
+	}
+	if step != pseudoAssertionGateStep {
+		t.Errorf("failing step = %q, want %q", step, pseudoAssertionGateStep)
+	}
+	if gateCmd != "pseudo-assertion scan" {
+		t.Errorf("gate cmd = %q, want the pseudo-assertion scan", gateCmd)
+	}
+	for _, want := range []string{"pseudo_test.go:", "D3a", "os.ReadFile"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("matched-lines output %q missing %q", out, want)
+		}
+	}
+	assertNoGateLeak(t, repo)
+}
+
+// TestRunMergeGate_CleanReadTestPasses (VG-3 AC3): a test that compares the
+// content it read is not a pseudo-assertion; the existing build/test legs and
+// the new scan all stay green.
+func TestRunMergeGate_CleanReadTestPasses(t *testing.T) {
+	repo, base := gateRepoAtBase(t,
+		map[string]string{"go.mod": gateGoMod, "main.go": gateMain},
+		map[string]string{"clean_test.go": gateCleanReadTest})
+
+	passed, step, _, out, err := runMergeGate(context.Background(), repo, "HEAD", base)
+	if err != nil || !passed {
+		t.Fatalf("clean content-comparing test must pass: passed=%v step=%q out=%q err=%v", passed, step, out, err)
+	}
+	assertNoGateLeak(t, repo)
+}
+
+// TestRunMergeGate_NearMissLogsOnly (VG-3 AC2): a read whose only witness is
+// a length check is not a high-confidence hit; it must log as evidence while
+// the merge stays green.
+func TestRunMergeGate_NearMissLogsOnly(t *testing.T) {
+	repo, base := gateRepoAtBase(t,
+		map[string]string{"go.mod": gateGoMod, "main.go": gateMain},
+		map[string]string{"nearmiss_test.go": gateNearMissReadTest})
+
+	var passed bool
+	var step, out string
+	var err error
+	logs := captureLog(t, func() {
+		passed, step, _, out, err = runMergeGate(context.Background(), repo, "HEAD", base)
+	})
+	if err != nil || !passed {
+		t.Fatalf("near-miss must not block: passed=%v step=%q out=%q err=%v", passed, step, out, err)
+	}
+	for _, want := range []string{"near-miss", "D3a-near", "nearmiss_test.go:"} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("near-miss log %q missing %q", logs, want)
 		}
 	}
 	assertNoGateLeak(t, repo)

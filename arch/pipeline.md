@@ -555,14 +555,14 @@ guarded transition and still record the VG-2 telemetry row
   head) and a `kind='verdict'` row records the `silent_success` reason. No
   refusal, no nudge.
 
-Episode start is the task claim, or the newer `fix` context row. D3/D4
-remain log-only: `maquinista verify replay` re-runs the pseudo-assertion /
-assertion-removal patterns over the last N merged PR diffs (`gh pr list
---state merged` + `gh pr diff`), and `maquinista verify summary` prints the
-weekly D1 counters, names each `would_refuse` task with its dirty files,
-and lists per-hit `file:line` D3/D4 candidates for human precision review.
-Only the sound D1 gate blocks anything; D3/D4 still never block a PR or a
-merge.
+Episode start is the task claim, or the newer `fix` context row. D3 now
+blocks at the merge gate (VG-3, below); D4 remains log-only: `maquinista
+verify replay` re-runs the pseudo-assertion / assertion-removal patterns
+over the last N merged PR diffs (`gh pr list --state merged` + `gh pr
+diff`), and `maquinista verify summary` prints the weekly D1 counters,
+names each `would_refuse` task with its dirty files, and lists per-hit
+`file:line` D3/D4 candidates for human precision review. D4 still never
+blocks a PR or a merge.
 
 **Pre-review compile gate (MAQ-362).** Before the spawn pass, a host gate
 proves the review candidate's fetched branch tip compiles — the guest
@@ -1412,15 +1412,17 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
   last read-to-merge window: a push landing there makes GitHub reject the
   merge instead of landing an ungated tree. A runner without the head-SHA
   surface falls back to resolving `origin/<branch>`.
-- **Quality gate (MAQ-20 build + MAQ-21 tests, per-repo profile ADR-0016
-  R-04)** — between the CI gate and the squash, two legs in order
-  (`runMergeGate`): the branch is never merged uncompiled or red. The
-  registry entry whose path is the task worktree's repo supplies the gate
-  profile: `go` (default, including zero-config/undeclared repos) runs the
-  legs byte-identically; `none` is an explicit operator opt-out that skips
-  both legs and logs at claim + merge (the claim also writes a task
-  observation, so the opt-out is a visible per-task fact; the verdict pin
-  above still records `commit_sha`, it just has no leg to consume it).
+- **Quality gate (MAQ-20 build + MAQ-21 tests + ADR-0031 VG-3
+  pseudo-assertion scan, per-repo profile ADR-0016 R-04)** — between the CI
+  gate and the squash, three legs in order (`runMergeGate`): the branch is
+  never merged uncompiled, red, or with a high-confidence read-only
+  pseudo-assertion. The registry entry whose path is the task worktree's
+  repo supplies the gate profile: `go` (default, including
+  zero-config/undeclared repos) runs the build/test legs byte-identically;
+  `none` is an explicit operator opt-out that skips all legs and logs at
+  claim + merge (the claim also writes a task observation, so the opt-out
+  is a visible per-task fact; the verdict pin above still records
+  `commit_sha`, it just has no leg to consume it).
   Claim-time resolution reads the ticket label while the gate itself is
   worktree-authoritative (`gateProfileForWorktree` →
   `RepoRegistry.EntryForRepoRoot`). Since R-03 provisions the worktree from
@@ -1429,9 +1431,9 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
   logged and records no skip observation — the gate follows the ACTUAL
   worktree, never the label. An undeclared non-Go worktree (no registry
   entry, no `go.mod`) keeps the interim vacuous pass, now with a loud log.
-  Both legs materialize the pinned SHA (see the verdict pin above) — the
-  exact tree a squash-merge takes, rebase included — in a detached
-  worktree of a throwaway `--shared` clone under `os.TempDir()`
+  Both build/test legs materialize the pinned SHA (see the verdict pin
+  above) — the exact tree a squash-merge takes, rebase included — in a
+  detached worktree of a throwaway `--shared` clone under `os.TempDir()`
   (`maquinista-gateclone-*`, own refs and own worktree registry — never a
   worktree of the task repo: the suite's own leak checks run inside the
   gate, and a gate tree they can see reds every pipeline-touching branch;
@@ -1477,8 +1479,19 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
      `go.mod`/`go.sum` changes widen to the whole module (dependency
      shifts can break any package's tests while the build stays green);
      non-Go changes (docs, CI configs) select nothing.
+  3. **pseudo-assertion scan** (ADR-0031 VG-3) — the branch diff vs the
+     merge-base is scanned for the high-precision D3a/D3b patterns
+     (`internal/verification`): a test that reads a file (`os.ReadFile`,
+     `io.ReadAll`, `read_text`, …) and never compares the value, or an
+     assertion with no expected-vs-got operands. A hit fails the entry into
+     the same fixer round as the build/test legs, with the matched
+     `file:line` lines in the payload. Near-misses (a read whose only
+     witness is a length/nil check, an uncaptured read result, a one-operand
+     boolean assertion) are logged as review evidence and never block. This
+     is a DENYLIST, not proof: a clean scan does not mean the tests are
+     meaningful, and D4 (assertion removal) is a separate VG-4 leg.
 
-  Deterministic failure of either leg: entry `failed` (terminal — the
+  Deterministic failure of any leg: entry `failed` (terminal — the
   branch must change; re-approval after a fix enqueues a fresh one), and
   the task flows back THROUGH THE STATE MACHINE: `changes_requested`
   spawns a fresh fixer (builder → independent review → merger loop, no

@@ -38,6 +38,15 @@ package pipeline
 // `gate: "none"` is an explicit operator-authored opt-out that logs at
 // claim AND at merge, never a deployment-wide switch. An undeclared
 // non-Go worktree keeps the vacuous pass — now with a loud log.
+// Leg 4 (pseudo-assertion tripwire, ADR-0031 VG-3): build+test green says the
+// suite RUNS, not that it asserts anything. A test that reads a file and never
+// compares the content (the paper's "read-only pseudo-assertion") passes the
+// test leg while witnessing nothing. The leg scans the branch diff's test
+// files with the high-precision D3a/D3b patterns from internal/verification
+// and blocks into a fixer round with the matched lines. It is a DENYLIST: a
+// clean scan is never proof the tests are meaningful, and near-misses are
+// logged as review evidence only (the paper's unsound hard gate got its tests
+// rewritten 4/4 — precision over recall, never a proof of honesty).
 
 import (
 	"context"
@@ -60,6 +69,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/maquinista-labs/maquinista/internal/db"
 	"github.com/maquinista-labs/maquinista/internal/git"
+	"github.com/maquinista-labs/maquinista/internal/verification"
 )
 
 const (
@@ -130,9 +140,10 @@ const (
 	// gates on 2026-10-06 reported 20 lines of noise and buried the actual
 	// `--- FAIL` blocks under the ellipsis).
 	maxBuildErrLines = 20
-	// maxGateFixRounds bounds how many gate failures (build or test legs)
-	// a single task may burn before it stops looping through the fixer and
-	// parks needs-human. The count includes the failure just recorded, so
+	// maxGateFixRounds bounds how many gate failures (build, test, or
+	// pseudo-assertion legs) a single task may burn before it stops looping
+	// through the fixer and parks needs-human. The count includes the failure
+	// just recorded, so
 	// failures 1..N-1 route the task back to changes_requested (fresh
 	// fixer → reviewer → queue again) and failure N parks it
 	// pending_approval — the runaway guard for a break the fixer cannot
@@ -169,10 +180,12 @@ const (
 // testGateTimeout.
 var testGateCmd = []string{"go", "test", "-p", "1", "-timeout", "25m"}
 
-// buildGateStep / testGateStep name the two legs in payloads and logs.
+// buildGateStep / testGateStep / pseudoAssertionGateStep name the legs in
+// payloads and logs.
 const (
-	buildGateStep = "build"
-	testGateStep  = "test"
+	buildGateStep           = "build"
+	testGateStep            = "test"
+	pseudoAssertionGateStep = "pseudo-assertion"
 )
 
 // buildGateCmd is the compile command the gate runs inside the materialized
@@ -447,10 +460,11 @@ func gateRegisteredPathIsLeak(path, cwd string, prefixes ...string) bool {
 	}
 }
 
-// runMergeGate runs both legs in order — compile, then tests on the touched
-// packages. step/gateCmd/output identify the FAILING leg for the needs-human
-// payload (step ∈ {build, test}); err is infrastructure trouble (the caller
-// fails the queue entry — nothing merges, a re-approve retries).
+// runMergeGate runs the legs in order — compile, then tests on the touched
+// packages, then the VG-3 pseudo-assertion scan (ADR-0031 D3).
+// step/gateCmd/output identify the FAILING leg for the needs-human payload
+// (step ∈ {build, test, pseudo-assertion}); err is infrastructure trouble
+// (the caller fails the queue entry — nothing merges, a re-approve retries).
 func runMergeGate(ctx context.Context, worktreeDir, ref, baseRef string) (passed bool, step, gateCmd, output string, err error) {
 	profile, repoRoot := gateProfileForWorktree(worktreeDir)
 	if profile == GateProfileNone {
@@ -466,7 +480,11 @@ func runMergeGate(ctx context.Context, worktreeDir, ref, baseRef string) (passed
 		return ok, buildGateStep, cmd, out, err
 	}
 	ok, cmd, out, err = runTestGate(ctx, worktreeDir, ref, baseRef)
-	return ok, testGateStep, cmd, out, err
+	if err != nil || !ok {
+		return ok, testGateStep, cmd, out, err
+	}
+	ok, cmd, out, err = runPseudoAssertionGate(worktreeDir, ref, baseRef)
+	return ok, pseudoAssertionGateStep, cmd, out, err
 }
 
 // goModuleRoots lists the Go module roots the materialized tree holds: "."
@@ -648,6 +666,40 @@ func runTestGate(ctx context.Context, worktreeDir, ref, baseRef string) (passed 
 		return false, gateCmd, out, nil
 	}
 	return true, gateCmd, "", nil
+}
+
+// runPseudoAssertionGate is the VG-3 denylist leg (ADR-0031 D3): it scans
+// the branch diff's test files for the high-precision pseudo-assertion
+// patterns from internal/verification (a file read never compared, an
+// assertion with no expected-vs-got operands). A hit blocks the merge into a
+// fixer round with the matched file:line lines in the payload. Near-misses
+// are logged as review evidence and never block: the detector is a denylist,
+// not proof that the remaining tests are meaningful. D4 (assertion removal)
+// is deliberately not part of this leg — that is VG-4.
+func runPseudoAssertionGate(worktreeDir, ref, baseRef string) (passed bool, gateCmd, output string, err error) {
+	mb, err := git.MergeBase(worktreeDir, baseRef, ref)
+	if err != nil {
+		return false, "", "", fmt.Errorf("pseudo-assertion gate: merge-base %s…%s: %w", baseRef, ref, err)
+	}
+	// Wide context: the detector looks up to 20 lines ahead for a comparison,
+	// and a read added next to an unchanged comparison must not look unverified.
+	diff, err := git.DiffUnified(worktreeDir, mb, ref, 20)
+	if err != nil {
+		return false, "", "", fmt.Errorf("pseudo-assertion gate: diff %s…%s: %w", mb, ref, err)
+	}
+	scan := verification.ScanPseudoAssertions(diff)
+	for _, nm := range scan.NearMisses {
+		log.Printf("pipeline: pseudo-assertion gate: near-miss (evidence only, not blocking) %s:%d [%s] %s — %s",
+			nm.File, nm.Line, nm.Rule, nm.Detail, nm.Text)
+	}
+	if len(scan.Hits) == 0 {
+		return true, "", "", nil
+	}
+	lines := make([]string, 0, len(scan.Hits))
+	for _, h := range scan.Hits {
+		lines = append(lines, fmt.Sprintf("%s:%d: [%s] %s — %s", h.File, h.Line, h.Rule, h.Detail, h.Text))
+	}
+	return false, "pseudo-assertion scan", trimLines(strings.Join(lines, "\n"), maxBuildErrLines), nil
 }
 
 // runInModule execs one toolchain invocation inside module mod of the
@@ -1024,9 +1076,13 @@ func gateEnv(tmpDir string) []string {
 func parkGateFailure(ctx context.Context, pool *pgxpool.Pool, fan parkFanout, taskID string, entry *db.MergeQueueEntry, step, gateCmd, output string) error {
 	cause, outLabel, stepHead := "does not compile",
 		fmt.Sprintf("Compiler output (first %d lines)", maxBuildErrLines), "Build"
-	if step == testGateStep {
+	switch step {
+	case testGateStep:
 		cause, outLabel, stepHead = "fails",
 			fmt.Sprintf("Test failure digest (%d lines)", maxBuildErrLines), "Test"
+	case pseudoAssertionGateStep:
+		cause, outLabel, stepHead = "contains a read-only pseudo-assertion",
+			fmt.Sprintf("Matched lines (%d lines)", maxBuildErrLines), "Pseudo-assertion"
 	}
 	// The queue row is the first place an operator looks, and the only
 	// durable record of WHY this branch was refused: the header alone made

@@ -333,6 +333,22 @@ func DiffNameOnly(dir, from, to string) ([]string, error) {
 	return files, nil
 }
 
+// DiffUnified returns the unified diff between two commits with the given
+// number of context lines. The merge gate's pseudo-assertion leg uses a wide
+// context so a read added next to an existing comparison is visible to the
+// detector instead of looking unverified.
+func DiffUnified(dir, from, to string, contextLines int) (string, error) {
+	if contextLines < 0 {
+		contextLines = 0
+	}
+	cmd := exec.Command("git", "-C", dir, "diff", fmt.Sprintf("--unified=%d", contextLines), from, to)
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("git diff --unified=%d %s %s in %s: %w", contextLines, from, to, dir, err)
+	}
+	return string(out), nil
+}
+
 // RefExists reports whether ref resolves (e.g. "origin/feature" before the
 // branch has ever been pushed — callers treat a missing remote ref as
 // "nothing to fast-path on", not as an error).
