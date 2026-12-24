@@ -36,6 +36,7 @@ export const DEFAULT_AGENT_FILTERS: AgentListFilters = {
   state: "",
   role: "",
   q: "",
+  task_status: "",
 };
 
 export function normalizeAgentFilters(
@@ -45,12 +46,18 @@ export function normalizeAgentFilters(
     state: filters.state?.trim() ?? "",
     role: filters.role?.trim() ?? "",
     q: filters.q?.trim() ?? "",
+    task_status: filters.task_status?.trim() ?? "",
   };
 }
 
 export function isDefaultAgentView(filters: AgentListFilters): boolean {
   const f = normalizeAgentFilters(filters);
-  return f.state === "" && f.role === "" && f.q === "";
+  return (
+    f.state === "" &&
+    f.role === "" &&
+    f.q === "" &&
+    f.task_status === ""
+  );
 }
 
 // buildAgentsPath is shared by the Server Component (SSR page 1) and the
@@ -64,9 +71,10 @@ export function buildAgentsPath(
   const params = new URLSearchParams();
   params.set("limit", String(limit));
   if (f.state) params.set("state", f.state);
-  else if (f.q) params.set("state", ALL_AGENT_STATE);
+  else if (f.q || f.task_status) params.set("state", ALL_AGENT_STATE);
   if (f.role) params.set("role", f.role);
   if (f.q) params.set("q", f.q);
+  if (f.task_status) params.set("task_status", f.task_status);
   if (isDefaultAgentView(f)) {
     params.set("state", DEFAULT_AGENT_STATE);
     params.set("seen_since", DEFAULT_AGENT_SINCE);
@@ -77,5 +85,5 @@ export function buildAgentsPath(
 
 export function agentFiltersKey(filters: AgentListFilters): string {
   const f = normalizeAgentFilters(filters);
-  return `${f.state}\u0000${f.role}\u0000${f.q}`;
+  return `${f.state}\u0000${f.role}\u0000${f.q}\u0000${f.task_status}`;
 }

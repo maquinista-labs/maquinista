@@ -92,8 +92,8 @@ func TestApproveRef_AcceptHeadMovesToReadyToMerge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !out.Accepted || out.Reround || out.Ran || out.Status != "pending_approval" {
-		t.Fatalf("outcome = %+v, want accepted=true, observed status pending_approval, no merge", out)
+	if !out.Accepted || out.Reround || out.Ran || out.Status != "ready_to_merge" {
+		t.Fatalf("outcome = %+v, want accepted=true, post-action status ready_to_merge, no merge", out)
 	}
 	if got := taskCol(t, pool, taskID, "status"); got != "ready_to_merge" {
 		t.Fatalf("status = %q, want ready_to_merge (never ready/re-implement)", got)
@@ -172,8 +172,8 @@ func TestApproveRef_RunsGHMerge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !out.Ran || out.Status != "ready_to_merge" {
-		t.Fatalf("outcome = %+v, want ran=true status=ready_to_merge", out)
+	if !out.Ran || out.Status != "done" {
+		t.Fatalf("outcome = %+v, want ran=true post-action status done", out)
 	}
 	if status, _ := taskRow(t, pool, taskID); status != "done" {
 		t.Errorf("task = %s, want done", status)

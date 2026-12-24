@@ -410,7 +410,8 @@ func runOrchestratorSupervised(ctx context.Context) error {
 		}
 
 		// Periodic dashboard agent reconcile: spawn panes for agents
-		// created via dashboard (status='stopped', tmux_window='').
+		// created via dashboard (status='provisioning', tmux_window='').
+		// `stopped` rows are user intent and are deliberately skipped.
 		// Sidecar lifecycle (spawn AND retire) is owned by runSidecarSync,
 		// independent of pane provisioning.
 		if cwd, cwdErr := resolveStartCWD(cfg); cwdErr == nil {
@@ -502,11 +503,6 @@ func runOrchestratorSupervised(ctx context.Context) error {
 			}
 		}()
 		log.Println("inbox_echo: started")
-
-		// ADR-0015 external-client HTTP gateway: opt-in via
-		// MAQUINISTA_GATEWAY_LISTEN; off by default (a new always-on
-		// surface is started deliberately, not incidentally).
-		runGatewayInProcess(ctx, pool, cfg.GatewayListen)
 	} else {
 		log.Println("mailbox: DB pool unavailable — inbox routing will error")
 	}
@@ -875,6 +871,16 @@ func runOrchestratorSupervised(ctx context.Context) error {
 		}
 	}
 
+	// ADR-0015 external-client HTTP gateway: opt-in via
+	// MAQUINISTA_GATEWAY_LISTEN; off by default (a new always-on
+	// surface is started deliberately, not incidentally). Started after the
+	// pipeline wiring so dashboard task actions share the daemon's provider +
+	// gh approve/force-approve arms.
+	if pool != nil {
+		runGatewayInProcess(ctx, pool, cfg.GatewayListen,
+			operatorActionDeps(pool, "dashboard", approvalCards, cfg.TmuxSessionName, killLegFunc(sandboxProv)))
+	}
+
 	if cfg.TelegramPolling {
 		err = b.Run(ctx)
 	} else {
@@ -918,9 +924,10 @@ func runSidecarSync(ctx context.Context, mgr *sidecar.Manager) {
 	}
 }
 
-// runDashboardAgentReconcile periodically scans for dashboard-spawned
-// agents (status='stopped', tmux_window=”) and provisions their tmux
-// panes. Sidecar lifecycle is owned by runSidecarSync. Runs as a background
+// runDashboardAgentReconcile periodically scans for agents the reconcile
+// pass owns (status='provisioning', tmux_window='') and provisions their
+// panes. `stopped` rows are user intent and are never respawned here.
+// Sidecar lifecycle is owned by runSidecarSync. Runs as a background
 // goroutine; terminates on ctx cancel.
 func runDashboardAgentReconcile(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, botState *state.State, defaultCWD string, prov sandbox.Provider) {
 	ticker := time.NewTicker(5 * time.Second)

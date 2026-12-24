@@ -10,8 +10,6 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/maquinista-labs/maquinista/internal/db"
-	"github.com/maquinista-labs/maquinista/internal/dbtest"
 	"github.com/maquinista-labs/maquinista/internal/sandbox"
 	sandboxtmux "github.com/maquinista-labs/maquinista/internal/sandbox/tmux"
 )
@@ -60,10 +58,7 @@ func seedVMLegRow(t *testing.T, pool *pgxpool.Pool, id, status string, stopReque
 // regression: a live Firecracker leg (empty tmux_window, id == leg name)
 // must survive a sweep pass instead of being destroyed as "row gone".
 func TestSweepRetiredVMLegsMatchesFirecrackerRowsByID(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := db.RunMigrations(pool); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	pool := migratedPool(t)
 	ctx := context.Background()
 	leg := "implementor-84ec719a-r93"
 	seedVMLegRow(t, pool, leg, "running", false)
@@ -93,10 +88,7 @@ func TestSweepRetiredVMLegsMatchesFirecrackerRowsByID(t *testing.T) {
 }
 
 func TestSweepRetiredVMLegs(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := db.RunMigrations(pool); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	pool := migratedPool(t)
 	ctx := context.Background()
 
 	dead, archived, gone, running, parked, killed := "leg-dead", "leg-archived", "leg-gone", "leg-running", "leg-stopped", "leg-stopped-req"
@@ -128,19 +120,13 @@ func TestSweepRetiredVMLegs(t *testing.T) {
 }
 
 func TestSweepRetiredVMLegsTmuxBackendNoop(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := db.RunMigrations(pool); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	pool := migratedPool(t)
 	// tmux provider has no Destroyer: the sweep must return silently.
 	sweepRetiredVMLegs(context.Background(), pool, sandboxtmux.Provider{})
 }
 
 func TestSweepRetiredVMLegsDestroyFailureKeepsGoing(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := db.RunMigrations(pool); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	pool := migratedPool(t)
 	legs := []string{"leg-fail", "leg-ok"}
 	prov := &fakeDestroyer{legs: legs, failOn: "leg-fail"}
 	sweepRetiredVMLegs(context.Background(), pool, prov) // must not panic / abort on the failure
@@ -169,5 +155,29 @@ func TestKillLegFuncRoutesByHandleShape(t *testing.T) {
 	// silent no-op (that silence was the leak).
 	if err := killLegFunc(sandboxtmux.Provider{})("maquinista", "reviewer-t1-r16"); err == nil {
 		t.Fatal("backend without Destroyer must fail loud for a VM leg")
+	}
+}
+
+// TestTeardownAgentLegDestroysByIDWhenHandleEmpty pins the explicit-resume
+// fix (MAQ-463): a Firecracker row whose handle was already cleared still
+// owns its instance under the agent id, so teardown must Destroy(id) instead
+// of letting reconcile Spawn bounce off "instance already running". A
+// non-empty VM handle is torn down by that handle; tmux handles keep the
+// tmux path.
+func TestTeardownAgentLegDestroysByIDWhenHandleEmpty(t *testing.T) {
+	prov := &fakeDestroyer{}
+	if err := teardownAgentLeg(prov, "maquinista", "agent-coord", ""); err != nil {
+		t.Fatalf("teardown empty handle: %v", err)
+	}
+	if len(prov.destroyed) != 1 || prov.destroyed[0] != "agent-coord" {
+		t.Fatalf("destroyed = %v, want [agent-coord] (instance id == agent id)", prov.destroyed)
+	}
+
+	prov = &fakeDestroyer{}
+	if err := teardownAgentLeg(prov, "maquinista", "agent-coord", "vm-leg-7"); err != nil {
+		t.Fatalf("teardown VM handle: %v", err)
+	}
+	if len(prov.destroyed) != 2 || prov.destroyed[0] != "vm-leg-7" || prov.destroyed[1] != "agent-coord" {
+		t.Fatalf("destroyed = %v, want [vm-leg-7, agent-coord]", prov.destroyed)
 	}
 }

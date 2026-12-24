@@ -4,16 +4,10 @@ import (
 	"context"
 	"strings"
 	"testing"
-
-	"github.com/maquinista-labs/maquinista/internal/db"
-	"github.com/maquinista-labs/maquinista/internal/dbtest"
 )
 
 func TestCreateOperatorCredentialRollsBackIdentityFailure(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := db.RunMigrations(pool); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	pool := migratedPool(t)
 	ctx := context.Background()
 
 	// Make the users insert fail on the handle unique constraint (while the

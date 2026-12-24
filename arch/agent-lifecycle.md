@@ -6,11 +6,12 @@ An agent row (`agents.status`) moves through a defined set of states.
 Not all transitions are valid; the diagram below shows allowed paths.
 
 ```
-             ┌─────────┐
-             │ spawning │  ← pre-registered before tmux window exists
-             └────┬─────┘
-                  │ tmux window up + runner ready
-                  ▼
+             ┌──────────────┐
+             │ provisioning │  ← explicit reconcile-owned boot (dashboard / add / daemon restart)
+             │  / spawning  │  ← spawning = topic spawn pre-registered before the pane exists
+             └──────┬───────┘
+                    │ instance up + runner ready
+                    ▼
     ┌─────────────────────────┐
     │  running / idle / working│  ← live states; mailbox consumer delivers here
     └───────────┬─────────────┘
@@ -22,14 +23,20 @@ Not all transitions are valid; the diagram below shows allowed paths.
     │ stopped│       │ archived │  ← soft delete; row kept for history
     └────┬───┘       └──────────┘
          │
-         │ reconcile / respawn
+         │ explicit resume only (`maquinista agent spawn`)
          ▼
-    (back to spawning)
+    provisioning → boot
 ```
 
-`dead` is a terminal state for agents that exhausted retries or were
-hard-killed by the operator. Distinct from `archived` (operator intent)
-vs `dead` (system gave up).
+`dead` is a terminal state for agents that exhausted retries, tripped the
+reconcile respawn breaker, or were hard-killed by the operator. Distinct
+from `archived` (operator intent) vs `dead` (system gave up).
+
+`stopped` is user intent (MAQ-463): the reconcile tick NEVER respawns a
+stopped row. Rows reconcile should boot use `provisioning` (dashboard
+spawn, `agent add`, the explicit daemon-restart park in `agent.KillAll`).
+An explicit resume (`maquinista agent spawn <id>`) clears the breaker and
+flips the row to `provisioning`.
 
 `stop_requested = TRUE` is a soft flag. The reconcile loop skips agents
 with this flag set, keeping the tmux pane parked rather than respawning.
@@ -225,7 +232,7 @@ There are three ways an agent comes into existence:
 
 **Dashboard spawn** (`maquinista-ui/src/lib/actions.ts:spawnAgentFromDashboard`)
 - Operator fills a form in the UI.
-- DB-only: inserts `agents` row with `status='stopped'` and
+- DB-only: inserts `agents` row with `status='provisioning'` and
   `tmux_window=''`, plus an `agent_souls` row cloned from the chosen
   template.
 - No tmux window, no runner, no Telegram topic at creation time.
@@ -240,12 +247,19 @@ There are three ways an agent comes into existence:
 ## Reconcile loop
 
 `reconcileAgentPanes` runs at startup and every 5 s via
-`runDashboardAgentReconcile`. It finds agents in live/stopped states
-whose `tmux_window` is absent or stale and calls `respawnAgent` for each.
+`runDashboardAgentReconcile`. It finds rows in live/`provisioning` states
+whose instance handle is absent or stale and calls `respawnAgent` for each.
+It deliberately does NOT select `stopped` rows: stop is user intent, not a
+crash to heal.
 
-`respawnAgent` resolves workspace layout → ensures tmux session →
-resolves runner command → `tmux.NewWindow` → waits for runner ready →
-updates `agents.tmux_window`.
+Each failed respawn increments `agents.respawn_failures` atomically. After
+five consecutive failures (MAQ-463) the same UPDATE flips the row to `dead`
+and emits exactly one Pipeline alert; the next tick no longer selects the
+row, so attempt six cannot happen without an explicit resume.
+
+`respawnAgent` resolves workspace layout → ensures the sandbox session →
+resolves runner command → opens the tmux window / boots the VM → waits for
+runner ready → updates `agents.tmux_window` and resets the breaker.
 
 Before the first respawn of a boot, `agent.SweepStaleWindowBindings`
 (MAQ-38) clears every `tmux_window` binding that no longer resolves to a
@@ -264,9 +278,9 @@ by `tmux_window`, which the Firecracker path leaves empty; keying on
 down mid-boot. Retirement marks the row dead,
 but the leg's microVM kept booting until this sweep existed (the retire
 kill only spoke tmux; a VM id there is a silent no-op). Plain `stopped`
-rows are never touched: that is the mid-spawn window and the restart
-park the adoption pass re-binds. Backend without `sandbox.Destroyer`
-(tmux): no-op.
+rows are never touched: they are user intent, and the explicit resume
+path flips them to `provisioning` when a boot is wanted. Backend without
+`sandbox.Destroyer` (tmux): no-op.
 
 Resume semantics: if `agents.session_id` is set (written by the
 SessionStart hook), the runner is launched with `--resume <session_id>`

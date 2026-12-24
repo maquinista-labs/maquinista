@@ -21,10 +21,10 @@ import (
 
 func setup(t *testing.T) *pgxpool.Pool {
 	t.Helper()
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := db.RunMigrations(pool); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	pool := dbtest.PgContainerWithInit(t, func(pool *pgxpool.Pool) error {
+		_, err := db.RunMigrations(pool)
+		return err
+	})
 	return pool
 }
 
@@ -1015,6 +1015,44 @@ func TestDispatchOne_BacksOffAfterSpawnFailure(t *testing.T) {
 	}
 	if calls != 1 {
 		t.Fatalf("EnsureAgent called %d times, want 1", calls)
+	}
+}
+
+// MAQ-449: a spawn failure requeues a claimed task to ready. A task claimed
+// outside DispatchOne (the shell claim/pick paths) can still carry a
+// delegated owner; leaving it set would make the next scheduler pass skip
+// the row forever.
+func TestRecordSpawnFailure_ClearsDelegatedOwner(t *testing.T) {
+	pool := setup(t)
+	ctx := context.Background()
+
+	exec(t, pool, `
+		INSERT INTO agents (id, tmux_session, tmux_window)
+		VALUES ('specialist-owner', 's', 'w')
+	`)
+	exec(t, pool, `
+		INSERT INTO tasks (id, title, status, claimed_by, claimed_at, owner_agent_id)
+		VALUES ('SF', 'spawn failure', 'claimed', '@impl', NOW(), 'specialist-owner')
+	`)
+
+	if err := recordSpawnFailure(ctx, pool, Config{}, "SF", errors.New("spawn exploded")); err != nil {
+		t.Fatalf("recordSpawnFailure: %v", err)
+	}
+
+	if got := taskStatus(t, pool, "SF"); got != "ready" {
+		t.Errorf("status = %q, want ready", got)
+	}
+	var owner, claimedBy string
+	if err := pool.QueryRow(ctx, `
+		SELECT COALESCE(owner_agent_id, ''), COALESCE(claimed_by, '') FROM tasks WHERE id = 'SF'
+	`).Scan(&owner, &claimedBy); err != nil {
+		t.Fatal(err)
+	}
+	if owner != "" {
+		t.Errorf("owner_agent_id = %q after spawn-failure requeue, want cleared", owner)
+	}
+	if claimedBy != "" {
+		t.Errorf("claimed_by = %q after spawn-failure requeue, want cleared", claimedBy)
 	}
 }
 

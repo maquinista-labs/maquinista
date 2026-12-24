@@ -6,6 +6,7 @@ export type AgentStatus =
   | "running"
   | "working"
   | "spawning"
+  | "provisioning"
   | "idle"
   | "stopped"
   | "failed"
@@ -15,11 +16,14 @@ export type AgentStatus =
   | "archived";
 
 // Filters accepted by GET /api/agents (ADR-0029 D2 / MAQ-457).
-// state is a comma-separated gateway state vocabulary; q searches handles.
+// state is a comma-separated gateway state vocabulary; q searches handles;
+// task_status joins through agents.task_id so the Fleet Pulse's In review /
+// Merge queue tiles deep-link to the agents attached to those tasks.
 export type AgentListFilters = {
   state?: string;
   role?: string;
   q?: string;
+  task_status?: string;
 };
 
 // One keyset page from GET /api/agents plus the filtered total. Both cursor
@@ -53,6 +57,21 @@ export type AgentListItem = {
   unread_inbox_count: number;
   /** persona slug from agent_settings, e.g. "planner" or "main". */
   persona: string | null;
+  /** Task id behind a pipeline leg (agents.task_id), or null. */
+  task_id?: string | null;
+  /** Human ticket key for the task (e.g. MAQ-455), when the bridge mapped it. */
+  task_ref?: string | null;
+  /** Review round this leg was spawned against (agents.spawned_round). */
+  spawned_round?: number | null;
+  /**
+   * Latest watchdog retire observation for this leg (true_freeze /
+   * first_token_stall / silent_success), or null when the watchdog never
+   * retired it. A watchdog retire stamps agents.status=dead, so this is the
+   * signal that separates a frozen session from any other dead row.
+   */
+  freeze_cause?: string | null;
+  /** True when the watchdog retired this leg (freeze_cause is present). */
+  watchdog_retired?: boolean;
   /**
    * VM substrate info (MAQ-58) — present only for VM-backed rows
    * (runner_type='vm', the monitor's window-ownership marker); null
@@ -203,20 +222,51 @@ export type ConversationItem = {
   /** "inbox" | "outbox" — direction. */
   kind: "inbox" | "outbox";
   id: string;
+  /** Logical message behind a fan-out; channel posts share this across agents. */
+  message_id?: string;
   agent_id: string;
+  agent_handle?: string | null;
+  agent_role?: string | null;
   from_kind?: "user" | "agent" | "system";
+  from_id?: string | null;
+  origin_channel?: string | null;
+  status?: string;
   excerpt: string | null;
   at: string;
 };
 
-export type KPIs = {
-  active_agents: number;
-  total_agents: number;
-  messages: number;
-  tokens_today: { input: number; output: number };
-  cost_today_cents: number;
-  cost_month_projected_cents: number;
-  cost_by_model: Array<{ model: string; cents: number }>;
+// Fleet Pulse work-state counts (ADR-0029 D1), served by GET /api/fleet.
+export type FleetPulse = {
+  running: number;
+  needs_human: number;
+  in_review: number;
+  merge_queue: number;
+  failed_24h: number;
+};
+
+export type ChannelMember = {
+  member_kind: "user" | "agent";
+  member_id: string;
+  role: "owner" | "member";
+  joined_at: string;
+  handle?: string | null;
+  status?: string | null;
+  display_name: string;
+};
+
+export type Channel = {
+  id: string;
+  slug: string;
+  name: string;
+  kind: "channel" | "dm";
+  description: string;
+  created_by: string | null;
+  archived_at: string | null;
+  created_at: string;
+  updated_at: string;
+  members: ChannelMember[];
+  member_count: number;
+  joined: boolean;
 };
 
 export type ScheduledJob = {
@@ -329,4 +379,44 @@ export type Artifact = {
   contract: string;
   created_at: string;
   updated_at: string;
+};
+
+// --- task view + operator quick actions (MAQ-445) -----------------------
+export type TaskAction = {
+  verb: string;
+  label: string;
+  description?: string;
+  /** Link actions carry a URL instead of executing a verb. */
+  url?: string;
+  /** Force merge is UI-only and must pass through a confirm dialog. */
+  confirm?: boolean;
+};
+
+export type TaskDecision = {
+  id: number;
+  verb: string;
+  actor: string;
+  source: string;
+  result: string;
+  detail?: string;
+  created_at: string;
+};
+
+export type TaskView = {
+  id: string;
+  title: string;
+  body: string;
+  status: string;
+  priority: number;
+  project_id: string | null;
+  claimed_by: string | null;
+  owner_agent_id: string | null;
+  origin_channel: string | null;
+  origin_chat_id: number | null;
+  origin_thread_id: string | null;
+  ticket_url: string | null;
+  pr_url: string | null;
+  created_at: string;
+  status_since: string;
+  snoozed_until: string | null;
 };

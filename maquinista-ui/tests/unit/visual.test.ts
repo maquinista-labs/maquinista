@@ -60,7 +60,7 @@ describe("visual regression comparator", () => {
     expect(diff.ratio).toBeGreaterThan(VISUAL_THRESHOLD_RATIO);
   });
 
-  it("pins the documented threshold and the eight-route matrix", () => {
+  it("pins the documented threshold and the twelve-route matrix", () => {
     expect(VISUAL_THRESHOLD_RATIO).toBe(0.001);
     expect(VISUAL_ROUTES.map((r) => r.label)).toEqual([
       "/",
@@ -69,8 +69,12 @@ describe("visual regression comparator", () => {
       "/agents",
       "/agents/[id]",
       "/agents/[id]?tab=artifacts",
+      "/channels",
+      "/channels/[slug]",
+      "/dms/[id]",
       "/inbox",
       "/auth",
+      "/tasks/[id]",
     ]);
   });
 
@@ -78,6 +82,7 @@ describe("visual regression comparator", () => {
     expect(routeSlug("/")).toBe("root");
     expect(routeSlug("/agents/[id]")).toBe("agents-id");
     expect(routeSlug("/jobs")).toBe("jobs");
+    expect(routeSlug("/tasks/[id]")).toBe("tasks-id");
   });
 
   it("binds evidence to the UI source tree, not published artifacts", () => {

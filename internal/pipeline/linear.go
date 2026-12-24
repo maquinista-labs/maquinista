@@ -76,6 +76,7 @@ var linearColumnNames = map[Column]string{
 	ColNeedsHuman:       "Needs Human",
 	ColReadyToMerge:     "Ready to Merge",
 	ColDone:             "Done",
+	ColBacklog:          "Backlog",
 }
 
 // LinearClient is a minimal Linear GraphQL client (transport only — the

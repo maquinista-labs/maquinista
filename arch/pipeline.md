@@ -301,7 +301,16 @@ LOCKED`, `uq_agents_task_live` keeps replicas honest), releases stale
 `stopped`/`archived` rows of previous attempts to `dead` inside the claim
 TX (freeing the unique-live slot for the fresh spawn), flips the task to
 `claimed`, then the cmd-side `ensureTaskWorker` adapter spawns the
-implementor:
+implementor. Owner-addressed `ready` rows (`owner_agent_id` non-empty) are
+skipped by the claim pass and journaled: they are reserved for the
+coordinator's `a2a.DelegateTask` hand-off, so an autonomous implementor can
+never double-dispatch the same ask while the specialist is working it
+(MAQ-449). The shell `maquinista-claim` path applies the same reservation
+(owner empty or equal to the caller). Every automatic requeue/reopen into
+`ready` — the pre-review gate rejection and spawn-failure backoff included —
+clears that live owner alongside `claimed_by`/`claimed_at`; delegation
+cannot start on a non-`ready` or already-claimed row, and a failed first
+hand-off releases a pre-set owner, so a reserved row always has a way out.
 
 - worktree guard: the task must have a usable `worktree_path` — SpawnFresh
   does not stat; a bad path fails the spawn with a readable error and
@@ -352,7 +361,8 @@ implementor:
   database round-trip speed (MAQ-342: ~33.5k attempts / 7 min, log storm,
   zero progress). Migration `055` adds `tasks.spawn_failures` +
   `tasks.spawn_backoff_until`; the claim pass skips tasks inside their
-  window, the failure path bumps the counter and sets
+  window, the failure path bumps the counter, clears the lease and any
+  delegated owner, and sets
   `NOW() + LEAST(30s * 2^n, 15m)`, and a successful dispatch resets both.
   After `spawnFailureParkThreshold` (5) consecutive failures — ~8 min of a
   broken ladder — the task parks `pending_approval` with a verdict note and
@@ -456,8 +466,8 @@ running bot.
 one successfully pushed; a row is due when they differ and
 `next_attempt_at` ≤ now.
 
-Mapping (`DerivedState`), task status (+ whether a PR is recorded) →
-canonical column:
+Mapping (`DerivedStateFor`), task status (+ whether a PR is recorded, +
+`metadata.stop_reason`) → canonical column:
 
 | tasks.status | Column |
 |---|---|
@@ -466,7 +476,9 @@ canonical column:
 | `changes_requested` | Changes Requested |
 | `ready_to_merge` with `pr_url` | Ready to Merge |
 | `ready_to_merge` without `pr_url` | In Review (MAQ-326: the column promises a mergeable PR — a card saying Ready to Merge with no PR in any repo is exactly the drift the vigia flags; the approval is banked but the artifact does not exist until the drainer stamps `pr_url`, at which point the derived column advances) |
-| `pending_approval`, `failed` | Needs Human |
+| `pending_approval` | Needs Human |
+| `failed` with `metadata.stop_reason=infra` | Backlog (MAQ-466: terminal for the leg, not for the work — the promoter reads Backlog and a fresh intake row can re-run it) |
+| `failed` otherwise | Needs Human |
 | `done` | Done |
 | anything else | (skipped) |
 
@@ -1028,9 +1040,8 @@ false needs-human park):
     (`CountStallRetries` + `MAQUINISTA_WATCHDOG_RESPAWN_CAP`). Below the
     cap the task requeues / re-issues its round for a fresh leg; at the cap
     it stops with status `failed` + metadata `stop_reason=infra` and an
-    explicit infra verdict note — never `pending_approval` / Needs Human,
-    and the board mirror skips that infra stop instead of putting it in
-    the human gate.
+    explicit infra verdict note — never `pending_approval` / Needs Human.
+    The board mirror parks that stop in Backlog, not the human gate (MAQ-466).
   - **Review rounds:** a reviewer respawn whose predecessor was a stall
     RE-ISSUES the same round (`dispatchReviewerRound` →
     `reviewerStallReuseRound`: newest reviewer-freeze observation is a
@@ -1115,25 +1126,39 @@ round verifies + delivers instead of re-reviewing from scratch.
   provider rejection, empty response — is `cause=llm_error` (MAQ-447).
   `egressPass` runs after the verdict passes and turns either signal into a
   leg transition immediately, instead of waiting out the freeze bound:
-  - the first error in an episode retires the leg and re-drives it once on
-    the same round/episode (reviewer re-issues the round, fixer re-arms the
-    fix row, implementor/healer requeues the claim, merger re-arms the merge
+  - the first error in an episode retires the leg and re-drives it on the
+    same round/episode (reviewer re-issues the round, fixer re-arms the fix
+    row, implementor/healer requeues the claim, merger re-arms the merge
     episode). The merger retire also releases the task's `merger_locks` row
     in the same tx, so the fresh leg can acquire it on the next dispatch
     tick instead of waiting out `MAQUINISTA_MERGER_LOCK_STALE`. Infra-error
     retires never spend the true-freeze respawn budget, and egress + general
     LLM errors share one re-drive budget so alternating classes cannot chain
-    fresh legs forever.
-  - a second error in the same episode (reviewer/fixer round prefix,
-    implementor task prefix, merger entry/attempt) stops the task as an
-    explicit infrastructure failure: status `failed`, metadata
-    `stop_reason=infra` / `infra_cause=<cause>`, and a verdict row that
-    names the error class and says no VERDICT landed. The merger arm also
-    consumes its episode marker and fails the pending `merge_queue` entry
-    (and drops the lock) so a terminal stop leaves nothing to re-spawn or
-    churn. This is deliberately distinct from the round-cap
-    `request_changes` park — an error-frozen reviewer never read the diff,
-    so no review verdict may be fabricated.
+    fresh legs forever. Reviewer/fixer/merger keep `EgressRetryCap` (one
+    re-drive); the implementor/healer arm uses
+    `ImplementorEgressRetryCap` (five) and requeues behind the same
+    exponential `spawn_failures`/`spawn_backoff_until` ladder as a failed
+    spawn (MAQ-466 — admission/VM outages must not strand a card after two
+    legs).
+  - when that episode budget is exhausted the task stops as an explicit
+    infrastructure failure: status `failed`, metadata `stop_reason=infra` /
+    `infra_cause=<cause>`, and a verdict row that names the error class and
+    says no VERDICT landed. The merger arm also consumes its episode marker
+    and fails the pending `merge_queue` entry (and drops the lock) so a
+    terminal stop leaves nothing to re-spawn or churn. This is deliberately
+    distinct from the round-cap `request_changes` park — an error-frozen
+    reviewer never read the diff, so no review verdict may be fabricated.
+    The sync loop mirrors this stop to **Backlog** (never Needs Human, never
+    the stale In Progress the old skip left behind). The dispatch tick's
+    `recoverInfraFailedPass` also re-arms a failed implementor infra stop
+    once (metadata `infra_recovered_at` + an `infra_recovery` ledger
+    checkpoint, so the old retry budget — egress, general LLM, first-token
+    stall AND true-freeze respawn counters — cannot immediately fail the
+    fresh leg). It skips a card whose `ticket_issue_map` no longer points at
+    the failed task (a fresh intake row owns it) or whose last synced column
+    is Done, so an already-reclaimed card cannot be resurrected alongside
+    its replacement in the shared issue worktree. Later failures follow the
+    terminal Backlog path.
   The signal is fresh-gated (5m) so a stale observation cannot retire a leg
   that recovered while the daemon was down. The nudge legs also exclude a
   fresh infra-error observation: a dead session must not receive a
@@ -1167,17 +1192,22 @@ with no live agent and nothing spawning, forever. `dispatchLivenessPass`
 for exactly that: a pipeline task sitting in `ready`/`claimed`/`review`/
 `changes_requested` with NO live agent row and no spawn attempt since the
 last piece of leg activity (anchor = newest of last agent-row start, last
-non-marker `task_context` write, task creation), past the spawn grace
-(`MAQUINISTA_WATCHDOG_SPAWN` — the same window a newborn may legitimately
-take to boot), fires ONE needs-human note on the Pipeline topic. Exactly-once
-per drop episode rides the claimParkFanout anchor-and-marker pattern: the
-single-statement claim inserts a `liveness` marker only when no newer
-marker exists, and any fresh activity re-arms the alarm for the NEXT drop.
+non-marker `task_context` write, task creation, and — for an owner-addressed
+row — the recorded A2A delegation delivery's enqueue/claim/process time,
+resolved by `metadata->>'delegation_msg_id'` with the derived
+`delegate:<task>:<owner>` fallback), past the spawn grace (`MAQUINISTA_WATCHDOG_SPAWN` — the same window a newborn
+may legitimately take to boot), fires ONE needs-human note on the Pipeline
+topic. Exactly-once per drop episode rides the claimParkFanout anchor-and-marker
+pattern: the single-statement claim inserts a `liveness` marker only when no
+newer marker exists, and any fresh activity re-arms the alarm for the NEXT drop.
 Notify-only by design — the auto-recovery is the transitions' job (MAQ-54
 made the silent-success re-arm one); the belt exists so a dropped dispatch
 is loud, not so it becomes a second dispatcher. `ready_to_merge` and the
 terminal/parked states are excluded: waiting for the approve verb there is
-the designed resting state.
+the designed resting state. A `ready` row with a durable `owner_agent_id` is
+NOT excluded: its hand-off is keyed on the recorded delegation delivery, so a
+specialist that never consumed the A2A message (or died after consuming it
+without claiming the task) still fires the belt (MAQ-449).
 
 ## State machine first (recovery flows through transitions)
 
@@ -2118,8 +2148,8 @@ recovery is operator work (`tasks set-pr`) or a merge-leg re-arm.
 > pipeline-owned capture stage (ADR-0030, VE cards).
 
 The UI slice (`maquinista-ui/**`) has a second gate: a PR touching it must
-carry reviewable visual evidence. `make e2e-visual` captures the seven
-dashboard routes in both Playwright projects, compares them to the committed
+carry reviewable visual evidence. `make e2e-visual` captures the twelve
+dashboard routes (including `/tasks/[id]`) in both Playwright projects, compares them to the committed
 baselines under `maquinista-ui/tests/e2e/__screenshots__/`, and writes
 `maquinista-ui/tests/e2e/.artifacts/<sha>/visual-manifest.json` (one row per
 route/viewport with `ratio` + `status`, the `ui_tree` source digest the run
@@ -2128,7 +2158,7 @@ proves, plus optional flow videos). The `ui_tree` digest covers the
 so later evidence publishes cannot invalidate the manifest that produced them.
 Only the explicit `make e2e-visual-update` target writes
 baselines; a normal run never updates them. The producer verifies the full
-7-route × 2-project matrix after Playwright and fails on a missing fixture
+12-route × 2-project matrix after Playwright and fails on a missing fixture
 rather than skipping routes to a false green. The initial baseline PNGs are
 bootstrapped by an explicit update run and committed for review; until that
 bootstrap exists, `e2e-visual` stays out of `make ci` so a clean checkout
@@ -2148,3 +2178,31 @@ publish evidence (that instruction shipped with the gate in
 `internal/pipeline/visualevidence.go` and its dispatch prompt block — both
 removed 2026-12-22; `ProcessMergeGH` no longer parses the PR body for the
 marker, and `parkGateFailure` no longer has a `visual` step label).
+
+## Operator quick actions (MAQ-445)
+
+Human-actionable origin cards (pending_approval / changes_requested / failed)
+carry the same parameterless verb set on both surfaces: approve, resolve,
+investigate, snooze (fixed 24h), repair card, Linear link. The origin
+projector writes the Telegram inline keyboard into `agent_outbox.content`
+(`buttons`); the dispatcher renders it as `reply_markup`. The dashboard task
+view reads `GET /tasks/{id}` and posts `POST /tasks/{id}/actions/{verb}`
+(gateway scopes `tasks:read` / `tasks:act`, audited like every dashboard
+call). Both channels call `pipeline.ExecuteOperatorAction`: it re-reads the
+task before acting, binds the rendered card to one episode (Telegram embeds a
+short `status_since` token in callback data; the dashboard sends
+`expected_status_since`), rejects a stale status/episode with
+`ErrOperatorActionStale` before claiming anything, claims the
+`task_operator_actions` decision key (identical bursts collapse), runs the
+guarded state-machine transition, and journals the actor/task/verb/result.
+`force_merge` is deliberately absent from the catalog: only the dashboard
+offers it behind a confirm dialog, never the Telegram one-tap surface. It is
+offered for `changes_requested` (lift + merge) and `ready_to_merge` (merge),
+not for `pending_approval`, where a force only accepts the current head.
+
+Snooze is a deferral with real consumers: `tasks.operator_snoozed_until`
+hides the task view's decision verbs, filters the dashboard Operator queue,
+and pauses the origin projector (the event stays owed in the ledger, so a
+transition missed during the window is delivered after expiry). The status
+trigger clears the timestamp on every status change, so a fresh parked
+episode never inherits the previous episode's quiet window.

@@ -50,6 +50,46 @@ started with `maquinista start --orchestrate`. It:
 The engine runs alongside the bot in the orchestrator process. Max
 concurrent agents is configurable (`--orchestrate-max-agents`).
 
+## Coordinator delegation protocol (MAQ-449)
+
+The coordinator is the fleet router, not an implementor. Its delegation
+contract is soul-level (migration 073), with typed surfaces behind it:
+
+1. **Discover** — `maquinista agents --json` prints the non-task fleet
+   directory (`id`, `handle`, `role`, `soul_role`, `status`, project
+   `repo_root`). The coordinator chooses a specialist by soul role, handle, and
+   repo: `planner` for a plan, `coder` for implementation, or the matching
+   per-project topic agent.
+2. **Create** — exactly one task through `maquinista tasks create`, carrying
+   the ask's origin (`--origin-channel/-chat-id/-thread-id/-inbox-id`) and the
+   specialist as `--owner-agent`. The task row exists before any hand-off.
+3. **Dispatch** — `maquinista delegate --to <handle> --task <task-id>` sends
+   one A2A message (`internal/a2a.DelegateTask` → `SendToAgent`) that carries the
+   task id, makes the target the durable owner, and records a `delegation`
+   `task_context` row. The task must be a fresh, unclaimed `ready` row; the
+   owner stamp lands only after the inbox row exists. A task the coordinator
+   pre-stamped with `--owner-agent` has that stamp released when the first send
+   fails and no prior delivery exists, so it can never stay reserved for a
+   hand-off that never happened. A concurrent delegation loses on the row lock
+   and returns `ErrTaskOwned`, and terminal tasks are refused instead of being
+   reopened. The relay's `[@handle: …]` mention fanout remains the fallback for
+   conversational replies; a task is dispatched once, not twice. The task
+   scheduler skips owner-addressed `ready` rows, so the A2A hand-off is the
+   single dispatch path instead of racing a fresh implementor. An explicit
+   requeue/reopen clears the live owner so the scheduler can recover the task
+   with a different implementor; the historical owner stays in the journal.
+4. **Report** — progress is not polled by the coordinator. The
+   origin-thread projector (`pipeline.RunOriginProjector`) writes created,
+   claimed, review, pending-approval, done, and failed transitions back to the
+   task's origin thread — the Coordinator topic for Telegram asks. See
+   [pipeline.md](pipeline.md).
+
+The dashboard surface is the existing agent DM (`/dms/<id>`, MAQ-389): it
+writes the same `agent_inbox` row the Telegram topic writes, and reads the
+same conversation, so no separate coordinator UI or message store exists.
+Task progress stays on the task surface there; the Telegram origin thread gets
+the projector copy.
+
 ## Planner
 
 `/plan [project]` in Telegram creates a dedicated Telegram forum topic
@@ -99,7 +139,7 @@ the heartbeat is stale past `max(3× interval, 10m)`). See
 ## TODO
 
 - [ ] Document task status machine in full
-- [ ] Document coordinator delegation protocol (soul-level, not code-level)
+- [x] Document coordinator delegation protocol (soul-level, not code-level)
 - [ ] Document planner → task graph → orchestrator handoff
 - [ ] Subtask agent teardown / cleanup
 - [ ] Multi-project orchestrator support

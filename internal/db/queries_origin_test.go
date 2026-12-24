@@ -9,15 +9,10 @@ import (
 	"context"
 	"strings"
 	"testing"
-
-	"github.com/maquinista-labs/maquinista/internal/dbtest"
 )
 
 func TestCreateTaskWithOriginIdempotent(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := RunMigrations(pool); err != nil {
-		t.Fatalf("RunMigrations: %v", err)
-	}
+	pool := migratedPool(t)
 	ctx := context.Background()
 
 	var inboxID string
@@ -78,10 +73,7 @@ func TestCreateTaskWithOriginIdempotent(t *testing.T) {
 }
 
 func TestCreateTaskWithOriginBadStampLeavesNoRow(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := RunMigrations(pool); err != nil {
-		t.Fatalf("RunMigrations: %v", err)
-	}
+	pool := migratedPool(t)
 	ctx := context.Background()
 
 	_, _, err := CreateTaskWithOrigin(pool, "bad-owner", "ask", "", 5, nil, nil, false,
@@ -101,10 +93,7 @@ func TestCreateTaskWithOriginBadStampLeavesNoRow(t *testing.T) {
 }
 
 func TestSetTaskOriginMissingTask(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := RunMigrations(pool); err != nil {
-		t.Fatalf("RunMigrations: %v", err)
-	}
+	pool := migratedPool(t)
 
 	err := SetTaskOrigin(pool, "no-such-task", "", nil, "", nil, "")
 	if err == nil || !strings.Contains(err.Error(), "no task") {

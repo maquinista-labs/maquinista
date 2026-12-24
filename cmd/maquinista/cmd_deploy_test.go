@@ -12,8 +12,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/maquinista-labs/maquinista/internal/db"
-	"github.com/maquinista-labs/maquinista/internal/dbtest"
 )
 
 // ---- fixtures --------------------------------------------------------------
@@ -317,10 +315,7 @@ func TestDeployPlanListsAllSteps(t *testing.T) {
 // ---- DB-backed mid-flight check --------------------------------------------
 
 func TestLiveWorkerAgents(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := db.RunMigrations(pool); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	pool := migratedPool(t)
 	ctx := context.Background()
 
 	mustExec(t, pool, `INSERT INTO tasks (id, title) VALUES ('t1','one'), ('t2','two'), ('t3','three'), ('t4','four')`)

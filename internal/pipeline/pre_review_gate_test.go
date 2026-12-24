@@ -24,13 +24,19 @@ func TestPreReviewGate_RedBranchReturnsToImplementorWithoutReviewRound(t *testin
 
 	const taskID = "t-prered"
 	seedReviewTask(t, pool, taskID, "uuid-prered", worktree)
-	execOK(t, pool, `UPDATE tasks SET review_rounds = 2 WHERE id = $1`, taskID)
+	execOK(t, pool, `INSERT INTO agents (id, tmux_session, tmux_window) VALUES ('delegated-owner', 's', 'w')`)
+	execOK(t, pool, `UPDATE tasks SET review_rounds = 2, owner_agent_id = 'delegated-owner' WHERE id = $1`, taskID)
 
 	if err := preReviewGatePass(ctx, pool); err != nil {
 		t.Fatalf("preReviewGatePass: %v", err)
 	}
 	if got := taskCol(t, pool, taskID, "status"); got != "ready" {
 		t.Fatalf("status = %q, want ready (back to implementation, never the reviewer)", got)
+	}
+	// MAQ-449: DispatchOne skips ready rows with a live owner, so the
+	// requeue must end the delegated owner round with the execution lease.
+	if got := taskCol(t, pool, taskID, "COALESCE(owner_agent_id, '')"); got != "" {
+		t.Errorf("owner_agent_id = %q after requeue, want cleared", got)
 	}
 	if got := taskCol(t, pool, taskID, "review_rounds"); got != "2" {
 		t.Errorf("review_rounds = %s, want 2 (a compile failure must not consume a review round)", got)

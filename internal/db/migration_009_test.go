@@ -8,17 +8,11 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/maquinista-labs/maquinista/internal/dbtest"
 	"github.com/maquinista-labs/maquinista/internal/state"
 )
 
 func TestMigration009_AppliesCleanly(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-
-	applied, err := RunMigrations(pool)
-	if err != nil {
-		t.Fatalf("RunMigrations: %v", err)
-	}
+	pool, applied := migratedPoolApplied(t)
 	has := func(name string) bool {
 		for _, n := range applied {
 			if n == name {
@@ -49,7 +43,7 @@ func TestMigration009_AppliesCleanly(t *testing.T) {
 	}
 
 	var col string
-	err = pool.QueryRow(context.Background(), `
+	err := pool.QueryRow(context.Background(), `
 		SELECT column_name FROM information_schema.columns
 		WHERE table_name='agents' AND column_name='stop_requested'
 	`).Scan(&col)
@@ -64,10 +58,7 @@ func TestMigration009_AppliesCleanly(t *testing.T) {
 }
 
 func TestMigration009_OwnerBindingUnique(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := RunMigrations(pool); err != nil {
-		t.Fatalf("RunMigrations: %v", err)
-	}
+	pool := migratedPool(t)
 	ctx := context.Background()
 
 	mustExec(t, pool, `INSERT INTO agents (id, tmux_session, tmux_window) VALUES ('a1','s','w1'), ('a2','s','w2')`)
@@ -96,10 +87,7 @@ func TestMigration009_OwnerBindingUnique(t *testing.T) {
 }
 
 func TestMigration009_NotifyAgentInbox(t *testing.T) {
-	pool, dsn := dbtest.PgContainer(t)
-	if _, err := RunMigrations(pool); err != nil {
-		t.Fatalf("RunMigrations: %v", err)
-	}
+	pool, dsn := migratedPoolDSN(t)
 	ctx := context.Background()
 
 	mustExec(t, pool, `INSERT INTO agents (id, tmux_session, tmux_window) VALUES ('agentA','s','w')`)
@@ -136,10 +124,7 @@ func TestMigration009_NotifyAgentInbox(t *testing.T) {
 }
 
 func TestMigration009_BackfillIdempotent(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := RunMigrations(pool); err != nil {
-		t.Fatalf("RunMigrations: %v", err)
-	}
+	pool := migratedPool(t)
 
 	mustExec(t, pool, `
 		INSERT INTO agents (id, tmux_session, tmux_window)

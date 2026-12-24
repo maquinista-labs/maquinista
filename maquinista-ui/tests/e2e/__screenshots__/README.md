@@ -17,6 +17,12 @@ Then review the PNG diff and commit it with the same PR. `make e2e-visual`
 never writes this directory; a missing baseline is reported as `new` and fails
 the gate so the first capture is a deliberate, reviewable baseline change.
 
-The initial 16 PNGs (8 routes × 2 projects) were bootstrapped by that explicit
-update run. `e2e-visual` stays out of `make ci`: a clean checkout with missing
-baselines must not report a green gate.
+The baselines are 24 PNGs (12 routes × 2 projects). This PR adds the three
+channel/DM routes together with their captured baselines, so `e2e-visual`
+compares against a complete matrix. Until a baseline set is committed,
+`e2e-visual` stays out of `make ci`; a clean checkout with no baselines must
+not report a green gate.
+
+New routes join `VISUAL_ROUTES` only in the same PR that captures and commits
+their baselines; adding a route ahead of the baseline set would make a clean
+checkout fail with a `new`/ratio-1 row.

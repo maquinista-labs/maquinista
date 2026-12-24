@@ -18,7 +18,15 @@ import (
 // testPool spins a disposable Postgres with the full migration chain applied.
 func testPool(t *testing.T) *pgxpool.Pool {
 	t.Helper()
-	return dbtest.PgContainerWithInit(t, func(pool *pgxpool.Pool) error {
+	pool, _ := testPoolDSN(t)
+	return pool
+}
+
+// testPoolDSN is testPool plus the fresh database's DSN (for the done-script
+// test, which hands it to a subprocess).
+func testPoolDSN(t *testing.T) (*pgxpool.Pool, string) {
+	t.Helper()
+	return dbtest.PgContainerWithInitDSN(t, func(pool *pgxpool.Pool) error {
 		if _, err := db.RunMigrations(pool); err != nil {
 			return fmt.Errorf("RunMigrations: %w", err)
 		}
@@ -1019,4 +1027,53 @@ func TestClaimReady_ReclaimsStrandedTodoCards(t *testing.T) {
 			t.Errorf("task rows = %d (err=%v), want 1 (no duplicate)", tasks, err)
 		}
 	})
+}
+
+// TestClaimReady_ReclaimsSettledInfraFailedMapping (MAQ-466 review): a failed
+// infrastructure stop now derives Backlog, so once sync has mirrored that
+// column the bridge recognizes the card as settled and can reclaim it. Before
+// the stopReason-aware helper, reclaimSettled compared against Needs Human and
+// this settled card looked unsynced forever.
+func TestClaimReady_ReclaimsSettledInfraFailedMapping(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	cfg := TicketsConfig{TeamID: "team-maq", Project: "brisa"}
+	iss := seedIssue(63)
+
+	if _, claimed, err := claimReady(ctx, pool, &fakeTickets{todo: []Issue{iss}}, cfg); err != nil || claimed != 1 {
+		t.Fatalf("first claim: claimed=%d err=%v, want 1/nil", claimed, err)
+	}
+	var oldTaskID string
+	if err := pool.QueryRow(ctx, `
+		SELECT task_id FROM ticket_issue_map WHERE issue_id = $1`, iss.ID).Scan(&oldTaskID); err != nil {
+		t.Fatalf("map row: %v", err)
+	}
+	execOK(t, pool, `
+		UPDATE tasks
+		SET status = 'failed', metadata = '{"stop_reason":"infra","infra_cause":"egress_loss"}'
+		WHERE id = $1
+	`, oldTaskID)
+	execOK(t, pool, `
+		UPDATE ticket_issue_map
+		SET pending_state = 'Backlog', last_synced_state = 'Backlog'
+		WHERE issue_id = $1
+	`, iss.ID)
+	// Keep the provider timestamp before the task's status_since and inside
+	// todoReclaimGrace, and make it non-zero: neither boardMoved nor aged nor
+	// the failed-zero-timestamp escape may carry this reclaim. Only the
+	// settled Backlog mapping can.
+	iss.UpdatedAt = time.Now().Add(-time.Minute)
+
+	seen, claimed, err := claimReady(ctx, pool, &fakeTickets{todo: []Issue{iss}}, cfg)
+	if err != nil || seen != 1 || claimed != 1 {
+		t.Fatalf("settled infra reclaim: seen=%d claimed=%d err=%v, want 1/1", seen, claimed, err)
+	}
+	var newTaskID string
+	if err := pool.QueryRow(ctx, `
+		SELECT task_id FROM ticket_issue_map WHERE issue_id = $1`, iss.ID).Scan(&newTaskID); err != nil {
+		t.Fatalf("remapped task: %v", err)
+	}
+	if newTaskID == oldTaskID {
+		t.Fatal("map row still points at the settled failed task; want a fresh intake row")
+	}
 }

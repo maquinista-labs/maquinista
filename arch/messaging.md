@@ -150,6 +150,50 @@ origin delivery.
 This means the dashboard shows agent responses immediately once the outbox
 row exists, even if the relay and dispatcher are not running.
 
+## A2A send and task delegation (MAQ-449)
+
+Besides the relay's outbox mention fanout, agents (notably the coordinator)
+can dispatch immediately through two typed surfaces:
+
+- `a2a.SendToAgent(from, to, text, externalMsgID)` inserts one `agent_inbox`
+  row with `from_kind='agent'`, `origin_channel='a2a'` on a `kind='a2a'`
+  conversation. The external message id is the idempotency key; a replay
+  returns the original row only when that row targets the same agent. Because
+  the key is unique per origin channel, reusing a caller-supplied id for a
+  different target is refused (`ErrExternalMsgIDConflict`) instead of
+  replaying another agent's delivery. The same `a2a.GuardDelivery` pair cap
+  applies.
+- `a2a.DelegateTask` (CLI: `maquinista delegate --to <handle> --task <id>`)
+  requires the sender's `allow_delegation=true`, accepts only a fresh,
+  unclaimed `ready` task, makes the target the task's durable
+  `owner_agent_id` (refusing a different existing owner), sends the task id in
+  the A2A text, records a `delegation` `task_context` row, and stores the
+  actual delivery key in `tasks.metadata->>'delegation_msg_id'` so downstream
+  readers can resolve a caller-supplied `--external-msg-id`. The owner stamp
+  lands only after the inbox delivery exists: a failed send leaves no owner to
+  roll back, and a task pre-stamped with `--owner-agent` has that stamp
+  released when no prior delivery exists. The task row's `FOR UPDATE` lock
+  makes concurrent claims converge on one winner (`ErrTaskOwned` for the
+  loser). Terminal tasks and tasks whose PR is already merged/closed are
+  refused (`ErrTaskTerminal`) rather than reopened through delegation, and an
+  in-flight/claimed task is refused (`ErrTaskNotReady`). Both endpoints are
+  canonicalized, so a handle keys the gate, conversation, loop guard, and
+  audit row exactly like the id-keyed relay rows. The coordinator discovers
+  candidates with `maquinista agents --json`.
+
+Owner-addressed `ready` tasks are reserved for this hand-off: the task
+scheduler's claim pass skips them (and journals the skip), so the specialist
+that received the A2A message is not raced by an autonomous implementor. An
+explicit requeue/reopen clears the live owner; the liveness belt then keys the
+reserved row on its recorded delegation delivery rather than excluding it, so
+a hand-off that never lands still becomes loud. The belt reads the key from
+`metadata->>'delegation_msg_id'`, falling back to the derived
+`delegate:<task>:<owner>` for delegations recorded before that stamp existed.
+
+Task progress is not an A2A message loop: the origin projector writes the
+lifecycle transitions back to the task's origin thread (see
+[pipeline.md](pipeline.md)).
+
 ## A2A loop guard (ADR-0012 F-3 / S-2a)
 
 A2A deliveries from one agent to another (relay mention fanout with
@@ -179,10 +223,12 @@ mirrors `agent_inbox` rows to Telegram — the **inbox echo pipeline**.
 ### How it works
 
 1. **Fanout** (`inboxecho.Run`) — subscribes to `NOTIFY agent_inbox_new`.
-   Claims inbox rows where `origin_channel NOT IN ('telegram', 'a2a')` and
-   `echo_processed = FALSE`. For each, inserts one `inbox_echoes` row per
-   owner binding (one per subscribed Telegram topic). Marks the inbox row
-   `echo_processed = TRUE`.
+   Claims inbox rows where `origin_channel NOT IN ('telegram', 'a2a')`,
+   `channel_id IS NULL`, and `echo_processed = FALSE`. For each, inserts one
+   `inbox_echoes` row per owner binding (one per subscribed Telegram topic).
+   Marks the inbox row `echo_processed = TRUE`. Channel-stamped posts are
+   web-only: the dashboard reads them directly, so they are never mirrored to
+   Telegram (matching the relay's outbound rule for channel-stamped replies).
 
 2. **Dispatch** (`inboxecho.RunDispatch`) — subscribes to `NOTIFY
    inbox_echo_new`. Claims pending `inbox_echoes` rows, formats the content
@@ -218,17 +264,18 @@ Adding a new channel requires no structural changes:
 
 The `inbox_echoes` table and fanout loop are channel-agnostic by design.
 
-## Web channels substrate (ADR-0012 F-1 / S-1b)
+## Web channels and DMs (ADR-0012 F-1 / F-2 / S-3a)
 
-There is now a first-class channel object, but **no message path uses it yet**. Migration
-`059_channels.sql` adds the substrate; S-3a is the first consumer.
+The web chat surface ships over the channel object from migration `059_channels.sql`.
+`channels` is the durable room, `channel_members` is its membership universe, and
+messages stay in the mailbox tables.
 
 ```sql
 channels (
     id          UUID        -- stable destination handle
     slug        TEXT        -- human URL key, UNIQUE
     name        TEXT
-    kind        TEXT        -- 'channel' | 'dm' (DM upgrade is F-2/S-3a)
+    kind        TEXT        -- 'channel' | 'dm' (web DMs use the agent timeline today)
     description TEXT
     created_by  TEXT        -- namespaced actor id (no users FK until F-5)
     archived_at TIMESTAMPTZ
@@ -247,18 +294,24 @@ channel_members (
 
 Messages stay in `agent_inbox` / `agent_outbox`: both gained a nullable `channel_id`
 destination stamp. A channel message is therefore still one inbox/outbox row with a
-channel destination, not a second timeline table. All current writers leave the stamp
-NULL; relay, dispatcher and dashboard reads are unchanged. Backfill is intentionally
-zero rows — Telegram bindings are not rewritten into channels.
+channel destination, not a second timeline table. Backfill is intentionally zero rows —
+Telegram bindings are not rewritten into channels.
 
-When S-3a lands, the dashboard chat surface can:
+S-3a wires the stamp through the existing paths:
 
-- write `agent_inbox` with `origin_channel='dashboard'` (or a future `channel`) plus
-  `channel_id`, keeping `origin_*` fields as the actor hint;
-- read `agent_outbox WHERE channel_id = ?` for the channel timeline;
-- resolve mention/membership from `channel_members` without touching Telegram routing.
+- a dashboard channel send writes one `agent_inbox` row per live agent member with
+  `origin_channel='dashboard'`, `from_id='operator'`, and `channel_id` set;
+- `mailbox.AppendOutbox` inherits `channel_id` from the `in_reply_to` inbox row when
+  the outbox writer does not supply one, so agent replies stay on the channel;
+- relay mention fanout carries the outbox's `channel_id` onto the A2A inbox rows it
+  enqueues, keeping a channel-origin @mention in the same room;
+- the channel timeline reads both tables filtered by `channel_id`, taking the latest
+  N rows per direction.
 
-Telegram topics keep working exactly as before; they are not rows in `channels`.
+Telegram and per-agent dashboard DMs keep `channel_id` NULL. Relay/dispatcher do not
+deliver web-channel messages — the web UI reads them from the mailbox tables — and
+their Telegram fanout still keys on `origin_channel='telegram'` / topic bindings.
+Channels therefore add no routing-ladder tier and no Telegram change.
 
 ## Telegram topic bindings
 

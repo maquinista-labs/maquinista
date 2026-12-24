@@ -251,7 +251,8 @@ func newTopicAgentSpawner(cfg *config.Config, pool *pgxpool.Pool, botState *stat
 		// Flip the agents row to running and publish the real tmux_window.
 		if _, err := pool.Exec(ctx, `
 			UPDATE agents
-			SET tmux_window = $2, status = 'running', last_seen = NOW()
+			SET tmux_window = $2, status = 'running', last_seen = NOW(),
+			    respawn_failures = 0, respawn_failed_at = NULL
 			WHERE id = $1
 		`, agentID, windowID); err != nil {
 			return "", fmt.Errorf("finalizing topic agent row: %w", err)

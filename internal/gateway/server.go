@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/maquinista-labs/maquinista/internal/a2a"
 	"github.com/maquinista-labs/maquinista/internal/artifact"
+	"github.com/maquinista-labs/maquinista/internal/pipeline"
 )
 
 const (
@@ -38,6 +39,17 @@ type Config struct {
 	// verified operator identity. An unsigned identity header is advisory at
 	// best and is never written to the audit log.
 	IdentitySecret string
+	// OperatorActions carries the process's wired approve/force-approve arms
+	// for the shared MAQ-445 executor (the daemon supplies provider + gh so
+	// dashboard actions behave like the Telegram approve path). A zero value
+	// falls back to the guarded DB defaults.
+	OperatorActions pipeline.OperatorActionDeps
+	// KillLeg force-kills the substrate instance behind an agent row before
+	// dashRespawn clears its handle (MAQ-463). The cmd layer wires it from
+	// the daemon sandbox provider so VM instance ids go through Destroyer
+	// instead of a silent tmux kill-window. nil leaves the handle untouched
+	// (tests / no provider); the reconcile tick still owns recovery.
+	KillLeg func(agentID, windowID string) error
 }
 
 // DefaultConfig returns production defaults.

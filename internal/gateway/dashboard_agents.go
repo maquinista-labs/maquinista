@@ -98,6 +98,16 @@ type dashAgent struct {
 	LastOutboxAt       any     `json:"last_outbox_at"`
 	UnreadInboxCount   int64   `json:"unread_inbox_count"`
 	Persona            *string `json:"persona"`
+	TaskID             *string `json:"task_id"`
+	TaskRef            *string `json:"task_ref"`
+	SpawnedRound       *int    `json:"spawned_round"`
+	// FreezeCause is the latest watchdog retire observation for this leg
+	// (true_freeze / first_token_stall / silent_success), or null when the
+	// watchdog never retired it. The retire itself stamps agents.status=dead,
+	// so without this signal a watchdog kill is indistinguishable from any
+	// other dead row.
+	FreezeCause        *string `json:"freeze_cause"`
+	WatchdogRetired    bool    `json:"watchdog_retired"`
 	VM                 any     `json:"vm"`
 }
 
@@ -108,15 +118,17 @@ type dashAgentCursor struct {
 
 // dashAgentQuery is the filtered, keyset-paged read behind GET /agents.
 // statuses/roles are already normalized to the SQL vocabulary (state labels
-// map to one or more agents.status values); q is a raw ILIKE term.
+// map to one or more agents.status values); taskStatuses filter through the
+// agent's task; q is a raw ILIKE term.
 type dashAgentQuery struct {
-	id       string
-	statuses []string
-	roles    []string
-	q        string
-	since    *time.Time
-	limit    int
-	cursor   *dashAgentCursor
+	id           string
+	statuses     []string
+	roles        []string
+	taskStatuses []string
+	q            string
+	since        *time.Time
+	limit        int
+	cursor       *dashAgentCursor
 }
 
 // state labels the UI/filter surface speaks, mapped onto the status
@@ -278,6 +290,13 @@ func dashAgentWhere(q dashAgentQuery) (string, []any) {
 		args = append(args, q.roles)
 		conds = append(conds, fmt.Sprintf("%s = ANY($%d::text[])", dashAgentRoleSQL, len(args)))
 	}
+	if len(q.taskStatuses) > 0 {
+		// Fleet Pulse's In review / Merge queue tiles filter through the
+		// task attached to the agent (agents.task_id). EXISTS keeps the page
+		// and total queries one-row-per-agent.
+		args = append(args, q.taskStatuses)
+		conds = append(conds, fmt.Sprintf("EXISTS (SELECT 1 FROM tasks tt WHERE tt.id = a.task_id AND tt.status = ANY($%d::text[]))", len(args)))
+	}
 	if q.q != "" {
 		args = append(args, "%"+q.q+"%")
 		conds = append(conds, fmt.Sprintf("COALESCE(a.handle, '') ILIKE $%d", len(args)))
@@ -329,7 +348,8 @@ func (s *Server) dashListAgents(ctx context.Context, q dashAgentQuery) ([]dashAg
 	rows, err := s.pool.Query(ctx, fmt.Sprintf(`
 		WITH page AS (
 			SELECT a.id, a.handle, a.owner_user_id, a.runner_type, a.model, a.role, a.status,
-			       a.stop_requested, a.tmux_window, a.started_at, a.last_seen
+			       a.stop_requested, a.tmux_window, a.started_at, a.last_seen,
+			       a.task_id, a.spawned_round
 			FROM agents a
 			WHERE %s
 			ORDER BY a.last_seen DESC NULLS LAST, a.id DESC
@@ -337,10 +357,23 @@ func (s *Server) dashListAgents(ctx context.Context, q dashAgentQuery) ([]dashAg
 		)
 		SELECT a.id, a.handle, a.owner_user_id, a.runner_type, a.model, a.role, a.status,
 		       a.stop_requested, a.tmux_window, a.started_at, a.last_seen,
+		       a.task_id, a.spawned_round,
+		       COALESCE(m.issue_key, t.metadata->>'issue_key'),
+		       wd.cause, COALESCE(wd.retired, false),
 		       lo.content, lo.created_at,
 		       COALESCE(ic.unread_count, 0), st.persona
 		FROM page a
+		LEFT JOIN tasks t ON t.id = a.task_id
+		LEFT JOIN ticket_issue_map m ON m.task_id = a.task_id
 		LEFT JOIN agent_settings st ON st.agent_id = a.id
+		LEFT JOIN LATERAL (
+			SELECT tc.cause, TRUE AS retired
+			FROM task_context tc
+			WHERE tc.task_id = a.task_id AND tc.agent_id = a.id
+			  AND tc.kind = 'observation'
+			  AND tc.content LIKE 'watchdog:%%'
+			ORDER BY tc.created_at DESC LIMIT 1
+		) wd ON TRUE
 		LEFT JOIN LATERAL (
 			SELECT content, created_at FROM agent_outbox o
 			WHERE o.agent_id = a.id
@@ -363,6 +396,8 @@ func (s *Server) dashListAgents(ctx context.Context, q dashAgentQuery) ([]dashAg
 		var content []byte
 		if err := rows.Scan(&a.ID, &a.Handle, &a.OwnerUserID, &a.Runner, &a.Model, &a.Role,
 			&a.Status, &a.StopRequested, &a.TmuxWindow, &started, &lastSeen,
+			&a.TaskID, &a.SpawnedRound, &a.TaskRef,
+			&a.FreezeCause, &a.WatchdogRetired,
 			&content, &lastOutboxAt, &a.UnreadInboxCount, &a.Persona); err != nil {
 			return nil, 0, "", err
 		}
@@ -445,12 +480,13 @@ func (s *Server) handleDashAgentsList(w http.ResponseWriter, r *http.Request, _ 
 		return nil
 	}
 	agents, total, nextCursor, err := s.dashListAgents(r.Context(), dashAgentQuery{
-		statuses: states,
-		roles:    roles,
-		q:        strings.TrimSpace(r.URL.Query().Get("q")),
-		since:    since,
-		limit:    parseLimit(r.URL.Query().Get("limit"), 30, 100),
-		cursor:   cursor,
+		statuses:     states,
+		roles:        roles,
+		taskStatuses: splitDashFilter(r.URL.Query().Get("task_status")),
+		q:            strings.TrimSpace(r.URL.Query().Get("q")),
+		since:        since,
+		limit:        parseLimit(r.URL.Query().Get("limit"), 30, 100),
+		cursor:       cursor,
 	})
 	if err != nil {
 		writeNoStore(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -614,24 +650,39 @@ func (s *Server) handleDashAgentOutboxList(w http.ResponseWriter, r *http.Reques
 }
 
 type dashConversationItem struct {
-	Kind    string  `json:"kind"`
-	ID      string  `json:"id"`
-	AgentID string  `json:"agent_id"`
-	FromKind *string `json:"from_kind"`
-	Excerpt any     `json:"excerpt"`
-	At      string  `json:"at"`
+	Kind          string  `json:"kind"`
+	ID            string  `json:"id"`
+	// MessageID is the logical message behind a fan-out. Channel posts write
+	// one inbox row per member agent, all sharing external_msg_id
+	// "channel:<message>:<agent>"; the timeline strips the agent suffix and
+	// collapses those rows so one operator post renders once.
+	MessageID     string  `json:"message_id,omitempty"`
+	AgentID       string  `json:"agent_id"`
+	AgentHandle   *string `json:"agent_handle,omitempty"`
+	AgentRole     *string `json:"agent_role,omitempty"`
+	FromKind      *string `json:"from_kind,omitempty"`
+	FromID        *string `json:"from_id,omitempty"`
+	OriginChannel *string `json:"origin_channel,omitempty"`
+	Status        string  `json:"status,omitempty"`
+	Excerpt       any     `json:"excerpt"`
+	At            string  `json:"at"`
 }
 
 func (s *Server) conversationItems(ctx context.Context, conversationID any, limit int) ([]dashConversationItem, error) {
 	rows, err := s.pool.Query(ctx, `
 		(
-			SELECT 'inbox' AS kind, id, agent_id, from_kind, content, enqueued_at AS at
-			FROM agent_inbox WHERE conversation_id = $1
+			SELECT 'inbox' AS kind, i.id, i.agent_id, a.handle AS agent_handle,
+			       a.role AS agent_role, i.from_kind, i.from_id, i.origin_channel,
+			       i.status, i.content, i.enqueued_at AS at
+			FROM agent_inbox i LEFT JOIN agents a ON a.id = i.agent_id
+			WHERE i.conversation_id = $1
 		)
 		UNION ALL
 		(
-			SELECT 'outbox', id, agent_id, NULL, content, created_at
-			FROM agent_outbox WHERE conversation_id = $1
+			SELECT 'outbox', o.id, o.agent_id, a.handle, a.role,
+			       NULL::text, NULL::text, NULL::text, o.status, o.content, o.created_at
+			FROM agent_outbox o LEFT JOIN agents a ON a.id = o.agent_id
+			WHERE o.conversation_id = $1
 		)
 		ORDER BY at ASC LIMIT $2`, conversationID, limit)
 	if err != nil {
@@ -643,7 +694,8 @@ func (s *Server) conversationItems(ctx context.Context, conversationID any, limi
 		var x dashConversationItem
 		var content []byte
 		var at time.Time
-		if err := rows.Scan(&x.Kind, &x.ID, &x.AgentID, &x.FromKind, &content, &at); err != nil {
+		if err := rows.Scan(&x.Kind, &x.ID, &x.AgentID, &x.AgentHandle, &x.AgentRole,
+			&x.FromKind, &x.FromID, &x.OriginChannel, &x.Status, &content, &at); err != nil {
 			return nil, err
 		}
 		x.Excerpt = dashExcerpt(content, 20000)
@@ -656,15 +708,20 @@ func (s *Server) conversationItems(ctx context.Context, conversationID any, limi
 func (s *Server) dashAgentTimeline(ctx context.Context, agentID string, limit int) ([]dashConversationItem, error) {
 	rows, err := s.pool.Query(ctx, `
 		(
-			SELECT 'inbox' AS kind, id, agent_id, from_kind, content, enqueued_at AS at
-			FROM agent_inbox WHERE agent_id = $1
-			ORDER BY enqueued_at DESC LIMIT $2
+			SELECT 'inbox' AS kind, i.id, i.agent_id, a.handle AS agent_handle,
+			       a.role AS agent_role, i.from_kind, i.from_id, i.origin_channel,
+			       i.status, i.content, i.enqueued_at AS at
+			FROM agent_inbox i LEFT JOIN agents a ON a.id = i.agent_id
+			WHERE i.agent_id = $1
+			ORDER BY i.enqueued_at DESC LIMIT $2
 		)
 		UNION ALL
 		(
-			SELECT 'outbox', id, agent_id, NULL, content, created_at
-			FROM agent_outbox WHERE agent_id = $1
-			ORDER BY created_at DESC LIMIT $2
+			SELECT 'outbox', o.id, o.agent_id, a.handle, a.role,
+			       NULL::text, NULL::text, NULL::text, o.status, o.content, o.created_at
+			FROM agent_outbox o LEFT JOIN agents a ON a.id = o.agent_id
+			WHERE o.agent_id = $1
+			ORDER BY o.created_at DESC LIMIT $2
 		)
 		ORDER BY at ASC`, agentID, limit)
 	if err != nil {
@@ -676,7 +733,8 @@ func (s *Server) dashAgentTimeline(ctx context.Context, agentID string, limit in
 		var x dashConversationItem
 		var content []byte
 		var at time.Time
-		if err := rows.Scan(&x.Kind, &x.ID, &x.AgentID, &x.FromKind, &content, &at); err != nil {
+		if err := rows.Scan(&x.Kind, &x.ID, &x.AgentID, &x.AgentHandle, &x.AgentRole,
+			&x.FromKind, &x.FromID, &x.OriginChannel, &x.Status, &content, &at); err != nil {
 			return nil, err
 		}
 		x.Excerpt = dashExcerpt(content, 20000)
@@ -784,8 +842,30 @@ func (s *Server) handleDashAgentKill(w http.ResponseWriter, r *http.Request, _ *
 }
 
 func (s *Server) dashRespawn(ctx context.Context, id string) (bool, error) {
+	// Tear the old substrate instance down BEFORE clearing its handle:
+	// a Firecracker handle is a provider instance id, not a tmux window,
+	// and losing it lets reconcile's Spawn hit "instance already running"
+	// (which then feeds the MAQ-463 respawn breaker). A row already parked
+	// with an empty handle can still own a live VM; KillLeg receives the
+	// agent id so it can Destroy by the substrate's id convention.
+	var windowID string
+	if err := s.pool.QueryRow(ctx, `
+		SELECT COALESCE(tmux_window,'') FROM agents WHERE id = $1
+	`, id).Scan(&windowID); err != nil {
+		if err == pgx.ErrNoRows {
+			return false, nil
+		}
+		return false, err
+	}
+	if s.cfg.KillLeg != nil {
+		if err := s.cfg.KillLeg(id, windowID); err != nil {
+			return false, fmt.Errorf("teardown agent instance: %w", err)
+		}
+	}
 	tag, err := s.pool.Exec(ctx, `UPDATE agents
-		SET tmux_window = '', stop_requested = FALSE, session_id = ''
+		SET tmux_window = '', stop_requested = FALSE, session_id = '',
+		    status = CASE WHEN status IN ('stopped','dead') THEN 'provisioning' ELSE status END,
+		    respawn_failures = 0, respawn_failed_at = NULL
 		WHERE id = $1`, id)
 	return tag.RowsAffected() > 0, err
 }
@@ -1103,7 +1183,7 @@ func (s *Server) handleDashAgentSpawn(w http.ResponseWriter, r *http.Request, _ 
 			(id, handle, tmux_session, tmux_window, role, status,
 			 runner_type, model, cwd, window_name,
 			 started_at, last_seen, stop_requested, workspace_scope)
-		VALUES ($1, $1, 'maquinista', '', 'user', 'stopped',
+		VALUES ($1, $1, 'maquinista', '', 'user', 'provisioning',
 			$2, $3, $4, $1, NOW(), NOW(), FALSE, 'shared')`,
 		req.Handle, req.Runner, model, cwd)
 	if err != nil {
@@ -1324,7 +1404,7 @@ func (s *Server) handleDashLegacyKPIs(w http.ResponseWriter, r *http.Request, _ 
 	}
 	writeNoStore(w, http.StatusOK, map[string]any{
 		"active_agents": active, "total_agents": total, "messages": inFlight,
-		"tokens_today": map[string]int64{"input": inputToday, "output": outputToday},
+		"tokens_today":     map[string]int64{"input": inputToday, "output": outputToday},
 		"cost_today_cents": centsToday, "cost_month_projected_cents": projection,
 		"cost_by_model": outModels,
 	})
@@ -1432,18 +1512,18 @@ func (s *Server) handleDashSoulTemplateCreate(w http.ResponseWriter, r *http.Req
 		return nil
 	}
 	var b struct {
-		ID             string  `json:"id"`
-		Name           string  `json:"name"`
-		Tagline        *string `json:"tagline"`
-		Role           string  `json:"role"`
-		Goal           string  `json:"goal"`
-		CoreTruths     string  `json:"core_truths"`
-		Boundaries     string  `json:"boundaries"`
-		A2AEnvelope    string  `json:"a2a_envelope"`
-		Vibe           string  `json:"vibe"`
-		Continuity     string  `json:"continuity"`
-		AllowDelegation bool   `json:"allow_delegation"`
-		MaxIter        int     `json:"max_iter"`
+		ID              string  `json:"id"`
+		Name            string  `json:"name"`
+		Tagline         *string `json:"tagline"`
+		Role            string  `json:"role"`
+		Goal            string  `json:"goal"`
+		CoreTruths      string  `json:"core_truths"`
+		Boundaries      string  `json:"boundaries"`
+		A2AEnvelope     string  `json:"a2a_envelope"`
+		Vibe            string  `json:"vibe"`
+		Continuity      string  `json:"continuity"`
+		AllowDelegation bool    `json:"allow_delegation"`
+		MaxIter         int     `json:"max_iter"`
 	}
 	if err := json.Unmarshal(body, &b); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")

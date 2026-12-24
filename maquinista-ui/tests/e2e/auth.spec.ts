@@ -22,7 +22,7 @@ test.describe("auth mode: none (default)", () => {
   test("API routes return data without a session cookie", async ({
     request,
   }) => {
-    for (const path of ["/api/healthz", "/api/agents", "/api/kpis"]) {
+    for (const path of ["/api/healthz", "/api/agents", "/api/fleet"]) {
       const res = await request.get(path);
       expect(res.status()).not.toBe(401);
       expect(res.status()).not.toBe(403);

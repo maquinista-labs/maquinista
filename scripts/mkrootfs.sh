@@ -50,6 +50,15 @@ trap 'rm -rf "$STAGE"' EXIT
 echo "== unpack alpine minirootfs"
 tar -xzf "$ASSETS/alpine.tar.gz" -C "$STAGE" --no-same-owner
 
+# MAQ-463: a guest without /bin/sh fails every exec channel command at boot
+# (the coordinator respawn loop's "fork/exec /bin/sh: no such file or
+# directory"). Refuse to build/seal an image whose shell is missing; the
+# launcher separately fingerprints each per-VM copy against the sealed base.
+if [ ! -e "$STAGE/bin/sh" ]; then
+  echo "mkrootfs: $STAGE/bin/sh missing after unpack — refusing to build a guest image without a shell" >&2
+  exit 1
+fi
+
 echo "== install guest-agent + init files"
 # Alpine has no glibc: a CGO/dynamically linked agent installs fine and then
 # dies at boot with "can't run '/sbin/guest-agent': No such file or directory"
@@ -367,5 +376,11 @@ MKE2FS=$(command -v mke2fs || echo /sbin/mke2fs)  # ssh non-login shells often m
 FINAL_STAGE_BYTES=$(du -sb "$STAGE" | cut -f1)
 echo "== final stage content: ${FINAL_STAGE_BYTES} B"
 "$MKE2FS" -q -t ext4 -d "$STAGE" "$OUT" "$SIZE"
+# MAQ-463: seal the completed image. The launcher fingerprints every per-VM
+# copy against the base and refuses a base whose digest does not match this
+# manifest, so a copy taken mid-rewrite can never boot as a fresh rootfs.
+SHA=$(sha256sum "$OUT" | awk '{print $1}')
+printf '%s  %s\n' "$SHA" "$(basename "$OUT")" > "$OUT.sha256"
+echo "== seal: $OUT.sha256 ($SHA)"
 echo "== OK: $OUT ($(du -h "$OUT" | cut -f1))"
 echo "== image size: apparent $(stat -c '%s' "$OUT" 2>/dev/null || echo unknown) B, allocated $(du -B1 "$OUT" | cut -f1) B"

@@ -59,12 +59,12 @@ done
 echo "   pages 200 (root 307 -> /agents)"
 
 echo "== data path is router -> gateway (no local process)"
-for path in /api/agents /api/kpis /api/jobs /api/inbox /api/operator; do
+for path in /api/agents /api/fleet /api/jobs /api/inbox /api/operator; do
   test "$(code -b "$jar" "$UI_URL$path")" = 200
 done
 # /api/healthz is the UI's own probe (exempt from the auth gate), not router data.
 test "$(code -b "$jar" "$UI_URL/api/healthz")" = 200
-echo "   authenticated REST 200 for agents/kpis/jobs/inbox/operator + local healthz"
+echo "   authenticated REST 200 for agents/fleet/jobs/inbox/operator + local healthz"
 
 echo "== SSE survives tunnel + ingress + router"
 sse="$(curl -sS -N --max-time 12 -b "$jar" "$UI_URL/api/stream" 2>/dev/null | head -c 4096 || true)"

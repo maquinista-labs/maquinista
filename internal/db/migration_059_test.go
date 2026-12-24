@@ -7,15 +7,10 @@ package db
 import (
 	"context"
 	"testing"
-
-	"github.com/maquinista-labs/maquinista/internal/dbtest"
 )
 
 func TestMigration059_ChannelsSubstrate(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := RunMigrations(pool); err != nil {
-		t.Fatalf("RunMigrations: %v", err)
-	}
+	pool := migratedPool(t)
 	ctx := context.Background()
 
 	for _, tbl := range []string{"channels", "channel_members"} {

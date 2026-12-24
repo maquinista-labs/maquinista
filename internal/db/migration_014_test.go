@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/maquinista-labs/maquinista/internal/dbtest"
 )
 
 // Migrations 013 + 014 land together per plans/archive/per-topic-agent-pivot.md:
@@ -15,10 +14,7 @@ import (
 // partial unique index on LOWER(handle). Both are exercised here.
 
 func TestMigration013_DropsIsDefault(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := RunMigrations(pool); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	pool := migratedPool(t)
 
 	ctx := context.Background()
 	var col string
@@ -42,10 +38,7 @@ func TestMigration013_DropsIsDefault(t *testing.T) {
 }
 
 func TestMigration014_HandleColumn(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := RunMigrations(pool); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	pool := migratedPool(t)
 
 	ctx := context.Background()
 	var col string

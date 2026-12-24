@@ -16,9 +16,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
-
-	"github.com/maquinista-labs/maquinista/internal/db"
-	"github.com/maquinista-labs/maquinista/internal/dbtest"
 )
 
 func scriptEnv(dsn, agentID, testCmd string) []string {
@@ -44,10 +41,7 @@ func TestDoneScript_RetiresTerminalAgents(t *testing.T) {
 	if _, err := exec.LookPath("psql"); err != nil {
 		t.Skip("psql not installed (the pane completion route shells out to it)")
 	}
-	pool, dsn := dbtest.PgContainer(t)
-	if _, err := db.RunMigrations(pool); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	pool, dsn := testPoolDSN(t)
 	ctx := context.Background()
 	script, err := filepath.Abs("../../scripts/maquinista-done")
 	if err != nil {
@@ -201,4 +195,43 @@ func TestDoneScript_RetiresTerminalAgents(t *testing.T) {
 			t.Errorf("caller status = %q, want idle", callerStatus)
 		}
 	})
+
+	// A non-terminal test failure requeues to ready. The pane's execution
+	// lease AND the delegated owner round end together: DispatchOne skips
+	// every ready row with owner_agent_id set, so leaving it behind would
+	// strand a delegated task forever (MAQ-449).
+	t.Run("retry failure clears delegated owner", func(t *testing.T) {
+		execOK(t, pool, `
+			INSERT INTO tasks (id, title, status, claimed_by, metadata, attempt, max_attempts)
+			VALUES ('ds-retry', 'done script retry', 'claimed', 'caller-retry',
+			        '{"ticket_issue_id":"uuid-ds-retry"}'::jsonb, 1, 3)
+		`)
+		execOK(t, pool, `
+			INSERT INTO agents (id, tmux_session, tmux_window, role, task_id, status,
+			                    runner_type, started_at, last_seen, stop_requested)
+			VALUES ('caller-retry', 'sess', 'caller-retry', 'implementor', 'ds-retry', 'running',
+			        'pi', NOW(), NOW(), FALSE),
+			       ('specialist-retry', 'sess', 'specialist-retry', 'user', NULL, 'idle',
+			        'pi', NOW(), NOW(), FALSE)
+		`)
+		execOK(t, pool, `
+			UPDATE tasks SET owner_agent_id='specialist-retry' WHERE id='ds-retry'
+		`)
+
+		err := runDoneScript(t, script, dsn, "ds-retry", "caller-retry", "false")
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+			t.Fatalf("script retry branch = %v, want exit 1", err)
+		}
+		if got := taskCol(t, pool, "ds-retry", "status"); got != "ready" {
+			t.Errorf("task status = %q, want ready", got)
+		}
+		if got := taskCol(t, pool, "ds-retry", "COALESCE(owner_agent_id, '')"); got != "" {
+			t.Errorf("owner_agent_id = %q after retry reset, want cleared", got)
+		}
+		if got := taskCol(t, pool, "ds-retry", "COALESCE(claimed_by, '')"); got != "" {
+			t.Errorf("claimed_by = %q after retry reset, want cleared", got)
+		}
+	})
+
 }

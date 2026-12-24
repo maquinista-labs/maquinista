@@ -56,7 +56,7 @@ export const VISUAL_ROUTES: VisualRoute[] = [
     key: "root",
     label: "/",
     path: "/",
-    testId: "kpi-strip",
+    testId: "fleet-pulse",
     hideTestIds: ["system-health-card", "sandbox-card"],
   },
   { key: "jobs", label: "/jobs", path: "/jobs", testId: "jobs-page" },
@@ -70,7 +70,7 @@ export const VISUAL_ROUTES: VisualRoute[] = [
     key: "agents",
     label: "/agents",
     path: "/agents",
-    testId: "kpi-strip",
+    testId: "fleet-pulse",
     // Both panels report host-local runtime state (uptime/pid and the
     // overlay store's free bytes). They are masked so two runs on different
     // machines still compare the same deterministic tree.
@@ -88,8 +88,32 @@ export const VISUAL_ROUTES: VisualRoute[] = [
     path: "/agents/visual-agent?tab=artifacts",
     testId: "artifact-panel",
   },
+  {
+    key: "channels",
+    label: "/channels",
+    path: "/channels",
+    testId: "channels-page",
+  },
+  {
+    key: "channels-slug",
+    label: "/channels/[slug]",
+    path: "/channels/visual-room",
+    testId: "channel-title",
+  },
+  {
+    key: "dms-id",
+    label: "/dms/[id]",
+    path: "/dms/visual-agent",
+    testId: "dm-title",
+  },
   { key: "inbox", label: "/inbox", path: "/inbox", testId: "inbox-list" },
   { key: "auth", label: "/auth", path: "/auth", testId: "auth-panel" },
+  {
+    key: "tasks-id",
+    label: "/tasks/[id]",
+    path: "/tasks/visual-task",
+    testId: "task-detail-page",
+  },
 ];
 
 export type VisualManifestRoute = {

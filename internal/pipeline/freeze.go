@@ -161,10 +161,11 @@ const (
 	// guest's upstream LLM egress is unreachable and the leg is burning
 	// retries without progress. Unlike first_token_stall this is known WHILE
 	// the leg is still alive, so the egress pass retires it immediately
-	// instead of waiting out the freeze bound. The first egress retire
-	// re-drives the leg once (same round/episode); a second loss in the same
-	// episode stops the task as an explicit infrastructure failure. Egress
-	// retires never consume the true-freeze respawn budget.
+	// instead of waiting out the freeze bound. Reviewer/fixer/merger get one
+	// egress re-drive (same round/episode); the implementor/healer arm gets
+	// ImplementorEgressRetryCap. Once that role's budget is exhausted the
+	// task stops as an explicit infrastructure failure. Egress retires never
+	// consume the true-freeze respawn budget.
 	CauseEgressLoss = "egress_loss"
 	// CauseLLMError: the monitor observed a sustained run of assistant
 	// entries with stopReason=error that are NOT connection errors (MAQ-447) —
@@ -173,9 +174,16 @@ const (
 	// cause the round looked like a clean turn end: a completion nudge went
 	// to an already-dead session and the freeze arm re-armed it as a silent
 	// success. Like egress loss this is known while the leg is alive; the
-	// same infra-error pass re-drives once and then stops the task as an
-	// infrastructure failure. Never consumes the true-freeze respawn budget.
+	// same infra-error pass re-drives it on the same round/episode and stops
+	// the task as an infrastructure failure once the role's budget is spent.
+	// Never consumes the true-freeze respawn budget.
 	CauseLLMError = "llm_error"
+	// CauseInfraRecovery is a budget checkpoint, not a leg failure: the
+	// failed→ready recovery pass stamps it when it re-arms an implementor
+	// infra stop (MAQ-466). The infra-error counters only look at rows newer
+	// than the newest checkpoint, so a recovered task gets a fresh retry
+	// ladder instead of immediately re-exhausting an old episode's budget.
+	CauseInfraRecovery = "infra_recovery"
 )
 
 // FreezeCauseOf classifies a frozen agent from its monitor-written
@@ -241,14 +249,21 @@ func FreezeRespawnCapFromEnv() int {
 // The prefix is arm- and round-scoped ('watchdog: reviewer frozen (round
 // 2)'), so each new round starts with a fresh budget. Rows from before the
 // cause column existed carry NULL and stop counting — a deploy-time budget
-// reset per task+round, bounded and harmless.
+// reset per task+round, bounded and harmless. Like the infra-error counters,
+// only retires after the newest CauseInfraRecovery checkpoint count: the
+// MAQ-466 failed→ready recovery gives a re-armed task a fresh episode, not
+// the old episode's spent respawn budget.
 func CountFreezeRetires(ctx context.Context, pool *pgxpool.Pool, taskID, prefix string) (int, error) {
 	var n int
 	err := pool.QueryRow(ctx, `
-		SELECT COUNT(*) FROM task_context
-		WHERE task_id = $1 AND kind = 'observation'
-		  AND content LIKE $2 || '%' AND cause IN ($3, $4)
-	`, taskID, prefix, CauseTrueFreeze, CauseSilentSuccessNoWork).Scan(&n)
+		SELECT COUNT(*) FROM task_context tc
+		WHERE tc.task_id = $1 AND tc.kind = 'observation'
+		  AND tc.content LIKE $2 || '%' AND tc.cause IN ($3, $4)
+		  AND tc.created_at > COALESCE((
+		        SELECT MAX(rc.created_at) FROM task_context rc
+		        WHERE rc.task_id = $1 AND rc.kind = 'observation' AND rc.cause = $5
+		      ), '-infinity'::timestamptz)
+	`, taskID, prefix, CauseTrueFreeze, CauseSilentSuccessNoWork, CauseInfraRecovery).Scan(&n)
 	return n, err
 }
 
@@ -331,14 +346,22 @@ func AgentStalledBeforeFirstToken(ctx context.Context, pool *pgxpool.Pool, agent
 // CountStallRetries counts prior first_token_stall watchdog retires for one
 // arm episode (round-scoped prefix for reviewer/fixer, task for implementor).
 // The cap bounds infrastructure retries per round; unlike CountFreezeRetires
-// (true-freeze budget), it counts ONLY first_token_stall observations.
+// (true-freeze budget), it counts ONLY first_token_stall observations. Rows
+// at or before the newest CauseInfraRecovery checkpoint do not count: the
+// MAQ-466 recovery re-arms a stalled implementor with a fresh stall budget,
+// otherwise the old episode's cap-exhausting observations stop the very first
+// leg of the fresh life.
 func CountStallRetries(ctx context.Context, pool *pgxpool.Pool, taskID, prefix string) (int, error) {
 	var n int
 	err := pool.QueryRow(ctx, `
-		SELECT COUNT(*) FROM task_context
-		WHERE task_id = $1 AND kind = 'observation'
-		  AND content LIKE $2 || '%' AND cause = $3
-	`, taskID, prefix, CauseFirstTokenStall).Scan(&n)
+		SELECT COUNT(*) FROM task_context tc
+		WHERE tc.task_id = $1 AND tc.kind = 'observation'
+		  AND tc.content LIKE $2 || '%' AND tc.cause = $3
+		  AND tc.created_at > COALESCE((
+		        SELECT MAX(rc.created_at) FROM task_context rc
+		        WHERE rc.task_id = $1 AND rc.kind = 'observation' AND rc.cause = $4
+		      ), '-infinity'::timestamptz)
+	`, taskID, prefix, CauseFirstTokenStall, CauseInfraRecovery).Scan(&n)
 	return n, err
 }
 
@@ -350,6 +373,15 @@ func CountStallRetries(ctx context.Context, pool *pgxpool.Pool, taskID, prefix s
 // persistent leg/route failure rather than a transient slice.
 const EgressRetryCap = 1
 
+// ImplementorEgressRetryCap is the implementor/healer infra-error budget. It
+// is deliberately larger than the review-leg cap: an implementor outage is
+// an admission/VM problem before it is a task problem, and one or two lost
+// legs should not strand a card. Each retry re-enters the ready queue behind
+// the same exponential spawn backoff the spawn-failure ladder uses; only
+// after this many losses does the task stop as an infra failure (whose card
+// the sync loop parks in Backlog, MAQ-466).
+const ImplementorEgressRetryCap = 5
+
 // CountEgressRetries counts prior egress-loss watchdog retires for one arm
 // episode (round-scoped prefix for reviewer/fixer, task for implementor).
 // The cap is separate from both the true-freeze budget and the first-token
@@ -357,10 +389,14 @@ const EgressRetryCap = 1
 func CountEgressRetries(ctx context.Context, pool *pgxpool.Pool, taskID, prefix string) (int, error) {
 	var n int
 	err := pool.QueryRow(ctx, `
-		SELECT COUNT(*) FROM task_context
-		WHERE task_id = $1 AND kind = 'observation'
-		  AND content LIKE $2 || '%' AND cause = $3
-	`, taskID, prefix, CauseEgressLoss).Scan(&n)
+		SELECT COUNT(*) FROM task_context tc
+		WHERE tc.task_id = $1 AND tc.kind = 'observation'
+		  AND tc.content LIKE $2 || '%' AND tc.cause = $3
+		  AND tc.created_at > COALESCE((
+		        SELECT MAX(rc.created_at) FROM task_context rc
+		        WHERE rc.task_id = $1 AND rc.kind = 'observation' AND rc.cause = $4
+		      ), '-infinity'::timestamptz)
+	`, taskID, prefix, CauseEgressLoss, CauseInfraRecovery).Scan(&n)
 	return n, err
 }
 
@@ -371,10 +407,14 @@ func CountEgressRetries(ctx context.Context, pool *pgxpool.Pool, taskID, prefix 
 func CountInfraErrorRetries(ctx context.Context, pool *pgxpool.Pool, taskID, prefix string) (int, error) {
 	var n int
 	err := pool.QueryRow(ctx, `
-		SELECT COUNT(*) FROM task_context
-		WHERE task_id = $1 AND kind = 'observation'
-		  AND content LIKE $2 || '%' AND cause IN ($3, $4)
-	`, taskID, prefix, CauseEgressLoss, CauseLLMError).Scan(&n)
+		SELECT COUNT(*) FROM task_context tc
+		WHERE tc.task_id = $1 AND tc.kind = 'observation'
+		  AND tc.content LIKE $2 || '%' AND tc.cause IN ($3, $4)
+		  AND tc.created_at > COALESCE((
+		        SELECT MAX(rc.created_at) FROM task_context rc
+		        WHERE rc.task_id = $1 AND rc.kind = 'observation' AND rc.cause = $5
+		      ), '-infinity'::timestamptz)
+	`, taskID, prefix, CauseEgressLoss, CauseLLMError, CauseInfraRecovery).Scan(&n)
 	return n, err
 }
 
@@ -661,7 +701,7 @@ func fixerEpisodeSuperseded(ctx context.Context, pool *pgxpool.Pool, taskID stri
 // reset. Guarded on the status: a raced transition writes nothing.
 func requeueFixerEpisodeTx(ctx context.Context, tx pgx.Tx, taskID string) error {
 	tag, err := tx.Exec(ctx, `
-		UPDATE tasks SET status = 'ready', claimed_by = NULL, claimed_at = NULL
+		UPDATE tasks SET status = 'ready', claimed_by = NULL, claimed_at = NULL, owner_agent_id = NULL
 		WHERE id = $1 AND status = 'changes_requested'
 	`, taskID)
 	if err != nil {

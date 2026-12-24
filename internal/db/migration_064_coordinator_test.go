@@ -9,15 +9,10 @@ import (
 	"context"
 	"strings"
 	"testing"
-
-	"github.com/maquinista-labs/maquinista/internal/dbtest"
 )
 
 func TestMigration064_CoordinatorCore(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := RunMigrations(pool); err != nil {
-		t.Fatalf("RunMigrations: %v", err)
-	}
+	pool := migratedPool(t)
 	ctx := context.Background()
 
 	// Origin/owner columns are first-class, nullable task columns.
@@ -52,7 +47,9 @@ func TestMigration064_CoordinatorCore(t *testing.T) {
 	}
 
 	// The one persistent coordinator agent is seeded from the coordinator
-	// template and bound to a normal user pane.
+	// template and bound to a normal user pane. It starts in the explicit
+	// reconcile boot state: `stopped` is user intent (MAQ-463), so a fresh
+	// install must never seed the coordinator there.
 	var id, handle, role, status, templateID string
 	if err := pool.QueryRow(ctx, `
 		SELECT a.id, COALESCE(a.handle,''), a.role, a.status,
@@ -62,7 +59,7 @@ func TestMigration064_CoordinatorCore(t *testing.T) {
 	`).Scan(&id, &handle, &role, &status, &templateID); err != nil {
 		t.Fatalf("coordinator agent lookup: %v", err)
 	}
-	if id != "coordinator" || handle != "coordinator" || role != "user" || status != "stopped" {
+	if id != "coordinator" || handle != "coordinator" || role != "user" || status != "provisioning" {
 		t.Errorf("coordinator row = (%q,%q,%q,%q)", id, handle, role, status)
 	}
 	if templateID != "coordinator" {
@@ -119,10 +116,7 @@ func TestMigration064_CoordinatorCore(t *testing.T) {
 // so an operator-created `coordinator` under a different id does not make the
 // migration fail on uq_agents_handle_lower.
 func TestMigration064_ExistingCoordinatorHandle(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := RunMigrations(pool); err != nil {
-		t.Fatalf("RunMigrations: %v", err)
-	}
+	pool := migratedPool(t)
 	ctx := context.Background()
 
 	// Replace the seeded coordinator with an operator row that owns the same

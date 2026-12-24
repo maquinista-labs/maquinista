@@ -5,7 +5,7 @@
 // recorded in a per-run visual-manifest.json. The four key operator flows are
 // optionally recorded as webm videos (`E2E_VIDEO=1`).
 //
-// Default `make e2e-visual` run: 8 routes × 2 projects, no baseline writes.
+// Default `make e2e-visual` run: 12 routes × 2 projects, no baseline writes.
 // `make e2e-visual-update` is the only target that writes baselines.
 
 import { expect, test } from "@playwright/test";
@@ -79,6 +79,60 @@ async function insertVisualInbox(
       [id, agentId, fromKind, channel, JSON.stringify({ text }), status, at],
     ),
   );
+}
+
+async function seedChannelFixture() {
+  await seedAgentsFixture();
+  const channelID = "00000000-0000-4000-8000-000000000100";
+  await withDb(async (c) => {
+    await c.query(
+      `INSERT INTO channels (id, slug, name, kind, description, created_by)
+       VALUES ($1, 'visual-room', 'Visual Room', 'channel',
+               'Shared room for visual evidence.', 'operator')`,
+      [channelID],
+    );
+    await c.query(
+      `INSERT INTO channel_members (channel_id, member_kind, member_id, role)
+       VALUES ($1, 'user', 'operator', 'owner'),
+              ($1, 'agent', 'visual-agent', 'member'),
+              ($1, 'agent', 'visual-planner', 'member')`,
+      [channelID],
+    );
+    await c.query(
+      `INSERT INTO agent_inbox
+         (id, agent_id, from_kind, from_id, origin_channel, content, status,
+          enqueued_at, channel_id)
+       VALUES
+         ($1, 'visual-agent', 'user', 'operator', 'dashboard', $3::jsonb,
+          'processed', $5, $7),
+         ($2, 'visual-planner', 'user', 'operator', 'dashboard', $4::jsonb,
+          'processed', $6, $7)`,
+      [
+        "00000000-0000-4000-8000-000000000031",
+        "00000000-0000-4000-8000-000000000032",
+        JSON.stringify({ text: "Can you both review the launch room?" }),
+        JSON.stringify({ text: "Planner, line up the mobile pass." }),
+        at(-180),
+        at(-150),
+        channelID,
+      ],
+    );
+    await c.query(
+      `INSERT INTO agent_outbox (id, agent_id, content, created_at, channel_id)
+       VALUES
+         ($1, 'visual-agent', $3::jsonb, $5, $7),
+         ($2, 'visual-planner', $4::jsonb, $6, $7)`,
+      [
+        "00000000-0000-4000-8000-000000000041",
+        "00000000-0000-4000-8000-000000000042",
+        JSON.stringify({ text: "Launch room looks good from here." }),
+        JSON.stringify({ text: "Mobile pass is queued." }),
+        at(-120),
+        at(-90),
+        channelID,
+      ],
+    );
+  });
 }
 
 function at(secondsFromFrozen: number): Date {
@@ -224,6 +278,33 @@ async function seedOperatorFixture() {
   });
 }
 
+async function seedTaskFixture() {
+  // One parked task with the shared operator quick-action catalog and a
+  // recorded decision so the task view renders its full surface.
+  await withDb(async (c) => {
+    await c.query(
+      `INSERT INTO tasks
+         (id, title, body, status, priority, metadata, pr_url, status_since)
+       VALUES ($1, $2, $3, 'pending_approval', 5, $4::jsonb, $5, $6)`,
+      [
+        "visual-task",
+        "[MAQ-445] Operator quick actions on the task view",
+        "Review the shared operator verb catalog and confirm the dashboard renders the same actions as the Telegram card.",
+        JSON.stringify({ ticket_url: "https://linear.app/brisaai/issue/MAQ-445" }),
+        "https://github.com/maquinista-labs/maquinista/pull/239",
+        at(-180),
+      ],
+    );
+    await c.query(
+      `INSERT INTO task_operator_actions
+         (task_id, verb, actor, source, result, detail, idempotency_key, created_at)
+       VALUES ($1, 'investigate', 'operator', 'dashboard', 'executed',
+               'investigation requested by operator', 'seed', $2)`,
+      ["visual-task", at(-60)],
+    );
+  });
+}
+
 async function seedRouteFixture(route: VisualRoute) {
   await cleanTables();
   switch (route.key) {
@@ -247,6 +328,13 @@ async function seedRouteFixture(route: VisualRoute) {
 </body></html>`,
       });
       break;
+    case "channels":
+    case "channels-slug":
+      await seedChannelFixture();
+      break;
+    case "dms-id":
+      await seedAgentsFixture();
+      break;
     case "inbox":
       await seedInboxFixture();
       break;
@@ -255,6 +343,9 @@ async function seedRouteFixture(route: VisualRoute) {
       break;
     case "operator":
       await seedOperatorFixture();
+      break;
+    case "tasks-id":
+      await seedTaskFixture();
       break;
     case "auth":
       break;
@@ -325,7 +416,7 @@ test.describe("visual evidence — discrimination sensor", () => {
     expect(diffPNGs(decodePNG(before), decodePNG(again)).ratio).toBe(0);
 
     const style = await page.addStyleTag({
-      content: `[data-testid="kpi-strip"] { transform: translateY(2px) !important; }`,
+      content: `[data-testid="fleet-pulse"] { transform: translateY(2px) !important; }`,
     });
     await page.waitForTimeout(100);
     const shifted = await shoot();

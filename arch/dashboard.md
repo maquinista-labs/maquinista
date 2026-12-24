@@ -46,7 +46,8 @@ maquinista-ui (Next.js)          maquinista-router (operator cookie)
 | Method | Route | What it does |
 |--------|-------|--------------|
 | GET | `/api/health` | Process + pool health, plus the freeze-watchdog bounds in force (`idle_ms` / `spawn_ms` / `respawn_cap`) shown on the agents page (MAQ-343) |
-| GET | `/api/agents` | List agents, server-paged by `(last_seen, id)`; `limit` (default 30, max 100), `cursor`/`before`, `state=`, `role=`, `q=` filters, `seen_since=` active window (`7d`/`24h`/RFC3339); returns `agents`, `next_cursor`, filtered `total` (ADR-0029 / MAQ-457, UI window MAQ-459) |
+| GET | `/api/agents` | List agents, server-paged by `(last_seen, id)`; `limit` (default 30, max 100), `cursor`/`before`, `state=`, `role=`, `q=`, `task_status=` filters, `seen_since=` active window (`7d`/`24h`/RFC3339); returns `agents`, `next_cursor`, filtered `total` (ADR-0029 / MAQ-457, UI window MAQ-459, task-centric tiles MAQ-458) |
+| GET | `/api/fleet` | Fleet Pulse work-state counts (running, needs human, in review, merge queue, failed 24h); no cost aggregates (ADR-0029 D1 / MAQ-458) |
 | POST | `/api/agents` | Spawn new agent |
 | GET | `/api/agents/:id` | Single agent detail |
 | POST | `/api/agents/:id/inbox` | Send message to agent |
@@ -65,9 +66,17 @@ maquinista-ui (Next.js)          maquinista-router (operator cookie)
 | POST | `/api/sandbox/disk/gc` | Surface the existing `maquinista sandbox disk gc` verb via `MAQUINISTA_BIN` (MAQ-58) |
 | GET | `/api/sandbox/egress` | Recent `sandbox_egress_audit` rows, optional `?agent_id=` + `?limit=` (MAQ-58) |
 | GET | `/api/operator` | Active human-action cards from the local `operator_queue_state` mirror, oldest first (ADR-0017 OC-3) |
+| GET | `/api/tasks/:id` | Task view + operator quick actions + decision log (MAQ-445) |
+| GET/POST | `/api/tasks/:id/actions[/:verb]` | Read the allowed verb set / execute one guarded operator action (MAQ-445) |
 | GET | `/api/agents/:id/artifacts` | Published bundles for the agent (artifact/v1, ADR-0012 S-1a) |
 | GET | `/api/artifacts/:id` | Artifact metadata + URL stub/hosting state |
 | GET | `/api/artifacts/:id/html` | Inline HTML bundle, served with the sandbox CSP for the iframe viewer |
+| GET/POST | `/api/channels` | List / create web channels |
+| GET | `/api/channels/:ref` | Channel detail by slug or id (members, joined state) |
+| GET | `/api/channels/:ref/timeline` | Channel chat timeline (latest N per direction, rendered oldest-first) |
+| POST | `/api/channels/:ref/messages` | Send a channel message into every member agent's inbox |
+| POST | `/api/channels/:ref/join`, `/leave` | Add / remove the operator membership |
+| POST/DELETE | `/api/channels/:ref/members[/:kind/:memberId]` | Add / remove an agent or user member |
 
 ## Agents list paging (ADR-0029 OS-4, MAQ-459)
 
@@ -78,22 +87,40 @@ The `/agents` list opens on the **last 7 days of non-stopped sessions**
 render cap is 600 cards; at the cap the list stops fetching and shows
 `showing X of Y — refine filters` plus a back-to-top affordance. Selecting a
 state/role or typing a search drops the default time window; search spans all
-states (archived included) so a terminated session is one query away. SSE
+states (archived included) so a terminated session is one query away. Filters
+live in the URL, so the Fleet Pulse tiles are real deep-links: Running opens
+`state=running,idle` (the same live set the tile counts), Failed 24h opens
+`state=failed,frozen`, and In review / Merge queue open
+`task_status=review|ready_to_merge`, which joins through `agents.task_id`. SSE
 invalidations refetch only the pages currently in the query cache.
 
-## Web channels (substrate, ADR-0012 F-1 / S-1b)
+## Web channels and DMs (ADR-0012 F-1 / F-2 / S-3a)
 
-The dashboard has no channel routes or UI yet. Migration `059_channels.sql` lands the
-object the S-3a chat surface will consume: `channels`, `channel_members`, and a nullable
-`channel_id` destination stamp on `agent_inbox` / `agent_outbox`. Telegram remains the
-live channel surface; the dashboard still reads per-agent timelines directly and the
-relay/dispatcher paths ignore the stamp.
+The dashboard ships the web chat surface: `/channels` is the directory +
+create flow, `/channels/[slug]` is a shared room, and `/dms/[id]` promotes the
+per-agent timeline into the same chat layout. The fifth bottom-nav tab opens
+`/channels`.
 
-The mapping for S-3a is intentionally direct: a channel URL resolves a `channels` row
-(by `slug`), membership comes from `channel_members` (agents are already members; humans
-join when F-5 supplies real users), and the timeline is the existing inbox/outbox query
-filtered by `channel_id`. No new message table, no gateway route, and no routing change
-is part of this substrate slice.
+Channel URLs resolve a `channels` row by `slug` (or id); membership comes from
+`channel_members` (agents and the operator join explicitly; F-5 will replace
+the single `operator` identity with real users). Messages remain the existing
+`agent_inbox` / `agent_outbox` rows filtered by `channel_id` — no parallel
+message table. The channel timeline selects the latest N rows per direction
+and orders them oldest-first for rendering, so a busy room never freezes on
+its first 200 messages. A channel post fans out to one inbox row per member
+agent; the gateway returns a `message_id` (the `channel:` fan-out key) and
+collapses those rows so one operator post renders one bubble. Inbox rows keep
+`from_kind`/`from_id`, so an A2A message stamped into the channel is
+attributed to its sending agent instead of looking like an operator post.
+
+Web sends write `agent_inbox` with `origin_channel='dashboard'` and the channel
+stamp; agent replies inherit `channel_id` from `in_reply_to` via
+`mailbox.AppendOutbox`. Telegram topics stay on their own relay/dispatcher
+path and are not `channels` rows. Dashboard DMs use the agent endpoints
+directly and remain channel-less.
+
+No new routing ladder tier is involved: channel membership is resolved by the
+gateway when fanning a message out to member agents.
 
 ## Operator view — "what do I owe the machine" (ADR-0017 OC-3)
 
@@ -102,7 +129,9 @@ is part of this substrate slice.
 table through the gateway and never calls the Linear API.
 
 - **Rows** — `operator_label = TRUE AND active = TRUE AND closed_at IS NULL`,
-  sorted by `queued_at` ascending (longest-waiting debt first).
+  sorted by `queued_at` ascending (longest-waiting debt first). A task with an
+  active MAQ-445 `operator_snoozed_until` is joined out until the deferral
+  expires; snooze never mutates the board card.
 - **Fields** — board ID (`issue_key`), title, Linear link, age from the queue
   anchor, and the last watcher-ledger event.
 - **Empty state** — explicit **"no human action pending"**; an empty queue is

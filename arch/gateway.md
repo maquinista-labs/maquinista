@@ -52,7 +52,9 @@ mcp-maquinista shim ──1:1 tool→endpoint──► internal/gateway  (authn,
 - Scopes: `inbox:write` (POST /inbox), `events:read` (conversation
   reads), `ask:run` (POST /a2a/ask), `webhooks:manage`, `decisions:write`
   (approve/reject/resume/cancel on a parked task), plus the dashboard
-  surface's `dashboard:read` (GET) and `dashboard:act` (mutations). The
+  surface's `dashboard:read` (GET) and `dashboard:act` (mutations), plus the
+  task-card surface's dedicated `tasks:read` / `tasks:act` (MAQ-445; the
+  routes accept either the task scope or its dashboard counterpart). The
   router's token carries only the two dashboard scopes; `/stream` accepts
   either `events:read` or `dashboard:read`. The scope set is re-read on
   every request — revoke takes effect immediately and fails closed.
@@ -87,7 +89,7 @@ All routes are thin SELECT/UPDATE wrappers; `dashboard:read` for GETs and
 | Method | Route | Former UI handler |
 |--------|-------|-------------------|
 | GET | `/health` | `/api/health` (pg pool + watchdog bounds) |
-| GET/POST | `/agents` | list agents (paged `limit`/`cursor`, `state`/`role`/`q` filters, `seen_since` window) / spawn agent |
+| GET/POST | `/agents` | list agents (paged `limit`/`cursor`, `state`/`role`/`q`/`task_status` filters, `seen_since` window) / spawn agent |
 | GET | `/agents/check-handle`, `/agents/new-catalog` | spawn modal helpers |
 | GET | `/agents/{id}` | agent detail |
 | GET/POST | `/agents/{id}/inbox` | list / enqueue dashboard message |
@@ -96,6 +98,12 @@ All routes are thin SELECT/UPDATE wrappers; `dashboard:read` for GETs and
 | DELETE | `/agents/{id}/delete` | hard delete |
 | GET/POST | `/agents/{id}/workspaces` | list / create workspace |
 | PATCH/DELETE | `/agents/{id}/workspaces/{wsId}` | activate / archive workspace |
+| GET/POST | `/channels` | list / create web channels |
+| GET | `/channels/{ref}` | channel detail by slug or id |
+| GET | `/channels/{ref}/timeline` (alias `/messages`) | channel timeline (latest N per direction, fan-out rows collapsed by `message_id`) |
+| POST | `/channels/{ref}/messages` (alias `/message`) | fan a message into member agent inboxes |
+| POST | `/channels/{ref}/join`, `/leave` | operator membership |
+| POST/DELETE | `/channels/{ref}/members[/{kind}/{memberId}]` | add / remove a member |
 | GET | `/agents/{id}/sandbox` | VM panel (backend, instance state, overlay, egress) |
 | GET | `/sandbox/disk` | overlay store summary + GC dry run |
 | POST | `/sandbox/disk/gc` | surface the existing disk GC verb |
@@ -103,8 +111,10 @@ All routes are thin SELECT/UPDATE wrappers; `dashboard:read` for GETs and
 | GET | `/inbox`, `/inbox/count` | global inbox feed / badge |
 | GET | `/conversations/{id}` | conversation items (also returns the events envelope) |
 | GET | `/fleet` | fleet-pulse work-state counts (ADR-0029 D1); no cost aggregates |
-| GET | `/kpis` | legacy cost KPIs, kept one release for the pre-OS-3 UI |
+| GET | `/kpis` | legacy cost KPIs, kept one release after the OS-3 UI switch |
 | GET | `/operator` | operator queue mirror (ADR-0017 OC-3) |
+| GET | `/tasks/{id}` | task view, allowed operator verbs, decision log (MAQ-445) |
+| POST | `/tasks/{id}/actions/{verb}` | shared guarded operator action executor (MAQ-445) |
 | GET | `/agents/{id}/artifacts`, `/artifacts/{id}[/html]` | artifact store + inline sandboxed bundle (ADR-0012 S-1a) |
 | GET/POST | `/jobs` | list / create scheduled job |
 | PATCH/DELETE | `/jobs/{id}` | update / delete |
@@ -121,13 +131,16 @@ All routes are thin SELECT/UPDATE wrappers; `dashboard:read` for GETs and
   subquery is backed by a partial `(created_at)` index (migration 070).
   Cost/token aggregates are gone from the fleet payload; the raw
   `agent_turn_costs` columns stay untouched in the DB. SSE
-  `agent_status`/`task_events` events refresh the counts.
+  `agent_status`/`task_events` events refresh the counts. The UI's In
+  review / Merge queue tiles deep-link to `GET /agents?task_status=…`,
+  which filters through `agents.task_id`.
 
-- **Legacy `/kpis`.** Until OS-3 switches the UI to `/fleet`, `GET /kpis`
-  keeps returning the old cost payload (`active_agents`, `tokens_today`,
-  `cost_today_cents`, `cost_by_model`, …) so the gateway can deploy ahead
-  of the UI (ADR-0029 Consequences). New consumers use `/fleet`; the
-  legacy handler is deleted once the UI switch lands.
+- **Legacy `/kpis`.** The UI now reads `/fleet` (OS-3 / MAQ-458). `GET
+  /kpis` still returns the old cost payload (`active_agents`,
+  `tokens_today`, `cost_today_cents`, `cost_by_model`, …) for one release
+  so external consumers are not cut off mid-deploy (ADR-0029
+  Consequences); the legacy handler and route are deleted after that
+  window.
 
 - **`POST /inbox`** returns `202 {inbox_id, conversation_id, inserted}`.
   The `conversation_id` is the client's durable handle (find-or-create

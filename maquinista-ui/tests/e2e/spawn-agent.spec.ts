@@ -99,7 +99,7 @@ test.describe("spawn agent from the dashboard", () => {
     expect(row.rows[0].handle).toBe("new-coder");
     expect(row.rows[0].runner_type).toBe("claude");
     expect(row.rows[0].model).toBe("claude-opus-4-7");
-    expect(row.rows[0].status).toBe("stopped");
+    expect(row.rows[0].status).toBe("provisioning");
     expect(row.rows[0].role).toBe("user");
 
     const soul = await withDb((c) =>

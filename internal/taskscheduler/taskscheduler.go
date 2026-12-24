@@ -109,15 +109,14 @@ type Config struct {
 
 // liveAgentStatusSQL is the set of agents.status values that mean "a pane
 // is actually working this task". `stopped` is deliberately excluded
-// (MAQ-18): SpawnFresh pre-registers the row as 'stopped' and only flips
-// it to 'running' once the tmux window exists (agentspawn.SpawnFresh),
-// the sidecar marks rows 'stopped' when a window vanishes mid-drive
-// (sidecar.Manager), and `maquinista stop` parks rows that way — in all
-// three the pane is gone, so the row must never wedge a task. The
-// dashboard "stopped + empty tmux_window = needs provisioning" state is
-// reachable only for role='user' + task_id IS NULL rows
-// (reconcileAgentPanes), so it cannot collide with the task-scoped rows
-// this package reasons about.
+// (MAQ-18): task-scoped SpawnFresh pre-registers its row as 'stopped' and
+// only flips it to 'running' once the pane exists
+// (agentspawn.SpawnFresh), and the sidecar marks rows 'stopped' when a
+// window vanishes mid-drive (sidecar.Manager). In both cases the pane is
+// gone, so the row must never wedge a task. Persistent rows use the
+// explicit `provisioning` boot state instead (MAQ-463: `stopped` there is
+// user intent, and reconcile never revives it); this package only reasons
+// about task-scoped rows, whose BOOT transient remains `stopped`.
 const liveAgentStatusSQL = `'running','idle','working','spawning'`
 
 // LiveAgentStatusSQL exposes the liveness predicate as a SQL list literal
@@ -133,8 +132,9 @@ func LiveAgentStatusSQL() string { return liveAgentStatusSQL }
 // task-scoped agent row — before ReapStaleClaims releases it back to
 // 'ready'. The bound is what keeps the reaper away from fresh claims:
 // DispatchOne commits 'claimed' BEFORE EnsureAgent inserts the agent row,
-// and that row itself starts life as 'stopped' for up to ~15s
-// (SpawnFresh's ready-wait). Both windows are far shorter than this.
+// and that task-scoped row itself starts life as 'stopped' for up to ~15s
+// (SpawnFresh's ready-wait; persistent rows use `provisioning`, MAQ-463).
+// Both windows are far shorter than this.
 const staleClaimBoundSQL = `INTERVAL '5 minutes'`
 
 // Run drives the task-scheduler loop until ctx is cancelled.
@@ -267,10 +267,10 @@ func drain(ctx context.Context, pool *pgxpool.Pool, cfg Config) error {
 }
 
 // LogBlockedReadyTasks journals every 'ready' task that is being skipped
-// because a live agent row still holds it, one log line per blocking
-// agent. Returns the number of blocked tasks reported. This is the
-// visible counterpart of the claim filter: before MAQ-18 a 'stopped'
-// agent row silenced a task with zero trace in the logs.
+// because a live agent row still holds it or because it is owner-addressed
+// (delegated over A2A), one log line per reason. Returns the number of blocked
+// tasks reported. This is the visible counterpart of the claim filter: before
+// MAQ-18 a 'stopped' agent row silenced a task with zero trace in the logs.
 func LogBlockedReadyTasks(ctx context.Context, pool *pgxpool.Pool) (int, error) {
 	rows, err := pool.Query(ctx, `
 		SELECT t.id, a.id, a.status
@@ -297,11 +297,43 @@ func LogBlockedReadyTasks(ctx context.Context, pool *pgxpool.Pool) (int, error) 
 	if err := rows.Err(); err != nil {
 		return 0, err
 	}
+	rows.Close()
 	for _, b := range found {
 		log.Printf("taskscheduler: ready task %s skipped: held by live agent %s (status=%s)",
 			b.taskID, b.agentID, b.status)
 	}
-	return len(found), nil
+
+	// Owner-addressed ready tasks are reserved for their A2A delegate hand-off:
+	// spawning an implementor here would double-dispatch the same ask. Journal
+	// the skip instead of leaving it silent.
+	ownerRows, err := pool.Query(ctx, `
+		SELECT id, owner_agent_id
+		FROM tasks
+		WHERE status = 'ready' AND NULLIF(owner_agent_id, '') IS NOT NULL
+		ORDER BY priority DESC, created_at
+	`)
+	if err != nil {
+		return len(found), fmt.Errorf("query owner-addressed ready tasks: %w", err)
+	}
+	defer ownerRows.Close()
+	type ownerAddressed struct{ taskID, ownerID string }
+	var owned []ownerAddressed
+	for ownerRows.Next() {
+		var o ownerAddressed
+		if err := ownerRows.Scan(&o.taskID, &o.ownerID); err != nil {
+			return len(found), err
+		}
+		owned = append(owned, o)
+	}
+	if err := ownerRows.Err(); err != nil {
+		return len(found), err
+	}
+	ownerRows.Close()
+	for _, o := range owned {
+		log.Printf("taskscheduler: ready task %s skipped: owner-addressed to %s — delegation is the dispatch path",
+			o.taskID, o.ownerID)
+	}
+	return len(found) + len(owned), nil
 }
 
 // ReapStaleClaims releases 'claimed' tasks whose task-scoped agent rows
@@ -309,15 +341,15 @@ func LogBlockedReadyTasks(ctx context.Context, pool *pgxpool.Pool) (int, error) 
 // staleClaimBoundSQL — the mid-flight death case: implementor pane
 // vanishes, the sidecar parks the row at 'stopped', and the task would
 // otherwise sit 'claimed' forever with nobody working it. The claimed_at
-// bound keeps the reaper away from fresh claims, whose agent row does not
-// exist yet (claimed is committed before EnsureAgent) or is still in
-// SpawnFresh's 'stopped' pre-registration phase. Agent rows themselves
-// are left alone: DispatchOne's claim-TX release handles them when the
-// task is re-claimed.
+// bound keeps the reaper away from fresh claims, whose task-scoped agent
+// row does not exist yet (claimed is committed before EnsureAgent) or is
+// still in SpawnFresh's 'stopped' pre-registration phase (persistent rows
+// are never task-scoped). Agent rows themselves are left alone:
+// DispatchOne's claim-TX release handles them when the task is re-claimed.
 func ReapStaleClaims(ctx context.Context, pool *pgxpool.Pool) (int, error) {
 	rows, err := pool.Query(ctx, `
 		UPDATE tasks t
-		SET status = 'ready', claimed_by = NULL, claimed_at = NULL
+		SET status = 'ready', claimed_by = NULL, claimed_at = NULL, owner_agent_id = NULL
 		WHERE t.status = 'claimed'
 		  AND t.claimed_at < NOW() - `+staleClaimBoundSQL+`
 		  AND NOT EXISTS (
@@ -401,6 +433,7 @@ func DispatchOne(ctx context.Context, pool *pgxpool.Pool, cfg Config) (bool, err
 		         WHERE q.task_id = t.id AND q.status IN ('pending','merging'))
 		FROM tasks t
 		WHERE status = 'ready'
+		  AND (t.owner_agent_id IS NULL OR t.owner_agent_id = '')
 		  AND (t.spawn_backoff_until IS NULL OR t.spawn_backoff_until <= NOW())
 		  AND NOT EXISTS (
 		        SELECT 1 FROM agents a
@@ -634,7 +667,8 @@ func recordSpawnFailure(ctx context.Context, pool *pgxpool.Pool, cfg Config, tas
 		    spawn_backoff_until  = NOW() + LEAST($2::interval * POWER(2, spawn_failures), $3::interval),
 		    status               = 'ready',
 		    claimed_by           = NULL,
-		    claimed_at           = NULL
+		    claimed_at           = NULL,
+		    owner_agent_id       = NULL
 		WHERE id = $1 AND status = 'claimed'
 		RETURNING spawn_failures
 	`, taskID, spawnBackoffBase, spawnBackoffCap).Scan(&failures)

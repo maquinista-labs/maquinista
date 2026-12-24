@@ -40,52 +40,20 @@ test.describe("agent detail — tabs", () => {
     await page.goto("/agents/tabs");
     await expect(page.getByTestId("agent-detail-tabs")).toBeVisible();
     await expect(page.getByTestId("tab-conversation")).toBeVisible();
-    await expect(page.getByTestId("tab-inbox")).toBeVisible();
-    await expect(page.getByTestId("tab-outbox")).toBeVisible();
+    await expect(page.getByTestId("tab-workspaces")).toBeVisible();
+    await expect(page.getByTestId("tab-vm")).toBeVisible();
 
-    await page.getByTestId("tab-inbox").click();
-    await expect(page.getByTestId("tab-inbox")).toHaveAttribute(
+    await page.getByTestId("tab-workspaces").click();
+    await expect(page.getByTestId("tab-workspaces")).toHaveAttribute(
       "aria-selected",
       "true",
     );
 
-    await page.getByTestId("tab-outbox").click();
-    await expect(page.getByTestId("tab-outbox")).toHaveAttribute(
+    await page.getByTestId("tab-vm").click();
+    await expect(page.getByTestId("tab-vm")).toHaveAttribute(
       "aria-selected",
       "true",
     );
-  });
-
-  test("inbox tab lists seeded rows and paginates", async ({ page }) => {
-    await insertAgent({ id: "paged" });
-    // 52 rows — one page of 50 plus a remainder, so Load more
-    // should appear.
-    for (let i = 0; i < 52; i++) {
-      await insertInbox("paged", `inbox #${i}`);
-    }
-
-    await page.goto("/agents/paged");
-    await page.getByTestId("tab-inbox").click();
-    const list = page.getByTestId("inbox-list");
-    await expect(list).toBeVisible();
-    await expect(list.locator("li")).toHaveCount(50, { timeout: 5000 });
-
-    await page.getByTestId("inbox-load-more").click();
-    await expect(list.locator("li")).toHaveCount(52, { timeout: 5000 });
-  });
-
-  test("outbox tab renders rows", async ({ page }) => {
-    await insertAgent({ id: "outbox-a" });
-    await insertOutbox("outbox-a", "first");
-    await insertOutbox("outbox-a", "second");
-
-    await page.goto("/agents/outbox-a");
-    await page.getByTestId("tab-outbox").click();
-    const list = page.getByTestId("outbox-list");
-    await expect(list).toBeVisible();
-    await expect(list.locator("li")).toHaveCount(2);
-    await expect(list).toContainText("first");
-    await expect(list).toContainText("second");
   });
 
   test("conversation tab shows bubbles + live SSE update", async ({

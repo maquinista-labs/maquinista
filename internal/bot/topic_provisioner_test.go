@@ -20,8 +20,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/maquinista-labs/maquinista/internal/config"
-	"github.com/maquinista-labs/maquinista/internal/db"
-	"github.com/maquinista-labs/maquinista/internal/dbtest"
 	"github.com/maquinista-labs/maquinista/internal/state"
 )
 
@@ -49,10 +47,7 @@ func seedBinding(t *testing.T, pool *pgxpool.Pool, topic int64, agentID string) 
 }
 
 func TestCloseOrphanedTopics_SparesNotifierAndTaskRoles(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := db.RunMigrations(pool); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	pool := migratedPool(t)
 	ctx := context.Background()
 
 	// pipeline notifier swept dead (the incident's precondition), a retired
@@ -148,10 +143,7 @@ func TestCloseOrphanedTopics_SparesNotifierAndTaskRoles(t *testing.T) {
 // borrow the pipeline agent — every pipeline note would otherwise mirror
 // into the human-debt ledger.
 func TestEnsureOperatorQueueTopic(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := db.RunMigrations(pool); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	pool := migratedPool(t)
 	ctx := context.Background()
 
 	var created []string
@@ -226,10 +218,7 @@ func TestEnsureOperatorQueueTopic(t *testing.T) {
 // no-op. Running before provisionMissingTopics keeps the lowercase handle from
 // naming the topic.
 func TestEnsureCoordinatorTopic(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := db.RunMigrations(pool); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	pool := migratedPool(t)
 	ctx := context.Background()
 
 	var created []string

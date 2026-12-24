@@ -78,14 +78,15 @@ maquinista-ui/deploy/gate.sh   # public path + zero-DSN proof
 ## Visual evidence gate (MAQ-376)
 
 The e2e suite is also the dashboard's visual-evidence generator. Every run of
-the gate captures the eight operator routes in both existing Playwright
+the gate captures the twelve dashboard routes in both existing Playwright
 projects (`chromium-desktop` and `mobile-safari`):
 
 ```
-/  /jobs  /operator  /agents  /agents/[id]  /agents/[id]?tab=artifacts  /inbox  /auth
+/  /jobs  /operator  /agents  /agents/[id]  /agents/[id]?tab=artifacts
+/channels  /channels/[slug]  /dms/[id]  /inbox  /auth  /tasks/[id]
 ```
 
-That is 8 routes × 2 viewports = 16 PNGs per run. Capture is deterministic:
+That is 12 routes × 2 viewports = 24 PNGs per run. Capture is deterministic:
 fixtures are seeded from a frozen clock (`2026-12-16T12:00:00Z`), animations
 and transitions are disabled, the caret is hidden, and runtime-only chrome
 (uptime/pid and the host overlay store) is masked. Two runs on an unchanged
@@ -101,9 +102,9 @@ E2E_VIDEO=1 make e2e-visual   # also record the four key flows (webm)
 Baselines live at
 `maquinista-ui/tests/e2e/__screenshots__/<project>/<route>.png`. A normal run
 **never** writes them; only `make e2e-visual-update` does. The baseline change
-is then part of the PR diff and is reviewable like code. The initial 16 PNGs
-are bootstrapped once by an explicit update run on a host with Docker and the
-Playwright browsers. Until that reviewed baseline set is committed,
+is then part of the PR diff and is reviewable like code. The baselines are
+captured by an explicit update run on a host with Docker and the Playwright
+browsers. Until that reviewed baseline set is committed,
 `e2e-visual` is intentionally **not** part of `make ci`: a clean checkout has
 no baselines and must not report a false green.
 
@@ -127,7 +128,7 @@ above the **0.10%** pixel threshold fails with a message naming
 `project | route | pixels | diff-path`; at or below it is treated as
 anti-aliasing jitter regardless of the status label. `make e2e-visual` then
 runs `scripts/visual-verify.mjs`, which refuses a partial matrix (the full
-8 routes × 2 projects is required) or a manifest whose `ui_tree` does not match
+12 routes × 2 projects is required) or a manifest whose `ui_tree` does not match
 the committed `maquinista-ui` source tree. `make e2e-visual-report` embeds the manifest
 in the PR body as `<!-- visual-manifest:<base64> -->` and commits the
 changed/new screenshots, diffs, flow videos and referenced baselines under
@@ -146,7 +147,7 @@ gate is reviewed against, not a per-machine promise.
 
 The comparator's discrimination sensor lives in the visual spec itself
 (`visual evidence — discrimination sensor`): it drives the real `/agents`
-tree, shifts the KPI strip by **2 px**, asserts the pixel diff exceeds the
+tree, shifts the Fleet Pulse band by **2 px**, asserts the pixel diff exceeds the
 threshold, then removes the shift and asserts the capture is back to exactly
 `0` pixels. The Vitest case (`tests/unit/visual.test.ts`) additionally exercises
 the PNG codec and comparator in isolation.

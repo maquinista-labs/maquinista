@@ -4,7 +4,6 @@ import (
 	"context"
 	"testing"
 
-	"github.com/maquinista-labs/maquinista/internal/dbtest"
 	"github.com/maquinista-labs/maquinista/internal/state"
 )
 
@@ -12,10 +11,7 @@ import (
 // read back unchanged — the registry key and the DB value must agree
 // verbatim (C21).
 func TestRegisterAgent_RunnerTypeRoundTrip(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := RunMigrations(pool); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	pool := migratedPool(t)
 
 	if err := RegisterAgent(pool, "agent-rt-1", "maq", "w1", nil, nil, "pi", nil, ""); err != nil {
 		t.Fatalf("RegisterAgent: %v", err)
@@ -35,10 +31,7 @@ func TestRegisterAgent_RunnerTypeRoundTrip(t *testing.T) {
 // session_id still empty for a hookless runner (C23 — the OC-03 fallback
 // contract pi rides on).
 func TestRegisterAgent_SessionMapKeyProjection(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := RunMigrations(pool); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	pool := migratedPool(t)
 
 	if err := RegisterAgent(pool, "agent-proj-1", "maq", "w7", nil, nil, "pi", nil, "executor"); err != nil {
 		t.Fatalf("RegisterAgent: %v", err)

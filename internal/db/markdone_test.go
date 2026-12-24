@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/maquinista-labs/maquinista/internal/dbtest"
 )
 
 // seedClaimedTask inserts a claimed task (with optional pipeline metadata)
@@ -41,10 +40,7 @@ func taskStatus(t *testing.T, pool *pgxpool.Pool, taskID string) (status string,
 // (ADR-0005): a pipeline task (metadata ticket_issue_id) completes into
 // 'review', not 'done' — the review-dispatch loop takes over from there.
 func TestMarkDone_PipelineTaskGoesToReview(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := RunMigrations(pool); err != nil {
-		t.Fatalf("RunMigrations: %v", err)
-	}
+	pool := migratedPool(t)
 	seedClaimedTask(t, pool, "pipe-1", "agent-1", `{"ticket_issue_id":"uuid-77"}`)
 
 	if err := MarkDone(pool, "pipe-1", "agent-1", "did the thing"); err != nil {
@@ -81,10 +77,7 @@ func TestMarkDone_PipelineTaskGoesToReview(t *testing.T) {
 // non-dead row still bound to the task is retired so it cannot read as a live
 // claim for the next round.
 func TestMarkDone_RetiresStaleTaskAgents(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := RunMigrations(pool); err != nil {
-		t.Fatalf("RunMigrations: %v", err)
-	}
+	pool := migratedPool(t)
 	ctx := context.Background()
 	seedClaimedTask(t, pool, "pipe-2", "agent-3", `{"ticket_issue_id":"uuid-78"}`)
 	if _, err := pool.Exec(ctx, `
@@ -127,10 +120,7 @@ func TestMarkDone_RetiresStaleTaskAgents(t *testing.T) {
 // TestMarkDone_PlainTaskStillDone proves the branch is metadata-gated:
 // non-pipeline tasks complete exactly as before (EX-03 regression guard).
 func TestMarkDone_PlainTaskStillDone(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := RunMigrations(pool); err != nil {
-		t.Fatalf("RunMigrations: %v", err)
-	}
+	pool := migratedPool(t)
 	seedClaimedTask(t, pool, "plain-1", "agent-2", `{"other":"stuff"}`)
 
 	if err := MarkDone(pool, "plain-1", "agent-2", "did the thing"); err != nil {

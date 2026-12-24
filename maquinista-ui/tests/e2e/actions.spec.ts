@@ -171,3 +171,47 @@ test.describe("action surface — write endpoints", () => {
     expect(res.status()).toBe(404);
   });
 });
+
+test.describe("task view — operator quick actions (MAQ-445)", () => {
+  test.beforeEach(async () => {
+    dbRequired();
+    await cleanTables();
+  });
+
+  test("renders the shared verb catalog and records a snooze", async ({
+    page,
+  }) => {
+    await withDb((c) =>
+      c.query(
+        `INSERT INTO tasks (id, title, body, status, metadata)
+         VALUES ('task-e2e', 'Action card task', 'Body copy', 'pending_approval',
+                 '{"ticket_url":"https://linear.app/brisaai/issue/MAQ-445"}'::jsonb)`,
+      ),
+    );
+
+    await page.goto("/tasks/task-e2e");
+    await expect(page.getByTestId("task-detail-title")).toHaveText(
+      "Action card task",
+    );
+    await expect(page.getByTestId("task-action-approve")).toBeVisible();
+    await expect(page.getByTestId("task-action-snooze")).toBeVisible();
+
+    await page.getByTestId("task-action-snooze").click();
+    await expect(page.getByTestId("task-action-result")).toContainText(
+      "snoozed for 24h",
+    );
+
+    const rows = await withDb((c) =>
+      c.query(
+        `SELECT verb, actor, source, result
+         FROM task_operator_actions WHERE task_id = 'task-e2e'`,
+      ),
+    );
+    expect(rows.rows).toHaveLength(1);
+    expect(rows.rows[0]).toMatchObject({
+      verb: "snooze",
+      source: "dashboard",
+      result: "executed",
+    });
+  });
+});
