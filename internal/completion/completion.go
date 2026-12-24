@@ -155,6 +155,15 @@ func (h *Handler) handleDone(ctx context.Context, agentID string, env protocol.D
 	if _, err := h.readTask(ctx, env.Task); err != nil {
 		return refusedAck(fmt.Sprintf("task %q: not found", env.Task))
 	}
+	// MAQ-485: a poisoned PR number is never recordable. Refuse the envelope
+	// BEFORE MarkDone and before consuming the dedupe key so the agent can
+	// retry with the real URL; silently dropping the bad URL would leave the
+	// task complete but its PR unlinked (or worse, link /pull/0).
+	if env.PR != "" {
+		if err := db.ValidatePRURLNumber(env.PR); err != nil {
+			return refusedAck(fmt.Sprintf("invalid pr: %v", err))
+		}
+	}
 	summary := env.Proof
 	if env.PR != "" {
 		summary += "\nPR: " + env.PR

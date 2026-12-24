@@ -11,7 +11,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"sort"
+	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -220,6 +222,28 @@ func ReadyToMergeWithoutIntent(ctx context.Context, pool *pgxpool.Pool) ([]strin
 	return out, rows.Err()
 }
 
+var prURLNumberRe = regexp.MustCompile(`/pull/(-?\d+)/?$`)
+
+// ValidatePRURLNumber rejects the poisoned-PR shape (MAQ-485): a URL that
+// names a pull request whose number is not positive (e.g. /pull/0). URLs
+// without a /pull/<n> suffix are left untouched for backward compatibility
+// with callers that record non-GitHub links; the guest and open-PR paths
+// have their own stricter URL parsing.
+func ValidatePRURLNumber(url string) error {
+	m := prURLNumberRe.FindStringSubmatch(url)
+	if m == nil {
+		return nil
+	}
+	n, err := strconv.Atoi(m[1])
+	if err != nil {
+		return fmt.Errorf("invalid PR URL %q: %w", url, err)
+	}
+	if n <= 0 {
+		return fmt.Errorf("invalid PR URL %q: PR number must be positive", url)
+	}
+	return nil
+}
+
 // RecordGuestPRURL records a PR url on a task WITHOUT touching its status
 // (MAQ-303 guest completion channel). Unlike SetPRUrl/recordPRURL — whose
 // review flip assumes the completion transition already happened — a guest
@@ -233,6 +257,9 @@ func ReadyToMergeWithoutIntent(ctx context.Context, pool *pgxpool.Pool) ([]strin
 // Returns fired=true when the url was written, false when a url was already
 // recorded (idempotent re-delivery) or the task is gone.
 func RecordGuestPRURL(ctx context.Context, pool *pgxpool.Pool, taskID, url string) (bool, error) {
+	if err := ValidatePRURLNumber(url); err != nil {
+		return false, fmt.Errorf("record guest pr url: %w", err)
+	}
 	tag, err := pool.Exec(ctx, `
 		UPDATE tasks
 		SET    pr_url   = $2,

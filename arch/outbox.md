@@ -102,7 +102,9 @@ fix is layering, not retry:
   healer's `maq293-orphan-sweep` against task branch `maq293` was
   invisible, so the merge queue never saw it); a key-lookup gh failure
   is logged and skipped, never fatal — the create fallback must still
-  run for branches that legitimately have no PR.
+  run for branches that legitimately have no PR. Since MAQ-485 every
+  adopted/created URL is parsed before recording: a non-positive PR number
+  (`/pull/0`) fails the intent loudly instead of poisoning the task row.
 - **`guest_open_pr` (MAQ-303)** — the second kind, sanctioned by §How to
   extend #1: the VM completion channel's `pr_create` envelope enqueues it
   (internal/completion, own tx, payload = envelope title/body via
@@ -112,7 +114,9 @@ fix is layering, not retry:
   status is legitimate), and the record leg is `db.RecordGuestPRURL` —
   guarded, only-if-empty, **no status flip** (a claimed task surfacing as
   `review` would let the dispatch pass mint a reviewer against a working
-  implementor; the agent's `done` envelope completes the task).
+  implementor; the agent's `done` envelope completes the task). The same
+  record guard rejects a non-positive pull number (MAQ-485), and the done
+  envelope validates its PR before `MarkDone` so a corrected retry can land.
 - `ReadyToMergeWithoutIntent` is the invariant probe: any
   `ready_to_merge` task without a live `open_pr` intent is a ghost.
   Since MAQ-326 it is also enforced: the dispatch loop's

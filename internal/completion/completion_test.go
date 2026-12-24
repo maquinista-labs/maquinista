@@ -260,6 +260,29 @@ func TestHandleLine_Done_RecordsPRGuarded(t *testing.T) {
 	}
 }
 
+// TestHandleLine_Done_RejectsPoisonedPR (MAQ-485): a done envelope
+// carrying /pull/0 is refused before MarkDone, and the corrected retry with
+// the same seq still lands because the bad envelope did not consume dedupe.
+func TestHandleLine_Done_RejectsPoisonedPR(t *testing.T) {
+	pool := testPool(t)
+	h := NewHandler(pool)
+	seedTicketTask(t, pool, "mtask-poison", "@impl-poison-r1")
+	seedAgent(t, pool, "impl-poison-r1")
+
+	ack := ackOf(t, h.HandleLine("impl-poison-r1", doneLine("mtask-poison", "shipped", "http://git.relay/acme/repo/pull/0", 1)))
+	if ack.OK {
+		t.Fatalf("ack = %+v, want refusal for /pull/0", ack)
+	}
+	if status, _, pr := taskState(t, pool, "mtask-poison"); status != "claimed" || pr != "" {
+		t.Fatalf("task after poisoned done = (%s, pr=%q), want (claimed, empty)", status, pr)
+	}
+
+	ack = ackOf(t, h.HandleLine("impl-poison-r1", doneLine("mtask-poison", "shipped", "https://github.com/acme/repo/pull/272", 1)))
+	if !ack.OK || ack.PR != "https://github.com/acme/repo/pull/272" {
+		t.Fatalf("corrected ack = %+v, want ok with real PR", ack)
+	}
+}
+
 // TestHandleLine_PRCreate_QueuesIntent — pr_create enqueues exactly one
 // durable guest_open_pr intent (payload carries title/body), answers ok,
 // and does NOT move the task: a claimed task surfacing as 'review' would

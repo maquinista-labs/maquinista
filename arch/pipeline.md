@@ -627,11 +627,19 @@ live reviewer agent:
   verified in the worktree's object store after `git fetch origin`, and the
   checkout is reset (`git reset --hard <sha>`). A leg that cannot be synced
   (gh/git failure, missing object, reset failure) is refused for that tick
-  and retried on the next; it never judges an unknown tree. The synced SHA
+  and counted against the bounded retry ledger; it never judges an unknown
+  tree. The synced SHA
   is recorded as a per-agent `task_context` row (kind `pr_head`) so the
   verdict comment quotes the exact head that was reviewed. Fixture paths,
   runners without the optional surface, and tasks without a PR keep the
   legacy no-sync path.
+- **poisoned-PR heal (MAQ-485)**: before the sync, a `pr_url` whose pull
+  number is not positive (`/pull/0`) is treated as no PR and healed by
+  adopting the existing PR on the task branch (head first, then ticket
+  key) and re-recording its URL. The heal never creates a PR: no adoptable
+  PR is a failure for the retry ledger, so the task parks instead of
+  spinning. The same rejection applies at every record seam
+  (`RecordGuestPRURL`, the guest done envelope, `openPRForTask`).
 - **delivery gate (MAQ-364)**: the branch is checked against `origin/main`
   with `git.CheckDelivery` before a reviewer is minted. A branch with zero
   commits or zero changed files is not a reviewable round: the task goes
@@ -649,9 +657,11 @@ live reviewer agent:
   result row whose agent id was nulled with its agent row) falls back to
   the newest history row carrying a worker id, then to no author —
   absence is not an error and never blocks the dispatch.
-- **dispatch retry cap (MAQ-297)**: consecutive reviewer spawn failures
-  for one review episode are recorded as `dispatch_failure` context rows;
-  at `MAQUINISTA_DISPATCH_ATTEMPTS_MAX` (default 6) the task parks
+- **dispatch retry cap (MAQ-297, extended MAQ-485)**: consecutive
+  reviewer/fixer dispatch failures — spawn failures, PR-head sync
+  refusals, and poisoned-PR heal failures — for one review episode are
+  recorded as `dispatch_failure` context rows; at
+  `MAQUINISTA_DISPATCH_ATTEMPTS_MAX` (default 6) the task parks
   `pending_approval` with an observation and a park fan-out instead of
   looping the 10 s tick forever. A successful spawn clears the markers;
   the park clears them too so a human requeue gets a fresh budget.
@@ -841,8 +851,10 @@ session in the SAME worktree/PR:
 - **PR-head checkout sync (MAQ-435)**: the same pre-spawn sync runs before
   the delivery gate/fixer mint, so a fixer continues from the pushed PR
   head rather than a stale local generation. A sync failure refuses the
-  episode for the tick (next pass retries) and the SHA is recorded for the
-  leg's prompt/comment attribution.
+  episode for the tick, counted by the same bounded retry ledger as the
+  reviewer arm; the SHA is recorded for the
+  leg's prompt/comment attribution. A poisoned `/pull/0` row is healed by
+  adopting the branch PR first (MAQ-485), never retried unbounded.
 - **delivery gate (MAQ-365)**: before a fixer is minted, the branch is
   checked against `origin/main` with `git.CheckDelivery`. A branch with
   zero commits or zero changed files has nothing for the fixer to resolve:
@@ -1314,7 +1326,7 @@ already own a worktree take the plain verb, unchanged.
 | `MAQUINISTA_SUBMIT_CONFIRM_TIMEOUT` | drive-path submit measurement (MAQ-342): the transcript watermark must advance this soon after the drive's submit phase; otherwise the sidecar logs a loud `submit UNCONFIRMED` and the first-token watch continues the recovery | `20s` |
 | `MAQUINISTA_IMPLEMENTOR_IDLE_AFTER` | stuck-worker self-heal bound: outbox idleness past this retires a `uq_agents_task_live`-blocking worker row (implementor or healer) | `10m` |
 | `MAQUINISTA_REVIEW_ROUNDS_MAX` | fixer-loop cap: the request_changes landing at/after this review round parks the task | `3` |
-| `MAQUINISTA_DISPATCH_ATTEMPTS_MAX` | reviewer-dispatch retry cap (MAQ-297): consecutive spawn failures for one review episode park the task pending_approval instead of looping forever | `6` |
+| `MAQUINISTA_DISPATCH_ATTEMPTS_MAX` | reviewer/fixer dispatch retry cap (MAQ-297/MAQ-485): consecutive spawn, PR-head sync, or poisoned-PR heal failures for one review episode park the task pending_approval instead of looping forever | `6` |
 | `MAQUINISTA_PI_MODEL_HIGH` | model for `reasoning_class: high` reviewers | falls back to `MAQUINISTA_PI_MODEL` |
 | `PIPELINE_MERGE_MODE` | merge driver: `local` (MergeNoFF in repo) or `gh` (remote PR flow) | `local` |
 | `PIPELINE_AUTO_MERGE` | gh mode only: truthy (`1`/`true`/`yes`/`t`/`y`) lets the queue merge without the approve verb | `0` |
