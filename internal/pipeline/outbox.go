@@ -258,6 +258,19 @@ func runOpenPRIntent(ctx context.Context, pool *pgxpool.Pool, g GhRunner, cfg Ou
 // body overrides the standard PR body when non-empty (the MAQ-303 guest
 // envelope may carry its own; empty falls back to the standard body).
 func openPRForTask(ctx context.Context, g GhRunner, taskID, worktree, title, key, body string) (string, error) {
+	return openOrAdoptPRForTask(ctx, g, taskID, worktree, title, key, body, true)
+}
+
+// adoptPRForTask is the heal-only sibling of openPRForTask (MAQ-485): it
+// resolves the task branch and adopts an existing PR by head or ticket key,
+// but NEVER creates one. A missing PR is a loud failure so the dispatch
+// sweep can bound and park instead of minting a PR from a poisoned row whose
+// branch may not be the intended artifact.
+func adoptPRForTask(ctx context.Context, g GhRunner, taskID, worktree, title, key string) (string, error) {
+	return openOrAdoptPRForTask(ctx, g, taskID, worktree, title, key, "", false)
+}
+
+func openOrAdoptPRForTask(ctx context.Context, g GhRunner, taskID, worktree, title, key, body string, create bool) (string, error) {
 	if worktree == "" {
 		return "", fmt.Errorf("task %s has no worktree_path", taskID)
 	}
@@ -279,7 +292,7 @@ func openPRForTask(ctx context.Context, g GhRunner, taskID, worktree, title, key
 	if url, err := g.PRExistsForHead(ctx, branch); err != nil {
 		return "", fmt.Errorf("adopt PR for %s: %w", taskID, err)
 	} else if url != "" {
-		return url, nil
+		return requireValidPRURL(url)
 	}
 	// Key match (MAQ-318): the PR exists but lives on a foreign head. A gh
 	// failure here is NOT fatal — the key leg is a widening net, and failing
@@ -289,8 +302,11 @@ func openPRForTask(ctx context.Context, g GhRunner, taskID, worktree, title, key
 		if url, err := g.PROpenForKey(ctx, key); err != nil {
 			log.Printf("outbox drain: key adopt for %s (%s): %v (falling through to create)", taskID, key, err)
 		} else if url != "" {
-			return url, nil
+			return requireValidPRURL(url)
 		}
+	}
+	if !create {
+		return "", fmt.Errorf("no open PR for task %s branch %s", taskID, branch)
 	}
 	// MAQ-363: the pipeline owns PR shape. The title is normalized to the
 	// repo's sentence-case + [MAQ-n] convention, and the body is rendered
@@ -316,6 +332,16 @@ func openPRForTask(ctx context.Context, g GhRunner, taskID, worktree, title, key
 	}
 	if url == "" {
 		return "", fmt.Errorf("create PR for %s: empty PR url", taskID)
+	}
+	return requireValidPRURL(url)
+}
+
+// requireValidPRURL refuses the poisoned-PR shape at the open/adopt seam
+// (MAQ-485). A zero number is a broken gh response or adoption, never a real
+// PR; recording it would poison every later dispatch tick.
+func requireValidPRURL(url string) (string, error) {
+	if _, err := prFromPullURL(url); err != nil {
+		return "", fmt.Errorf("invalid PR url: %w", err)
 	}
 	return url, nil
 }

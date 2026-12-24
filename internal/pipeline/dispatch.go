@@ -324,7 +324,7 @@ func RunDispatch(ctx context.Context, pool *pgxpool.Pool, cfg DispatchConfig, sp
 		if err := verdictPass(ctx, pool, cfg.Gh, fan, cfg.MaxReviewRounds, cfg.SessionName, killWindow); err != nil {
 			log.Printf("pipeline: dispatch: verdict pass: %v", err)
 		}
-		if err := fixerPass(ctx, pool, cfg.Gh, spawn, cfg.ImplementorIdleAfter); err != nil {
+		if err := fixerPassWith(ctx, pool, cfg.Gh, spawn, cfg.ImplementorIdleAfter, cfg.MaxDispatchAttempts, fan); err != nil {
 			log.Printf("pipeline: dispatch: fixer pass: %v", err)
 		}
 		if err := mergerPassWith(ctx, pool, spawn, fan, cfg.SessionName, killWindow); err != nil {
@@ -422,12 +422,33 @@ func dispatchPassWith(ctx context.Context, pool *pgxpool.Pool, g GhRunner, spawn
 	}
 
 	for _, c := range cands {
+		// MAQ-485: a poisoned (non-positive) PR number is healed by adopting
+		// the real PR on the task branch before any gh call. A heal failure is
+		// counted by the same bounded dispatch ledger as a spawn failure — it
+		// must never become an unbounded 10 s retry loop.
+		if _, healErr := healPoisonedPRURL(ctx, pool, g, c.taskID, c.worktree); healErr != nil {
+			log.Printf("pipeline: dispatch: %s poisoned pr_url heal failed — reviewer not spawned: %v", c.taskID, healErr)
+			parked, ferr := recordDispatchFailureFor(ctx, pool, c.taskID, "sync", healErr, maxAttempts, fan, "review", "reviewer")
+			if ferr != nil {
+				log.Printf("pipeline: dispatch: record dispatch failure %s: %v", c.taskID, ferr)
+			} else if parked {
+				log.Printf("pipeline: dispatch: reviewer dispatch failed %d times on %s — parked pending_approval", maxAttempts, c.taskID)
+			}
+			continue
+		}
 		// MAQ-435: judge the pushed PR head, never a stale local checkout.
 		// A sync failure refuses this leg for the tick instead of letting it
-		// read an unknown tree; the next dispatch pass retries.
+		// read an unknown tree; the bounded retry ledger below prevents an
+		// endless retry loop.
 		headSHA, synced, syncErr := syncWorktreeToPRHead(ctx, pool, g, c.taskID, c.worktree)
 		if syncErr != nil {
 			log.Printf("pipeline: dispatch: %s worktree sync to PR head failed — reviewer not spawned: %v", c.taskID, syncErr)
+			parked, ferr := recordDispatchFailureFor(ctx, pool, c.taskID, "sync", syncErr, maxAttempts, fan, "review", "reviewer")
+			if ferr != nil {
+				log.Printf("pipeline: dispatch: record dispatch failure %s: %v", c.taskID, ferr)
+			} else if parked {
+				log.Printf("pipeline: dispatch: reviewer dispatch failed %d times on %s — parked pending_approval", maxAttempts, c.taskID)
+			}
 			continue
 		}
 		// MAQ-364: a review task whose branch carries no delivered artifact
@@ -495,7 +516,7 @@ func dispatchPassWith(ctx context.Context, pool *pgxpool.Pool, g GhRunner, spawn
 			}
 			// Includes the cross-process unique-live loss; next tick retries.
 			log.Printf("pipeline: dispatch: spawn reviewer %s for %s: %v", agentID, c.taskID, err)
-			parked, ferr := recordDispatchFailure(ctx, pool, c.taskID, agentID, err, maxAttempts, fan)
+			parked, ferr := recordDispatchFailureFor(ctx, pool, c.taskID, agentID, err, maxAttempts, fan, "review", "reviewer")
 			if ferr != nil {
 				log.Printf("pipeline: dispatch: record dispatch failure %s: %v", c.taskID, ferr)
 			} else if parked {
@@ -520,15 +541,26 @@ func dispatchPassWith(ctx context.Context, pool *pgxpool.Pool, g GhRunner, spawn
 
 const dispatchFailureKind = "dispatch_failure"
 
-// recordDispatchFailure records one reviewer spawn failure and, once the
-// task's consecutive failures reach maxAttempts, parks it pending_approval
-// in the same tx (MAQ-297). The marker rows are anchored on the task's
-// review episode (the latest done_at): a task re-entering review through the
-// done path starts with a fresh budget, and a successful spawn clears them.
-// The park row is an observation (the ledger keeps the spawn error), and the
-// guarded status UPDATE is the exactly-once gate for the notification and
-// fan-out. Returns parked=true only for the call that performed the park.
+// recordDispatchFailure is the original reviewer-arm wrapper (MAQ-297): it
+// keeps the historical signature for callers that only know the reviewer
+// leg.
 func recordDispatchFailure(ctx context.Context, pool *pgxpool.Pool, taskID, agentID string, cause error, maxAttempts int, fan parkFanout) (bool, error) {
+	return recordDispatchFailureFor(ctx, pool, taskID, agentID, cause, maxAttempts, fan, "review", "reviewer")
+}
+
+// recordDispatchFailureFor records one reviewer/fixer dispatch failure and,
+// once the task's consecutive failures reach maxAttempts, parks it
+// pending_approval in the same tx (MAQ-297, generalized to sync/heal
+// refusals by MAQ-485). status is the state the candidate must still be in
+// (review for the reviewer arm, changes_requested for the fixer arm); arm
+// is the human label used in the ledger and notification. The marker rows
+// are anchored on the task's review episode (the latest done_at): a task
+// re-entering review through the done path starts with a fresh budget, and a
+// successful spawn clears them. The park row is an observation (the ledger
+// keeps the failure), and the guarded status UPDATE is the exactly-once gate
+// for the notification and fan-out. Returns parked=true only for the call
+// that performed the park.
+func recordDispatchFailureFor(ctx context.Context, pool *pgxpool.Pool, taskID, agentID string, cause error, maxAttempts int, fan parkFanout, status, arm string) (bool, error) {
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		return false, err
@@ -539,7 +571,7 @@ func recordDispatchFailure(ctx context.Context, pool *pgxpool.Pool, taskID, agen
 		INSERT INTO task_context (task_id, agent_id, kind, content)
 		VALUES ($1, NULL, $2, $3)
 	`, taskID, dispatchFailureKind,
-		fmt.Sprintf("reviewer dispatch attempt %s failed: %v", agentID, cause)); err != nil {
+		fmt.Sprintf("%s dispatch attempt %s failed: %v", arm, agentID, cause)); err != nil {
 		return false, err
 	}
 
@@ -558,18 +590,18 @@ func recordDispatchFailure(ctx context.Context, pool *pgxpool.Pool, taskID, agen
 	}
 
 	tag, err := tx.Exec(ctx,
-		`UPDATE tasks SET status = 'pending_approval' WHERE id = $1 AND status = 'review'`, taskID)
+		`UPDATE tasks SET status = 'pending_approval' WHERE id = $1 AND status = $2`, taskID, status)
 	if err != nil {
 		return false, err
 	}
 	if tag.RowsAffected() == 0 {
-		return false, tx.Commit(ctx) // raced out of review — leave the marker as evidence
+		return false, tx.Commit(ctx) // raced out of the candidate state — leave the marker as evidence
 	}
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO task_context (task_id, agent_id, kind, content)
 		VALUES ($1, NULL, 'observation', $2)
 	`, taskID,
-		fmt.Sprintf("dispatch_failure: %d consecutive reviewer spawn failures (last agent %s) — parked pending_approval (last error: %v)", failures, agentID, cause)); err != nil {
+		fmt.Sprintf("dispatch_failure: %d consecutive %s dispatch failures (last agent %s) — parked pending_approval (last error: %v)", failures, arm, agentID, cause)); err != nil {
 		return false, err
 	}
 	// Clear the failure markers: a human requeue after fixing the cause must
@@ -583,10 +615,14 @@ func recordDispatchFailure(ctx context.Context, pool *pgxpool.Pool, taskID, agen
 	}
 
 	label := TaskTitle(ctx, pool, taskID)
+	armLabel := arm
+	if armLabel != "" {
+		armLabel = strings.ToUpper(armLabel[:1]) + armLabel[1:]
+	}
 	notifyTaskf(ctx, pool, taskID,
-		"🆘 Reviewer dispatch failed — %s: failed %d times in a row — parked for a human instead of looping. The task is still in review shape; fix the spawn failure shown in the journal and requeue it (flip it back to review), or approve/reject it as appropriate.",
-		label, failures)
-	fan.notify(ctx, pool, taskID, fmt.Sprintf("Reviewer dispatch failed %d times in a row — parked needs-human.", failures))
+		"🆘 %s dispatch failed — %s: failed %d times in a row — parked for a human instead of looping. The task is still in %s shape; fix the failure shown in the journal and requeue it, or approve/reject it as appropriate.",
+		armLabel, label, failures, status)
+	fan.notify(ctx, pool, taskID, fmt.Sprintf("%s dispatch failed %d times in a row — parked needs-human.", armLabel, failures))
 	return true, nil
 }
 
@@ -1722,6 +1758,16 @@ WHERE t.status = 'changes_requested'
 const maxFindingsChars = 6000
 
 func fixerPass(ctx context.Context, pool *pgxpool.Pool, g GhRunner, spawn ReviewSpawner, idleAfter time.Duration) error {
+	return fixerPassWith(ctx, pool, g, spawn, idleAfter, DefaultMaxDispatchAttempts, parkFanout{})
+}
+
+// fixerPassWith is the configured fixer pass. It shares the reviewer arm's
+// bounded retry ledger so a poisoned PR URL or failed head sync parks after
+// maxAttempts instead of retrying every tick (MAQ-485).
+func fixerPassWith(ctx context.Context, pool *pgxpool.Pool, g GhRunner, spawn ReviewSpawner, idleAfter time.Duration, maxAttempts int, fan parkFanout) error {
+	if maxAttempts <= 0 {
+		maxAttempts = DefaultMaxDispatchAttempts
+	}
 	rows, err := pool.Query(ctx, fixerCandidatesSQL)
 	if err != nil {
 		return err
@@ -1742,12 +1788,30 @@ func fixerPass(ctx context.Context, pool *pgxpool.Pool, g GhRunner, spawn Review
 	}
 
 	for _, c := range cands {
+		// MAQ-485: heal a poisoned PR number by adopting the real branch PR
+		// before touching gh; failure is bounded by the dispatch ledger.
+		if _, healErr := healPoisonedPRURL(ctx, pool, g, c.taskID, c.worktree); healErr != nil {
+			log.Printf("pipeline: dispatch: %s poisoned pr_url heal failed — fixer not spawned: %v", c.taskID, healErr)
+			parked, ferr := recordDispatchFailureFor(ctx, pool, c.taskID, "sync", healErr, maxAttempts, fan, "changes_requested", "fixer")
+			if ferr != nil {
+				log.Printf("pipeline: dispatch: record dispatch failure %s: %v", c.taskID, ferr)
+			} else if parked {
+				log.Printf("pipeline: dispatch: fixer dispatch failed %d times on %s — parked pending_approval", maxAttempts, c.taskID)
+			}
+			continue
+		}
 		// MAQ-435: a fixer continues the PR branch — sync the checkout to the
 		// pushed head before it reads the current tree. A sync failure refuses
-		// this episode for the tick; the next pass retries.
+		// this episode for the tick; the bounded ledger prevents a spin.
 		headSHA, synced, syncErr := syncWorktreeToPRHead(ctx, pool, g, c.taskID, c.worktree)
 		if syncErr != nil {
 			log.Printf("pipeline: dispatch: %s worktree sync to PR head failed — fixer not spawned: %v", c.taskID, syncErr)
+			parked, ferr := recordDispatchFailureFor(ctx, pool, c.taskID, "sync", syncErr, maxAttempts, fan, "changes_requested", "fixer")
+			if ferr != nil {
+				log.Printf("pipeline: dispatch: record dispatch failure %s: %v", c.taskID, ferr)
+			} else if parked {
+				log.Printf("pipeline: dispatch: fixer dispatch failed %d times on %s — parked pending_approval", maxAttempts, c.taskID)
+			}
 			continue
 		}
 		// MAQ-365: a fixer round on a branch that delivered nothing cannot
@@ -1781,10 +1845,19 @@ func fixerPass(ctx context.Context, pool *pgxpool.Pool, g GhRunner, spawn Review
 			if handleUniqueLiveBlocker(ctx, pool, c.taskID, err, idleAfter, "fixer") {
 				continue
 			}
-			// Includes the cross-process unique-live loss; next tick no-ops.
+			// Includes the cross-process unique-live loss; the bounded ledger
+			// parks the task after maxAttempts instead of looping every tick
+			// (symmetric with the reviewer spawn arm).
 			log.Printf("pipeline: dispatch: spawn fixer %s for %s: %v", agentID, c.taskID, err)
+			parked, ferr := recordDispatchFailureFor(ctx, pool, c.taskID, agentID, err, maxAttempts, fan, "changes_requested", "fixer")
+			if ferr != nil {
+				log.Printf("pipeline: dispatch: record dispatch failure %s: %v", c.taskID, ferr)
+			} else if parked {
+				log.Printf("pipeline: dispatch: fixer dispatch failed %d times on %s — parked pending_approval", maxAttempts, c.taskID)
+			}
 			continue
 		}
+		clearDispatchFailures(ctx, pool, c.taskID)
 		// Reviewer round now parked in changes_requested = the episode being
 		// fixed; round is frozen until the next reviewer spawn bumps it.
 		var round int
