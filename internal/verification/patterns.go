@@ -430,13 +430,6 @@ func splitArgs(s string) []string {
 	return parts
 }
 
-// isWitnessLine reports whether a test-file line is an assertion or a test
-// declaration. D4 counts both: deleting a whole test (even one whose body
-// only logs) removes the witness just as deleting its assertion does.
-func isWitnessLine(text string) bool {
-	return assertionLineRe.MatchString(text) || testDeclRe.MatchString(text)
-}
-
 const (
 	witnessDeclaration = iota
 	witnessAssertion

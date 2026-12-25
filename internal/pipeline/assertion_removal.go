@@ -37,6 +37,10 @@ const (
 	// assertionRemovalClearKind records an explicit reviewer/human clear for
 	// one commit SHA. A later push changes the SHA and must earn a new clear.
 	assertionRemovalClearKind = "assertion_removal_clear"
+	// assertionRemovalApprovalKind records the head a human approved. It binds
+	// the approval to a tree instead of treating any non-null tasks.approved_by
+	// as a blanket clear for every later commit of the task.
+	assertionRemovalApprovalKind = "assertion_removal_approval"
 )
 
 // assertionRemovalNote is the structured reviewer note: the gated commit and
@@ -56,6 +60,16 @@ type assertionRemovalClear struct {
 	SHA    string `json:"sha"`
 	Actor  string `json:"actor"`
 	Reason string `json:"reason"`
+}
+
+// assertionRemovalApproval pins a human approval to the head it accepted.
+// The gated merge may differ from this SHA after a rebase/merge-up; the clear
+// is carried forward only when the gated diff removes no witness the approved
+// head did not already remove.
+type assertionRemovalApproval struct {
+	Kind  string `json:"kind"`
+	SHA   string `json:"sha"`
+	Actor string `json:"actor"`
 }
 
 // scanAssertionRemovalAt scans ref's diff against baseRef for D4 hits.
@@ -183,6 +197,45 @@ func assertionRemovalCleared(ctx context.Context, q queryRow, taskID, sha string
 	return exists
 }
 
+func insertAssertionRemovalApproval(ctx context.Context, pool *pgxpool.Pool, taskID, sha, actor string) error {
+	if strings.TrimSpace(sha) == "" {
+		return nil
+	}
+	raw, err := json.Marshal(assertionRemovalApproval{
+		Kind: assertionRemovalApprovalKind, SHA: sha, Actor: actor,
+	})
+	if err != nil {
+		return err
+	}
+	_, err = pool.Exec(ctx, `
+		INSERT INTO task_context (task_id, agent_id, kind, content)
+		SELECT $1, $4, $2, $3
+		WHERE NOT EXISTS (
+			SELECT 1 FROM task_context
+			WHERE task_id = $1 AND kind = $2 AND content = $3
+		)
+	`, taskID, assertionRemovalApprovalKind, string(raw), actor)
+	return err
+}
+
+func latestAssertionRemovalApproval(ctx context.Context, q queryRow, taskID string) (*assertionRemovalApproval, error) {
+	var raw string
+	err := q.QueryRow(ctx, `
+		SELECT content FROM task_context
+		WHERE task_id = $1 AND kind = $2
+		ORDER BY created_at DESC, id DESC
+		LIMIT 1
+	`, taskID, assertionRemovalApprovalKind).Scan(&raw)
+	if err != nil {
+		return nil, err
+	}
+	var approval assertionRemovalApproval
+	if err := json.Unmarshal([]byte(raw), &approval); err != nil {
+		return nil, err
+	}
+	return &approval, nil
+}
+
 func insertAssertionRemovalClear(ctx context.Context, pool *pgxpool.Pool, taskID, sha, actor, reason string) error {
 	if strings.TrimSpace(sha) == "" {
 		return nil
@@ -227,14 +280,22 @@ func recordReviewerAssertionRemovalClear(ctx context.Context, pool *pgxpool.Pool
 }
 
 // recordHumanAssertionRemovalClear records a human approve as an explicit
-// clear for the head being accepted. It also covers the newest note's SHA
-// when rematerialization moved the head between the block and the approval.
+// clear for the head being accepted, and pins that approval to the same head
+// so a later gate can carry it only across non-removal head moves. It also
+// covers the newest note's SHA when rematerialization moved the head between
+// the block and the approval.
 func recordHumanAssertionRemovalClear(ctx context.Context, pool *pgxpool.Pool, taskID, actor, reason string) {
 	shas := make([]string, 0, 2)
 	wt, err := taskWorktreePath(ctx, pool, taskID)
 	if err == nil && wt != "" {
 		if sha := verification.WorktreeHead(wt); sha != "" {
 			shas = append(shas, sha)
+			// Bind this human approval to the accepted head. The gate may see
+			// a rebased/merge-up SHA later, but it only carries this approval
+			// forward when that tree introduces no new witness removals.
+			if err := insertAssertionRemovalApproval(ctx, pool, taskID, sha, actor); err != nil {
+				log.Printf("pipeline: human approval head %s: %v", taskID, err)
+			}
 		}
 	}
 	var latest string
@@ -288,26 +349,63 @@ func renderAssertionRemovalSection(note *assertionRemovalNote) string {
 	return b.String()
 }
 
-// recordHumanApprovalForGatedSHA records the task's existing human approval
-// against the exact commit the gate is about to judge. The pre-gate approve
-// happened before any rebase/merge-up moved the head; carrying that explicit
-// human clear forward to the gated SHA keeps a rebase from turning an
-// approved merge into a D4 block while still recording which commit was
-// cleared.
-func recordHumanApprovalForGatedSHA(ctx context.Context, pool *pgxpool.Pool, taskID, sha string) {
-	if strings.TrimSpace(sha) == "" {
+// recordHumanApprovalForGatedSHA carries the task's latest human approval to
+// the commit the gate is about to judge. A stale tasks.approved_by is NOT a
+// blanket clear: the approval is bound to the head the human actually saw.
+// When a rebase/merge-up moved that head, the approval carries only if the
+// gated tree removes no witness the approved head did not already remove —
+// a later commit deleting assertions must earn its own clear.
+func recordHumanApprovalForGatedSHA(ctx context.Context, pool *pgxpool.Pool, taskID, worktree, baseRef, sha string) {
+	sha = strings.TrimSpace(sha)
+	if sha == "" {
 		return
 	}
-	var approvedBy *string
-	if err := pool.QueryRow(ctx,
-		`SELECT approved_by FROM tasks WHERE id = $1`, taskID).Scan(&approvedBy); err != nil {
+	approval, err := latestAssertionRemovalApproval(ctx, pool, taskID)
+	if err != nil {
 		return
 	}
-	if approvedBy == nil || strings.TrimSpace(*approvedBy) == "" {
+	approvedSHA := strings.TrimSpace(approval.SHA)
+	if approvedSHA == "" {
 		return
 	}
-	if err := insertAssertionRemovalClear(ctx, pool, taskID, sha, strings.TrimSpace(*approvedBy),
+	actor := strings.TrimSpace(approval.Actor)
+	if actor == "" {
+		actor = "human"
+	}
+	covered := approvedSHA == sha
+	if !covered {
+		approvedHits, aerr := scanAssertionRemovalAt(worktree, approvedSHA, baseRef)
+		gatedHits, gerr := scanAssertionRemovalAt(worktree, sha, baseRef)
+		if aerr != nil || gerr != nil {
+			log.Printf("pipeline: assertion-removal approval carry %s: approved %v gated %v", taskID, aerr, gerr)
+			return
+		}
+		covered = assertionRemovalHitsSubset(gatedHits, approvedHits)
+	}
+	if !covered {
+		return
+	}
+	if err := insertAssertionRemovalClear(ctx, pool, taskID, sha, actor,
 		"human approval covers this gated merge head"); err != nil {
 		log.Printf("pipeline: assertion-removal gated-head clear %s: %v", taskID, err)
 	}
+}
+
+// assertionRemovalHitsSubset reports whether every gated witness removal was
+// already present in the approved tree. Line numbers are deliberately ignored:
+// a rebase/merge-up shifts them without changing the removed witness.
+func assertionRemovalHitsSubset(gated, approved []verification.PatternHit) bool {
+	if len(gated) == 0 {
+		return true
+	}
+	seen := make(map[string]struct{}, len(approved))
+	for _, h := range approved {
+		seen[h.Rule+"\x00"+h.File+"\x00"+h.Text] = struct{}{}
+	}
+	for _, h := range gated {
+		if _, ok := seen[h.Rule+"\x00"+h.File+"\x00"+h.Text]; !ok {
+			return false
+		}
+	}
+	return true
 }

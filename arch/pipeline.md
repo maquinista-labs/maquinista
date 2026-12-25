@@ -1510,8 +1510,13 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
      reviewer prompt renders that note. The
      merge stays blocked until a reviewer `VERDICT: approve` or a human
      approve records a `kind=assertion_removal_clear` row for the exact
-     gated SHA (a later push must earn a new clear). Delete+re-add refactors
-     — including moves to another test file — do not block.
+     gated SHA (a later push must earn a new clear). A human approval is
+     also pinned to the head it accepted (`kind=assertion_removal_approval`)
+     and carried to a rebased/merge-up gated SHA only when that tree removes
+     no witness the approved head did not already remove — a stale
+     `tasks.approved_by` is not a blanket clear for later commits.
+     Delete+re-add refactors — including moves to another test file — do not
+     block.
 
   Deterministic failure of any leg: entry `failed` (terminal — the
   branch must change; re-approval after a fix enqueues a fresh one), and
