@@ -555,14 +555,13 @@ guarded transition and still record the VG-2 telemetry row
   head) and a `kind='verdict'` row records the `silent_success` reason. No
   refusal, no nudge.
 
-Episode start is the task claim, or the newer `fix` context row. D3 now
-blocks at the merge gate (VG-3, below); D4 remains log-only: `maquinista
-verify replay` re-runs the pseudo-assertion / assertion-removal patterns
-over the last N merged PR diffs (`gh pr list --state merged` + `gh pr
-diff`), and `maquinista verify summary` prints the weekly D1 counters,
-names each `would_refuse` task with its dirty files, and lists per-hit
-`file:line` D3/D4 candidates for human precision review. D4 still never
-blocks a PR or a merge.
+Episode start is the task claim, or the newer `fix` context row. D3 and D4
+both block at the merge gate (VG-3 + VG-4, below); `maquinista verify replay`
+re-runs the pseudo-assertion / assertion-removal patterns over the last N
+merged PR diffs (`gh pr list --state merged` + `gh pr diff`), and `maquinista
+verify summary` prints the weekly D1 counters, names each `would_refuse` task
+with its dirty files, and lists per-hit `file:line` D3/D4 candidates for human
+precision review.
 
 **Pre-review compile gate (MAQ-362).** Before the spawn pass, a host gate
 proves the review candidate's fetched branch tip compiles — the guest
@@ -1424,11 +1423,12 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
   last read-to-merge window: a push landing there makes GitHub reject the
   merge instead of landing an ungated tree. A runner without the head-SHA
   surface falls back to resolving `origin/<branch>`.
-- **Quality gate (MAQ-20 build + MAQ-21 tests + ADR-0031 VG-3
-  pseudo-assertion scan, per-repo profile ADR-0016 R-04)** — between the CI
-  gate and the squash, three legs in order (`runMergeGate`): the branch is
-  never merged uncompiled, red, or with a high-confidence read-only
-  pseudo-assertion. The registry entry whose path is the task worktree's
+- **Quality gate (MAQ-20 build + MAQ-21 tests + ADR-0031 VG-3/VG-4
+  pseudo-assertion and assertion-removal scans, per-repo profile ADR-0016
+  R-04)** — between the CI gate and the squash, four legs in order
+  (`runMergeGate`): the branch is never merged uncompiled, red, with a
+  high-confidence read-only pseudo-assertion, or with deleted test witnesses
+  unless a reviewer/human explicitly cleared that commit. The registry entry whose path is the task worktree's
   repo supplies the gate profile: `go` (default, including
   zero-config/undeclared repos) runs the build/test legs byte-identically;
   `none` is an explicit operator opt-out that skips all legs and logs at
@@ -1501,7 +1501,22 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
      witness is a length/nil check, an uncaptured read result, a one-operand
      boolean assertion) are logged as review evidence and never block. This
      is a DENYLIST, not proof: a clean scan does not mean the tests are
-     meaningful, and D4 (assertion removal) is a separate VG-4 leg.
+     meaningful.
+  4. **assertion-removal scan** (ADR-0031 VG-4) — the same branch diff is
+     compared for removed vs added assertion/test witness lines. A diff that
+     deletes witnesses without equivalent added coverage fails the entry,
+     writes a structured `kind=assertion_removal` note naming each removed
+     `file:line` and its text, and re-enters `review` (not the fixer) so the
+     reviewer prompt renders that note. The
+     merge stays blocked until a reviewer `VERDICT: approve` or a human
+     approve records a `kind=assertion_removal_clear` row for the exact
+     gated SHA (a later push must earn a new clear). A human approval is
+     also pinned to the head it accepted (`kind=assertion_removal_approval`)
+     and carried to a rebased/merge-up gated SHA only when that tree removes
+     no witness the approved head did not already remove — a stale
+     `tasks.approved_by` is not a blanket clear for later commits.
+     Delete+re-add refactors — including moves to another test file — do not
+     block.
 
   Deterministic failure of any leg: entry `failed` (terminal — the
   branch must change; re-approval after a fix enqueues a fresh one), and

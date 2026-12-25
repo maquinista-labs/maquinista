@@ -868,6 +868,18 @@ func finishMergeGH(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfig, fan
 	if err := db.RecordGatedSHA(pool, entry.ID, gatedSHA); err != nil {
 		return fmt.Errorf("pipeline: recording gated sha for %d: %w", entry.ID, err)
 	}
+	// The queue row now names gatedSHA, but the in-memory entry still carries
+	// the enqueue-time pin. A D4 block below records its reviewer note from
+	// this entry, so keep that field aligned with the tree actually gated —
+	// otherwise the note/rescan name a pre-rebase commit and the reviewer
+	// prompt (keyed on the worktree HEAD = gatedSHA) cannot find it.
+	entry.CommitSHA = &gatedSHA
+	// VG-4: a human approval is an explicit clear. Bind it to the exact SHA
+	// the gate is about to judge so a rebase/merge-up between the approval and
+	// this pass does not turn an authorized merge into an assertion-removal
+	// block; the clear row records the commit it covers and is carried only
+	// when the gated tree adds no new witness removal.
+	recordHumanApprovalForGatedSHA(ctx, pool, taskID, wt, "origin/"+base, gatedSHA)
 
 	// 3.45 Visual evidence gate (MAQ-376) — DISABLED 2026-12-22 (ADR-0030
 	// interim). The blocking check is removed because the capture step it
@@ -892,7 +904,17 @@ func finishMergeGH(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfig, fan
 		return failMerge(ctx, pool, fan, entry.ID, taskID, fmt.Sprintf("%s gate could not run: %v", gateStep, err))
 	}
 	if !passed {
-		return parkGateFailure(ctx, pool, fan, taskID, entry, gateStep, gateCmd, gateOut)
+		// VG-4: an assertion-removal hit blocks unless a reviewer/human
+		// explicitly cleared THIS commit. A clear for an older SHA does not
+		// carry over — a new push must earn its own. Recording the clear is
+		// the authority; the gate itself stays a pure scan.
+		if gateStep == assertionRemovalGateStep && assertionRemovalCleared(ctx, pool, taskID, gatedSHA) {
+			db.AddObservation(pool, taskID, "merger",
+				fmt.Sprintf("assertion-removal tripwire: removed witnesses on %s were explicitly cleared — merge may proceed.", shortSHA(gatedSHA)))
+			log.Printf("pipeline: merge %s assertion-removal hit on %s explicitly cleared — proceeding", taskID, shortSHA(gatedSHA))
+		} else {
+			return parkGateFailure(ctx, pool, fan, taskID, entry, gateStep, gateCmd, gateOut)
+		}
 	}
 
 	// discardMovedVerdict releases the entry when the PR head no longer

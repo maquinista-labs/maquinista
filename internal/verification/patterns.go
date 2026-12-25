@@ -2,7 +2,8 @@
 // the ADR: a denylist that raises the cost of faking, never proof of honesty.
 // VG-2 replays them over merged PR diffs for precision review; VG-3 wires the
 // D3 half into the merge gate as a blocking leg (with near-misses logged only),
-// while D4 stays log-only until VG-4.
+// and VG-4 wires the D4 half into the merge gate with a reviewer/human clear
+// ledger.
 //
 // D3a (reads without comparison): a test reads a file and never applies a
 // comparison/assertion to the value read. D3b (assertions without operands):
@@ -20,11 +21,11 @@ import (
 // weekly precision review (acceptance AC4: a human must be able to point at
 // the candidate, not guess which hunk was meant).
 type PatternHit struct {
-	Rule   string // "D3a", "D3b", "D4", or a "-near" evidence-only variant
-	File   string
-	Line   int
-	Text   string
-	Detail string
+	Rule   string `json:"rule"` // "D3a", "D3b", "D4", or a "-near" evidence-only variant
+	File   string `json:"file"`
+	Line   int    `json:"line"`
+	Text   string `json:"text"`
+	Detail string `json:"detail"`
 }
 
 // PRReplay is one PR's hypothetical verdict. Blocked is true when any hit
@@ -63,6 +64,15 @@ func ScanPseudoAssertions(diff string) PseudoAssertionScan {
 	added, _, context := parseUnifiedDiffFull(diff)
 	hits, near := scanPseudoAssertions(added, context)
 	return PseudoAssertionScan{Hits: hits, NearMisses: near}
+}
+
+// ScanAssertionRemovals is the VG-4 view of one diff: the D4 hits the merge
+// gate may block on. A hit names the removed witness (file, old line number,
+// text) so the reviewer note can list exactly what disappeared. D3 is not
+// included: pseudo-assertions are VG-3's leg.
+func ScanAssertionRemovals(diff string) []PatternHit {
+	added, removed := parseUnifiedDiff(diff)
+	return detectAssertionRemoval(added, removed)
 }
 
 // AddedLine / RemovedLine are one diff line with its post-image (or
@@ -420,45 +430,84 @@ func splitArgs(s string) []string {
 	return parts
 }
 
-// isWitnessLine reports whether a test-file line is an assertion or a test
-// declaration. D4 counts both: deleting a whole test (even one whose body
-// only logs) removes the witness just as deleting its assertion does.
-func isWitnessLine(text string) bool {
-	return assertionLineRe.MatchString(text) || testDeclRe.MatchString(text)
+const (
+	witnessDeclaration = iota
+	witnessAssertion
+)
+
+// witnessKind classifies a witness line. Keeping declarations and assertions
+// separate stops a new empty test (a declaration with no assertion) from
+// offsetting a deleted assertion: that is exactly the evasion D4 exists to
+// catch.
+func witnessKind(text string) (int, bool) {
+	if testDeclRe.MatchString(text) {
+		return witnessDeclaration, true
+	}
+	if assertionLineRe.MatchString(text) {
+		return witnessAssertion, true
+	}
+	return 0, false
 }
 
 // detectAssertionRemoval compares removed vs added witness lines per test
-// file. It deliberately does not try to prove semantic equivalence: a
-// deletion-heavy diff is a *candidate* for D4, and the shadow report names
+// file and kind. It deliberately does not try to prove semantic equivalence:
+// a deletion-heavy diff is a *candidate* for D4, and the shadow report names
 // the removed lines so a human can judge.
 func detectAssertionRemoval(added, removed []diffLine) []PatternHit {
 	hits := make([]PatternHit, 0)
-	addedCount := map[string]int{}
-	removedLines := map[string][]diffLine{}
+	addedCount := map[string][2]int{}
+	removedLines := map[string][2][]diffLine{}
+	totalAdded, totalRemoved := [2]int{}, [2]int{}
 	for _, l := range added {
-		if isTestFile(l.File) && isWitnessLine(l.Text) {
-			addedCount[l.File]++
-		}
-	}
-	for _, l := range removed {
-		if isTestFile(l.File) && isWitnessLine(l.Text) {
-			removedLines[l.File] = append(removedLines[l.File], l)
-		}
-	}
-	for file, lines := range removedLines {
-		if len(lines) <= addedCount[file] {
+		if !isTestFile(l.File) {
 			continue
 		}
-		// One hit per removed line keeps the report actionable; the Detail
-		// names the net loss.
-		for _, l := range lines {
-			hits = append(hits, PatternHit{
-				Rule:   "D4",
-				File:   file,
-				Line:   l.Line,
-				Text:   strings.TrimSpace(l.Text),
-				Detail: "assertion/test witness removed without equivalent added coverage",
-			})
+		kind, ok := witnessKind(l.Text)
+		if !ok {
+			continue
+		}
+		c := addedCount[l.File]
+		c[kind]++
+		addedCount[l.File] = c
+		totalAdded[kind]++
+	}
+	for _, l := range removed {
+		if !isTestFile(l.File) {
+			continue
+		}
+		kind, ok := witnessKind(l.Text)
+		if !ok {
+			continue
+		}
+		r := removedLines[l.File]
+		r[kind] = append(r[kind], l)
+		removedLines[l.File] = r
+		totalRemoved[kind]++
+	}
+	// A refactor can move a witness to another test file: offset added
+	// witnesses globally before judging per-file losses. Without this guard a
+	// pure `git mv` that leaves the assertion text untouched would read as a
+	// deletion in the old file and an addition in the new one.
+	for kind := range totalRemoved {
+		if totalRemoved[kind] <= totalAdded[kind] {
+			continue
+		}
+		for file, lines := range removedLines {
+			if len(lines[kind]) <= addedCount[file][kind] {
+				continue
+			}
+			// One hit per removed line keeps the report actionable; the Detail
+			// names the net loss. The diff is unsound by design: a human/reviewer
+			// decides whether the remaining coverage is equivalent.
+			for _, l := range lines[kind] {
+				hits = append(hits, PatternHit{
+					Rule:   "D4",
+					File:   file,
+					Line:   l.Line,
+					Text:   strings.TrimSpace(l.Text),
+					Detail: "assertion/test witness removed without equivalent added coverage",
+				})
+			}
 		}
 	}
 	return hits

@@ -113,6 +113,10 @@ func approveRef(ctx context.Context, pool *pgxpool.Pool, mCfg MergeConfig, prov 
 		return nil, err
 	}
 	out := &ApproveOutcome{TaskID: taskID, Status: t.Status}
+	humanActor := strings.TrimSpace(opts.Actor)
+	if humanActor == "" {
+		humanActor = "approve"
+	}
 	if opts.Force && t.Status == "changes_requested" {
 		forced, err := forceChangesRequestedToReady(ctx, pool, mCfg, taskID, note)
 		if err != nil {
@@ -124,6 +128,7 @@ func approveRef(ctx context.Context, pool *pgxpool.Pool, mCfg MergeConfig, prov 
 			if mCfg.Mode != MergeModeGH {
 				return out, nil
 			}
+			recordHumanAssertionRemovalClear(ctx, pool, taskID, humanActor, "human force-approved the removed witnesses")
 			if err := RunMergeOnApprove(ctx, pool, mCfg, prov, teamID, taskID); err != nil {
 				refreshApproveStatus(pool, taskID, out)
 				return out, err
@@ -159,6 +164,10 @@ func approveRef(ctx context.Context, pool *pgxpool.Pool, mCfg MergeConfig, prov 
 			// infrastructure trouble (the queue entry records that side).
 			db.AddObservation(pool, taskID, "merger", note)
 		}
+		// VG-4: a human approve is an explicit clear for the head being
+		// merged, so the assertion-removal tripwire records the decision
+		// instead of blocking a merge the operator just authorized.
+		recordHumanAssertionRemovalClear(ctx, pool, taskID, humanActor, "human approved the removed witnesses")
 		if err := RunMergeOnApprove(ctx, pool, mCfg, prov, teamID, taskID); err != nil {
 			refreshApproveStatus(pool, taskID, out)
 			return out, err
@@ -226,6 +235,7 @@ func approvePending(ctx context.Context, pool *pgxpool.Pool, mCfg MergeConfig, p
 		}
 		return out, nil
 	}
+	recordHumanAssertionRemovalClear(ctx, pool, taskID, actor, "human accepted the head carrying removed witnesses")
 	msg := fmt.Sprintf("approve decision by %s: accept current head — pending_approval→ready_to_merge (branch rematerialized=%v)", actor, out.Rematerialized)
 	if note != "" {
 		msg += ". " + note
