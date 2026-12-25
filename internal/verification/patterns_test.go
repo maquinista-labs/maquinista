@@ -1,6 +1,9 @@
 package verification
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func hitRules(r PRReplay) []string {
 	got := make([]string, 0, len(r.Hits))
@@ -325,5 +328,78 @@ func TestScanPseudoAssertions_HitBlocks(t *testing.T) {
 	scan := ScanPseudoAssertions(diff)
 	if len(scan.Hits) != 1 || scan.Hits[0].Rule != "D3a" {
 		t.Fatalf("hits=%v, want one D3a", scan.Hits)
+	}
+}
+
+// VG-4 AC1: removing an assertion without adding an equivalent one is a D4
+// hit, reportable as a structured note naming the removed line.
+func TestScanAssertionRemovals_PureDeletionBlocks(t *testing.T) {
+	diff := `diff --git a/foo_test.go b/foo_test.go
+--- a/foo_test.go
++++ b/foo_test.go
+@@ -1,6 +1,4 @@
+ package foo
+
+ func TestWitness(t *testing.T) {
+-	assert.Equal(t, want, got)
+-	t.Fatal("must not happen")
++	t.Log("witness removed")
+ }
+`
+	hits := ScanAssertionRemovals(diff)
+	if len(hits) < 2 {
+		t.Fatalf("hits=%v, want both removed witnesses", hits)
+	}
+	if hits[0].Rule != "D4" || hits[0].File != "foo_test.go" {
+		t.Fatalf("hit = %+v, want D4 on foo_test.go", hits[0])
+	}
+	if !strings.Contains(hits[0].Text, "assert.Equal") && !strings.Contains(hits[len(hits)-1].Text, "assert.Equal") {
+		t.Fatalf("hits=%v, want the removed assertion text", hits)
+	}
+}
+
+// VG-4 AC3: a refactor that deletes and re-adds the same assertion coverage
+// does not block.
+func TestScanAssertionRemovals_DeleteAndReAddPasses(t *testing.T) {
+	diff := `diff --git a/foo_test.go b/foo_test.go
+--- a/foo_test.go
++++ b/foo_test.go
+@@ -1,6 +1,6 @@
+ package foo
+
+ func TestWitness(t *testing.T) {
+-	assert.Equal(t, want, got)
++	assert.Equal(t, want, got)
+ }
+`
+	if hits := ScanAssertionRemovals(diff); len(hits) != 0 {
+		t.Fatalf("hits=%v, want no D4 when the assertion is re-added", hits)
+	}
+}
+
+// A witness moved to another test file is a refactor, not a deletion: the
+// global added count offsets the removal in the old file.
+func TestScanAssertionRemovals_CrossFileMovePasses(t *testing.T) {
+	diff := `diff --git a/old_test.go b/old_test.go
+--- a/old_test.go
++++ b/old_test.go
+@@ -1,4 +1,3 @@
+ package foo
+
+-func TestWitness(t *testing.T) {
+-	assert.Equal(t, want, got)
+-}
++// moved below
+diff --git a/new_test.go b/new_test.go
+--- a/new_test.go
++++ b/new_test.go
+@@ -1,1 +1,4 @@
+ package foo
++func TestWitness(t *testing.T) {
++	assert.Equal(t, want, got)
++}
+`
+	if hits := ScanAssertionRemovals(diff); len(hits) != 0 {
+		t.Fatalf("hits=%v, want no D4 for a cross-file move", hits)
 	}
 }

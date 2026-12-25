@@ -1517,6 +1517,13 @@ func verdictPass(ctx context.Context, pool *pgxpool.Pool, g GhRunner, fan parkFa
 		if !applied {
 			continue // task row raced to another status; leave the pane be
 		}
+		// VG-4: an approve on a commit carrying an active assertion-removal
+		// note is the reviewer's explicit clear. Ordinary first-round
+		// approvals (no note) record nothing and cannot pre-authorize a
+		// later removal.
+		if landed == "ready_to_merge" {
+			recordReviewerAssertionRemovalClear(ctx, pool, r.taskID, r.agentID, r.worktree)
+		}
 		if landed != status {
 			log.Printf("pipeline: dispatch: verdict %s on %s (reviewer %s) → %s (round cap %d reached — needs human)", verdict, r.taskID, r.agentID, landed, maxRounds)
 		} else {
