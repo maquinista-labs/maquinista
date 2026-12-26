@@ -594,7 +594,7 @@ func TestSync_InfraFailedRequeueRepairsPriority(t *testing.T) {
 		seedMappedTask(t, pool, taskID, "failed", c.issueID, "", ColInProgress.String(), 0, -5)
 		execOK(t, pool, `
 			UPDATE tasks
-			SET metadata = jsonb_build_object('stop_reason', 'infra', 'board_priority', $2, 'infra_from_status', $4),
+			SET metadata = jsonb_build_object('stop_reason', 'infra', 'board_priority', $2::int, 'infra_from_status', $4::text),
 			    pr_url = $3
 			WHERE id = $1`, taskID, c.board, c.prURL, c.from)
 	}
