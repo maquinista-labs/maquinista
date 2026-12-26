@@ -106,10 +106,10 @@ record_done_gate_event() {
     -v sha="$DONE_SHA" -v attempt="$DONE_ATTEMPT" -v detail="$detail" >/dev/null 2>&1 <<'SQL' || true
 INSERT INTO task_context (task_id, agent_id, kind, content)
 VALUES (:'task_id', :'agent_id', 'gate_event',
-        jsonb_build_object('gate','done','outcome',:'outcome',
-                           'sha',NULLIF(:'sha',''),
-                           'attempt',NULLIF(:'attempt','')::int,
-                           'detail',NULLIF(:'detail',''))::text);
+        '{"gate":"done","outcome":' || to_json(:'outcome') ||
+        ',"sha":' || COALESCE(to_json(NULLIF(:'sha','')), 'null') ||
+        ',"attempt":' || COALESCE(NULLIF(:'attempt','')::int::text, 'null') ||
+        ',"detail":' || COALESCE(to_json(NULLIF(:'detail','')), 'null') || '}');
 SQL
 }
 
@@ -178,14 +178,16 @@ if [ "$EXIT_CODE" -eq 0 ]; then
   fi
   GATE_CTE=""
   if [ -n "$GATE_OUTCOME" ]; then
+    # Keep the JSON compact like telemetry.Event's json.Marshal output: the
+    # ledger and its readers treat gate_event content as one stable shape.
+    GATE_JSON="'{\"gate\":\"done\",\"outcome\":' || to_json('$GATE_OUTCOME') ||
+      ',\"sha\":' || COALESCE(to_json(NULLIF('$DONE_SHA','')), 'null') ||
+      ',\"attempt\":' || COALESCE(NULLIF('$DONE_ATTEMPT','')::int::text, 'null') ||
+      ',\"detail\":' || COALESCE(to_json(NULLIF('$GATE_DETAIL','')), 'null') || '}'"
     GATE_CTE=",
     gate AS (
       INSERT INTO task_context (task_id, agent_id, kind, content)
-      SELECT id, '$AGENT_ID', 'gate_event',
-             jsonb_build_object('gate','done','outcome','$GATE_OUTCOME',
-                                'sha',NULLIF('$DONE_SHA',''),
-                                'attempt',NULLIF('$DONE_ATTEMPT','')::int,
-                                'detail',NULLIF('$GATE_DETAIL',''))::text
+      SELECT id, '$AGENT_ID', 'gate_event', $GATE_JSON
       FROM flipped
     )"
   fi
