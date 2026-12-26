@@ -86,6 +86,37 @@ describe("AccountMenu", () => {
     });
   });
 
+  it("shows an error in place when logout fails", async () => {
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/api/auth/session")) {
+        return json({
+          username: "operator",
+          expires_at: "2026-12-26T12:00:00Z",
+        });
+      }
+      if (url.includes("/api/auth/logout")) {
+        return json({ error: "upstream unavailable" }, 502);
+      }
+      return json({}, 404);
+    });
+
+    const user = userEvent.setup();
+    render(<AccountMenu mode="password" />);
+    const trigger = await screen.findByTestId("account-menu-trigger");
+    await waitFor(() =>
+      expect(trigger).toHaveAccessibleName("Account menu for operator"),
+    );
+
+    await user.click(trigger);
+    await user.click(await screen.findByTestId("account-logout"));
+
+    expect(await screen.findByTestId("account-logout-error")).toHaveTextContent(
+      "upstream unavailable",
+    );
+    expect(router.replace).not.toHaveBeenCalled();
+  });
+
   it("opens settings from the menu", async () => {
     const user = userEvent.setup();
     render(<AccountMenu mode="telegram" />);

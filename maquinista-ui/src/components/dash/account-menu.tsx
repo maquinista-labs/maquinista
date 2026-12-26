@@ -86,6 +86,7 @@ export function AccountMenu({ mode }: { mode: AccountMenuMode }) {
         <DropdownMenuSeparator />
         <DropdownMenuItem
           data-testid="account-settings"
+          className="min-h-11"
           onSelect={openSettings}
           disabled={busy}
         >
@@ -95,7 +96,13 @@ export function AccountMenu({ mode }: { mode: AccountMenuMode }) {
         <DropdownMenuItem
           data-testid="account-logout"
           variant="destructive"
-          onSelect={logout}
+          className="min-h-11"
+          onSelect={(event) => {
+            // Keep the menu open while the request is in flight so a failed
+            // logout surfaces its error in place instead of closing silently.
+            event.preventDefault();
+            void logout();
+          }}
           disabled={busy}
         >
           <LogOut className="h-4 w-4" aria-hidden />

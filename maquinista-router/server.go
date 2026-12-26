@@ -216,6 +216,10 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
+		return
+	}
 	if c, err := r.Cookie(sessionCookieName); err == nil && c.Value != "" {
 		s.sessions.Revoke(c.Value)
 	}
