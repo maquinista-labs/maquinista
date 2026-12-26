@@ -88,11 +88,11 @@ type PromoteConfig struct {
 	// leg-path hold (the script's --force equivalent). It is logged on every
 	// pass in which it bypasses a hold; it never disables the other holds.
 	ForceLegPath bool
-	// InflightFallback is the deploy-transition window after the bridge
-	// heartbeat's birth in which promotion still takes MAX(db, board) for
-	// inflight (G8/MAQ-483). Zero disables the fallback. Normal operation
-	// always uses the engine's tasks rows — a hand-moved ghost can never
-	// inflate the burst cap or idle-fill again.
+	// InflightFallback is the deploy-transition window after process start in
+	// which promotion still takes MAX(db, board) for inflight (G8/MAQ-483).
+	// Zero disables the fallback. Normal operation always uses the engine's
+	// tasks rows — a hand-moved ghost can never inflate the burst cap or
+	// idle-fill again.
 	InflightFallback time.Duration
 }
 

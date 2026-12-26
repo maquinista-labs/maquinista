@@ -207,9 +207,7 @@ func ReconcileBoardOnce(ctx context.Context, pool *pgxpool.Pool, prov TicketProv
 	if res.GhostInProgress > 0 || res.MergedStuckOpen > 0 {
 		res.Note = fmt.Sprintf("ghost_in_progress=%d merged_stuck_open=%d ghosts_moved=%d merged_moved=%d move_failures=%d",
 			res.GhostInProgress, res.MergedStuckOpen, res.GhostsMoved, res.MergedMoved, res.MoveFailures)
-		if err := Notifyf(ctx, pool, "🧹 Board reconciler: %d ghost In Progress card(s) with no task row, %d merged card(s) still open — moved %d/%d (state only, never a body rewrite).", res.GhostInProgress, res.MergedStuckOpen, res.GhostsMoved, res.MergedMoved); err != nil {
-			log.Printf("pipeline: board reconciler: notify: %v", err)
-		}
+		Notifyf(ctx, pool, "🧹 Board reconciler: %d ghost In Progress card(s) with no task row, %d merged card(s) still open — moved %d/%d (state only, never a body rewrite).", res.GhostInProgress, res.MergedStuckOpen, res.GhostsMoved, res.MergedMoved)
 	}
 
 	since, err := recordBoardReconcile(ctx, pool, res, now)
