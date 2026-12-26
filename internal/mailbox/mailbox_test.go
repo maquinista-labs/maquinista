@@ -486,3 +486,69 @@ func TestUpsertInbox_RepointsAndResets(t *testing.T) {
 		t.Errorf("after upsert: agent=%q status=%q attempts=%d lastErr=%v, want beta/pending/0/nil", agentID, status, attempts, lastErr)
 	}
 }
+
+// Regression: a stale in_reply_to (inbox row already compacted away) used to
+// abort the whole outbox insert with agent_outbox_in_reply_to_fkey, and every
+// caller that echoes back InReplyTo retried forever. AppendOutbox must drop
+// the stale link, persist the row, and leave the transaction usable.
+func TestAppendOutboxStaleInReplyTo(t *testing.T) {
+	pool := setup(t)
+	ctx := context.Background()
+
+	var live uuid.UUID
+	withTx(t, pool, func(tx pgx.Tx) {
+		id, _, err := EnqueueInbox(ctx, tx, InboxMessage{
+			AgentID:       "alpha",
+			FromKind:      "user",
+			OriginChannel: "telegram",
+			ExternalMsgID: uuid.NewString(),
+			Content:       []byte(`{"type":"text","text":"hi"}`),
+		})
+		if err != nil {
+			t.Fatalf("enqueue: %v", err)
+		}
+		live = id
+	})
+
+	dangling := uuid.New() // never inserted: FK 23503 must fire on insert
+
+	var outDangling, outLive string
+	withTx(t, pool, func(tx pgx.Tx) {
+		id, err := AppendOutbox(ctx, tx, OutboxMessage{
+			AgentID:   "alpha",
+			InReplyTo: &dangling,
+			Content:   []byte(`{"type":"text","text":"stale reply"}`),
+		})
+		if err != nil {
+			t.Fatalf("append with dangling in_reply_to: %v", err)
+		}
+		outDangling = id.String()
+
+		// Same tx must stay healthy after the savepoint rollback.
+		id2, err := AppendOutbox(ctx, tx, OutboxMessage{
+			AgentID:   "alpha",
+			InReplyTo: &live,
+			Content:   []byte(`{"type":"text","text":"live reply"}`),
+		})
+		if err != nil {
+			t.Fatalf("append with live in_reply_to after retry: %v", err)
+		}
+		outLive = id2.String()
+	})
+
+	var staleLink *string
+	if err := pool.QueryRow(ctx, `SELECT in_reply_to FROM agent_outbox WHERE id = $1`, outDangling).Scan(&staleLink); err != nil {
+		t.Fatal(err)
+	}
+	if staleLink != nil {
+		t.Errorf("dangling in_reply_to = %s, want NULL (dropped)", *staleLink)
+	}
+
+	var liveLink *string
+	if err := pool.QueryRow(ctx, `SELECT in_reply_to FROM agent_outbox WHERE id = $1`, outLive).Scan(&liveLink); err != nil {
+		t.Fatal(err)
+	}
+	if liveLink == nil || *liveLink != live.String() {
+		t.Errorf("live in_reply_to = %v, want %s (preserved)", liveLink, live)
+	}
+}

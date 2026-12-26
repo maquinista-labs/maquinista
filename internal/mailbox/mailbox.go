@@ -8,10 +8,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // LargeObjectThreshold is the inclusive byte size at which InsertAttachment
@@ -275,18 +277,46 @@ func AppendOutbox(ctx context.Context, tx pgx.Tx, m OutboxMessage) (uuid.UUID, e
 		m.Mentions = []byte("[]")
 	}
 	id := uuid.New()
-	_, err := tx.Exec(ctx, `
+	const insertOutbox = `
 		INSERT INTO agent_outbox
 			(id, agent_id, conversation_id, in_reply_to, content, mentions, channel_id)
 		VALUES (
 			$1, $2, $3, $4, $5, $6,
 			COALESCE($7::uuid, (SELECT channel_id FROM agent_inbox WHERE id = $4::uuid))
 		)
-	`, id, m.AgentID, m.ConversationID, m.InReplyTo, m.Content, m.Mentions, m.ChannelID)
+	`
+	if _, err := tx.Exec(ctx, `SAVEPOINT append_outbox`); err != nil {
+		return uuid.Nil, fmt.Errorf("append outbox: savepoint: %w", err)
+	}
+	_, err := tx.Exec(ctx, insertOutbox, id, m.AgentID, m.ConversationID, m.InReplyTo, m.Content, m.Mentions, m.ChannelID)
+	if err != nil && isStaleInReplyTo(err) {
+		// HACK: ActiveInboxMap can hand us an inbox id whose row was already
+		// consumed/archived; the FK then rejects the insert and the caller
+		// retries the same batch forever (seen live: monitor outbox sink
+		// looping on agent_outbox_in_reply_to_fkey every 2s, never flushing).
+		// Drop the dead reply link and persist the content anyway; the next
+		// inbox claim refreshes the map. Proper fix: validate/refresh the id
+		// (or evict from the map) at claim time.
+		if _, rbErr := tx.Exec(ctx, `ROLLBACK TO SAVEPOINT append_outbox`); rbErr != nil {
+			return uuid.Nil, fmt.Errorf("append outbox: savepoint rollback: %w", rbErr)
+		}
+		log.Printf("mailbox: stale in_reply_to %s dropped (FK agent_outbox_in_reply_to_fkey), persisting without reply link", *m.InReplyTo)
+		id = uuid.New()
+		_, err = tx.Exec(ctx, insertOutbox, id, m.AgentID, m.ConversationID, nil, m.Content, m.Mentions, m.ChannelID)
+	}
 	if err != nil {
 		return uuid.Nil, fmt.Errorf("append outbox: %w", err)
 	}
 	return id, nil
+}
+
+// isStaleInReplyTo reports whether err is the FK violation caused by an
+// in_reply_to pointing at an agent_inbox row that no longer exists.
+func isStaleInReplyTo(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) &&
+		pgErr.Code == "23503" &&
+		pgErr.ConstraintName == "agent_outbox_in_reply_to_fkey"
 }
 
 // OutboxRow describes a claimed outbox row.
