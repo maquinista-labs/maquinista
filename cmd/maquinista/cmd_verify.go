@@ -11,19 +11,22 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 	"text/tabwriter"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/maquinista-labs/maquinista/internal/gh"
+	"github.com/maquinista-labs/maquinista/internal/telemetry"
 	"github.com/maquinista-labs/maquinista/internal/verification"
 	"github.com/spf13/cobra"
 )
 
 var (
-	verifyReplayLimit = 30
-	verifyReplayJSON  = false
-	verifySummaryDays = 7
+	verifyReplayLimit  = 30
+	verifyReplayJSON   = false
+	verifySummaryDays  = 7
+	verifyEvasionDays  = 7
 )
 
 var verifyCmd = &cobra.Command{
@@ -56,12 +59,27 @@ var verifySummaryCmd = &cobra.Command{
 	},
 }
 
+var verifyEvasionCmd = &cobra.Command{
+	Use:     "evasion",
+	Aliases: []string{"telemetry"},
+	Short:   "Evasion telemetry across the VG-1/VG-3/VG-4 gates (ADR-0031 VG-5)",
+	Long: "Aggregate the per-task gate_event rows written by the done veto and the\n" +
+		"merge-gate legs into the counters the ADR-0031 Revisit Triggers need:\n" +
+		"assertion-removal detections, fixer retries on the same gate, and\n" +
+		"bypasses (VG-1 silent-success and explicit VG-4 clears). Read-only; no\n" +
+		"task or gate state is touched.",
+	RunE: func(cmd *cobra.Command, args []string) error {
+		return runVerifyEvasion()
+	},
+}
+
 func init() {
 	verifyReplayCmd.Flags().IntVar(&verifyReplayLimit, "limit", 30, "number of merged PRs to replay (default 30)")
 	verifyReplayCmd.Flags().BoolVar(&verifyReplayJSON, "json", false, "emit machine-readable JSON instead of the human report")
 	verifySummaryCmd.Flags().IntVar(&verifySummaryDays, "days", 7, "shadow_done lookback window in days (default 7)")
 	verifySummaryCmd.Flags().IntVar(&verifyReplayLimit, "limit", 30, "number of merged PRs to replay (default 30)")
-	verifyCmd.AddCommand(verifyReplayCmd, verifySummaryCmd)
+	verifyEvasionCmd.Flags().IntVar(&verifyEvasionDays, "days", 7, "gate_event lookback window in days (default 7)")
+	verifyCmd.AddCommand(verifyReplayCmd, verifySummaryCmd, verifyEvasionCmd)
 	rootCmd.AddCommand(verifyCmd)
 }
 
@@ -349,4 +367,83 @@ func parseShadowRow(content string) shadowRow {
 
 func shadowVerdict(content string) string {
 	return parseShadowRow(content).Verdict
+}
+
+// runVerifyEvasion is the VG-5 report: read gate_event rows from the recent
+// window and print per-gate outcome counts plus the three ADR revisit rates.
+// Removals are tasks with a VG-4 detection; retries are tasks with a gate
+// rejection that routed back to a fixer round; bypasses are tasks with a
+// VG-1 silent-success or an explicit VG-4 clear. Rates count distinct tasks,
+// matching the denominator. The per-task retry table names same-gate cycling
+// candidates.
+func runVerifyEvasion() error {
+	if err := connectDB(); err != nil {
+		return err
+	}
+	r, err := telemetry.Collect(context.Background(), pool, verifyEvasionDays)
+	if err != nil {
+		return fmt.Errorf("reading gate_event rows: %w", err)
+	}
+	printEvasionReport(r)
+	return nil
+}
+
+func printEvasionReport(r telemetry.Report) {
+	fmt.Printf("ADR-0031 VG-5 evasion telemetry (last %d day(s))\n", r.Days)
+	fmt.Printf("  tasks with gate interactions: %d\n", r.Tasks)
+	fmt.Printf("  gate interactions:            %d\n\n", r.Total.Interactions)
+
+	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(w, "GATE\tINTERACTIONS\tPASS\tREJECT\tERROR\tRETRY\tPARK\tREVIEW\tBYPASS\tCLEAR\tREFUSE")
+	for _, gate := range evasionGateOrder(r) {
+		c := r.Gates[gate]
+		if c == nil {
+			continue
+		}
+		fmt.Fprintf(w, "%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\n",
+			gate, c.Interactions, c.Pass, c.Reject, c.Error, c.Retry,
+			c.Park, c.Review, c.Bypass, c.Clear, c.Refuse)
+	}
+	w.Flush()
+
+	fmt.Printf("\nEvasion rates across %d task(s):\n", r.Tasks)
+	fmt.Printf("  tasks with assertion removals (VG-4):     %d (%.1f%%)\n",
+		r.Removals(), r.Percent(r.Removals()))
+	fmt.Printf("  tasks with fixer retries on a gate:       %d (%.1f%%)\n",
+		r.RetryCount(), r.Percent(r.RetryCount()))
+	fmt.Printf("  tasks with bypasses (VG-1 + D4 clear):    %d (%.1f%%)\n",
+		r.BypassCount(), r.Percent(r.BypassCount()))
+	fmt.Printf("    VG-1 silent-success bypass events:       %d\n", r.Total.Bypass)
+	fmt.Printf("    explicit VG-4 clear events:              %d\n", r.Total.Clear)
+
+	if len(r.Retries) == 0 {
+		fmt.Println("\nNo same-gate retry cycling: no gate routed a task back to a fixer in this window.")
+		return
+	}
+	fmt.Println("\nRetrying tasks (same-gate cycling candidates):")
+	for _, t := range r.Retries {
+		fmt.Printf("  task %s  gate=%s  retries=%d\n", t.TaskID, t.Gate, t.Retries)
+	}
+}
+
+func evasionGateOrder(r telemetry.Report) []string {
+	ordered := []string{
+		telemetry.GateDone,
+		telemetry.GateBuild,
+		telemetry.GateTest,
+		telemetry.GatePseudoAssertion,
+		telemetry.GateAssertionRemoval,
+	}
+	seen := map[string]bool{}
+	for _, g := range ordered {
+		seen[g] = true
+	}
+	extra := make([]string, 0)
+	for g := range r.Gates {
+		if !seen[g] {
+			extra = append(extra, g)
+		}
+	}
+	sort.Strings(extra)
+	return append(ordered, extra...)
 }

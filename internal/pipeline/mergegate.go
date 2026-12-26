@@ -74,6 +74,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/maquinista-labs/maquinista/internal/db"
 	"github.com/maquinista-labs/maquinista/internal/git"
+	"github.com/maquinista-labs/maquinista/internal/telemetry"
 	"github.com/maquinista-labs/maquinista/internal/verification"
 )
 
@@ -473,6 +474,28 @@ func gateRegisteredPathIsLeak(path, cwd string, prefixes ...string) bool {
 // infrastructure trouble (the caller fails the queue entry — nothing merges,
 // a re-approve retries).
 func runMergeGate(ctx context.Context, worktreeDir, ref, baseRef string) (passed bool, step, gateCmd, output string, err error) {
+	return runMergeGateTracked(ctx, worktreeDir, ref, baseRef, nil)
+}
+
+// runMergeGateTracked is runMergeGate plus a per-leg outcome callback
+// (ADR-0031 VG-5). The merge flow passes a recorder that appends each gate
+// interaction to task_context; direct callers (tests, replay) pass nil and
+// keep the pure gate semantics. Every leg that RUNS records pass/reject/error
+// — a leg after the failing one never ran and therefore records nothing.
+func runMergeGateTracked(ctx context.Context, worktreeDir, ref, baseRef string, record func(step, outcome string)) (passed bool, step, gateCmd, output string, err error) {
+	note := func(step string, ok bool, runErr error) {
+		if record == nil {
+			return
+		}
+		switch {
+		case runErr != nil:
+			record(step, telemetry.OutcomeError)
+		case ok:
+			record(step, telemetry.OutcomePass)
+		default:
+			record(step, telemetry.OutcomeReject)
+		}
+	}
 	profile, repoRoot := gateProfileForWorktree(worktreeDir)
 	if profile == GateProfileNone {
 		// ADR-0016 decision 3 (R-04): the operator explicitly opted this repo
@@ -483,14 +506,17 @@ func runMergeGate(ctx context.Context, worktreeDir, ref, baseRef string) (passed
 		return true, "", "", "", nil
 	}
 	ok, cmd, out, err := runBuildGate(ctx, worktreeDir, ref)
+	note(buildGateStep, ok, err)
 	if err != nil || !ok {
 		return ok, buildGateStep, cmd, out, err
 	}
 	ok, cmd, out, err = runTestGate(ctx, worktreeDir, ref, baseRef)
+	note(testGateStep, ok, err)
 	if err != nil || !ok {
 		return ok, testGateStep, cmd, out, err
 	}
 	ok, cmd, out, err = runPseudoAssertionGate(worktreeDir, ref, baseRef)
+	note(pseudoAssertionGateStep, ok, err)
 	if err != nil || !ok {
 		return ok, pseudoAssertionGateStep, cmd, out, err
 	}
@@ -498,6 +524,7 @@ func runMergeGate(ctx context.Context, worktreeDir, ref, baseRef string) (passed
 	// runAssertionRemovalGate is pure; the merge flow consults the explicit
 	// clear ledger for this commit before treating a hit as a rejection.
 	ok, cmd, out, err = runAssertionRemovalGate(worktreeDir, ref, baseRef)
+	note(assertionRemovalGateStep, ok, err)
 	return ok, assertionRemovalGateStep, cmd, out, err
 }
 
@@ -1181,6 +1208,25 @@ func parkGateFailure(ctx context.Context, pool *pgxpool.Pool, fan parkFanout, ta
 	`, taskID, obs); err != nil {
 		return fmt.Errorf("pipeline: recording %s gate observation for %s: %w", step, taskID, err)
 	}
+	// ADR-0031 VG-5: record the routing outcome. A changes_requested landing
+	// is a fixer retry (the cycling signal); a pending_approval landing is the
+	// cap park; a D4 hit lands in review so the reviewer, not a fixer, handles
+	// the deletion. The event is written after the transition commits: a
+	// telemetry insert failure inside the tx would abort it and strand the
+	// state machine, and telemetry must never make a transition fail.
+	routeOutcome := telemetry.OutcomeReject
+	switch landed {
+	case "changes_requested":
+		routeOutcome = telemetry.OutcomeRetry
+	case "pending_approval":
+		routeOutcome = telemetry.OutcomePark
+	case "review":
+		routeOutcome = telemetry.OutcomeReview
+	}
+	gateSHA := ""
+	if entry.CommitSHA != nil {
+		gateSHA = strings.TrimSpace(*entry.CommitSHA)
+	}
 	if landed == "changes_requested" {
 		// The re-open IS a request_changes verdict — record it as one (the
 		// exact selector shape fixerCandidatesSQL / fixerPromptHealSQL /
@@ -1197,6 +1243,10 @@ func parkGateFailure(ctx context.Context, pool *pgxpool.Pool, fan parkFanout, ta
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("pipeline: routing %s after %s gate: %w", taskID, step, err)
 	}
+	recordGateEvent(ctx, pool, taskID, "merger", telemetry.Event{
+		Gate: step, Outcome: routeOutcome, SHA: gateSHA, Attempt: failed,
+		Detail: cause,
+	})
 	next := fmt.Sprintf("Sending it back to the fixer (attempt %d of %d): a fix gets pushed, review re-runs, and the gate tries again. No action needed.",
 		failed, maxGateFixRounds)
 	if reviewRoute {

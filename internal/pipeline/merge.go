@@ -23,6 +23,7 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/db"
 	"github.com/maquinista-labs/maquinista/internal/deploy"
 	"github.com/maquinista-labs/maquinista/internal/git"
+	"github.com/maquinista-labs/maquinista/internal/telemetry"
 )
 
 // Merge modes (PIPELINE_MERGE_MODE). "local" is the legacy MergeNoFF path;
@@ -899,7 +900,12 @@ func finishMergeGH(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfig, fan
 	// dependency. The tree built and tested is gatedSHA — the exact commit a
 	// squash-merge of this PR takes — never the ref itself, which may have
 	// moved since step 1's rebase + lease push.
-	passed, gateStep, gateCmd, gateOut, err := runMergeGate(ctx, wt, gatedSHA, "origin/"+base)
+	passed, gateStep, gateCmd, gateOut, err := runMergeGateTracked(ctx, wt, gatedSHA, "origin/"+base,
+		func(step, outcome string) {
+			recordGateEvent(ctx, pool, taskID, "merger", telemetry.Event{
+				Gate: step, Outcome: outcome, SHA: gatedSHA,
+			})
+		})
 	if err != nil {
 		return failMerge(ctx, pool, fan, entry.ID, taskID, fmt.Sprintf("%s gate could not run: %v", gateStep, err))
 	}
@@ -911,6 +917,12 @@ func finishMergeGH(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfig, fan
 		if gateStep == assertionRemovalGateStep && assertionRemovalCleared(ctx, pool, taskID, gatedSHA) {
 			db.AddObservation(pool, taskID, "merger",
 				fmt.Sprintf("assertion-removal tripwire: removed witnesses on %s were explicitly cleared — merge may proceed.", shortSHA(gatedSHA)))
+			// VG-5: record the bypass when the clear actually lets a D4 hit
+			// through. A human approval made before the block exists clears the
+			// SHA without a removal note, so the clear-time recorder skipped it;
+			// this is the interaction that must appear in the report.
+			recordAssertionRemovalClearEvent(ctx, pool, taskID, "merger", gatedSHA,
+				"merge proceeded over an explicitly cleared assertion-removal hit")
 			log.Printf("pipeline: merge %s assertion-removal hit on %s explicitly cleared — proceeding", taskID, shortSHA(gatedSHA))
 		} else {
 			return parkGateFailure(ctx, pool, fan, taskID, entry, gateStep, gateCmd, gateOut)

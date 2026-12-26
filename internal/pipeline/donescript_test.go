@@ -415,3 +415,128 @@ func TestVG1_DoneScript_UntrackedOnlyPasses(t *testing.T) {
 		t.Errorf("shadow_done rows = %d, want 1", shadow)
 	}
 }
+
+// TestDoneScript_ReplayDoesNotRecordGateEvent (VG-5): the done gate_event is
+// written only when the guarded UPDATE actually flips the task. A replay after
+// the task already advanced must not inflate the done-gate denominator.
+func TestDoneScript_ReplayDoesNotRecordGateEvent(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not installed")
+	}
+	if _, err := exec.LookPath("psql"); err != nil {
+		t.Skip("psql not installed (the pane completion route shells out to it)")
+	}
+	pool, dsn := testPoolDSN(t)
+	script, err := filepath.Abs("../../scripts/maquinista-done")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wt := vg1SeedDoneScriptTask(t, pool, "ds-gate-replay", "caller-gate-replay")
+	sha := gitRun(t, wt, "rev-parse", "HEAD")
+
+	if err := runDoneScript(t, script, dsn, "ds-gate-replay", "caller-gate-replay", "true"); err != nil {
+		t.Fatalf("first run: %v", err)
+	}
+	if err := runDoneScript(t, script, dsn, "ds-gate-replay", "caller-gate-replay", "true"); err != nil {
+		t.Fatalf("replay: %v", err)
+	}
+	var events int
+	if err := pool.QueryRow(context.Background(), `
+		SELECT COUNT(*) FROM task_context WHERE task_id='ds-gate-replay' AND kind='gate_event'
+	`).Scan(&events); err != nil {
+		t.Fatal(err)
+	}
+	if events != 1 {
+		t.Fatalf("gate_event rows = %d, want 1 (replay must not record another)", events)
+	}
+	var content string
+	if err := pool.QueryRow(context.Background(), `
+		SELECT content FROM task_context WHERE task_id='ds-gate-replay' AND kind='gate_event'
+	`).Scan(&content); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"gate":"done"`, `"outcome":"pass"`, `"sha":"` + sha + `"`, `"attempt":1`} {
+		if !strings.Contains(content, want) {
+			t.Errorf("done gate_event = %q, missing %q", content, want)
+		}
+	}
+}
+
+// TestDoneScript_NoWorktreeDoesNotRecordGateEvent (VG-5): a task without a
+// worktree never had a done-gate interaction, so it records no pass event.
+func TestDoneScript_NoWorktreeDoesNotRecordGateEvent(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not installed")
+	}
+	if _, err := exec.LookPath("psql"); err != nil {
+		t.Skip("psql not installed (the pane completion route shells out to it)")
+	}
+	pool, dsn := testPoolDSN(t)
+	script, err := filepath.Abs("../../scripts/maquinista-done")
+	if err != nil {
+		t.Fatal(err)
+	}
+	execOK(t, pool, `
+		INSERT INTO tasks (id, title, status, claimed_by, metadata, attempt, max_attempts)
+		VALUES ('ds-no-wt', 'done script no worktree', 'claimed', 'caller-no-wt',
+		        '{"ticket_issue_id":"uuid-ds-no-wt"}'::jsonb, 1, 3)
+	`)
+	if err := runDoneScript(t, script, dsn, "ds-no-wt", "caller-no-wt", "true"); err != nil {
+		t.Fatalf("no-worktree done: %v", err)
+	}
+	var events int
+	if err := pool.QueryRow(context.Background(), `
+		SELECT COUNT(*) FROM task_context WHERE task_id='ds-no-wt' AND kind='gate_event'
+	`).Scan(&events); err != nil {
+		t.Fatal(err)
+	}
+	if events != 0 {
+		t.Fatalf("gate_event rows = %d, want 0 without a worktree", events)
+	}
+}
+
+// TestDoneScript_StaleRefusalDoesNotRecordPass (VG-5): a stale would_refuse
+// invocation is a no-op; it must not fall through and record a pass. The live
+// refusal's event remains the only one.
+func TestDoneScript_StaleRefusalDoesNotRecordPass(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not installed")
+	}
+	if _, err := exec.LookPath("psql"); err != nil {
+		t.Skip("psql not installed (the pane completion route shells out to it)")
+	}
+	pool, dsn := testPoolDSN(t)
+	script, err := filepath.Abs("../../scripts/maquinista-done")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wt := vg1SeedDoneScriptTask(t, pool, "ds-stale-refuse", "caller-stale-refuse")
+	if err := os.WriteFile(filepath.Join(wt, "tracked.txt"), []byte("dirty\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err = runDoneScript(t, script, dsn, "ds-stale-refuse", "caller-stale-refuse", "true")
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+		t.Fatalf("live dirty done = %v, want exit 1 refusal", err)
+	}
+	// The task advanced to another owner; this replay is stale.
+	execOK(t, pool, `UPDATE tasks SET claimed_by='next-owner' WHERE id='ds-stale-refuse'`)
+	if err := runDoneScript(t, script, dsn, "ds-stale-refuse", "caller-stale-refuse", "true"); err != nil {
+		t.Fatalf("stale replay: %v", err)
+	}
+	var events, passes int
+	if err := pool.QueryRow(context.Background(), `
+		SELECT COUNT(*) FROM task_context WHERE task_id='ds-stale-refuse' AND kind='gate_event'
+	`).Scan(&events); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(context.Background(), `
+		SELECT COUNT(*) FROM task_context
+		WHERE task_id='ds-stale-refuse' AND kind='gate_event' AND content LIKE '%"outcome":"pass"%'
+	`).Scan(&passes); err != nil {
+		t.Fatal(err)
+	}
+	if events != 1 || passes != 0 {
+		t.Fatalf("gate_event rows = %d (pass=%d), want only the live refusal", events, passes)
+	}
+}

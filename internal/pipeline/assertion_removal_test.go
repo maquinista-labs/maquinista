@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/maquinista-labs/maquinista/internal/db"
+	"github.com/maquinista-labs/maquinista/internal/telemetry"
 	"github.com/maquinista-labs/maquinista/internal/verification"
 )
 
@@ -327,5 +328,124 @@ func TestProcessMergeGH_AssertionRemovalNoteUsesGatedSHAAfterRebase(t *testing.T
 	}
 	if note.SHA != gated {
 		t.Errorf("note SHA = %q, want gated %q", note.SHA, gated)
+	}
+}
+
+// TestHumanClear_OnlyRecordsActiveRemovalFinding (VG-5): a routine human
+// approve of a head with no assertion-removal note must not manufacture a
+// VG-4 clear row or bypass event. Once a note exists for that head, the same
+// approval records the clear and its telemetry.
+func TestHumanClear_OnlyRecordsActiveRemovalFinding(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	repo := initGateRepo(t, map[string]string{"go.mod": gateGoMod, "main.go": gateMain})
+	sha := gitRun(t, repo, "rev-parse", "HEAD")
+	const taskID = "vg4routine"
+	execOK(t, pool, `
+		INSERT INTO tasks (id, title, status, worktree_path, metadata)
+		VALUES ($1, 'vg4 routine', 'ready_to_merge', $2, '{"ticket_issue_id":"uuid-vg4n"}'::jsonb)
+	`, taskID, repo)
+
+	recordHumanAssertionRemovalClear(ctx, pool, taskID, "operator", "human approved the removed witnesses")
+	if assertionRemovalCleared(ctx, pool, taskID, sha) {
+		t.Fatal("routine approval with no removal note created a clear")
+	}
+	var events int
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*) FROM task_context WHERE task_id = $1 AND kind = 'gate_event'
+	`, taskID).Scan(&events); err != nil {
+		t.Fatal(err)
+	}
+	if events != 0 {
+		t.Fatalf("gate_event rows = %d, want 0 for a routine approval", events)
+	}
+
+	note := assertionRemovalNote{
+		Kind: assertionRemovalNoteKind,
+		SHA:  sha,
+		Removed: []verification.PatternHit{{
+			Rule: "D4", File: "foo_test.go", Line: 7,
+			Text: "assert.Equal(t, want, got)",
+		}},
+	}
+	if err := insertAssertionRemovalNote(ctx, pool, taskID, note); err != nil {
+		t.Fatalf("insert note: %v", err)
+	}
+	recordHumanAssertionRemovalClear(ctx, pool, taskID, "operator", "human approved the removed witnesses")
+	if !assertionRemovalCleared(ctx, pool, taskID, sha) {
+		t.Fatal("approval did not clear the active removal finding")
+	}
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*) FROM task_context WHERE task_id = $1 AND kind = 'gate_event'
+	`, taskID).Scan(&events); err != nil {
+		t.Fatal(err)
+	}
+	if events != 1 {
+		t.Fatalf("gate_event rows = %d, want 1 clear event for the active finding", events)
+	}
+}
+
+// TestProcessMergeGH_PreApprovalClearRecordsBypass (VG-5): a human can approve
+// ready_to_merge before any D4 block exists. The approval is carried to the
+// gated SHA and lets the merge proceed, but there is no removal note for the
+// clear-time recorder to key on. The clear must still be recorded when the
+// merge actually bypasses the gate, or the report undercounts VG-4 bypasses.
+func TestProcessMergeGH_PreApprovalClearRecordsBypass(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	stubGateCmds(t)
+	admin, worktree := initRemoteTrio(t, "d4preapprove")
+
+	gitCommitFile(t, admin, "go.mod", gateGoMod)
+	gitCommitFile(t, admin, "main.go", gateMain)
+	gitCommitFile(t, admin, "witness_test.go", gateWitnessTest)
+	gitRun(t, admin, "push", "origin", "main")
+
+	gitRun(t, worktree, "fetch", "origin")
+	gitRun(t, worktree, "merge", "--no-edit", "origin/main")
+	gitCommitFile(t, worktree, "witness_test.go", gateWitnessRemovedTest)
+	gitRun(t, worktree, "push", "origin", "HEAD")
+	approvedSHA := gitRun(t, worktree, "rev-parse", "HEAD")
+
+	entry := seedReadyTask(t, pool, worktree)
+	if err := insertAssertionRemovalApproval(ctx, pool, entry.TaskID, approvedSHA, "operator"); err != nil {
+		t.Fatalf("insert approval: %v", err)
+	}
+	// No D4 note exists yet: the human approved before the gate blocked.
+	if _, err := latestAssertionRemovalNote(ctx, pool, entry.TaskID, approvedSHA); err == nil {
+		t.Fatal("fixture unexpectedly has a D4 note before the gate")
+	}
+
+	gh := &fakeGh{checks: ChecksGreen}
+	cfg := MergeConfig{Mode: MergeModeGH, AutoMerge: true, Gh: gh}
+	if err := ProcessMergeGH(ctx, pool, cfg, &fakeProvider{}, "team-1", entry); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := taskCol(t, pool, entry.TaskID, "status"); got != "done" {
+		t.Fatalf("status = %q, want done (the carried approval must unblock the merge)", got)
+	}
+	if gh.mergeCalls != 1 {
+		t.Fatalf("gh merge calls = %d, want 1", gh.mergeCalls)
+	}
+	var content string
+	if err := pool.QueryRow(ctx, `
+		SELECT content FROM task_context
+		WHERE task_id = $1 AND kind = 'gate_event'
+		  AND content LIKE '%"gate":"' || $2 || '"%'
+		  AND content LIKE '%"outcome":"' || $3 || '"%'
+		  AND content LIKE '%"sha":"' || $4 || '"%'
+		ORDER BY id DESC LIMIT 1
+	`, entry.TaskID, assertionRemovalGateStep, telemetry.OutcomeClear, approvedSHA).Scan(&content); err != nil {
+		t.Fatalf("no VG-4 clear event for the bypassed gated SHA: %v", err)
+	}
+	for _, want := range []string{
+		`"gate":"` + assertionRemovalGateStep + `"`,
+		`"outcome":"` + telemetry.OutcomeClear + `"`,
+		`"sha":"` + approvedSHA + `"`,
+	} {
+		if !strings.Contains(content, want) {
+			t.Errorf("clear gate_event = %q, missing %q", content, want)
+		}
 	}
 }

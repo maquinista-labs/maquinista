@@ -15,6 +15,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/maquinista-labs/maquinista/internal/telemetry"
 	"github.com/maquinista-labs/maquinista/internal/verification"
 )
 
@@ -86,8 +87,9 @@ func DoneVerdictForTask(ctx context.Context, pool *pgxpool.Pool, taskID string) 
 // doneGateForClaim evaluates D1 only when the done attempt targets the live
 // claim. A replay/stale envelope whose claim already moved must keep the
 // existing no-op semantics instead of being refused for a tree it no longer
-// owns. Returns the bypass verdict (for the silent-success ledger) when the
-// branch already carries the work.
+// owns. Returns the live verdict so MarkDone can write the pass/bypass event
+// after the guarded transition commits; a refusal has no transition, so its
+// event is recorded here.
 func doneGateForClaim(ctx context.Context, pool *pgxpool.Pool, taskID, agentID string) (*DoneRefusedError, *verification.DoneVerdict) {
 	var claimedBy *string
 	if err := pool.QueryRow(ctx, `
@@ -105,6 +107,10 @@ func doneGateForClaim(ctx context.Context, pool *pgxpool.Pool, taskID, agentID s
 	}
 	switch v.Verdict {
 	case verification.DoneWouldRefuse:
+		// A refusal is a live gate interaction but leaves no transition: write
+		// its event here. Pass/bypass events wait for MarkDone's guarded UPDATE
+		// so a lost claim race or rolled-back tx cannot record a phantom event.
+		recordDoneGateEvent(ctx, pool, taskID, agentID, v)
 		if _, err := pool.Exec(ctx, `
 			INSERT INTO task_context (task_id, agent_id, kind, content)
 			VALUES ($1, $2, 'done_refused', $3)
@@ -112,10 +118,32 @@ func doneGateForClaim(ctx context.Context, pool *pgxpool.Pool, taskID, agentID s
 			log.Printf("verification: done refusal context %s: %v", taskID, err)
 		}
 		return &DoneRefusedError{Worktree: v.Worktree, DirtyFiles: v.DirtyFiles}, nil
-	case verification.DoneBypassed:
-		return nil, &v
 	default:
-		return nil, nil
+		return nil, &v
+	}
+}
+
+// recordDoneGateEvent appends the VG-5 gate_event row for a live done-gate
+// evaluation. Best-effort, like ShadowDoneCheck: instrumentation must never
+// turn a clean done into a refusal, and a pass/bypass row is only written
+// after the guarded done transition has committed.
+func recordDoneGateEvent(ctx context.Context, pool *pgxpool.Pool, taskID, agentID string, v verification.DoneVerdict) {
+	ev := telemetry.Event{Gate: telemetry.GateDone, SHA: v.WorktreeHead}
+	switch {
+	case v.Err != "":
+		ev.Outcome = telemetry.OutcomeError
+		ev.Detail = v.Err
+	case v.Verdict == verification.DoneWouldRefuse:
+		ev.Outcome = telemetry.OutcomeRefuse
+		ev.Detail = "dirty_files=" + strings.Join(v.DirtyFiles, ";")
+	case v.Verdict == verification.DoneBypassed:
+		ev.Outcome = telemetry.OutcomeBypass
+		ev.Detail = v.Bypass
+	default:
+		ev.Outcome = telemetry.OutcomePass
+	}
+	if err := telemetry.Record(ctx, pool, taskID, agentID, ev); err != nil {
+		log.Printf("verification: gate telemetry %s done/%s: %v", taskID, ev.Outcome, err)
 	}
 }
 

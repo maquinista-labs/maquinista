@@ -437,6 +437,11 @@ func TestVG1_HandleLine_Done_CleanTreePasses(t *testing.T) {
 	if contextRows(t, pool, "mtask-clean", "done_refused") != 0 {
 		t.Fatal("clean tree must not record a done refusal")
 	}
+	// ADR-0031 VG-5: the clean gate interaction is counted too, not only the
+	// refusals — the report needs a denominator.
+	if contextRows(t, pool, "mtask-clean", "gate_event") != 1 {
+		t.Fatal("want one done gate_event row for the clean interaction")
+	}
 }
 
 // TestHandleLine_Done_TrackedDirtyRefused — ADR-0031 VG-1 D1: a tracked-dirty

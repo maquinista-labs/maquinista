@@ -25,6 +25,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/maquinista-labs/maquinista/internal/db"
 	"github.com/maquinista-labs/maquinista/internal/git"
+	"github.com/maquinista-labs/maquinista/internal/telemetry"
 	"github.com/maquinista-labs/maquinista/internal/verification"
 )
 
@@ -246,7 +247,7 @@ func insertAssertionRemovalClear(ctx context.Context, pool *pgxpool.Pool, taskID
 	if err != nil {
 		return err
 	}
-	_, err = pool.Exec(ctx, `
+	tag, err := pool.Exec(ctx, `
 		INSERT INTO task_context (task_id, agent_id, kind, content)
 		SELECT $1, $4, $2, $3
 		WHERE NOT EXISTS (
@@ -254,7 +255,53 @@ func insertAssertionRemovalClear(ctx context.Context, pool *pgxpool.Pool, taskID
 			WHERE task_id = $1 AND kind = $2 AND content LIKE '%"sha":"' || $5 || '"%'
 		)
 	`, taskID, assertionRemovalClearKind, string(raw), actor, sha)
-	return err
+	if err != nil {
+		return err
+	}
+	// ADR-0031 VG-5: a newly recorded clear is a bypass-shaped outcome — the
+	// gate detected removed witnesses but an explicit reviewer/human clear
+	// let the commit through. A deduped insert (RowsAffected 0) is not a new
+	// interaction and records no extra event. A clear with no active removal
+	// note for this SHA resolves no finding (e.g. a routine human approval),
+	// so it must not inflate the VG-4 bypass counter; the merge path records
+	// the bypass when that clear actually lets a D4 hit through.
+	if tag.RowsAffected() > 0 {
+		if _, nerr := latestAssertionRemovalNote(ctx, pool, taskID, sha); nerr == nil {
+			recordAssertionRemovalClearEvent(ctx, pool, taskID, actor, sha, reason)
+		}
+	}
+	return nil
+}
+
+// recordAssertionRemovalClearEvent writes the VG-5 clear event once per
+// task/SHA, whether it is discovered at clear time (an active note exists) or
+// at merge time (a human approved before the D4 block existed). The clear
+// still has to let an actual D4 hit through to count as a bypass: a routine
+// approval records no event here.
+func recordAssertionRemovalClearEvent(ctx context.Context, pool *pgxpool.Pool, taskID, actor, sha, detail string) {
+	if strings.TrimSpace(sha) == "" {
+		return
+	}
+	var exists bool
+	if err := pool.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM task_context
+			WHERE task_id = $1 AND kind = 'gate_event'
+			  AND content LIKE '%"gate":"' || $2 || '"%'
+			  AND content LIKE '%"outcome":"' || $3 || '"%'
+			  AND content LIKE '%"sha":"' || $4 || '"%'
+		)
+	`, taskID, assertionRemovalGateStep, telemetry.OutcomeClear, sha).Scan(&exists); err != nil {
+		log.Printf("pipeline: assertion-removal clear event lookup %s: %v", taskID, err)
+		return
+	}
+	if exists {
+		return
+	}
+	recordGateEvent(ctx, pool, taskID, actor, telemetry.Event{
+		Gate: assertionRemovalGateStep, Outcome: telemetry.OutcomeClear, SHA: sha,
+		Detail: detail,
+	})
 }
 
 // recordReviewerAssertionRemovalClear records a reviewer's explicit approve
@@ -289,12 +336,16 @@ func recordHumanAssertionRemovalClear(ctx context.Context, pool *pgxpool.Pool, t
 	wt, err := taskWorktreePath(ctx, pool, taskID)
 	if err == nil && wt != "" {
 		if sha := verification.WorktreeHead(wt); sha != "" {
-			shas = append(shas, sha)
 			// Bind this human approval to the accepted head. The gate may see
 			// a rebased/merge-up SHA later, but it only carries this approval
 			// forward when that tree introduces no new witness removals.
 			if err := insertAssertionRemovalApproval(ctx, pool, taskID, sha, actor); err != nil {
 				log.Printf("pipeline: human approval head %s: %v", taskID, err)
+			}
+			// A routine approval of a head with no removal finding is not a
+			// VG-4 clear: only an active note for this SHA needs clearing.
+			if _, nerr := latestAssertionRemovalNote(ctx, pool, taskID, sha); nerr == nil {
+				shas = append(shas, sha)
 			}
 		}
 	}
@@ -309,7 +360,12 @@ func recordHumanAssertionRemovalClear(ctx context.Context, pool *pgxpool.Pool, t
 			shas = append(shas, note.SHA)
 		}
 	}
+	seen := make(map[string]struct{}, len(shas))
 	for _, sha := range shas {
+		if _, ok := seen[sha]; ok {
+			continue
+		}
+		seen[sha] = struct{}{}
 		if err := insertAssertionRemovalClear(ctx, pool, taskID, sha, actor, reason); err != nil {
 			log.Printf("pipeline: human assertion-removal clear %s: %v", taskID, err)
 			continue
