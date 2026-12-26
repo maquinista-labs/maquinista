@@ -315,8 +315,8 @@ follow-ups, not part of this PR.
 ## Shelf contracts and daily triage (G9)
 
 Admission reads machine facts — the queue-class label, the board priority,
-ADR-0023's readiness/repeat/capacity gates, and (once G2 lands) the native
-blocked-by relation. It cannot read intent. Each shelf therefore carries an
+ADR-0023's readiness/repeat/capacity gates, and the native blocked-by relation
+(ADR-0033 / G2). It cannot read intent. Each shelf therefore carries an
 explicit contract; a card's shelf is a triage decision, never an accident.
 The target state "Backlog → In Progress with no human push" holds **only**
 for the shelves marked admitted below — a priority value never carries queue
@@ -374,7 +374,7 @@ unmade decision.
   does not duplicate the eligibility rule.
 - p4 is a decision, not neglect: a card only sits there because triage
   judged it not worth a slot now. Moving it out is a triage action (or the
-  relation becoming Done, once G2 is live), never an admission surprise.
+  relation becoming Done, ADR-0033 / G2), never an admission surprise.
 
 The cadence stays the existing daily triage job (`maq-backlog-daily` / skill
 `maquinista-backlog-triage`, ADR-0023 §Layer 4); this section is the standing
