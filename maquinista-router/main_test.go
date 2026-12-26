@@ -386,6 +386,21 @@ func TestSessionEndpointReportsExpiryAndLogoutDropsCookie(t *testing.T) {
 	}
 }
 
+func TestLogoutRequiresPost(t *testing.T) {
+	cfg := testConfig("http://127.0.0.1:1")
+	cfg.AuthMode = "password"
+	cfg.Operators = map[string]Operator{
+		"operator": {Username: "operator", Password: "pw"},
+	}
+	handler := newHandler(cfg)
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/auth/logout", nil))
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET logout status = %d; want 405", rec.Code)
+	}
+}
+
 func TestHostedArtifactsProxyBypassesOperatorAuth(t *testing.T) {
 	var gotPath, gotAuth string
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
