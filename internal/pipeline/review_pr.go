@@ -262,6 +262,15 @@ func buildReviewPrompt(ctx context.Context, pool *pgxpool.Pool, g GhRunner, task
 	if salvage != "" {
 		body += "\n\n" + renderSalvagedFindings(salvageAgent, salvage)
 	}
+	// ADR-0031 D4 (VG-4): the assertion-removal tripwire's structured note
+	// names the deleted witnesses the merge gate blocked on. The reviewer's
+	// explicit approve records the clear for this commit; without one the
+	// merge stays blocked.
+	if wt != "" {
+		if section := assertionRemovalPromptSection(ctx, pool, taskID, wt); section != "" {
+			body += "\n\n" + section
+		}
+	}
 	// ADR-0016 R-08: the run-log row joins the reviewer's context — same
 	// channel as the task_context sections (criteria, salvage, human
 	// comments). A task re-entering review after a completed cycle ships

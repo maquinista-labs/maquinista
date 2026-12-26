@@ -163,6 +163,9 @@ func ValidateDAG(ctx context.Context, pool *pgxpool.Pool) error {
 // git.NothingDeliveredError; idempotent re-sets bypass the check (the
 // transition already happened).
 func SetPRUrl(ctx context.Context, pool *pgxpool.Pool, taskID, url string) error {
+	if err := db.ValidatePRURLNumber(url); err != nil {
+		return fmt.Errorf("set pr url: %w", err)
+	}
 	var title, status string
 	var prURL, prState, worktree *string
 	err := pool.QueryRow(ctx, `

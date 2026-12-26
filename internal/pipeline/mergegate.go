@@ -38,6 +38,20 @@ package pipeline
 // `gate: "none"` is an explicit operator-authored opt-out that logs at
 // claim AND at merge, never a deployment-wide switch. An undeclared
 // non-Go worktree keeps the vacuous pass — now with a loud log.
+// Leg 4 (pseudo-assertion tripwire, ADR-0031 VG-3): build+test green says the
+// suite RUNS, not that it asserts anything. A test that reads a file and never
+// compares the content (the paper's "read-only pseudo-assertion") passes the
+// test leg while witnessing nothing. The leg scans the branch diff's test
+// files with the high-precision D3a/D3b patterns from internal/verification
+// and blocks into a fixer round with the matched lines. It is a DENYLIST: a
+// clean scan is never proof the tests are meaningful, and near-misses are
+// logged as review evidence only (the paper's unsound hard gate got its tests
+// rewritten 4/4 — precision over recall, never a proof of honesty).
+// Leg 5 (assertion-removal tripwire, ADR-0031 VG-4): a round can evade the
+// D3 denylist by deleting the witness instead of faking it. The leg compares
+// removed vs added assertion/test witness lines in the branch diff, records a
+// structured reviewer note naming the removed lines, and blocks until a
+// reviewer/human explicitly clears that commit.
 
 import (
 	"context"
@@ -60,6 +74,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/maquinista-labs/maquinista/internal/db"
 	"github.com/maquinista-labs/maquinista/internal/git"
+	"github.com/maquinista-labs/maquinista/internal/telemetry"
+	"github.com/maquinista-labs/maquinista/internal/verification"
 )
 
 const (
@@ -130,9 +146,10 @@ const (
 	// gates on 2026-10-06 reported 20 lines of noise and buried the actual
 	// `--- FAIL` blocks under the ellipsis).
 	maxBuildErrLines = 20
-	// maxGateFixRounds bounds how many gate failures (build or test legs)
-	// a single task may burn before it stops looping through the fixer and
-	// parks needs-human. The count includes the failure just recorded, so
+	// maxGateFixRounds bounds how many gate failures (build, test, or
+	// pseudo-assertion legs) a single task may burn before it stops looping
+	// through the fixer and parks needs-human. The count includes the failure
+	// just recorded, so
 	// failures 1..N-1 route the task back to changes_requested (fresh
 	// fixer → reviewer → queue again) and failure N parks it
 	// pending_approval — the runaway guard for a break the fixer cannot
@@ -169,10 +186,12 @@ const (
 // testGateTimeout.
 var testGateCmd = []string{"go", "test", "-p", "1", "-timeout", "25m"}
 
-// buildGateStep / testGateStep name the two legs in payloads and logs.
+// buildGateStep / testGateStep / pseudoAssertionGateStep /
+// assertionRemovalGateStep name the legs in payloads and logs.
 const (
-	buildGateStep = "build"
-	testGateStep  = "test"
+	buildGateStep           = "build"
+	testGateStep            = "test"
+	pseudoAssertionGateStep = "pseudo-assertion"
 )
 
 // buildGateCmd is the compile command the gate runs inside the materialized
@@ -447,11 +466,36 @@ func gateRegisteredPathIsLeak(path, cwd string, prefixes ...string) bool {
 	}
 }
 
-// runMergeGate runs both legs in order — compile, then tests on the touched
-// packages. step/gateCmd/output identify the FAILING leg for the needs-human
-// payload (step ∈ {build, test}); err is infrastructure trouble (the caller
-// fails the queue entry — nothing merges, a re-approve retries).
+// runMergeGate runs the legs in order — compile, then tests on the touched
+// packages, then the VG-3 pseudo-assertion scan (ADR-0031 D3), then the
+// VG-4 assertion-removal scan (ADR-0031 D4).
+// step/gateCmd/output identify the FAILING leg for the needs-human payload
+// (step ∈ {build, test, pseudo-assertion, assertion-removal}); err is
+// infrastructure trouble (the caller fails the queue entry — nothing merges,
+// a re-approve retries).
 func runMergeGate(ctx context.Context, worktreeDir, ref, baseRef string) (passed bool, step, gateCmd, output string, err error) {
+	return runMergeGateTracked(ctx, worktreeDir, ref, baseRef, nil)
+}
+
+// runMergeGateTracked is runMergeGate plus a per-leg outcome callback
+// (ADR-0031 VG-5). The merge flow passes a recorder that appends each gate
+// interaction to task_context; direct callers (tests, replay) pass nil and
+// keep the pure gate semantics. Every leg that RUNS records pass/reject/error
+// — a leg after the failing one never ran and therefore records nothing.
+func runMergeGateTracked(ctx context.Context, worktreeDir, ref, baseRef string, record func(step, outcome string)) (passed bool, step, gateCmd, output string, err error) {
+	note := func(step string, ok bool, runErr error) {
+		if record == nil {
+			return
+		}
+		switch {
+		case runErr != nil:
+			record(step, telemetry.OutcomeError)
+		case ok:
+			record(step, telemetry.OutcomePass)
+		default:
+			record(step, telemetry.OutcomeReject)
+		}
+	}
 	profile, repoRoot := gateProfileForWorktree(worktreeDir)
 	if profile == GateProfileNone {
 		// ADR-0016 decision 3 (R-04): the operator explicitly opted this repo
@@ -462,11 +506,26 @@ func runMergeGate(ctx context.Context, worktreeDir, ref, baseRef string) (passed
 		return true, "", "", "", nil
 	}
 	ok, cmd, out, err := runBuildGate(ctx, worktreeDir, ref)
+	note(buildGateStep, ok, err)
 	if err != nil || !ok {
 		return ok, buildGateStep, cmd, out, err
 	}
 	ok, cmd, out, err = runTestGate(ctx, worktreeDir, ref, baseRef)
-	return ok, testGateStep, cmd, out, err
+	note(testGateStep, ok, err)
+	if err != nil || !ok {
+		return ok, testGateStep, cmd, out, err
+	}
+	ok, cmd, out, err = runPseudoAssertionGate(worktreeDir, ref, baseRef)
+	note(pseudoAssertionGateStep, ok, err)
+	if err != nil || !ok {
+		return ok, pseudoAssertionGateStep, cmd, out, err
+	}
+	// VG-4 (ADR-0031 D4): removing the test witness is louder than faking it.
+	// runAssertionRemovalGate is pure; the merge flow consults the explicit
+	// clear ledger for this commit before treating a hit as a rejection.
+	ok, cmd, out, err = runAssertionRemovalGate(worktreeDir, ref, baseRef)
+	note(assertionRemovalGateStep, ok, err)
+	return ok, assertionRemovalGateStep, cmd, out, err
 }
 
 // goModuleRoots lists the Go module roots the materialized tree holds: "."
@@ -648,6 +707,40 @@ func runTestGate(ctx context.Context, worktreeDir, ref, baseRef string) (passed 
 		return false, gateCmd, out, nil
 	}
 	return true, gateCmd, "", nil
+}
+
+// runPseudoAssertionGate is the VG-3 denylist leg (ADR-0031 D3): it scans
+// the branch diff's test files for the high-precision pseudo-assertion
+// patterns from internal/verification (a file read never compared, an
+// assertion with no expected-vs-got operands). A hit blocks the merge into a
+// fixer round with the matched file:line lines in the payload. Near-misses
+// are logged as review evidence and never block: the detector is a denylist,
+// not proof that the remaining tests are meaningful. D4 (assertion removal)
+// is deliberately not part of this leg — that is VG-4.
+func runPseudoAssertionGate(worktreeDir, ref, baseRef string) (passed bool, gateCmd, output string, err error) {
+	mb, err := git.MergeBase(worktreeDir, baseRef, ref)
+	if err != nil {
+		return false, "", "", fmt.Errorf("pseudo-assertion gate: merge-base %s…%s: %w", baseRef, ref, err)
+	}
+	// Wide context: the detector looks up to 20 lines ahead for a comparison,
+	// and a read added next to an unchanged comparison must not look unverified.
+	diff, err := git.DiffUnified(worktreeDir, mb, ref, 20)
+	if err != nil {
+		return false, "", "", fmt.Errorf("pseudo-assertion gate: diff %s…%s: %w", mb, ref, err)
+	}
+	scan := verification.ScanPseudoAssertions(diff)
+	for _, nm := range scan.NearMisses {
+		log.Printf("pipeline: pseudo-assertion gate: near-miss (evidence only, not blocking) %s:%d [%s] %s — %s",
+			nm.File, nm.Line, nm.Rule, nm.Detail, nm.Text)
+	}
+	if len(scan.Hits) == 0 {
+		return true, "", "", nil
+	}
+	lines := make([]string, 0, len(scan.Hits))
+	for _, h := range scan.Hits {
+		lines = append(lines, fmt.Sprintf("%s:%d: [%s] %s — %s", h.File, h.Line, h.Rule, h.Detail, h.Text))
+	}
+	return false, "pseudo-assertion scan", trimLines(strings.Join(lines, "\n"), maxBuildErrLines), nil
 }
 
 // runInModule execs one toolchain invocation inside module mod of the
@@ -1024,9 +1117,19 @@ func gateEnv(tmpDir string) []string {
 func parkGateFailure(ctx context.Context, pool *pgxpool.Pool, fan parkFanout, taskID string, entry *db.MergeQueueEntry, step, gateCmd, output string) error {
 	cause, outLabel, stepHead := "does not compile",
 		fmt.Sprintf("Compiler output (first %d lines)", maxBuildErrLines), "Build"
-	if step == testGateStep {
+	switch step {
+	case testGateStep:
 		cause, outLabel, stepHead = "fails",
 			fmt.Sprintf("Test failure digest (%d lines)", maxBuildErrLines), "Test"
+	case pseudoAssertionGateStep:
+		cause, outLabel, stepHead = "contains a read-only pseudo-assertion",
+			fmt.Sprintf("Matched lines (%d lines)", maxBuildErrLines), "Pseudo-assertion"
+	case assertionRemovalGateStep:
+		cause, outLabel, stepHead = "deletes assertion/test witnesses without equivalent added coverage",
+			fmt.Sprintf("Removed witnesses (%d lines)", maxBuildErrLines), "Assertion removal"
+		// D4 attaches a structured reviewer note naming the removed lines and
+		// blocks until a reviewer/human clear is recorded for this commit.
+		recordAssertionRemovalGateNote(ctx, pool, taskID, entry, output)
 	}
 	// The queue row is the first place an operator looks, and the only
 	// durable record of WHY this branch was refused: the header alone made
@@ -1056,6 +1159,12 @@ func parkGateFailure(ctx context.Context, pool *pgxpool.Pool, fan parkFanout, ta
 	// ago, and made re-approval a no-op against an already-spent counter.
 	var landed string
 	var failed int
+	// VG-4 is a review gate: the reviewer must see the structured removal
+	// note and explicitly approve or reject the deletions. The other legs
+	// route straight to the fixer; a D4 hit re-enters review instead (a
+	// reviewer approve clears the removal, request_changes re-arms the
+	// fixer through the normal verdict path).
+	reviewRoute := step == assertionRemovalGateStep
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("pipeline: routing %s after %s gate: %w", taskID, step, err)
@@ -1077,12 +1186,13 @@ func parkGateFailure(ctx context.Context, pool *pgxpool.Pool, fan parkFanout, ta
 			        OR (NULLIF(h.sha, '') IS NULL AND COALESCE(f.commit_sha, '') = ''))
 		)
 		UPDATE tasks SET status = CASE
+			WHEN $4::bool THEN 'review'
 			WHEN failures.n >= $2 THEN 'pending_approval'
 			ELSE 'changes_requested' END
 		FROM failures
 		WHERE tasks.id = $1 AND tasks.status = 'ready_to_merge'
 		RETURNING tasks.status, failures.n
-	`, taskID, maxGateFixRounds, entry.ID).Scan(&landed, &failed)
+	`, taskID, maxGateFixRounds, entry.ID, reviewRoute).Scan(&landed, &failed)
 	if err != nil {
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return fmt.Errorf("pipeline: routing %s after %s gate: %w", taskID, step, err)
@@ -1097,6 +1207,25 @@ func parkGateFailure(ctx context.Context, pool *pgxpool.Pool, fan parkFanout, ta
 		VALUES ($1, 'merger', 'observation', $2)
 	`, taskID, obs); err != nil {
 		return fmt.Errorf("pipeline: recording %s gate observation for %s: %w", step, taskID, err)
+	}
+	// ADR-0031 VG-5: record the routing outcome. A changes_requested landing
+	// is a fixer retry (the cycling signal); a pending_approval landing is the
+	// cap park; a D4 hit lands in review so the reviewer, not a fixer, handles
+	// the deletion. The event is written after the transition commits: a
+	// telemetry insert failure inside the tx would abort it and strand the
+	// state machine, and telemetry must never make a transition fail.
+	routeOutcome := telemetry.OutcomeReject
+	switch landed {
+	case "changes_requested":
+		routeOutcome = telemetry.OutcomeRetry
+	case "pending_approval":
+		routeOutcome = telemetry.OutcomePark
+	case "review":
+		routeOutcome = telemetry.OutcomeReview
+	}
+	gateSHA := ""
+	if entry.CommitSHA != nil {
+		gateSHA = strings.TrimSpace(*entry.CommitSHA)
 	}
 	if landed == "changes_requested" {
 		// The re-open IS a request_changes verdict — record it as one (the
@@ -1114,8 +1243,15 @@ func parkGateFailure(ctx context.Context, pool *pgxpool.Pool, fan parkFanout, ta
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("pipeline: routing %s after %s gate: %w", taskID, step, err)
 	}
+	recordGateEvent(ctx, pool, taskID, "merger", telemetry.Event{
+		Gate: step, Outcome: routeOutcome, SHA: gateSHA, Attempt: failed,
+		Detail: cause,
+	})
 	next := fmt.Sprintf("Sending it back to the fixer (attempt %d of %d): a fix gets pushed, review re-runs, and the gate tries again. No action needed.",
 		failed, maxGateFixRounds)
+	if reviewRoute {
+		next = "Sending it to a reviewer with the structured removal note: an explicit reviewer approve clears the removal, while a request_changes re-arms the fixer. No action needed."
+	}
 	if landed == "pending_approval" {
 		next = fmt.Sprintf("Parked for you after %d gate failures. Fix and re-push, then approve to retry the merge (reply `approve` here, comment `approve` on the ticket issue, or run `maquinista approve %s`).", failed, shortTaskID(taskID))
 	}

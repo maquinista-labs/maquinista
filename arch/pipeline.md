@@ -555,14 +555,31 @@ guarded transition and still record the VG-2 telemetry row
   head) and a `kind='verdict'` row records the `silent_success` reason. No
   refusal, no nudge.
 
-Episode start is the task claim, or the newer `fix` context row. D3/D4
-remain log-only: `maquinista verify replay` re-runs the pseudo-assertion /
-assertion-removal patterns over the last N merged PR diffs (`gh pr list
---state merged` + `gh pr diff`), and `maquinista verify summary` prints the
-weekly D1 counters, names each `would_refuse` task with its dirty files,
-and lists per-hit `file:line` D3/D4 candidates for human precision review.
-Only the sound D1 gate blocks anything; D3/D4 still never block a PR or a
-merge.
+Episode start is the task claim, or the newer `fix` context row. D3 and D4
+both block at the merge gate (VG-3 + VG-4, below); `maquinista verify replay`
+re-runs the pseudo-assertion / assertion-removal patterns over the last N
+merged PR diffs (`gh pr list --state merged` + `gh pr diff`), and `maquinista
+verify summary` prints the weekly D1 counters, names each `would_refuse` task
+with its dirty files, and lists per-hit `file:line` D3/D4 candidates for human
+precision review.
+
+**Evasion telemetry (ADR-0031 VG-5).** Every gate interaction writes one
+`task_context` `kind='gate_event'` row (JSON `{gate,outcome,sha,attempt}`)
+— done clean/refuse/bypass from both done sinks, each merge-gate leg's
+pass/reject/error, the routing outcome (`retry` when a rejection re-opens the
+task for a fixer, `park` at the round cap, `review` for a VG-4 note), and
+explicit VG-4 clears. Events are written at the interaction they describe but
+are deliberately best-effort, not transactional with the state transition:
+merge-leg pass events follow the already-pure scan, a VG-4 clear is recorded
+when it resolves a note or when the merge actually proceeds over the D4 hit,
+the routing event (`retry`/`park`/`review`) runs after its transition commits,
+and the Go done pass/bypass event runs after the guarded done UPDATE commits
+(so a lost claim race or rolled-back transaction records nothing); the pane
+done route puts its pass event in the flipped CTE. No daemon and no new
+state-machine edge: the counters ride the existing ledger. `maquinista verify
+evasion --days N` aggregates them into per-gate outcome counts and the ADR revisit rates — assertion removals, same-gate fixer
+retries, and bypasses (VG-1 silent-success + VG-4 clears) — plus a per-task
+retry list that names cycling candidates.
 
 **Pre-review compile gate (MAQ-362).** Before the spawn pass, a host gate
 proves the review candidate's fetched branch tip compiles — the guest
@@ -627,11 +644,19 @@ live reviewer agent:
   verified in the worktree's object store after `git fetch origin`, and the
   checkout is reset (`git reset --hard <sha>`). A leg that cannot be synced
   (gh/git failure, missing object, reset failure) is refused for that tick
-  and retried on the next; it never judges an unknown tree. The synced SHA
+  and counted against the bounded retry ledger; it never judges an unknown
+  tree. The synced SHA
   is recorded as a per-agent `task_context` row (kind `pr_head`) so the
   verdict comment quotes the exact head that was reviewed. Fixture paths,
   runners without the optional surface, and tasks without a PR keep the
   legacy no-sync path.
+- **poisoned-PR heal (MAQ-485)**: before the sync, a `pr_url` whose pull
+  number is not positive (`/pull/0`) is treated as no PR and healed by
+  adopting the existing PR on the task branch (head first, then ticket
+  key) and re-recording its URL. The heal never creates a PR: no adoptable
+  PR is a failure for the retry ledger, so the task parks instead of
+  spinning. The same rejection applies at every record seam
+  (`RecordGuestPRURL`, the guest done envelope, `openPRForTask`).
 - **delivery gate (MAQ-364)**: the branch is checked against `origin/main`
   with `git.CheckDelivery` before a reviewer is minted. A branch with zero
   commits or zero changed files is not a reviewable round: the task goes
@@ -649,9 +674,11 @@ live reviewer agent:
   result row whose agent id was nulled with its agent row) falls back to
   the newest history row carrying a worker id, then to no author —
   absence is not an error and never blocks the dispatch.
-- **dispatch retry cap (MAQ-297)**: consecutive reviewer spawn failures
-  for one review episode are recorded as `dispatch_failure` context rows;
-  at `MAQUINISTA_DISPATCH_ATTEMPTS_MAX` (default 6) the task parks
+- **dispatch retry cap (MAQ-297, extended MAQ-485)**: consecutive
+  reviewer/fixer dispatch failures — spawn failures, PR-head sync
+  refusals, and poisoned-PR heal failures — for one review episode are
+  recorded as `dispatch_failure` context rows; at
+  `MAQUINISTA_DISPATCH_ATTEMPTS_MAX` (default 6) the task parks
   `pending_approval` with an observation and a park fan-out instead of
   looping the 10 s tick forever. A successful spawn clears the markers;
   the park clears them too so a human requeue gets a fresh budget.
@@ -841,8 +868,10 @@ session in the SAME worktree/PR:
 - **PR-head checkout sync (MAQ-435)**: the same pre-spawn sync runs before
   the delivery gate/fixer mint, so a fixer continues from the pushed PR
   head rather than a stale local generation. A sync failure refuses the
-  episode for the tick (next pass retries) and the SHA is recorded for the
-  leg's prompt/comment attribution.
+  episode for the tick, counted by the same bounded retry ledger as the
+  reviewer arm; the SHA is recorded for the
+  leg's prompt/comment attribution. A poisoned `/pull/0` row is healed by
+  adopting the branch PR first (MAQ-485), never retried unbounded.
 - **delivery gate (MAQ-365)**: before a fixer is minted, the branch is
   checked against `origin/main` with `git.CheckDelivery`. A branch with
   zero commits or zero changed files has nothing for the fixer to resolve:
@@ -1314,7 +1343,7 @@ already own a worktree take the plain verb, unchanged.
 | `MAQUINISTA_SUBMIT_CONFIRM_TIMEOUT` | drive-path submit measurement (MAQ-342): the transcript watermark must advance this soon after the drive's submit phase; otherwise the sidecar logs a loud `submit UNCONFIRMED` and the first-token watch continues the recovery | `20s` |
 | `MAQUINISTA_IMPLEMENTOR_IDLE_AFTER` | stuck-worker self-heal bound: outbox idleness past this retires a `uq_agents_task_live`-blocking worker row (implementor or healer) | `10m` |
 | `MAQUINISTA_REVIEW_ROUNDS_MAX` | fixer-loop cap: the request_changes landing at/after this review round parks the task | `3` |
-| `MAQUINISTA_DISPATCH_ATTEMPTS_MAX` | reviewer-dispatch retry cap (MAQ-297): consecutive spawn failures for one review episode park the task pending_approval instead of looping forever | `6` |
+| `MAQUINISTA_DISPATCH_ATTEMPTS_MAX` | reviewer/fixer dispatch retry cap (MAQ-297/MAQ-485): consecutive spawn, PR-head sync, or poisoned-PR heal failures for one review episode park the task pending_approval instead of looping forever | `6` |
 | `MAQUINISTA_PI_MODEL_HIGH` | model for `reasoning_class: high` reviewers | falls back to `MAQUINISTA_PI_MODEL` |
 | `PIPELINE_MERGE_MODE` | merge driver: `local` (MergeNoFF in repo) or `gh` (remote PR flow) | `local` |
 | `PIPELINE_AUTO_MERGE` | gh mode only: truthy (`1`/`true`/`yes`/`t`/`y`) lets the queue merge without the approve verb | `0` |
@@ -1412,15 +1441,18 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
   last read-to-merge window: a push landing there makes GitHub reject the
   merge instead of landing an ungated tree. A runner without the head-SHA
   surface falls back to resolving `origin/<branch>`.
-- **Quality gate (MAQ-20 build + MAQ-21 tests, per-repo profile ADR-0016
-  R-04)** — between the CI gate and the squash, two legs in order
-  (`runMergeGate`): the branch is never merged uncompiled or red. The
-  registry entry whose path is the task worktree's repo supplies the gate
-  profile: `go` (default, including zero-config/undeclared repos) runs the
-  legs byte-identically; `none` is an explicit operator opt-out that skips
-  both legs and logs at claim + merge (the claim also writes a task
-  observation, so the opt-out is a visible per-task fact; the verdict pin
-  above still records `commit_sha`, it just has no leg to consume it).
+- **Quality gate (MAQ-20 build + MAQ-21 tests + ADR-0031 VG-3/VG-4
+  pseudo-assertion and assertion-removal scans, per-repo profile ADR-0016
+  R-04)** — between the CI gate and the squash, four legs in order
+  (`runMergeGate`): the branch is never merged uncompiled, red, with a
+  high-confidence read-only pseudo-assertion, or with deleted test witnesses
+  unless a reviewer/human explicitly cleared that commit. The registry entry whose path is the task worktree's
+  repo supplies the gate profile: `go` (default, including
+  zero-config/undeclared repos) runs the build/test legs byte-identically;
+  `none` is an explicit operator opt-out that skips all legs and logs at
+  claim + merge (the claim also writes a task observation, so the opt-out
+  is a visible per-task fact; the verdict pin above still records
+  `commit_sha`, it just has no leg to consume it).
   Claim-time resolution reads the ticket label while the gate itself is
   worktree-authoritative (`gateProfileForWorktree` →
   `RepoRegistry.EntryForRepoRoot`). Since R-03 provisions the worktree from
@@ -1429,9 +1461,9 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
   logged and records no skip observation — the gate follows the ACTUAL
   worktree, never the label. An undeclared non-Go worktree (no registry
   entry, no `go.mod`) keeps the interim vacuous pass, now with a loud log.
-  Both legs materialize the pinned SHA (see the verdict pin above) — the
-  exact tree a squash-merge takes, rebase included — in a detached
-  worktree of a throwaway `--shared` clone under `os.TempDir()`
+  Both build/test legs materialize the pinned SHA (see the verdict pin
+  above) — the exact tree a squash-merge takes, rebase included — in a
+  detached worktree of a throwaway `--shared` clone under `os.TempDir()`
   (`maquinista-gateclone-*`, own refs and own worktree registry — never a
   worktree of the task repo: the suite's own leak checks run inside the
   gate, and a gate tree they can see reds every pipeline-touching branch;
@@ -1477,8 +1509,34 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
      `go.mod`/`go.sum` changes widen to the whole module (dependency
      shifts can break any package's tests while the build stays green);
      non-Go changes (docs, CI configs) select nothing.
+  3. **pseudo-assertion scan** (ADR-0031 VG-3) — the branch diff vs the
+     merge-base is scanned for the high-precision D3a/D3b patterns
+     (`internal/verification`): a test that reads a file (`os.ReadFile`,
+     `io.ReadAll`, `read_text`, …) and never compares the value, or an
+     assertion with no expected-vs-got operands. A hit fails the entry into
+     the same fixer round as the build/test legs, with the matched
+     `file:line` lines in the payload. Near-misses (a read whose only
+     witness is a length/nil check, an uncaptured read result, a one-operand
+     boolean assertion) are logged as review evidence and never block. This
+     is a DENYLIST, not proof: a clean scan does not mean the tests are
+     meaningful.
+  4. **assertion-removal scan** (ADR-0031 VG-4) — the same branch diff is
+     compared for removed vs added assertion/test witness lines. A diff that
+     deletes witnesses without equivalent added coverage fails the entry,
+     writes a structured `kind=assertion_removal` note naming each removed
+     `file:line` and its text, and re-enters `review` (not the fixer) so the
+     reviewer prompt renders that note. The
+     merge stays blocked until a reviewer `VERDICT: approve` or a human
+     approve records a `kind=assertion_removal_clear` row for the exact
+     gated SHA (a later push must earn a new clear). A human approval is
+     also pinned to the head it accepted (`kind=assertion_removal_approval`)
+     and carried to a rebased/merge-up gated SHA only when that tree removes
+     no witness the approved head did not already remove — a stale
+     `tasks.approved_by` is not a blanket clear for later commits.
+     Delete+re-add refactors — including moves to another test file — do not
+     block.
 
-  Deterministic failure of either leg: entry `failed` (terminal — the
+  Deterministic failure of any leg: entry `failed` (terminal — the
   branch must change; re-approval after a fix enqueues a fresh one), and
   the task flows back THROUGH THE STATE MACHINE: `changes_requested`
   spawns a fresh fixer (builder → independent review → merger loop, no

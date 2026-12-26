@@ -23,6 +23,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/maquinista-labs/maquinista/internal/db"
+	"github.com/maquinista-labs/maquinista/internal/telemetry"
 )
 
 // gateGoMod is a stdlib-only module: `go build ./...` never touches the
@@ -55,6 +56,62 @@ const gateNestedRedTest = "package router\n\nimport \"testing\"\n\nfunc TestGate
 const gateNestedPassingTest = "package router\n\nimport \"testing\"\n\nfunc TestRoute(t *testing.T) {\n\tif Route != \"/\" {\n\t\tt.Fatal(\"unexpected route\")\n\t}\n}\n"
 
 const gatePassingTest = "package main\n\nimport \"testing\"\n\nfunc TestGatePasses(t *testing.T) {\n\tif GateSym != \"main\" {\n\t\tt.Fatal(\"unexpected symbol\")\n\t}\n}\n"
+
+// VG-3 fixtures: a read-only pseudo-assertion (passes go test, witnesses
+// nothing), a clean content comparison, and a near-miss whose only witness is
+// a length check (logged as evidence, never blocking).
+const gatePseudoAssertionTest = `package main
+
+import (
+	"os"
+	"testing"
+)
+
+func TestPseudoRead(t *testing.T) {
+	data, err := os.ReadFile("go.mod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Log(string(data))
+}
+`
+
+const gateCleanReadTest = `package main
+
+import (
+	"os"
+	"strings"
+	"testing"
+)
+
+func TestReadCompares(t *testing.T) {
+	data, err := os.ReadFile("go.mod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "module maqgate") {
+		t.Fatal("go.mod content differs")
+	}
+}
+`
+
+const gateNearMissReadTest = `package main
+
+import (
+	"os"
+	"testing"
+)
+
+func TestReadLengthOnly(t *testing.T) {
+	data, err := os.ReadFile("go.mod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) == 0 {
+		t.Fatal("go.mod is empty")
+	}
+}
+`
 
 // gateSub / gateSubTest: a second package used to prove deleted packages
 // drop out of the test-leg selection.
@@ -854,6 +911,169 @@ func TestRunMergeGate_UndeclaredNonGoVacuousAndLoud(t *testing.T) {
 	assertNoGateLeak(t, repo)
 }
 
+// TestRunMergeGate_PseudoAssertionBlocks (ADR-0031 VG-3 AC1): a branch whose
+// test reads a file and never compares the content passes build+test but must
+// be blocked into a fixer round, with the matched line in the rejection
+// context.
+func TestRunMergeGate_PseudoAssertionBlocks(t *testing.T) {
+	repo, base := gateRepoAtBase(t,
+		map[string]string{"go.mod": gateGoMod, "main.go": gateMain},
+		map[string]string{"pseudo_test.go": gatePseudoAssertionTest})
+
+	passed, step, gateCmd, out, err := runMergeGate(context.Background(), repo, "HEAD", base)
+	if err != nil {
+		t.Fatalf("pseudo-assertion hit must be a deterministic rejection, not infra: %v", err)
+	}
+	if passed {
+		t.Fatal("read-only pseudo-assertion passed the merge gate")
+	}
+	if step != pseudoAssertionGateStep {
+		t.Errorf("failing step = %q, want %q", step, pseudoAssertionGateStep)
+	}
+	if gateCmd != "pseudo-assertion scan" {
+		t.Errorf("gate cmd = %q, want the pseudo-assertion scan", gateCmd)
+	}
+	for _, want := range []string{"pseudo_test.go:", "D3a", "os.ReadFile"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("matched-lines output %q missing %q", out, want)
+		}
+	}
+	assertNoGateLeak(t, repo)
+}
+
+// TestRunMergeGate_CleanReadTestPasses (VG-3 AC3): a test that compares the
+// content it read is not a pseudo-assertion; the existing build/test legs and
+// the new scan all stay green.
+func TestRunMergeGate_CleanReadTestPasses(t *testing.T) {
+	repo, base := gateRepoAtBase(t,
+		map[string]string{"go.mod": gateGoMod, "main.go": gateMain},
+		map[string]string{"clean_test.go": gateCleanReadTest})
+
+	passed, step, _, out, err := runMergeGate(context.Background(), repo, "HEAD", base)
+	if err != nil || !passed {
+		t.Fatalf("clean content-comparing test must pass: passed=%v step=%q out=%q err=%v", passed, step, out, err)
+	}
+	assertNoGateLeak(t, repo)
+}
+
+// TestRunMergeGate_NearMissLogsOnly (VG-3 AC2): a read whose only witness is
+// a length check is not a high-confidence hit; it must log as evidence while
+// the merge stays green.
+func TestRunMergeGate_NearMissLogsOnly(t *testing.T) {
+	repo, base := gateRepoAtBase(t,
+		map[string]string{"go.mod": gateGoMod, "main.go": gateMain},
+		map[string]string{"nearmiss_test.go": gateNearMissReadTest})
+
+	var passed bool
+	var step, out string
+	var err error
+	logs := captureLog(t, func() {
+		passed, step, _, out, err = runMergeGate(context.Background(), repo, "HEAD", base)
+	})
+	if err != nil || !passed {
+		t.Fatalf("near-miss must not block: passed=%v step=%q out=%q err=%v", passed, step, out, err)
+	}
+	for _, want := range []string{"near-miss", "D3a-near", "nearmiss_test.go:"} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("near-miss log %q missing %q", logs, want)
+		}
+	}
+	assertNoGateLeak(t, repo)
+}
+
+// TestRunMergeGateTracked_RecordsEveryLegOutcome (VG-5 AC1): the tracked
+// wrapper reports pass for every leg that ran and reject for the failing leg,
+// and stops reporting legs after the failure (they never ran).
+func TestRunMergeGateTracked_RecordsEveryLegOutcome(t *testing.T) {
+	t.Run("all pass", func(t *testing.T) {
+		repo, base := gateRepoAtBase(t,
+			map[string]string{"go.mod": gateGoMod, "main.go": gateMain},
+			map[string]string{"pass_test.go": gatePassingTest})
+		var got []string
+		passed, step, _, _, err := runMergeGateTracked(context.Background(), repo, "HEAD", base,
+			func(gate, outcome string) { got = append(got, gate+"/"+outcome) })
+		if err != nil || !passed {
+			t.Fatalf("clean branch: passed=%v step=%q err=%v", passed, step, err)
+		}
+		want := []string{
+			buildGateStep + "/" + telemetry.OutcomePass,
+			testGateStep + "/" + telemetry.OutcomePass,
+			pseudoAssertionGateStep + "/" + telemetry.OutcomePass,
+			assertionRemovalGateStep + "/" + telemetry.OutcomePass,
+		}
+		if strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Fatalf("events = %v, want %v", got, want)
+		}
+		assertNoGateLeak(t, repo)
+	})
+
+	t.Run("pseudo-assertion rejects and later legs do not run", func(t *testing.T) {
+		repo, base := gateRepoAtBase(t,
+			map[string]string{"go.mod": gateGoMod, "main.go": gateMain},
+			map[string]string{"pseudo_test.go": gatePseudoAssertionTest})
+		var got []string
+		passed, step, _, _, err := runMergeGateTracked(context.Background(), repo, "HEAD", base,
+			func(gate, outcome string) { got = append(got, gate+"/"+outcome) })
+		if err != nil || passed || step != pseudoAssertionGateStep {
+			t.Fatalf("pseudo branch: passed=%v step=%q err=%v", passed, step, err)
+		}
+		want := []string{
+			buildGateStep + "/" + telemetry.OutcomePass,
+			testGateStep + "/" + telemetry.OutcomePass,
+			pseudoAssertionGateStep + "/" + telemetry.OutcomeReject,
+		}
+		if strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Fatalf("events = %v, want %v (no legs after the failure)", got, want)
+		}
+		assertNoGateLeak(t, repo)
+	})
+}
+
+// TestParkGateFailure_RecordsGateEvent (VG-5 AC1): the routing transition
+// writes one gate_event atomically with the task re-open, carrying the gate
+// name, retry outcome, commit, and attempt number.
+func TestParkGateFailure_RecordsGateEvent(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	const taskID = "gfevent1"
+	const sha = "abcdefabcdefabcdefabcdefabcdefabcdefabcd"
+	execOK(t, pool, `
+		INSERT INTO tasks (id, title, status, worktree_path, metadata, review_rounds)
+		VALUES ($1, 'gate event', 'ready_to_merge', '/tmp/wt-gfevent1',
+		        '{"ticket_issue_id":"uuid-gfevent1"}'::jsonb, 2)
+	`, taskID)
+	execOK(t, pool, `
+		INSERT INTO merge_queue (task_id, agent_id, branch, worktree_dir, base_branch, commit_sha)
+		VALUES ($1, 'merger', 'gfevent-branch', '/tmp/wt-gfevent1', 'main', $2)
+	`, taskID, sha)
+	entry, err := db.GetPendingMergeEntryByTask(pool, taskID)
+	if err != nil || entry == nil {
+		t.Fatalf("seeding pending entry: %v (entry %v)", err, entry)
+	}
+	if err := parkGateFailure(ctx, pool, parkFanout{}, taskID, entry, pseudoAssertionGateStep,
+		"pseudo-assertion scan", "foo_test.go:7: [D3a] read never compared"); err != nil {
+		t.Fatalf("parkGateFailure: %v", err)
+	}
+	var content string
+	if err := pool.QueryRow(ctx, `
+		SELECT content FROM task_context
+		WHERE task_id = $1 AND kind = 'gate_event'
+		ORDER BY id DESC LIMIT 1
+	`, taskID).Scan(&content); err != nil {
+		t.Fatalf("gate_event row: %v", err)
+	}
+	for _, want := range []string{
+		`"gate":"` + pseudoAssertionGateStep + `"`,
+		`"outcome":"` + telemetry.OutcomeRetry + `"`,
+		`"sha":"` + sha + `"`,
+		`"attempt":1`,
+	} {
+		if !strings.Contains(content, want) {
+			t.Errorf("gate_event = %q, missing %q", content, want)
+		}
+	}
+}
+
 // ---- helpers ----
 
 // initGateRepo builds a minimal single-branch git repo for direct
@@ -1379,5 +1599,68 @@ func TestSignalKilledErrDistinguishesSignals(t *testing.T) {
 	}
 	if signalKilledErr(exitErr) {
 		t.Fatalf("plain exit 3 classified as signal-killed")
+	}
+}
+
+// TestParkGateFailure_TelemetryFailureDoesNotAbortTransition (VG-5): the gate
+// event is instrumentation, not a load-bearing write. A telemetry insert
+// failure after the transition commits must be logged and swallowed, never
+// roll back the task re-open or the queue failure.
+func TestParkGateFailure_TelemetryFailureDoesNotAbortTransition(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	const taskID = "gfeventfail"
+	const sha = "abcdefabcdefabcdefabcdefabcdefabcdefabcd"
+	execOK(t, pool, `
+		INSERT INTO tasks (id, title, status, worktree_path, metadata, review_rounds)
+		VALUES ($1, 'gate event failure', 'ready_to_merge', '/tmp/wt-gfeventfail',
+		        '{"ticket_issue_id":"uuid-gfeventfail"}'::jsonb, 2)
+	`, taskID)
+	execOK(t, pool, `
+		INSERT INTO merge_queue (task_id, agent_id, branch, worktree_dir, base_branch, commit_sha)
+		VALUES ($1, 'merger', 'gfeventfail-branch', '/tmp/wt-gfeventfail', 'main', $2)
+	`, taskID, sha)
+	entry, err := db.GetPendingMergeEntryByTask(pool, taskID)
+	if err != nil || entry == nil {
+		t.Fatalf("seeding pending entry: %v (entry %v)", err, entry)
+	}
+	execOK(t, pool, `
+		CREATE OR REPLACE FUNCTION reject_gate_event() RETURNS trigger AS $$
+		BEGIN
+			IF NEW.kind = 'gate_event' THEN
+				RAISE EXCEPTION 'gate telemetry unavailable';
+			END IF;
+			RETURN NEW;
+		END;
+		$$ LANGUAGE plpgsql
+	`)
+	execOK(t, pool, `DROP TRIGGER IF EXISTS reject_gate_event ON task_context`)
+	execOK(t, pool, `
+		CREATE TRIGGER reject_gate_event BEFORE INSERT ON task_context
+		FOR EACH ROW EXECUTE FUNCTION reject_gate_event()
+	`)
+	defer func() {
+		execOK(t, pool, `DROP TRIGGER IF EXISTS reject_gate_event ON task_context`)
+		execOK(t, pool, `DROP FUNCTION IF EXISTS reject_gate_event()`)
+	}()
+
+	if err := parkGateFailure(ctx, pool, parkFanout{}, taskID, entry, pseudoAssertionGateStep,
+		"pseudo-assertion scan", "foo_test.go:7: [D3a] read never compared"); err != nil {
+		t.Fatalf("telemetry failure aborted the transition: %v", err)
+	}
+	if got := taskCol(t, pool, taskID, "status"); got != "changes_requested" {
+		t.Fatalf("status = %q, want changes_requested (transition must survive telemetry failure)", got)
+	}
+	if got := entryStatus(t, pool, entry.ID); got != "failed" {
+		t.Fatalf("entry = %q, want failed", got)
+	}
+	var events int
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*) FROM task_context WHERE task_id = $1 AND kind = 'gate_event'
+	`, taskID).Scan(&events); err != nil {
+		t.Fatal(err)
+	}
+	if events != 0 {
+		t.Fatalf("gate_event rows = %d, want 0 (the trigger rejected them)", events)
 	}
 }

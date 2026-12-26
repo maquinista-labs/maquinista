@@ -23,6 +23,7 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/db"
 	"github.com/maquinista-labs/maquinista/internal/deploy"
 	"github.com/maquinista-labs/maquinista/internal/git"
+	"github.com/maquinista-labs/maquinista/internal/telemetry"
 )
 
 // Merge modes (PIPELINE_MERGE_MODE). "local" is the legacy MergeNoFF path;
@@ -154,7 +155,15 @@ func MergeConfigFromEnv() MergeConfig {
 	return cfg
 }
 
-var prURLNum = regexp.MustCompile(`/pull/(\d+)/?$`)
+var prURLNum = regexp.MustCompile(`/pull/(-?\d+)(?:[/?#].*)?$`)
+
+// ErrPRNumberNotPositive marks the poisoned-PR class (MAQ-485): a pull URL
+// whose number is 0 or negative is never a real PR. The parser tolerates a
+// trailing path/query/fragment (e.g. /pull/5/files) so a poisoned number
+// cannot slip through behind a suffix. Callers that can heal (the dispatch
+// sweep) test for this sentinel; everything else treats it as an ordinary
+// parse failure.
+var ErrPRNumberNotPositive = errors.New("PR number must be positive")
 
 // prFromPullURL extracts the PR number from a GitHub pull URL.
 func prFromPullURL(url string) (int, error) {
@@ -162,7 +171,14 @@ func prFromPullURL(url string) (int, error) {
 	if m == nil {
 		return 0, fmt.Errorf("pipeline: not a GitHub pull URL: %q", url)
 	}
-	return strconv.Atoi(m[1])
+	n, err := strconv.Atoi(m[1])
+	if err != nil {
+		return 0, fmt.Errorf("pipeline: invalid PR number in %q: %w", url, err)
+	}
+	if n <= 0 {
+		return 0, fmt.Errorf("pipeline: invalid PR URL %q: %w", url, ErrPRNumberNotPositive)
+	}
+	return n, nil
 }
 
 // taskMergeInfo is the slice of the task row the merge flow needs (the
@@ -853,6 +869,18 @@ func finishMergeGH(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfig, fan
 	if err := db.RecordGatedSHA(pool, entry.ID, gatedSHA); err != nil {
 		return fmt.Errorf("pipeline: recording gated sha for %d: %w", entry.ID, err)
 	}
+	// The queue row now names gatedSHA, but the in-memory entry still carries
+	// the enqueue-time pin. A D4 block below records its reviewer note from
+	// this entry, so keep that field aligned with the tree actually gated —
+	// otherwise the note/rescan name a pre-rebase commit and the reviewer
+	// prompt (keyed on the worktree HEAD = gatedSHA) cannot find it.
+	entry.CommitSHA = &gatedSHA
+	// VG-4: a human approval is an explicit clear. Bind it to the exact SHA
+	// the gate is about to judge so a rebase/merge-up between the approval and
+	// this pass does not turn an authorized merge into an assertion-removal
+	// block; the clear row records the commit it covers and is carried only
+	// when the gated tree adds no new witness removal.
+	recordHumanApprovalForGatedSHA(ctx, pool, taskID, wt, "origin/"+base, gatedSHA)
 
 	// 3.45 Visual evidence gate (MAQ-376) — DISABLED 2026-12-22 (ADR-0030
 	// interim). The blocking check is removed because the capture step it
@@ -872,12 +900,33 @@ func finishMergeGH(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfig, fan
 	// dependency. The tree built and tested is gatedSHA — the exact commit a
 	// squash-merge of this PR takes — never the ref itself, which may have
 	// moved since step 1's rebase + lease push.
-	passed, gateStep, gateCmd, gateOut, err := runMergeGate(ctx, wt, gatedSHA, "origin/"+base)
+	passed, gateStep, gateCmd, gateOut, err := runMergeGateTracked(ctx, wt, gatedSHA, "origin/"+base,
+		func(step, outcome string) {
+			recordGateEvent(ctx, pool, taskID, "merger", telemetry.Event{
+				Gate: step, Outcome: outcome, SHA: gatedSHA,
+			})
+		})
 	if err != nil {
 		return failMerge(ctx, pool, fan, entry.ID, taskID, fmt.Sprintf("%s gate could not run: %v", gateStep, err))
 	}
 	if !passed {
-		return parkGateFailure(ctx, pool, fan, taskID, entry, gateStep, gateCmd, gateOut)
+		// VG-4: an assertion-removal hit blocks unless a reviewer/human
+		// explicitly cleared THIS commit. A clear for an older SHA does not
+		// carry over — a new push must earn its own. Recording the clear is
+		// the authority; the gate itself stays a pure scan.
+		if gateStep == assertionRemovalGateStep && assertionRemovalCleared(ctx, pool, taskID, gatedSHA) {
+			db.AddObservation(pool, taskID, "merger",
+				fmt.Sprintf("assertion-removal tripwire: removed witnesses on %s were explicitly cleared — merge may proceed.", shortSHA(gatedSHA)))
+			// VG-5: record the bypass when the clear actually lets a D4 hit
+			// through. A human approval made before the block exists clears the
+			// SHA without a removal note, so the clear-time recorder skipped it;
+			// this is the interaction that must appear in the report.
+			recordAssertionRemovalClearEvent(ctx, pool, taskID, "merger", gatedSHA,
+				"merge proceeded over an explicitly cleared assertion-removal hit")
+			log.Printf("pipeline: merge %s assertion-removal hit on %s explicitly cleared — proceeding", taskID, shortSHA(gatedSHA))
+		} else {
+			return parkGateFailure(ctx, pool, fan, taskID, entry, gateStep, gateCmd, gateOut)
+		}
 	}
 
 	// discardMovedVerdict releases the entry when the PR head no longer

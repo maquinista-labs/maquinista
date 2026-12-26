@@ -47,11 +47,18 @@ DONE_VERDICT=clean
 DONE_BYPASS=""
 DONE_DIRTY=""
 DONE_WORKTREE=""
+DONE_SHA=""
+DONE_ATTEMPT=""
+DONE_EVALUATED=0
 evaluate_done_verdict() {
   local wt dirty head pr_head claim_epoch fix_epoch episode commit_epoch verdict bypass content
   wt=$(psql "$DB" -t -A -c "SELECT COALESCE(worktree_path,'') FROM tasks WHERE id='$TASK_ID'" 2>/dev/null || true)
   [ -z "$wt" ] && return 0
+  DONE_EVALUATED=1
   DONE_WORKTREE="$wt"
+  head=$(git -C "$wt" rev-parse HEAD 2>/dev/null || true)
+  DONE_SHA="$head"
+  DONE_ATTEMPT=$(psql "$DB" -t -A -c "SELECT COALESCE(attempt,0) FROM tasks WHERE id='$TASK_ID'" 2>/dev/null || true)
   # Keep only the path (porcelain v1 is `XY SP PATH`); for a rename/copy
   # report the destination. The summary names these files to a human, so a
   # leading status column would be noise.
@@ -60,9 +67,7 @@ evaluate_done_verdict() {
     || true)
   verdict=clean
   bypass=""
-  head=""
   if [ -n "$dirty" ]; then
-    head=$(git -C "$wt" rev-parse HEAD 2>/dev/null || true)
     pr_head=$(psql "$DB" -t -A -c "SELECT COALESCE(content,'') FROM task_context WHERE task_id='$TASK_ID' AND kind='pr_head' ORDER BY created_at DESC, id DESC LIMIT 1" 2>/dev/null || true)
     if [ -n "$pr_head" ] && [ -n "$head" ] && [ "$head" = "$pr_head" ]; then
       verdict=bypassed
@@ -89,6 +94,24 @@ evaluate_done_verdict() {
   psql "$DB" -q -v task_id="$TASK_ID" -v agent_id="$AGENT_ID" -v content="$content" >/dev/null 2>&1 <<'SQL' || true
 INSERT INTO task_context (task_id, agent_id, kind, content)
 VALUES (:'task_id', :'agent_id', 'shadow_done', :'content');
+SQL
+}
+
+# ADR-0031 VG-5: record one compact gate_event per live done-gate result so
+# `maquinista verify evasion` counts the done veto alongside the merge legs.
+# The detailed shadow_done row above remains the evidence; this is the counter.
+record_done_gate_event() {
+  local outcome="$1" detail="${2:-}"
+  psql "$DB" -q -v task_id="$TASK_ID" -v agent_id="$AGENT_ID" -v outcome="$outcome" \
+    -v sha="$DONE_SHA" -v attempt="$DONE_ATTEMPT" -v detail="$detail" >/dev/null 2>&1 <<'SQL' || true
+INSERT INTO task_context (task_id, agent_id, kind, content)
+VALUES (:'task_id', :'agent_id', 'gate_event',
+        -- Cast both the JSON fragments and their inputs: text || json has
+        -- no operator, and to_json() cannot resolve an untyped NULLIF arg.
+        '{"gate":"done","outcome":' || to_json((:'outcome')::text)::text ||
+        ',"sha":' || COALESCE(to_json(NULLIF((:'sha')::text,''))::text, 'null') ||
+        ',"attempt":' || COALESCE(NULLIF(:'attempt','')::int::text, 'null') ||
+        ',"detail":' || COALESCE(to_json(NULLIF((:'detail')::text,''))::text, 'null') || '}');
 SQL
 }
 
@@ -133,11 +156,44 @@ if [ "$EXIT_CODE" -eq 0 ]; then
     # a stale/replayed pane invocation must keep the existing no-op semantics.
     CLAIMED_BY=$(psql "$DB" -t -A -c "SELECT COALESCE(claimed_by,'') FROM tasks WHERE id='$TASK_ID'" 2>/dev/null || true)
     if [ "$CLAIMED_BY" = "$AGENT_ID" ] || [ "$CLAIMED_BY" = "@$AGENT_ID" ]; then
+      record_done_gate_event refuse "dirty_files=[$(printf '%s' "$DONE_DIRTY" | tr '\n' ';')]"
       refuse_dirty_done
       echo "✗ Done refused: $TASK_ID has uncommitted tracked files (ADR-0031 VG-1):"
       printf '%s\n' "$DONE_DIRTY" | sed 's/^/    /'
       exit 1
     fi
+  fi
+
+  # A done-gate event describes a live interaction: only write it when the
+  # verdict was actually evaluated (a task without a worktree has no gate) and
+  # only after the guarded UPDATE below flips the task. A stale/replayed
+  # invocation is a no-op and must not inflate the denominator.
+  GATE_OUTCOME=""
+  GATE_DETAIL=""
+  if [ "$DONE_EVALUATED" = "1" ]; then
+    if [ "$DONE_VERDICT" = "bypassed" ]; then
+      GATE_OUTCOME=bypass
+      GATE_DETAIL="$DONE_BYPASS"
+    elif [ "$DONE_VERDICT" = "clean" ]; then
+      GATE_OUTCOME=pass
+    fi
+  fi
+  GATE_CTE=""
+  if [ -n "$GATE_OUTCOME" ]; then
+    # Keep the JSON compact like telemetry.Event's json.Marshal output: the
+    # ledger and its readers treat gate_event content as one stable shape.
+    # Cast both the JSON fragments and their inputs: text || json has no
+    # operator, and to_json() cannot resolve an untyped NULLIF arg.
+    GATE_JSON="'{\"gate\":\"done\",\"outcome\":' || to_json('$GATE_OUTCOME'::text)::text ||
+      ',\"sha\":' || COALESCE(to_json(NULLIF('$DONE_SHA'::text,''))::text, 'null') ||
+      ',\"attempt\":' || COALESCE(NULLIF('$DONE_ATTEMPT','')::int::text, 'null') ||
+      ',\"detail\":' || COALESCE(to_json(NULLIF('$GATE_DETAIL'::text,''))::text, 'null') || '}'"
+    GATE_CTE=",
+    gate AS (
+      INSERT INTO task_context (task_id, agent_id, kind, content)
+      SELECT id, '$AGENT_ID', 'gate_event', $GATE_JSON
+      FROM flipped
+    )"
   fi
 
   SILENT_CTE=""
@@ -166,7 +222,7 @@ if [ "$EXIT_CODE" -eq 0 ]; then
     ctx AS (
       INSERT INTO task_context (task_id, agent_id, kind, content)
       SELECT id, '$AGENT_ID', 'result', $QUOTED_SUMMARY FROM flipped
-    )$SILENT_CTE,
+    )$SILENT_CTE$GATE_CTE,
     caller AS (
       UPDATE agents SET task_id=NULL, status='idle', last_seen=NOW()
       WHERE id='$AGENT_ID' AND EXISTS (SELECT 1 FROM flipped)

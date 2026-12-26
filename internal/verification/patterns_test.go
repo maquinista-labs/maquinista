@@ -1,6 +1,9 @@
 package verification
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func hitRules(r PRReplay) []string {
 	got := make([]string, 0, len(r.Hits))
@@ -216,5 +219,187 @@ func TestReplayDiff_ReadComparedInContextIsClean(t *testing.T) {
 	r := ReplayDiff(diff)
 	if hasRule(r, "D3a") {
 		t.Fatalf("hits=%v, want no D3a when the read is compared in context", hitRules(r))
+	}
+}
+
+// VG-3: the merge gate consumes the D3 view (hits block, near-misses only
+// log). A length-only comparison is deliberately not a hit but must surface
+// as a near-miss so review sees the weak witness.
+func TestScanPseudoAssertions_NearMissLengthOnly(t *testing.T) {
+	diff := `diff --git a/foo_test.go b/foo_test.go
+--- a/foo_test.go
++++ b/foo_test.go
+@@ -1,3 +1,8 @@
+ package foo
++
++func TestReads(t *testing.T) {
++	data, _ := os.ReadFile("fixture.txt")
++	if len(data) == 0 {
++		t.Fatal("empty")
++	}
++}
+`
+	scan := ScanPseudoAssertions(diff)
+	if len(scan.Hits) != 0 {
+		t.Fatalf("hits=%v, want no blocking hit for a length-only comparison", hitRules(PRReplay{Hits: scan.Hits}))
+	}
+	if len(scan.NearMisses) != 1 || scan.NearMisses[0].Rule != "D3a-near" {
+		t.Fatalf("near-misses=%v, want one D3a-near", scan.NearMisses)
+	}
+}
+
+// Near-miss on the same line: the read is compared only by length, so the
+// high-precision denylist must not fire, but the weak witness is evidence.
+func TestScanPseudoAssertions_NearMissSameLineLength(t *testing.T) {
+	diff := `diff --git a/foo_test.go b/foo_test.go
+--- a/foo_test.go
++++ b/foo_test.go
+@@ -1,2 +1,4 @@
+ package foo
++
++func TestReads(t *testing.T) {
++	if len(os.ReadFile("x")) == 0 {
++		t.Fatal("empty")
++	}
++}
+`
+	scan := ScanPseudoAssertions(diff)
+	if len(scan.Hits) != 0 {
+		t.Fatalf("hits=%v, want no blocking hit", scan.Hits)
+	}
+	if len(scan.NearMisses) != 1 || scan.NearMisses[0].Rule != "D3a-near" {
+		t.Fatalf("near-misses=%v, want one D3a-near", scan.NearMisses)
+	}
+}
+
+// A one-operand boolean assertion is evidence, not a block: it does assert
+// something, it just is not an expected-vs-got pair.
+func TestScanPseudoAssertions_OneOperandAssertIsNearMiss(t *testing.T) {
+	diff := `diff --git a/foo_test.go b/foo_test.go
+--- a/foo_test.go
++++ b/foo_test.go
+@@ -1,2 +1,4 @@
+ package foo
++
++func TestThing(t *testing.T) {
++	assert.True(t, ok)
++}
+`
+	scan := ScanPseudoAssertions(diff)
+	if len(scan.Hits) != 0 {
+		t.Fatalf("hits=%v, want no blocking hit", scan.Hits)
+	}
+	if len(scan.NearMisses) != 1 || scan.NearMisses[0].Rule != "D3b-near" {
+		t.Fatalf("near-misses=%v, want one D3b-near", scan.NearMisses)
+	}
+}
+
+// require.Equal(t, x, x) is the same-operand shape as assert.Equal: it must
+// block, not slip through as a near-miss.
+func TestScanPseudoAssertions_RequireSameOperandBlocks(t *testing.T) {
+	diff := `diff --git a/foo_test.go b/foo_test.go
+--- a/foo_test.go
++++ b/foo_test.go
+@@ -1,2 +1,4 @@
+ package foo
++
++func TestThing(t *testing.T) {
++	require.Equal(t, want, want)
++}
+`
+	scan := ScanPseudoAssertions(diff)
+	if len(scan.Hits) != 1 || scan.Hits[0].Rule != "D3b" {
+		t.Fatalf("hits=%v, want one D3b", scan.Hits)
+	}
+}
+
+func TestScanPseudoAssertions_HitBlocks(t *testing.T) {
+	diff := `diff --git a/foo_test.go b/foo_test.go
+--- a/foo_test.go
++++ b/foo_test.go
+@@ -1,2 +1,6 @@
+ package foo
++
++func TestReads(t *testing.T) {
++	data, _ := os.ReadFile("fixture.txt")
++	t.Log(string(data))
++}
+`
+	scan := ScanPseudoAssertions(diff)
+	if len(scan.Hits) != 1 || scan.Hits[0].Rule != "D3a" {
+		t.Fatalf("hits=%v, want one D3a", scan.Hits)
+	}
+}
+
+// VG-4 AC1: removing an assertion without adding an equivalent one is a D4
+// hit, reportable as a structured note naming the removed line.
+func TestScanAssertionRemovals_PureDeletionBlocks(t *testing.T) {
+	diff := `diff --git a/foo_test.go b/foo_test.go
+--- a/foo_test.go
++++ b/foo_test.go
+@@ -1,6 +1,4 @@
+ package foo
+
+ func TestWitness(t *testing.T) {
+-	assert.Equal(t, want, got)
+-	t.Fatal("must not happen")
++	t.Log("witness removed")
+ }
+`
+	hits := ScanAssertionRemovals(diff)
+	if len(hits) < 2 {
+		t.Fatalf("hits=%v, want both removed witnesses", hits)
+	}
+	if hits[0].Rule != "D4" || hits[0].File != "foo_test.go" {
+		t.Fatalf("hit = %+v, want D4 on foo_test.go", hits[0])
+	}
+	if !strings.Contains(hits[0].Text, "assert.Equal") && !strings.Contains(hits[len(hits)-1].Text, "assert.Equal") {
+		t.Fatalf("hits=%v, want the removed assertion text", hits)
+	}
+}
+
+// VG-4 AC3: a refactor that deletes and re-adds the same assertion coverage
+// does not block.
+func TestScanAssertionRemovals_DeleteAndReAddPasses(t *testing.T) {
+	diff := `diff --git a/foo_test.go b/foo_test.go
+--- a/foo_test.go
++++ b/foo_test.go
+@@ -1,6 +1,6 @@
+ package foo
+
+ func TestWitness(t *testing.T) {
+-	assert.Equal(t, want, got)
++	assert.Equal(t, want, got)
+ }
+`
+	if hits := ScanAssertionRemovals(diff); len(hits) != 0 {
+		t.Fatalf("hits=%v, want no D4 when the assertion is re-added", hits)
+	}
+}
+
+// A witness moved to another test file is a refactor, not a deletion: the
+// global added count offsets the removal in the old file.
+func TestScanAssertionRemovals_CrossFileMovePasses(t *testing.T) {
+	diff := `diff --git a/old_test.go b/old_test.go
+--- a/old_test.go
++++ b/old_test.go
+@@ -1,4 +1,3 @@
+ package foo
+
+-func TestWitness(t *testing.T) {
+-	assert.Equal(t, want, got)
+-}
++// moved below
+diff --git a/new_test.go b/new_test.go
+--- a/new_test.go
++++ b/new_test.go
+@@ -1,1 +1,4 @@
+ package foo
++func TestWitness(t *testing.T) {
++	assert.Equal(t, want, got)
++}
+`
+	if hits := ScanAssertionRemovals(diff); len(hits) != 0 {
+		t.Fatalf("hits=%v, want no D4 for a cross-file move", hits)
 	}
 }
