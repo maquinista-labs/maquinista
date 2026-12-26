@@ -56,7 +56,7 @@ func (i linearIssue) labelNames() []string {
 }
 
 func (i linearIssue) toIssue() Issue {
-	return Issue{ID: i.ID, Key: i.Identifier, Title: i.Title, Description: i.Description, URL: i.URL, Priority: i.Priority, UpdatedAt: i.UpdatedAt, Labels: i.labelNames()}
+	return Issue{ID: i.ID, Key: i.Identifier, Title: i.Title, Description: i.Description, URL: i.URL, Priority: i.Priority, CreatedAt: i.CreatedAt, UpdatedAt: i.UpdatedAt, Labels: i.labelNames()}
 }
 
 func (i linearIssue) toOperatorIssue() OperatorIssue {
@@ -218,6 +218,56 @@ func (c *LinearClient) TodoIssues(ctx context.Context, teamID string) ([]linearI
 	// R-00 spike MAQ-63/PR #73 proved it live, filter unchanged); the target-
 	// repo pointer travels as a plain label name on Issue.Labels.
 	return c.pagedIssues(ctx, doc, map[string]any{"t": teamID})
+}
+
+// BacklogIssues returns the team's Backlog issues carrying the pipeline
+// label (ADR-0023). Priority/readiness/repeat filtering stays in the engine;
+// this is a board read with the same paged-connection discipline as intake.
+func (c *LinearClient) BacklogIssues(ctx context.Context, teamID string) ([]linearIssue, error) {
+	doc := `query($t: ID!, $after: String) { issues(
+	  filter: {
+	    team:   { id: { eq: $t } },
+	    state:  { name: { eq: "Backlog" } },
+	    labels: { some: { name: { eq: "pipeline" } } }
+	  },
+	  first: 250, after: $after
+	) { nodes { id identifier title description url priority createdAt updatedAt labels { nodes { name } } }
+	    pageInfo { hasNextPage endCursor } } }`
+	return c.pagedIssues(ctx, doc, map[string]any{"t": teamID})
+}
+
+// PromoteIssueState moves an issue into the named workflow state. It resolves
+// the state id through the issue's own team, so the caller needs no team
+// parameter beyond the issue id (ADR-0023's PromoteIssue seam).
+func (c *LinearClient) PromoteIssueState(ctx context.Context, issueID, stateName string) error {
+	var out struct {
+		Issue struct {
+			Team struct {
+				States struct {
+					Nodes []struct {
+						ID   string `json:"id"`
+						Name string `json:"name"`
+					} `json:"nodes"`
+				} `json:"states"`
+			} `json:"team"`
+		} `json:"issue"`
+	}
+	doc := `query($i: String!) { issue(id: $i) { team { states { nodes { id name } } } } }`
+	if err := c.gql(ctx, doc, map[string]any{"i": issueID}, &out); err != nil {
+		return err
+	}
+	stateID := ""
+	for _, n := range out.Issue.Team.States.Nodes {
+		if n.Name == stateName {
+			stateID = n.ID
+			break
+		}
+	}
+	if stateID == "" {
+		return fmt.Errorf("pipeline: linear board has no %q workflow state for issue %s", stateName, issueID)
+	}
+	_, err := c.UpdateIssueState(ctx, issueID, stateID)
+	return err
 }
 
 // OperatorQueueIssues returns the operator watcher's snapshot (ADR-0017
@@ -445,6 +495,24 @@ func (p *linearProvider) IntakeIssues(ctx context.Context, teamID string) ([]Iss
 		issues = append(issues, n.toIssue())
 	}
 	return issues, nil
+}
+
+// BacklogIssues implements TicketProvider (ADR-0023): the refill lane.
+func (p *linearProvider) BacklogIssues(ctx context.Context, teamID string) ([]Issue, error) {
+	nodes, err := p.client.BacklogIssues(ctx, teamID)
+	if err != nil {
+		return nil, err
+	}
+	issues := make([]Issue, 0, len(nodes))
+	for _, n := range nodes {
+		issues = append(issues, n.toIssue())
+	}
+	return issues, nil
+}
+
+// PromoteIssue implements TicketProvider (ADR-0023): Backlog -> Todo.
+func (p *linearProvider) PromoteIssue(ctx context.Context, issueID, toState string) error {
+	return p.client.PromoteIssueState(ctx, issueID, toState)
 }
 
 // OperatorQueueIssues implements OperatorQueueSource (ADR-0017 OC-2).

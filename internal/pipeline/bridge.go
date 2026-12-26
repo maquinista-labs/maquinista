@@ -51,6 +51,12 @@ type TicketsConfig struct {
 	// (neither operator nor a machine queue label) is announced as an
 	// anomaly (default 24h, MAQUINISTA_OPERATOR_ANOMALY_GRACE).
 	OperatorAnomalyGrace time.Duration
+	// Promote is ADR-0023's Backlog admission contract. Flags default off;
+	// the pass still records counters on the bridge heartbeat.
+	Promote PromoteConfig
+	// LiveLegs is the engine-native capacity source (the sandbox provider's
+	// own LiveLegs enumeration). Nil falls back to the daemon's agents table.
+	LiveLegs LegLister
 }
 
 const (
@@ -105,6 +111,7 @@ func FromEnv() TicketsConfig {
 	}
 	cfg.OperatorAging = durationEnv("MAQUINISTA_OPERATOR_AGING", DefaultOperatorAging)
 	cfg.OperatorAnomalyGrace = durationEnv("MAQUINISTA_OPERATOR_ANOMALY_GRACE", DefaultOperatorAnomalyGrace)
+	cfg.Promote = PromoteConfigFromEnv()
 	return cfg
 }
 
@@ -143,7 +150,9 @@ const DefaultClaimPriority = 5
 // the claim: a conflict rolls the whole transaction back and reports
 // created=false. Queue class travels on the claim (MAQ-221): heal-labeled
 // issues claim as healer-role tasks at HealTaskPriority; everything else
-// claims as a plain implementor task at the schema default.
+// claims as a plain implementor task at the schema default. The board
+// priority is captured in task metadata too, because tasks.priority is the
+// engine queue class, not a copy of the board card (ADR-0023 leg-path hold).
 func ClaimIssue(ctx context.Context, pool *pgxpool.Pool, iss Issue, teamID, project string, worktree *string) (bool, error) {
 	return claimIssue(ctx, pool, iss, teamID, project, worktree, "ready", "", false)
 }
@@ -278,7 +287,12 @@ func claimIssue(ctx context.Context, pool *pgxpool.Pool, iss Issue, teamID, proj
 
 	taskID := uuid.NewString()
 	priority := DefaultClaimPriority
-	meta := map[string]any{"ticket_issue_id": iss.ID, "ticket_url": iss.URL, "issue_key": iss.Key}
+	meta := map[string]any{
+		"ticket_issue_id": iss.ID,
+		"ticket_url":      iss.URL,
+		"issue_key":       iss.Key,
+		"board_priority":  iss.Priority,
+	}
 	if iss.Priority <= 0 {
 		// Make the self-heal queryable: a defaulted priority is a board
 		// hygiene fact, not a normal claim.
@@ -469,9 +483,24 @@ func RunBridge(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider, cfg
 		}
 	}
 	log.Printf("pipeline: bridge polling team %s every %s (project %q, provider %s)", cfg.TeamID, cfg.Interval, cfg.Project, cfg.Provider)
+	if cfg.Promote.Enabled {
+		log.Printf("pipeline: backlog promotion ON (interval %s, burst %d, repeat %s, idle-fill %s, dry-run %v, max-live %d)",
+			cfg.Promote.effectiveInterval(), cfg.Promote.BurstCap, cfg.Promote.RepeatWindow,
+			cfg.Promote.IdleFill, cfg.Promote.DryRun, cfg.Promote.MaxLive)
+	} else {
+		log.Printf("pipeline: backlog promotion OFF (observability only; set MAQUINISTA_PROMOTE=on to admit)")
+	}
 	ticker := time.NewTicker(cfg.Interval)
 	defer ticker.Stop()
+	// nextPromote is anchored to the tick's start, not to the instant the
+	// promotion pass finishes. With the default equal to the bridge interval,
+	// stamping "now" after the pass would make the next tick look a few ms
+	// early and push promotion to every second tick (120 s), defeating the
+	// 60 s refill contract.
+	var nextPromote time.Time
+	promoteUnsupported := false
 	for {
+		tickStart := time.Now()
 		// MAQ-93: the heartbeat makes bridge health a fact, not an inference
 		// from board lateness (the MAQ-60 "bridge stall" false positive: an
 		// operator card in Todo is the designed resting state, not an outage).
@@ -480,6 +509,31 @@ func RunBridge(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider, cfg
 		recordBridgeTick(ctx, pool, cfg.Provider, cfg.Interval, seen, claimed, err)
 		if err != nil {
 			log.Printf("pipeline: claim tick: %v", err)
+		}
+		// ADR-0023: claim first, then refill. The interval knob throttles the
+		// admission pass without touching the intake poll. With the flag off
+		// this still records candidates/slots/hold_reason (G7 on day one).
+		if !promoteUnsupported && (nextPromote.IsZero() || !tickStart.Before(nextPromote)) {
+			res, perr := promoteBacklog(ctx, pool, prov, cfg, seen, tickStart)
+			if errors.Is(perr, ErrUnsupported) {
+				promoteUnsupported = true
+				log.Printf("pipeline: promotion disabled — provider %s cannot read/promote Backlog: %v", cfg.Provider, perr)
+			} else {
+				if perr != nil {
+					log.Printf("pipeline: promotion tick: %v", perr)
+				}
+				recordPromotionTick(ctx, pool, res)
+				// The starvation note is a write like any promotion. Gate it
+				// on promotion being on (and not a dry run) so M0's
+				// default-off deployment stays behavior-identical to the
+				// pre-ADR bridge: counters are added, notes are not.
+				if perr == nil && cfg.Promote.Enabled && !cfg.Promote.DryRun {
+					if aerr := promoteStarvationPass(ctx, pool, cfg.Promote.Alarm); aerr != nil {
+						log.Printf("pipeline: promotion starvation pass: %v", aerr)
+					}
+				}
+			}
+			nextPromote = tickStart.Add(cfg.Promote.effectiveInterval())
 		}
 		// ADR-0017 OC-2: the operator-watcher leg rides the same bridge tick.
 		// It is a separate human queue — a watcher failure is logged but does

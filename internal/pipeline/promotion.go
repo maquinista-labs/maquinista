@@ -1,0 +1,629 @@
+package pipeline
+
+// Backlog admission (ADR-0023 M0). The bridge tick claims Todo first, then
+// refills Backlog through the same capacity accounting the sandbox motor
+// enforces. Promotion is a board WRITE, so it is behind MAQUINISTA_PROMOTE
+// (default off) and logged with actor=engine in the `promotions` table. With
+// the flag off the pass still snapshots candidates/slots/hold reason on the
+// bridge heartbeat — starvation is observable on day one without moving a
+// single card. The starvation NOTE follows the board-write switch: it must
+// not fire on a deployment that never opted into promotion (M0 behavior is
+// identical; only the counters are new).
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+const (
+	defaultPromoteInterval     = 60 * time.Second
+	promoteIntervalFloor       = 30 * time.Second
+	defaultPromoteBurstCap     = 3
+	defaultPromoteRepeatWindow = 24 * time.Hour
+	defaultPromoteIdleFill     = 30 * time.Minute
+	defaultPromoteAlarm        = 2 * time.Hour
+	defaultPromoteMaxLive      = 8
+
+	// TodoStateName is the board state intake claims (ADR-0005). Promotion
+	// is Backlog -> Todo; the task row is minted by the next claimReady tick.
+	TodoStateName = "Todo"
+	// BacklogStateName is the parking/refill lane ADR-0023 reads.
+	BacklogStateName = "Backlog"
+
+	// Hold reasons recorded on bridge_heartbeat.promote_hold_reason. The set
+	// is closed (ADR-0023 Layer 3) so a dashboard can render it without
+	// guessing.
+	PromoteHoldNoCandidates = "no_candidates"
+	PromoteHoldLegPath      = "leg_path_hold"
+	PromoteHoldRepeatWindow = "repeat_window"
+	PromoteHoldNoCapacity   = "no_capacity"
+)
+
+// PromoteConfig is the MAQUINISTA_PROMOTE_* contract (ADR-0023). Zero values
+// are deliberately meaningful for BurstCap / IdleFill (no admission / idle
+// fill off); FromEnv supplies the documented defaults.
+type PromoteConfig struct {
+	Enabled      bool
+	Interval     time.Duration
+	BurstCap     int
+	RepeatWindow time.Duration
+	DryRun       bool
+	IdleFill     time.Duration
+	Alarm        time.Duration
+	MaxLive      int
+}
+
+// LegLister is the engine-native capacity source: the same live-leg
+// enumeration vm_hibernate uses to enforce SANDBOX_MAX_VMS. The cmd layer
+// wires the sandbox provider here. Nil falls back to the daemon's own agents
+// table (never ps, never the board) so the pass still works on the tmux
+// substrate and during a deploy transition.
+type LegLister interface {
+	LiveLegs() ([]string, error)
+}
+
+// PromoteResult is one pass's counters for the bridge heartbeat. It is
+// returned even when the flag is off (Promoted stays 0).
+type PromoteResult struct {
+	Candidates        int
+	Promoted          int
+	Planned           int // dry-run decisions (never written)
+	FreeSlots         int
+	HoldReason        string
+	IntakeEmptySince  *time.Time
+	NoCandidatesSince *time.Time
+}
+
+// PromoteConfigFromEnv reads the ADR-0023 knob set. An invalid value is
+// logged and replaced with its default; a present-but-false flag is off.
+func PromoteConfigFromEnv() PromoteConfig {
+	c := PromoteConfig{
+		Enabled:      envTruthy("MAQUINISTA_PROMOTE"),
+		Interval:     promoteDurationEnv("MAQUINISTA_PROMOTE_INTERVAL", defaultPromoteInterval, promoteIntervalFloor),
+		BurstCap:     promoteIntEnv("MAQUINISTA_PROMOTE_BURST_CAP", defaultPromoteBurstCap),
+		RepeatWindow: promoteDurationEnv("MAQUINISTA_PROMOTE_REPEAT_WINDOW", defaultPromoteRepeatWindow, 0),
+		DryRun:       envTruthy("MAQUINISTA_PROMOTE_DRY_RUN"),
+		IdleFill:     promoteDurationEnvAllowZero("MAQUINISTA_PROMOTE_IDLE_FILL", defaultPromoteIdleFill),
+		Alarm:        promoteDurationEnvAllowZero("MAQUINISTA_PROMOTE_ALARM", defaultPromoteAlarm),
+		MaxLive:      promoteMaxLiveEnv(),
+	}
+	return c
+}
+
+func envTruthy(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(name))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+func promoteDurationEnv(name string, def, floor time.Duration) time.Duration {
+	d := durationEnv(name, def)
+	if floor > 0 && d < floor {
+		log.Printf("pipeline: %s %s is below the %s floor — using %s", name, d, floor, floor)
+		return floor
+	}
+	return d
+}
+
+// promoteDurationEnvAllowZero is durationEnv but treats an explicit "0" as
+// "disabled" rather than a typo (MAQUINISTA_PROMOTE_IDLE_FILL=0 is the
+// documented off switch).
+func promoteDurationEnvAllowZero(name string, def time.Duration) time.Duration {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return def
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d < 0 {
+		log.Printf("pipeline: invalid %s %q — using %s", name, raw, def)
+		return def
+	}
+	return d
+}
+
+func promoteIntEnv(name string, def int) int {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return def
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 {
+		log.Printf("pipeline: invalid %s %q — using %d", name, raw, def)
+		return def
+	}
+	return n
+}
+
+func promoteMaxLiveEnv() int {
+	for _, name := range []string{"SANDBOX_MAX_VMS", "MAQUINISTA_SANDBOX_MAX_LIVE_VMS"} {
+		raw := strings.TrimSpace(os.Getenv(name))
+		if raw == "" {
+			continue
+		}
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 {
+			log.Printf("pipeline: invalid %s %q — ignoring", name, raw)
+			continue
+		}
+		return n
+	}
+	return defaultPromoteMaxLive
+}
+
+func (c PromoteConfig) effectiveInterval() time.Duration {
+	if c.Interval <= 0 {
+		return defaultPromoteInterval
+	}
+	if c.Interval < promoteIntervalFloor {
+		return promoteIntervalFloor
+	}
+	return c.Interval
+}
+
+// BacklogSpecReady is the readiness gate ADR-0023 ports from the external
+// promoter: a spec is ready when it carries a real description, not just a
+// title. Placeholder-only descriptions are held; an empty body is always a
+// no. (The engine admits by policy — it never invents priorities.)
+func BacklogSpecReady(iss Issue) bool {
+	desc := strings.TrimSpace(iss.Description)
+	if desc == "" {
+		return false
+	}
+	switch strings.ToLower(desc) {
+	case "tbd", "todo", "coming soon", "n/a":
+		return false
+	}
+	return true
+}
+
+// promoteLockKey is the singleton advisory-lock key for the admission pass
+// (ADR-0026 ST-02's single-writer rule, already needed by ADR-0023 M0). The
+// lock is session-scoped and released explicitly; a dead daemon drops it with
+// its connection.
+const promoteLockKey int64 = 0x4d41512d50524f4d // "MAQ-PROM"
+
+// promoteBacklog is one admission pass. It runs immediately after claimReady
+// in the bridge tick. intakeSeen is the claimable queue size claimReady just
+// observed (the cost guard: a non-empty intake means this tick has nothing to
+// refill). Even with the flag off it snapshots counters and returns them for
+// the heartbeat.
+func promoteBacklog(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider, cfg TicketsConfig, intakeSeen int, now time.Time) (PromoteResult, error) {
+	p := cfg.Promote
+	res := PromoteResult{}
+
+	// The idle-fill anchor and the starvation episode anchor live on the
+	// heartbeat row. Read them before deciding whether this pass can promote.
+	var priorEmpty, priorNoCandidates *time.Time
+	_ = pool.QueryRow(ctx, `
+		SELECT promote_intake_empty_since, promote_no_candidates_since
+		FROM   bridge_heartbeat WHERE id = 1`).Scan(&priorEmpty, &priorNoCandidates)
+
+	if intakeSeen > 0 {
+		priorEmpty = nil
+	} else if priorEmpty == nil {
+		t := now
+		priorEmpty = &t
+	}
+	res.IntakeEmptySince = priorEmpty
+
+	free, err := engineFreeSlots(ctx, pool, cfg, now)
+	if err != nil {
+		return res, fmt.Errorf("promotion capacity: %w", err)
+	}
+	res.FreeSlots = free
+
+	// The leg-path guard is the engine-side replacement for the external
+	// script's board scan: a recent high-priority Needs Human card that names
+	// a broken leg path means the spawn substrate is unhealthy, so admitting
+	// more work would only feed the failure.
+	held, err := legPathHold(ctx, pool)
+	if err != nil {
+		log.Printf("pipeline: promotion: leg-path hold probe: %v", err)
+	} else if held {
+		res.HoldReason = PromoteHoldLegPath
+		return res, nil
+	}
+
+	// Cost guard (ADR-0023 Layer 1.4): claim first, refill later. A tick with
+	// claimable intake already has work; do not pay for a Backlog read.
+	if intakeSeen > 0 {
+		return res, nil
+	}
+
+	if p.MaxLive <= 0 || free <= 0 || p.BurstCap <= 0 {
+		res.HoldReason = PromoteHoldNoCapacity
+		return res, nil
+	}
+
+	// ADR-0023 Layer 1.5: free is the motor's raw slot count; work already
+	// queued for a leg is inflight and must be subtracted before this pass
+	// can spend the same slot. That window is ready tasks PLUS claimed tasks
+	// whose agent has not become live yet (the scheduler commits 'claimed'
+	// before EnsureAgent boots the VM/agent).
+	inflight, err := admissionInflight(ctx, pool)
+	if err != nil {
+		return res, fmt.Errorf("promotion inflight: %w", err)
+	}
+	limit := free - inflight
+	if limit <= 0 {
+		res.HoldReason = PromoteHoldNoCapacity
+		return res, nil
+	}
+	if p.BurstCap < limit {
+		limit = p.BurstCap
+	}
+
+	// One writer at a time across bridge replicas. Counters-only (flag off)
+	// passes read without the lock; a writer acquires it before the candidate
+	// snapshot so two replicas cannot both spend the same slot.
+	if p.Enabled && !p.DryRun {
+		conn, ok, lerr := tryPromoteLock(ctx, pool)
+		if lerr != nil {
+			return res, fmt.Errorf("promotion lock: %w", lerr)
+		}
+		if !ok {
+			log.Printf("pipeline: promotion: another pass holds the admission lock — skipping this tick")
+			return res, nil
+		}
+		// Advisory locks are session-scoped: keep the acquired connection for
+		// the whole write decision and unlock on THAT session. A pooled
+		// QueryRow/Exec pair can land on different connections and leak the
+		// lock until the process exits.
+		defer unlockPromote(context.Background(), conn)
+	}
+
+	all, err := prov.BacklogIssues(ctx, cfg.TeamID)
+	if err != nil {
+		return res, fmt.Errorf("fetching Backlog issues: %w", err)
+	}
+
+	var primary, p3 []Issue
+	for _, iss := range all {
+		if !iss.HasLabel(PipelineLabelName) || !BacklogSpecReady(iss) {
+			continue
+		}
+		switch iss.Priority {
+		case 1, 2:
+			primary = append(primary, iss)
+		case 3:
+			p3 = append(p3, iss)
+		}
+	}
+	sortBacklog(primary)
+	sortBacklog(p3)
+	rawPrimary, rawP3 := len(primary), len(p3)
+
+	repeated, err := recentlyPromoted(ctx, pool, now.Add(-p.RepeatWindow))
+	if err != nil {
+		return res, fmt.Errorf("reading promotion repeat window: %w", err)
+	}
+	primary = withoutPromoted(primary, repeated)
+	p3 = withoutPromoted(p3, repeated)
+
+	res.Candidates = rawPrimary
+	idleFill := p.IdleFill > 0 && priorEmpty != nil && now.Sub(*priorEmpty) >= p.IdleFill
+	if idleFill {
+		res.Candidates += rawP3
+	}
+
+	chosen := make([]Issue, 0, limit)
+	for _, iss := range primary {
+		if len(chosen) >= limit {
+			break
+		}
+		chosen = append(chosen, iss)
+	}
+	// Layer 2: idle-fill admits exactly the OLDEST p3 into a slot left
+	// after the p1/p2 pass, and only after the claimable intake has been
+	// empty long enough. One per pass keeps the p3 shelf from being dumped
+	// at once; the next idle tick can take the next oldest. p4/p0 never
+	// enter this lane; p3 is the floor.
+	if idleFill && len(p3) > 0 && len(chosen) < limit {
+		chosen = append(chosen, p3[0])
+	}
+
+	if len(chosen) == 0 {
+		switch {
+		case rawPrimary == 0 && (rawP3 == 0 || !idleFill):
+			// Nothing in the p1/p2 lane (and no idle-eligible p3): genuine
+			// starvation. A p3 still inside the idle window is the same fact.
+			res.HoldReason = PromoteHoldNoCandidates
+		case rawPrimary > 0 || rawP3 > 0:
+			res.HoldReason = PromoteHoldRepeatWindow
+		default:
+			res.HoldReason = PromoteHoldNoCandidates
+		}
+	}
+
+	if res.HoldReason == PromoteHoldNoCandidates && free > 0 {
+		if priorNoCandidates == nil {
+			t := now
+			priorNoCandidates = &t
+		}
+		res.NoCandidatesSince = priorNoCandidates
+	}
+
+	if len(chosen) == 0 {
+		return res, nil
+	}
+
+	if !p.Enabled || p.DryRun {
+		ids := make([]string, 0, len(chosen))
+		for _, iss := range chosen {
+			ids = append(ids, iss.Key)
+		}
+		if p.DryRun {
+			res.Planned = len(chosen)
+			log.Printf("pipeline: promotion: DRY RUN would promote %d/%d candidate(s) [%s] — free_slots=%d burst_cap=%d idle_fill=%v",
+				len(chosen), res.Candidates, strings.Join(ids, ", "), free, p.BurstCap, idleFill)
+		}
+		return res, nil
+	}
+
+	for _, iss := range chosen {
+		reason := fmt.Sprintf("priority p%d, ready spec, free_slots=%d", iss.Priority, free)
+		if idleFill && iss.Priority == 3 {
+			reason = fmt.Sprintf("idle-fill p3 after %s empty intake, ready spec, free_slots=%d", p.IdleFill, free)
+		}
+		if err := prov.PromoteIssue(ctx, iss.ID, TodoStateName); err != nil {
+			log.Printf("pipeline: promotion: %s (%s) Backlog→Todo failed: %v", iss.Key, iss.ID, err)
+			if errors.Is(err, ErrUnsupported) {
+				return res, err
+			}
+			continue
+		}
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO promotions (issue_id, issue_key, from_state, to_state, priority, reason, actor)
+			VALUES ($1, $2, $3, $4, $5, $6, 'engine')`,
+			iss.ID, iss.Key, BacklogStateName, TodoStateName, iss.Priority, reason,
+		); err != nil {
+			log.Printf("pipeline: promotion: %s (%s) moved but audit insert failed: %v", iss.Key, iss.ID, err)
+		}
+		res.Promoted++
+		log.Printf("pipeline: promotion: %s (%s) Backlog→Todo — %s", iss.Key, iss.Title, reason)
+	}
+	return res, nil
+}
+
+func sortBacklog(issues []Issue) {
+	sort.SliceStable(issues, func(i, j int) bool {
+		a, b := issues[i], issues[j]
+		if a.Priority != b.Priority {
+			return a.Priority < b.Priority
+		}
+		at, bt := a.CreatedAt, b.CreatedAt
+		if at.IsZero() {
+			at = a.UpdatedAt
+		}
+		if bt.IsZero() {
+			bt = b.UpdatedAt
+		}
+		if !at.Equal(bt) {
+			return at.Before(bt)
+		}
+		return a.Key < b.Key
+	})
+}
+
+func withoutPromoted(issues []Issue, promoted map[string]bool) []Issue {
+	if len(promoted) == 0 {
+		return issues
+	}
+	out := issues[:0]
+	for _, iss := range issues {
+		if !promoted[iss.ID] {
+			out = append(out, iss)
+		}
+	}
+	return out
+}
+
+// recentlyPromoted returns every issue id promoted inside window. The table
+// is small (a handful of rows per day); the map keeps the decision in Go where
+// the hold reason is computed.
+func recentlyPromoted(ctx context.Context, pool *pgxpool.Pool, since time.Time) (map[string]bool, error) {
+	rows, err := pool.Query(ctx, `
+		SELECT DISTINCT issue_id FROM promotions WHERE promoted_at > $1`, since)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]bool{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out[id] = true
+	}
+	return out, rows.Err()
+}
+
+func tryPromoteLock(ctx context.Context, pool *pgxpool.Pool) (*pgxpool.Conn, bool, error) {
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	var ok bool
+	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, promoteLockKey).Scan(&ok); err != nil {
+		conn.Release()
+		return nil, false, err
+	}
+	if !ok {
+		conn.Release()
+		return nil, false, nil
+	}
+	return conn, true, nil
+}
+
+func unlockPromote(ctx context.Context, conn *pgxpool.Conn) {
+	if _, err := conn.Exec(ctx, `SELECT pg_advisory_unlock($1)`, promoteLockKey); err != nil {
+		log.Printf("pipeline: promotion: release admission lock: %v", err)
+	}
+	conn.Release()
+}
+
+// engineFreeSlots computes free = max live VMs - live legs. Live legs come
+// from the sandbox provider's own enumeration (the same source vm_hibernate
+// evicts against). If the backend cannot enumerate (tmux, or a deploy
+// transition where the provider handle is not wired), fall back to the
+// daemon's agents table — an engine-owned fact, never ps or the board.
+// Ready-but-not-yet-running work is inflight and is subtracted separately by
+// the admission decision (admissionInflight), not from this reported slot count.
+func engineFreeSlots(ctx context.Context, pool *pgxpool.Pool, cfg TicketsConfig, now time.Time) (int, error) {
+	maxLive := cfg.Promote.MaxLive
+	if maxLive <= 0 {
+		return 0, nil
+	}
+
+	live := -1
+	if cfg.LiveLegs != nil {
+		legs, err := cfg.LiveLegs.LiveLegs()
+		if err != nil {
+			log.Printf("pipeline: promotion: live-leg enumeration failed (%v) — using the agents-table fallback", err)
+		} else {
+			live = len(legs)
+		}
+	}
+	if live < 0 {
+		if err := pool.QueryRow(ctx, `
+			SELECT COUNT(*) FROM agents
+			WHERE status IN ('running','idle','working','spawning','provisioning')`).Scan(&live); err != nil {
+			return 0, err
+		}
+	}
+
+	free := maxLive - live
+	if free < 0 {
+		free = 0
+	}
+	_ = now
+	return free, nil
+}
+
+// admissionInflight is the number of task rows in the queued-to-leg window
+// that have not yet become live legs. It is the ADR-0023 Layer 1.5
+// subtraction between the motor's free-slot count and the number of
+// admissions one pass may make. 'ready' work is queued; a 'claimed' row is
+// still inflight until its task-scoped agent is live (the scheduler commits
+// the claim before EnsureAgent boots the VM, so the gap is real capacity the
+// promoter must not spend twice). A claimed row with a live agent is already
+// represented by LiveLegs and must not be subtracted again.
+func admissionInflight(ctx context.Context, pool *pgxpool.Pool) (int, error) {
+	var inflight int
+	if err := pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM tasks t
+		WHERE t.status = 'ready'
+		   OR (t.status = 'claimed'
+		       AND NOT EXISTS (
+		            SELECT 1 FROM agents a
+		            WHERE a.task_id = t.id
+		              AND a.status IN ('running','idle','working','spawning','provisioning')
+		       ))`).Scan(&inflight); err != nil {
+		return 0, err
+	}
+	return inflight, nil
+}
+
+// legPathHold is the engine-native form of the external promoter's rule: a
+// recent p1/p2 Needs Human card whose text names a broken leg path means the
+// spawn substrate is the problem — hold admission until a human clears it.
+// The priority is the BOARD priority captured at claim time: tasks.priority
+// is the engine queue class (DefaultClaimPriority=5 for ordinary claims,
+// HealTaskPriority=7 for heal work) and therefore can never identify a p1/p2
+// card. Older rows without board_priority fall back to tasks.priority.
+func legPathHold(ctx context.Context, pool *pgxpool.Pool) (bool, error) {
+	var held bool
+	err := pool.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM tasks t
+			WHERE t.status = 'pending_approval'
+			  AND (CASE WHEN t.metadata ? 'board_priority'
+			            THEN (t.metadata->>'board_priority')::int
+			            ELSE t.priority END) IN (1, 2)
+			  AND t.status_since > NOW() - INTERVAL '24 hours'
+			  AND (
+			        t.title ILIKE '%leg path%' OR t.body ILIKE '%leg path%'
+			     OR t.title ILIKE '%leg-path%' OR t.body ILIKE '%leg-path%'
+			     OR COALESCE(t.metadata->>'stop_reason', '') = 'infra'
+			     OR EXISTS (
+			          SELECT 1 FROM task_context tc
+			          WHERE tc.task_id = t.id
+			            AND tc.created_at > NOW() - INTERVAL '24 hours'
+			            AND (tc.content ILIKE '%leg path%' OR tc.content ILIKE '%leg-path%')
+			        )
+			  )
+		)`).Scan(&held)
+	return held, err
+}
+
+// recordPromotionTick writes the pass counters and maintains the two episode
+// anchors. It is idempotent and safe before the first claim tick: the upsert
+// creates the singleton row if the poll-start insert has not landed yet.
+func recordPromotionTick(ctx context.Context, pool *pgxpool.Pool, res PromoteResult) {
+	_, err := pool.Exec(ctx, `
+		INSERT INTO bridge_heartbeat
+			(id, promote_candidates, promote_promoted, promote_free_slots, promote_hold_reason,
+			 promote_intake_empty_since, promote_no_candidates_since)
+		VALUES (1, $1, $2, $3, $4, $5, $6)
+		ON CONFLICT (id) DO UPDATE
+		SET promote_candidates         = EXCLUDED.promote_candidates,
+		    promote_promoted           = EXCLUDED.promote_promoted,
+		    promote_free_slots         = EXCLUDED.promote_free_slots,
+		    promote_hold_reason        = EXCLUDED.promote_hold_reason,
+		    promote_intake_empty_since = EXCLUDED.promote_intake_empty_since,
+		    promote_no_candidates_since = EXCLUDED.promote_no_candidates_since,
+		    updated_at                 = NOW()`,
+		res.Candidates, res.Promoted, res.FreeSlots, res.HoldReason,
+		res.IntakeEmptySince, res.NoCandidatesSince)
+	if err != nil {
+		log.Printf("pipeline: heartbeat: promotion outcome: %v", err)
+	}
+}
+
+// promoteStarvationPass is the ADR-0023 Layer 3 alarm: one note per episode
+// in which there are no eligible p1/p2 candidates while sandbox slots are
+// free. The guarded UPDATE is the exactly-once claim; the episode re-arms only
+// when the no-candidates anchor advances past the last notification.
+func promoteStarvationPass(ctx context.Context, pool *pgxpool.Pool, alarm time.Duration) error {
+	if alarm <= 0 {
+		return nil
+	}
+	var candidates, free int
+	var since *time.Time
+	err := pool.QueryRow(ctx, `
+		UPDATE bridge_heartbeat
+		SET    promote_alarm_at = NOW()
+		WHERE  id = 1
+		  AND  promote_hold_reason = $2
+		  AND  promote_free_slots > 0
+		  AND  promote_no_candidates_since IS NOT NULL
+		  AND  NOW() - promote_no_candidates_since > make_interval(secs => $1)
+		  AND  (promote_alarm_at IS NULL OR promote_alarm_at < promote_no_candidates_since)
+		RETURNING promote_candidates, promote_free_slots, promote_no_candidates_since`,
+		alarm.Seconds(), PromoteHoldNoCandidates).Scan(&candidates, &free, &since)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	log.Printf("pipeline: promotion: starvation alarm — no p1/p2 candidate for over %s with %d free slot(s) (since %v)", alarm, free, since)
+	Notifyf(ctx, pool,
+		"🆘 Backlog promotion starved — no eligible p1/p2 `pipeline` card for over %s while %d sandbox slot(s) are free. Intake is idle because the board has nothing admissible, not because work is running. Triage a p1/p2 into Backlog (or lower `MAQUINISTA_PROMOTE_IDLE_FILL` if p3 work should fill).",
+		DurHuman(alarm), free)
+	return nil
+}
