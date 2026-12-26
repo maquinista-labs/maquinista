@@ -30,7 +30,7 @@ token with `dashboard:read` / `dashboard:act` scopes (minted in MAQ-87).
 | `GET /readyz` | none | readiness probe |
 | `POST /api/auth/login` | none (rate-limited) | verify operator password, set stateless signed cookie |
 | `POST /api/auth/logout` | none | clear cookie |
-| `GET /api/auth/session` | cookie | `{username}` or 401 |
+| `GET /api/auth/session` | cookie | `{username, expires_at}` or 401 |
 | everything else | operator cookie | reverse proxy to `ROUTER_UPSTREAM_URL`, `Authorization: Bearer <router mqn_>` |
 
 The proxy strips incoming `Cookie` / `Authorization` before forwarding and

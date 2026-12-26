@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 // TestPBKDF2MatchesOperatorCredentials pins a hash produced by the existing
 // bot/Node scheme: pbkdf2-sha256(password, salt-as-UTF8-hex, iter, 32).
@@ -30,5 +33,22 @@ func TestHashPasswordRoundTrip(t *testing.T) {
 	}
 	if verifyPassword(op, "Correct horse battery staple") {
 		t.Fatal("case-different password accepted")
+	}
+}
+
+func TestRevokedSessionReplayRejected(t *testing.T) {
+	m := NewSessionManager("secret", time.Hour)
+	token, err := m.Mint("operator")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := m.Verify(token); !ok {
+		t.Fatal("fresh session did not verify")
+	}
+	if !m.Revoke(token) {
+		t.Fatal("Revoke rejected a signed token")
+	}
+	if _, ok := m.Verify(token); ok {
+		t.Fatal("revoked session verified")
 	}
 }
