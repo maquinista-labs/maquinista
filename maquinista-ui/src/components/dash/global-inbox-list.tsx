@@ -180,7 +180,7 @@ export function GlobalInboxList({
         data-testid="inbox-empty"
         className="p-4 text-sm text-muted-foreground"
       >
-        No pending external messages. Agents are caught up.
+        No pending external signals. Webhook and scheduled triggers are caught up.
       </Card>
     );
   }

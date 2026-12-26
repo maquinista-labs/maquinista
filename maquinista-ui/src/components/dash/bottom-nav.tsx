@@ -37,9 +37,13 @@ const tabs: Tab[] = [
   },
 ];
 
-export function BottomNav() {
+export function BottomNav({
+  initialInboxCount,
+}: {
+  initialInboxCount?: number;
+} = {}) {
   const pathname = usePathname();
-  const { data: inboxCount = 0 } = useInboxCount();
+  const { data: inboxCount = 0 } = useInboxCount(initialInboxCount);
 
   return (
     <nav

@@ -108,9 +108,9 @@ All routes are thin SELECT/UPDATE wrappers; `dashboard:read` for GETs and
 | GET | `/sandbox/disk` | overlay store summary + GC dry run |
 | POST | `/sandbox/disk/gc` | surface the existing disk GC verb |
 | GET | `/sandbox/egress` | egress audit tail |
-| GET | `/inbox`, `/inbox/count` | global inbox feed / badge |
+| GET | `/inbox`, `/inbox/count` | external signal feed / badge count (shared predicate: scheduled+webhook rows in pending/processing/failed/dead; MAQ-474) |
 | GET | `/conversations/{id}` | conversation items (also returns the events envelope) |
-| GET | `/fleet` | fleet-pulse work-state counts (ADR-0029 D1); no cost aggregates |
+| GET | `/fleet` | fleet-pulse work-state counts (ADR-0029 D1) + `agent_mail_count` (agent_inbox pending+processing backlog, MAQ-474); no cost aggregates |
 | GET | `/kpis` | legacy cost KPIs, kept one release after the OS-3 UI switch |
 | GET | `/operator` | operator queue mirror (ADR-0017 OC-3) |
 | GET | `/tasks/{id}` | task view, allowed operator verbs, decision log (MAQ-445) |
