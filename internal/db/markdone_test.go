@@ -17,10 +17,13 @@ func seedClaimedTask(t *testing.T, pool *pgxpool.Pool, taskID, agentID, metadata
 	`, taskID, agentID, metadataJSON, "task "+taskID); err != nil {
 		t.Fatalf("seed task %s: %v", taskID, err)
 	}
+	// A real claim sets the agent's task_id (ClaimTask). MarkDone's release
+	// clears it, so seed the same precondition here — otherwise the
+	// last_task_id snapshot trigger has nothing to copy.
 	if _, err := pool.Exec(context.Background(), `
-		INSERT INTO agents (id, tmux_session, tmux_window, status, role, runner_type)
-		VALUES ($1, 'sess', $1, 'working', 'implementor', 'pi')
-	`, agentID); err != nil {
+		INSERT INTO agents (id, tmux_session, tmux_window, status, role, task_id, runner_type)
+		VALUES ($1, 'sess', $1, 'working', 'implementor', $2, 'pi')
+	`, agentID, taskID); err != nil {
 		t.Fatalf("seed agent %s: %v", agentID, err)
 	}
 }

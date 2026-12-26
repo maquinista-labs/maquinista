@@ -10,6 +10,7 @@ package sidecar
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -59,20 +60,18 @@ func (d *stallDriver) counts() (drives, interrupts int) {
 	return len(d.drives), d.interrupts
 }
 
-// setupWatch seeds the DB (migrations, one task + one task-scoped pi agent)
-// and returns the pool. The agent is 'impl-tw' on task 'tw'.
-func setupWatch(t *testing.T) *pgxpool.Pool {
-	t.Helper()
-	pool, _ := dbtest.PgContainer(t)
+// initWatch applies migrations and seeds one task + one task-scoped pi agent.
+// The agent is 'impl-tw' on task 'tw'.
+func initWatch(pool *pgxpool.Pool) error {
 	if _, err := db.RunMigrations(pool); err != nil {
-		t.Fatalf("migrations: %v", err)
+		return fmt.Errorf("migrations: %w", err)
 	}
 	ctx := context.Background()
 	if _, err := pool.Exec(ctx, `
 		INSERT INTO tasks (id, title, status, worktree_path, metadata)
 		VALUES ('tw', 'task tw', 'claimed', '/tmp/wt', '{"ticket_issue_id":"uuid-tw"}'::jsonb)
 	`); err != nil {
-		t.Fatalf("seed task: %v", err)
+		return fmt.Errorf("seed task: %w", err)
 	}
 	if _, err := pool.Exec(ctx, `
 		INSERT INTO agents (id, tmux_session, tmux_window, role, task_id, status, runner_type, cwd,
@@ -80,9 +79,25 @@ func setupWatch(t *testing.T) *pgxpool.Pool {
 		VALUES ('impl-tw', 'sess', '@9', 'implementor', 'tw', 'running', 'pi', '/tmp/wt',
 		        'impl-tw', NOW(), NOW(), FALSE)
 	`); err != nil {
-		t.Fatalf("seed agent: %v", err)
+		return fmt.Errorf("seed agent: %w", err)
 	}
-	return pool
+	return nil
+}
+
+// setupWatch seeds the DB and returns the pool for tests whose body does not
+// need the whole-body retry below.
+func setupWatch(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	return dbtest.PgContainerWithInit(t, initWatch)
+}
+
+// runWatch runs a watch body with a whole-body retry when the shared Postgres
+// container disappears mid-test. The watch polls for a couple of windows, so
+// setup-only retries are not enough: a postmaster exit between the drive and
+// the ledger read would otherwise red the package with "connection refused".
+func runWatch(t *testing.T, body func(context.Context, *pgxpool.Pool) error) {
+	t.Helper()
+	dbtest.RunWithInit(t, initWatch, body)
 }
 
 // watchConfig is the fast test watch: 150ms windows, two in-place retries.
@@ -95,147 +110,160 @@ func watchConfig(agentID string) Config {
 
 func countRows(t *testing.T, pool *pgxpool.Pool, sql string, args ...any) int {
 	t.Helper()
-	var n int
-	if err := pool.QueryRow(context.Background(), sql, args...).Scan(&n); err != nil {
-		t.Fatalf("count %q: %v", sql, err)
+	n, err := countRowsErr(pool, sql, args...)
+	if err != nil {
+		t.Fatal(err)
 	}
 	return n
+}
+
+func countRowsErr(pool *pgxpool.Pool, sql string, args ...any) (int, error) {
+	var n int
+	if err := pool.QueryRow(context.Background(), sql, args...).Scan(&n); err != nil {
+		return 0, fmt.Errorf("count %q: %w", sql, err)
+	}
+	return n, nil
+}
+
+func wantCount(t *testing.T, pool *pgxpool.Pool, want int, sql string, args ...any) error {
+	t.Helper()
+	n, err := countRowsErr(pool, sql, args...)
+	if err != nil {
+		return err
+	}
+	if n != want {
+		t.Fatalf("count %q = %d, want %d", sql, n, want)
+	}
+	return nil
 }
 
 // TestFirstTokenWatch_HealthyDriveNeverRetires: the watermark advancing
 // within the bound (the model responded) means zero retries, zero stall
 // rows — the watch is invisible on the happy path.
 func TestFirstTokenWatch_HealthyDriveNeverRetires(t *testing.T) {
-	pool := setupWatch(t)
-	ctx := context.Background()
-	if _, err := pool.Exec(ctx,
-		`UPDATE agents SET last_transcript_at = NOW() WHERE id = 'impl-tw'`); err != nil {
-		t.Fatal(err)
-	}
-	d := &stallDriver{pool: pool, agentID: "impl-tw"}
-	s := New(pool, watchConfig("impl-tw"), d, noopTailer{})
+	runWatch(t, func(ctx context.Context, pool *pgxpool.Pool) error {
+		if _, err := pool.Exec(ctx,
+			`UPDATE agents SET last_transcript_at = NOW() WHERE id = 'impl-tw'`); err != nil {
+			return err
+		}
+		d := &stallDriver{pool: pool, agentID: "impl-tw"}
+		s := New(pool, watchConfig("impl-tw"), d, noopTailer{})
 
-	s.watchFirstToken(ctx, "prompt", watermark{}) // baseline: never streamed
+		s.watchFirstToken(ctx, "prompt", watermark{}) // baseline: never streamed
 
-	if drives, interrupts := d.counts(); drives != 0 || interrupts != 0 {
-		t.Fatalf("drives = %d interrupts = %d, want 0/0 (healthy leg untouched)", drives, interrupts)
-	}
-	if n := countRows(t, pool, `SELECT COUNT(*) FROM task_context WHERE cause = 'first_token_stall'`); n != 0 {
-		t.Fatalf("stall rows = %d, want 0", n)
-	}
+		if drives, interrupts := d.counts(); drives != 0 || interrupts != 0 {
+			t.Fatalf("drives = %d interrupts = %d, want 0/0 (healthy leg untouched)", drives, interrupts)
+		}
+		return wantCount(t, pool, 0, `SELECT COUNT(*) FROM task_context WHERE cause = 'first_token_stall'`)
+	})
 }
 
 // TestFirstTokenWatch_StallRepairsInPlace: first window stalls, the ESC
 // cancel + re-drive lands, the second window sees growth — exactly one
 // in-place repair, one retry observation, no card, no escalation.
 func TestFirstTokenWatch_StallRepairsInPlace(t *testing.T) {
-	pool := setupWatch(t)
-	ctx := context.Background()
-	d := &stallDriver{pool: pool, agentID: "impl-tw", growOnRedrive: true}
-	s := New(pool, watchConfig("impl-tw"), d, noopTailer{})
+	runWatch(t, func(ctx context.Context, pool *pgxpool.Pool) error {
+		d := &stallDriver{pool: pool, agentID: "impl-tw", growOnRedrive: true}
+		s := New(pool, watchConfig("impl-tw"), d, noopTailer{})
 
-	s.watchFirstToken(ctx, "the prompt", watermark{})
+		s.watchFirstToken(ctx, "the prompt", watermark{})
 
-	drives, interrupts := d.counts()
-	if drives != 1 || interrupts != 1 {
-		t.Fatalf("drives = %d interrupts = %d, want 1/1 (one in-place repair)", drives, interrupts)
-	}
-	if len(d.drives) > 0 && d.drives[0] != "the prompt" {
-		t.Fatalf("re-drive text = %q, want the SAME prompt", d.drives[0])
-	}
-	// The ledger carries exactly the retry observation — and nothing else:
-	// no give-up events (card, note) on a recovered stall.
-	if n := countRows(t, pool, `SELECT COUNT(*) FROM task_context WHERE cause = 'first_token_stall'`); n != 1 {
-		t.Fatalf("stall rows = %d, want 1", n)
-	}
-	if n := countRows(t, pool, `SELECT COUNT(*) FROM operator_cards WHERE kind = 'first_token_stall'`); n != 0 {
-		t.Fatalf("cards = %d, want 0 (recovered before give-up)", n)
-	}
-	if n := countRows(t, pool, `SELECT COUNT(*) FROM agent_outbox WHERE agent_id = 'pipeline' AND content->>'text' LIKE '%first token%'`); n != 0 {
-		t.Fatalf("escalation notes = %d, want 0", n)
-	}
+		drives, interrupts := d.counts()
+		if drives != 1 || interrupts != 1 {
+			t.Fatalf("drives = %d interrupts = %d, want 1/1 (one in-place repair)", drives, interrupts)
+		}
+		if len(d.drives) > 0 && d.drives[0] != "the prompt" {
+			t.Fatalf("re-drive text = %q, want the SAME prompt", d.drives[0])
+		}
+		// The ledger carries exactly the retry observation — and nothing else:
+		// no give-up events (card, note) on a recovered stall.
+		if err := wantCount(t, pool, 1, `SELECT COUNT(*) FROM task_context WHERE cause = 'first_token_stall'`); err != nil {
+			return err
+		}
+		if err := wantCount(t, pool, 0, `SELECT COUNT(*) FROM operator_cards WHERE kind = 'first_token_stall'`); err != nil {
+			return err
+		}
+		return wantCount(t, pool, 0, `SELECT COUNT(*) FROM agent_outbox WHERE agent_id = 'pipeline' AND content->>'text' LIKE '%first token%'`)
+	})
 }
 
 // TestFirstTokenWatch_GiveUpIsLoudAndDeduped: every window stalls — two
 // in-place repairs then give-up; three stall observations, ONE operator card
 // (the open-dedup holds across repeated give-ups), one Pipeline escalation.
 func TestFirstTokenWatch_GiveUpIsLoudAndDeduped(t *testing.T) {
-	pool := setupWatch(t)
-	ctx := context.Background()
-	d := &stallDriver{pool: pool, agentID: "impl-tw"}
-	s := New(pool, watchConfig("impl-tw"), d, noopTailer{})
+	runWatch(t, func(ctx context.Context, pool *pgxpool.Pool) error {
+		d := &stallDriver{pool: pool, agentID: "impl-tw"}
+		s := New(pool, watchConfig("impl-tw"), d, noopTailer{})
 
-	s.watchFirstToken(ctx, "the prompt", watermark{})
-	drives, interrupts := d.counts()
-	if drives != 2 || interrupts != 2 {
-		t.Fatalf("drives = %d interrupts = %d, want 2/2 (two repairs then give-up)", drives, interrupts)
-	}
-	if n := countRows(t, pool, `SELECT COUNT(*) FROM task_context WHERE cause = 'first_token_stall'`); n != 3 {
-		t.Fatalf("stall rows = %d, want 3 (one per window)", n)
-	}
-	if n := countRows(t, pool, `SELECT COUNT(*) FROM operator_cards WHERE kind = 'first_token_stall' AND agent_id = 'impl-tw' AND status = 'open'`); n != 1 {
-		t.Fatalf("open cards = %d, want 1", n)
-	}
-	if n := countRows(t, pool, `SELECT COUNT(*) FROM agent_outbox WHERE agent_id = 'pipeline' AND content->>'text' LIKE '%hung before its first token%'`); n != 1 {
-		t.Fatalf("escalation notes = %d, want 1", n)
-	}
+		s.watchFirstToken(ctx, "the prompt", watermark{})
+		drives, interrupts := d.counts()
+		if drives != 2 || interrupts != 2 {
+			t.Fatalf("drives = %d interrupts = %d, want 2/2 (two repairs then give-up)", drives, interrupts)
+		}
+		if err := wantCount(t, pool, 3, `SELECT COUNT(*) FROM task_context WHERE cause = 'first_token_stall'`); err != nil {
+			return err
+		}
+		if err := wantCount(t, pool, 1, `SELECT COUNT(*) FROM operator_cards WHERE kind = 'first_token_stall' AND agent_id = 'impl-tw' AND status = 'open'`); err != nil {
+			return err
+		}
+		if err := wantCount(t, pool, 1, `SELECT COUNT(*) FROM agent_outbox WHERE agent_id = 'pipeline' AND content->>'text' LIKE '%hung before its first token%'`); err != nil {
+			return err
+		}
 
-	// A second give-up for the same agent: the card dedup holds.
-	s.watchFirstToken(ctx, "the prompt", watermark{})
-	if n := countRows(t, pool, `SELECT COUNT(*) FROM operator_cards WHERE kind = 'first_token_stall' AND agent_id = 'impl-tw' AND status = 'open'`); n != 1 {
-		t.Fatalf("open cards after second give-up = %d, want 1 (deduped)", n)
-	}
+		// A second give-up for the same agent: the card dedup holds.
+		s.watchFirstToken(ctx, "the prompt", watermark{})
+		return wantCount(t, pool, 1, `SELECT COUNT(*) FROM operator_cards WHERE kind = 'first_token_stall' AND agent_id = 'impl-tw' AND status = 'open'`)
+	})
 }
 
 // TestFirstTokenWatch_RecoveryResolvesCard: after a give-up the endpoint
 // unblocks — the next healthy watch resolves the open card (the premise
 // stopped holding), mirroring the doctor's self-resolution contract.
 func TestFirstTokenWatch_RecoveryResolvesCard(t *testing.T) {
-	pool := setupWatch(t)
-	ctx := context.Background()
-	d := &stallDriver{pool: pool, agentID: "impl-tw"}
-	s := New(pool, watchConfig("impl-tw"), d, noopTailer{})
+	runWatch(t, func(ctx context.Context, pool *pgxpool.Pool) error {
+		d := &stallDriver{pool: pool, agentID: "impl-tw"}
+		s := New(pool, watchConfig("impl-tw"), d, noopTailer{})
 
-	s.watchFirstToken(ctx, "the prompt", watermark{}) // give-up → card
-	// The endpoint unblocks; the watermark advances.
-	if _, err := pool.Exec(ctx,
-		`UPDATE agents SET last_transcript_at = NOW() WHERE id = 'impl-tw'`); err != nil {
-		t.Fatal(err)
-	}
-	s.watchFirstToken(ctx, "the prompt", watermark{})
+		s.watchFirstToken(ctx, "the prompt", watermark{}) // give-up → card
+		// The endpoint unblocks; the watermark advances.
+		if _, err := pool.Exec(ctx,
+			`UPDATE agents SET last_transcript_at = NOW() WHERE id = 'impl-tw'`); err != nil {
+			return err
+		}
+		s.watchFirstToken(ctx, "the prompt", watermark{})
 
-	var status string
-	if err := pool.QueryRow(ctx, `
-		SELECT status FROM operator_cards WHERE kind = 'first_token_stall' AND agent_id = 'impl-tw'
-	`).Scan(&status); err != nil {
-		t.Fatalf("card row: %v", err)
-	}
-	if status != "resolved" {
-		t.Fatalf("card status = %q, want resolved (leg recovered)", status)
-	}
+		var status string
+		if err := pool.QueryRow(ctx, `
+			SELECT status FROM operator_cards WHERE kind = 'first_token_stall' AND agent_id = 'impl-tw'
+		`).Scan(&status); err != nil {
+			return fmt.Errorf("card row: %w", err)
+		}
+		if status != "resolved" {
+			t.Fatalf("card status = %q, want resolved (leg recovered)", status)
+		}
+		return nil
+	})
 }
 
 // TestFirstTokenWatch_UserPaneNotWatched: task-less agents (human chats)
 // keep today's behavior — no watch, no retries, no stall rows.
 func TestFirstTokenWatch_UserPaneNotWatched(t *testing.T) {
-	pool := setupWatch(t)
-	ctx := context.Background()
-	if _, err := pool.Exec(ctx, `
-		INSERT INTO agents (id, tmux_session, tmux_window, role, status, runner_type, window_name, started_at, last_seen, stop_requested)
-		VALUES ('user-1', 'sess', '@10', 'user', 'running', 'pi', 'user-1', NOW(), NOW(), FALSE)
-	`); err != nil {
-		t.Fatal(err)
-	}
-	d := &stallDriver{pool: pool, agentID: "user-1"}
-	s := New(pool, watchConfig("user-1"), d, noopTailer{})
+	runWatch(t, func(ctx context.Context, pool *pgxpool.Pool) error {
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO agents (id, tmux_session, tmux_window, role, status, runner_type, window_name, started_at, last_seen, stop_requested)
+			VALUES ('user-1', 'sess', '@10', 'user', 'running', 'pi', 'user-1', NOW(), NOW(), FALSE)
+		`); err != nil {
+			return err
+		}
+		d := &stallDriver{pool: pool, agentID: "user-1"}
+		s := New(pool, watchConfig("user-1"), d, noopTailer{})
 
-	s.watchFirstToken(ctx, "hey", watermark{})
-	if drives, _ := d.counts(); drives != 0 {
-		t.Fatalf("drives = %d, want 0 (human pane untouched)", drives)
-	}
-	if n := countRows(t, pool, `SELECT COUNT(*) FROM task_context WHERE cause = 'first_token_stall'`); n != 0 {
-		t.Fatalf("stall rows = %d, want 0", n)
-	}
+		s.watchFirstToken(ctx, "hey", watermark{})
+		if drives, _ := d.counts(); drives != 0 {
+			t.Fatalf("drives = %d, want 0 (human pane untouched)", drives)
+		}
+		return wantCount(t, pool, 0, `SELECT COUNT(*) FROM task_context WHERE cause = 'first_token_stall'`)
+	})
 }
 
 // TestFirstTokenWatch_NoInterrupterObservesOnly: a driver without the
@@ -243,26 +271,27 @@ func TestFirstTokenWatch_UserPaneNotWatched(t *testing.T) {
 // only queue behind it — the watch reports the stall once (give-up on the
 // FIRST window) and never pretends to retry.
 func TestFirstTokenWatch_NoInterrupterObservesOnly(t *testing.T) {
-	pool := setupWatch(t)
-	ctx := context.Background()
-	d := &stallDriver{pool: pool, agentID: "impl-tw"}
-	s := New(pool, watchConfig("impl-tw"), PtyDriverFunc(func(ctx context.Context, text string) error {
-		return d.Drive(ctx, text)
-	}), noopTailer{})
+	runWatch(t, func(ctx context.Context, pool *pgxpool.Pool) error {
+		d := &stallDriver{pool: pool, agentID: "impl-tw"}
+		s := New(pool, watchConfig("impl-tw"), PtyDriverFunc(func(ctx context.Context, text string) error {
+			return d.Drive(ctx, text)
+		}), noopTailer{})
 
-	s.watchFirstToken(ctx, "the prompt", watermark{})
-	if drives, interrupts := d.counts(); drives != 0 || interrupts != 0 {
-		t.Fatalf("drives = %d interrupts = %d, want 0/0 (no fake retry)", drives, interrupts)
-	}
-	var content string
-	if err := pool.QueryRow(ctx, `
-		SELECT content FROM task_context WHERE cause = 'first_token_stall'
-	`).Scan(&content); err != nil {
-		t.Fatalf("stall row: %v", err)
-	}
-	if !strings.Contains(content, "cannot interrupt") {
-		t.Fatalf("stall row = %q, want the observe-only reason", content)
-	}
+		s.watchFirstToken(ctx, "the prompt", watermark{})
+		if drives, interrupts := d.counts(); drives != 0 || interrupts != 0 {
+			t.Fatalf("drives = %d interrupts = %d, want 0/0 (no fake retry)", drives, interrupts)
+		}
+		var content string
+		if err := pool.QueryRow(ctx, `
+			SELECT content FROM task_context WHERE cause = 'first_token_stall'
+		`).Scan(&content); err != nil {
+			return fmt.Errorf("stall row: %w", err)
+		}
+		if !strings.Contains(content, "cannot interrupt") {
+			t.Fatalf("stall row = %q, want the observe-only reason", content)
+		}
+		return nil
+	})
 }
 
 // TestFirstTokenPollInterval: clamped poll cadence — never faster than 50ms
