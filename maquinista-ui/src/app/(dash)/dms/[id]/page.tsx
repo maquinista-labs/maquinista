@@ -53,7 +53,7 @@ export default async function DmPage(props: {
 
   if (!agent) {
     return (
-      <section className="mx-auto max-w-screen-md px-4 py-6">
+      <section className="mx-auto w-full max-w-screen-md px-4 py-4 sm:py-6 lg:max-w-5xl">
         <FetchErrorNotice
           testId="dm-error"
           detail={error ?? "Agent not found"}
@@ -63,7 +63,7 @@ export default async function DmPage(props: {
   }
 
   return (
-    <section className="mx-auto max-w-screen-md px-4 py-6">
+    <section className="mx-auto w-full max-w-screen-md px-4 py-4 sm:py-6 lg:max-w-5xl">
       <div className="grid gap-4 md:grid-cols-[210px_1fr]">
         <ChatDirectory channels={channels} agents={agents} />
         <DmChat agent={agent} />

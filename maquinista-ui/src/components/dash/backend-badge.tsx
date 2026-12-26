@@ -59,7 +59,9 @@ export function BackendBadge({
         data-backend={isVm ? "vm" : "tmux"}
         variant={isVm ? "default" : "outline"}
         className={cn(
-          size === "lg" ? "h-6 px-2.5 text-[13px]" : "",
+          size === "lg"
+            ? "h-6 px-2.5 text-[13px]"
+            : "h-4 px-1 font-mono text-[10px] leading-none",
           isVm && "bg-backend-vm text-backend-vm-foreground",
         )}
       >
@@ -70,7 +72,12 @@ export function BackendBadge({
           data-testid="agent-vm-state"
           data-vm-state={vm.state}
           variant="outline"
-          className={cn(vmStateClass(vm.state))}
+          className={cn(
+            size === "lg"
+              ? ""
+              : "h-4 px-1 font-mono text-[10px] leading-none",
+            vmStateClass(vm.state),
+          )}
         >
           {vmStateLabel(vm.state)}
         </Badge>
