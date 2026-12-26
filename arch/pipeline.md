@@ -38,6 +38,13 @@ specifics live in the provider implementation (`linear.go` for Linear).
   direct code path can mint a task for an untyped card. Cards already parked
   in Todo are listed by the periodic watcher audit (below) — the safety net
   for invalid cards that predate the validator.
+- **Chain-edge guard (ADR-0033 / G2):** before claiming, the intake reads the
+  provider's native `blocked by` relations (`IssueRelations.BlockedBy`). A
+  card whose predecessor is not Done (or whose mapped task is not `done`)
+  stays in Todo with no task; that is a hold, not an error. A relation-read
+  failure, canceled blocker, unknown blocker state, or cycle holds the card
+  and logs explicitly — the guard fails closed and never reads a failed graph
+  as "unblocked".
 - `ClaimIssue` inserts, in ONE transaction:
   - a `tasks` row — status `ready`, project `MAQUINISTA_TICKETS_PROJECT`
     (fallback `MAQUINISTA_PROJECT`), title `[<Key>] <title>`, metadata
@@ -200,6 +207,31 @@ second opinion. A rejected candidate is logged explicitly
 (`pipeline: promotion: backlog validator rejected <key> (<title>): <reason>`)
 and the pass records `not_runnable` on the heartbeat, never `no_candidates`.
 
+**Chain edges and successor promotion (ADR-0033 / G2).** The order between
+cards is the provider's native `blocks` / `blocked by` relation — never body
+prose. Before choosing candidates, `promoteBacklog` reads the `blocked by` set
+of every otherwise-eligible card (`IssueRelations.BlockedBy`, Linear
+`inverseRelations` of type `blocks`) and drops any card whose blockers are not
+satisfied. A blocker is satisfied when the provider reports it `Done` **or**
+its mapped task is already `done` (local truth may lead the board mirror);
+`Canceled` does not satisfy, and missing/unknown states, cycles, or a failed
+relation read hold the card. The gate fails **closed**: `ErrUnsupported`, a
+transport/auth error, a partial graph, or a cycle promotes nothing and records
+the matching hold reason (`relations_unavailable`, `blocked_cycle`,
+`blocker_canceled`, `blocked_unknown`, `blocked`) with an explicit log line.
+The successor enters the **same** pass's candidate set when its last blocker
+reaches Done: `claimReady` runs first in the tick, so worst case Done →
+next claim is two bridge ticks (promote, then claim), capacity permitting; a
+capacity-bound successor stays eligible in Backlog with `no_capacity`.
+
+**Target state.** A chain is a first-class relation on the board: a human
+draws A blocks B, B blocks C once, and the engine promotes the unlocked head
+of the chain as predecessors reach Done; no operator re-prioritization (the
+old "p0 na mão") is part of the mechanism. `p0` returns to its documented
+meaning, "not triaged yet" — it is no longer a chain hold. Existing prose
+markers are documentation only; the one-time migration to relations is an
+operator runbook (ADR-0033 D3), not a runtime parser.
+
 **Capacity is engine-native.** `free_slots = SANDBOX_MAX_VMS − live legs`.
 Live legs come from the sandbox provider's own `Destroyer.LiveLegs`
 enumeration — the same authority `vm_hibernate` uses to evict, not
@@ -248,8 +280,13 @@ must never hold or promote.
 **Heartbeat + starvation alarm (G7).** `bridge_heartbeat` gains
 `promote_candidates`, `promote_promoted`, `promote_free_slots`,
 `promote_hold_reason` ∈ {`no_candidates`, `not_runnable`, `leg_path_hold`,
-`repeat_window`, `no_capacity`}, plus the idle-fill and no-candidate episode
-anchors, the alarm ledger, and the leg-path hold episode/announcement ledger
+`repeat_window`, `no_capacity`, `blocked`, `relations_unavailable`,
+`blocker_canceled`, `blocked_cycle`, `blocked_unknown`}, the ADR-0033 chain
+counters (`promote_blocked`, `promote_relations_unavailable`,
+`promote_blocker_canceled`, `promote_blocked_cycle`,
+`promote_blocked_unknown` — migrations `075`/`076`), plus the idle-fill,
+no-candidate, relation-unavailable and cycle episode anchors and alarm
+ledgers, and the leg-path hold episode/announcement ledger
 (`promote_hold_since`, `promote_hold_notified_at`). `not_runnable` is the
 "Backlog is full of cards, but none has a runnable spec" stall and is
 deliberately distinct from `no_candidates` ("the board has nothing in the
@@ -259,6 +296,9 @@ view reads these next to the existing bridge row. If promotion is enabled, `no_c
 free_slots > 0` persists past `_ALARM`, one 🆘 note lands on the Pipeline
 topic per episode (the guarded `promote_alarm_at` update is the claim); a
 later candidate clears the episode and a fresh starvation re-arms.
+`relations_unavailable` and `blocked_cycle` likewise each emit one note per
+episode, independent of the starvation window, so an unreadable graph or a
+cycle cannot hide behind an ordinary `blocked` hold.
 
 **Rollout.** M0 (this change) lands the pass with flags off and counters on.
 M1 sets `MAQUINISTA_PROMOTE=on` while `maq-promote-hourly` runs

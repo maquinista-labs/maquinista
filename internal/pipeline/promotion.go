@@ -62,6 +62,13 @@ const (
 	// no_candidates so a starved board is not confused with a board full of
 	// title-only cards (MAQ-482).
 	PromoteHoldNotRunnable = "not_runnable"
+	// ADR-0033 G2 chain-edge holds. A card whose native `blocked by` set is
+	// not satisfied never moves; an unreadable graph holds everything.
+	PromoteHoldBlocked              = "blocked"
+	PromoteHoldRelationsUnavailable = "relations_unavailable"
+	PromoteHoldBlockerCanceled      = "blocker_canceled"
+	PromoteHoldBlockedCycle         = "blocked_cycle"
+	PromoteHoldBlockedUnknown       = "blocked_unknown"
 )
 
 // legPathParkCauses is the engine-native park-reason set the leg-path hold
@@ -122,6 +129,15 @@ type PromoteResult struct {
 	HoldOverridden    bool // leg-path hold detected and explicitly bypassed
 	IntakeEmptySince  *time.Time
 	NoCandidatesSince *time.Time
+
+	// ADR-0033 chain-edge counters (migration 075). They are overwritten
+	// every pass like the ADR-0023 counters; a nonzero RelationsUnavailable
+	// means the pass failed closed and promoted nothing.
+	Blocked              int
+	RelationsUnavailable int
+	BlockerCanceled      int
+	BlockedCycle         int
+	BlockedUnknown       int
 }
 
 // PromoteConfigFromEnv reads the ADR-0023 knob set. An invalid value is
@@ -338,6 +354,7 @@ func promoteBacklog(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider
 
 	var primary, p3 []Issue
 	notRunnablePrimary, notRunnableP3 := 0, 0
+	eligible := make([]Issue, 0, len(all))
 	for _, iss := range all {
 		if !iss.HasLabel(PipelineLabelName) {
 			continue
@@ -354,6 +371,30 @@ func promoteBacklog(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider
 			} else {
 				notRunnablePrimary++
 			}
+			continue
+		}
+		eligible = append(eligible, iss)
+	}
+
+	// ADR-0033 G2: the chain edge is read before any card is chosen. The
+	// gate fails closed — an unreadable relation graph promotes NOTHING and
+	// says so explicitly, never interpreting a failed read as "unblocked".
+	verdicts, blockCounts, berr := blockedVerdicts(ctx, pool, prov, eligible)
+	res.Blocked = blockCounts.Blocked
+	res.RelationsUnavailable = blockCounts.RelationsUnavailable
+	res.BlockerCanceled = blockCounts.BlockerCanceled
+	res.BlockedCycle = blockCounts.BlockedCycle
+	res.BlockedUnknown = blockCounts.BlockedUnknown
+	if berr != nil {
+		res.HoldReason = PromoteHoldRelationsUnavailable
+		res.Candidates = len(eligible)
+		log.Printf("pipeline: promotion: chain guard failed CLOSED — no card is promotable this tick: %v", berr)
+		return res, nil
+	}
+
+	var primary, p3 []Issue
+	for _, iss := range eligible {
+		if verdicts[iss.ID] != "" {
 			continue
 		}
 		switch iss.Priority {
@@ -406,6 +447,10 @@ func promoteBacklog(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider
 			// There was work in the lane, but none of it carried a runnable
 			// spec. This is a board-quality stall, not starvation.
 			res.HoldReason = PromoteHoldNotRunnable
+		case rawPrimary == 0 && rawP3 == 0 && blockCounts.any():
+			// Every otherwise-eligible card was held by its chain edge. Name
+			// the loudest blocked reason so the heartbeat is actionable.
+			res.HoldReason = blockCounts.holdReason()
 		default:
 			// Nothing in the p1/p2 lane (and no idle-eligible p3): genuine
 			// starvation. A p3 still inside the idle window is the same fact.
@@ -783,8 +828,10 @@ func recordPromotionTick(ctx context.Context, pool *pgxpool.Pool, res PromoteRes
 	_, err := pool.Exec(ctx, `
 		INSERT INTO bridge_heartbeat
 			(id, promote_candidates, promote_promoted, promote_free_slots, promote_hold_reason,
-			 promote_intake_empty_since, promote_no_candidates_since)
-		VALUES (1, $1, $2, $3, $4, $5, $6)
+			 promote_intake_empty_since, promote_no_candidates_since,
+			 promote_blocked, promote_relations_unavailable, promote_blocker_canceled,
+			 promote_blocked_cycle, promote_blocked_unknown)
+		VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 		ON CONFLICT (id) DO UPDATE
 		SET promote_candidates         = EXCLUDED.promote_candidates,
 		    promote_promoted           = EXCLUDED.promote_promoted,
@@ -792,9 +839,16 @@ func recordPromotionTick(ctx context.Context, pool *pgxpool.Pool, res PromoteRes
 		    promote_hold_reason        = EXCLUDED.promote_hold_reason,
 		    promote_intake_empty_since = EXCLUDED.promote_intake_empty_since,
 		    promote_no_candidates_since = EXCLUDED.promote_no_candidates_since,
+		    promote_blocked            = EXCLUDED.promote_blocked,
+		    promote_relations_unavailable = EXCLUDED.promote_relations_unavailable,
+		    promote_blocker_canceled    = EXCLUDED.promote_blocker_canceled,
+		    promote_blocked_cycle       = EXCLUDED.promote_blocked_cycle,
+		    promote_blocked_unknown     = EXCLUDED.promote_blocked_unknown,
 		    updated_at                 = NOW()`,
 		res.Candidates, res.Promoted, res.FreeSlots, res.HoldReason,
-		res.IntakeEmptySince, res.NoCandidatesSince)
+		res.IntakeEmptySince, res.NoCandidatesSince,
+		res.Blocked, res.RelationsUnavailable, res.BlockerCanceled,
+		res.BlockedCycle, res.BlockedUnknown)
 	if err != nil {
 		log.Printf("pipeline: heartbeat: promotion outcome: %v", err)
 	}

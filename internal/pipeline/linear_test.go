@@ -499,3 +499,35 @@ func TestLinearProvider_TodoIssuesPaginates(t *testing.T) {
 		t.Errorf("second page after = %v, want cursor-1", vars[1]["after"])
 	}
 }
+
+// TestLinearProvider_BlockedBy pins the ADR-0033 relation read: only native
+// `blocks` inverse relations are predecessors, with their workflow state and
+// canonical Done verdict.
+func TestLinearProvider_BlockedBy(t *testing.T) {
+	var cap captured
+	resp := `{"data": {"issue": {"inverseRelations": {"nodes": [
+		{"type": "blocks", "issue": {"id": "u-pred", "identifier": "MAQ-1", "state": {"name": "Done"}}},
+		{"type": "blocks", "issue": {"id": "u-open", "identifier": "MAQ-2", "state": {"name": "Backlog"}}},
+		{"type": "related", "issue": {"id": "u-rel", "identifier": "MAQ-3", "state": {"name": "Todo"}}}
+	]}}}}`
+	c := stubLinear(t, http.StatusOK, resp, &cap)
+	got, err := c.BlockedBy(context.Background(), []string{"u-child"})
+	if err != nil {
+		t.Fatalf("BlockedBy: %v", err)
+	}
+	for _, want := range []string{"inverseRelations", "type", "identifier", "state { name }"} {
+		if !strings.Contains(cap.query, want) {
+			t.Errorf("query missing %s in: %s", want, cap.query)
+		}
+	}
+	blockers := got["u-child"]
+	if len(blockers) != 2 {
+		t.Fatalf("blockers = %+v, want only the two `blocks` relations", blockers)
+	}
+	if blockers[0].Key != "MAQ-1" || !blockers[0].Done {
+		t.Errorf("blocker[0] = %+v, want MAQ-1 Done", blockers[0])
+	}
+	if blockers[1].Key != "MAQ-2" || blockers[1].Done {
+		t.Errorf("blocker[1] = %+v, want MAQ-2 not Done", blockers[1])
+	}
+}
