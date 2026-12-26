@@ -95,6 +95,14 @@ func TestMarkDone_RetiresStaleTaskAgents(t *testing.T) {
 	pool := migratedPool(t)
 	ctx := context.Background()
 	seedClaimedTask(t, pool, "pipe-2", "agent-3", `{"ticket_issue_id":"uuid-78"}`)
+	// The caller represents a row whose task association was already released;
+	// uq_agents_task_live permits only one non-dead row bound to the task, so
+	// unbind it before seeding the stale row that occupies that live slot.
+	if _, err := pool.Exec(ctx, `
+		UPDATE agents SET task_id = NULL WHERE id = 'agent-3'
+	`); err != nil {
+		t.Fatalf("unbind caller agent: %v", err)
+	}
 	if _, err := pool.Exec(ctx, `
 		INSERT INTO agents (id, tmux_session, tmux_window, status, role, task_id, runner_type)
 		VALUES ('stale-3', 'sess', 'stale-3', 'running', 'fixer', 'pipe-2', 'pi')
