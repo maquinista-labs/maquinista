@@ -67,9 +67,9 @@ MAQUINISTA_DEFAULT_AGENT=maquinista
 # MAQUINISTA_WORKSPACE_TMP_DIR=~/maquinista/tmp
 # MAQUINISTA_QUEUE_TOPIC_ID=123       # topic ID for queue status notifications
 # MAQUINISTA_APPROVALS_TOPIC_ID=456   # topic ID for approval requests
-# Pipeline infra-error re-drive budget (reviewer/fixer/merger default 1,
-# implementor/healer default 5): raise during a provider/network flap so a
-# task is retried instead of stopping as an infrastructure failure.
+# Pipeline infra-error re-drive budget: overrides both role defaults
+# (reviewer/fixer/merger 1, implementor/healer 5), so a provider/network
+# flap can be ridden out without a code change. Floor 1.
 # MAQUINISTA_INFRA_REDRIVE_CAP=2
 
 # Pipeline bot identity (MAQ-323): when set, every machine comment the
