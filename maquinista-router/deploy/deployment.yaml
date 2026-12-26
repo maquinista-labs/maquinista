@@ -5,7 +5,7 @@
 #
 #   ROUTER_UPSTREAM_URL=https://gateway.<engine-ip>.sslip.io
 #   ROUTER_UPSTREAM_TOKEN=mqn_<router token with dashboard:read/dashboard:act>
-#   ROUTER_SESSION_SECRET=<32+ random bytes, stable across replicas>
+#   ROUTER_SESSION_SECRET=<32+ random bytes, stable across restarts>
 #   ROUTER_IDENTITY_SECRET=<shared with MAQUINISTA_GATEWAY_IDENTITY_SECRET>
 #   ROUTER_TRUSTED_PROXIES=<cluster pod CIDR, e.g. 10.42.0.0/16>
 #   ROUTER_OPERATORS=[{"username":"...","salt":"...","hash":"...","iter":600000}]
@@ -19,7 +19,15 @@ metadata:
     app.kubernetes.io/name: maquinista-router
     app.kubernetes.io/part-of: maquinista
 spec:
-  replicas: 2
+  # Logout revocation is a process-local denylist (the router has no DB
+  # credential), so the replay guarantee requires exactly one router pod. Do
+  # not scale this above 1 without moving revocation to a shared store.
+  replicas: 1
+  # Recreate, not RollingUpdate: a surge pod would briefly serve alongside the
+  # old one, and a logout handled by one pod would not revoke the cookie on the
+  # other during that window.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app.kubernetes.io/name: maquinista-router

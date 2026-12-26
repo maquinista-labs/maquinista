@@ -1,6 +1,11 @@
 package main
 
-import "testing"
+import (
+	"encoding/base64"
+	"encoding/json"
+	"testing"
+	"time"
+)
 
 // TestPBKDF2MatchesOperatorCredentials pins a hash produced by the existing
 // bot/Node scheme: pbkdf2-sha256(password, salt-as-UTF8-hex, iter, 32).
@@ -30,5 +35,45 @@ func TestHashPasswordRoundTrip(t *testing.T) {
 	}
 	if verifyPassword(op, "Correct horse battery staple") {
 		t.Fatal("case-different password accepted")
+	}
+}
+
+func TestRevokedNonceLessSessionReplayRejected(t *testing.T) {
+	m := NewSessionManager("secret", time.Hour)
+	raw, err := json.Marshal(sessionPayload{
+		Username: "operator",
+		Expires:  m.now().Add(time.Hour).Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := sessionTokenPrefix + "." +
+		base64.RawURLEncoding.EncodeToString(raw) + "." +
+		base64.RawURLEncoding.EncodeToString(m.sign(raw))
+	if _, ok := m.Verify(token); !ok {
+		t.Fatal("nonce-less session did not verify")
+	}
+	if !m.Revoke(token) {
+		t.Fatal("Revoke rejected a signed nonce-less token")
+	}
+	if _, ok := m.Verify(token); ok {
+		t.Fatal("revoked nonce-less session verified")
+	}
+}
+
+func TestRevokedSessionReplayRejected(t *testing.T) {
+	m := NewSessionManager("secret", time.Hour)
+	token, err := m.Mint("operator")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := m.Verify(token); !ok {
+		t.Fatal("fresh session did not verify")
+	}
+	if !m.Revoke(token) {
+		t.Fatal("Revoke rejected a signed token")
+	}
+	if _, ok := m.Verify(token); ok {
+		t.Fatal("revoked session verified")
 	}
 }
