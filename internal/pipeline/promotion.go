@@ -62,6 +62,13 @@ const (
 	// no_candidates so a starved board is not confused with a board full of
 	// title-only cards (MAQ-482).
 	PromoteHoldNotRunnable = "not_runnable"
+	// ADR-0033 G2 chain-edge holds. A card whose native `blocked by` set is
+	// not satisfied never moves; an unreadable graph holds everything.
+	PromoteHoldBlocked              = "blocked"
+	PromoteHoldRelationsUnavailable = "relations_unavailable"
+	PromoteHoldBlockerCanceled      = "blocker_canceled"
+	PromoteHoldBlockedCycle         = "blocked_cycle"
+	PromoteHoldBlockedUnknown       = "blocked_unknown"
 )
 
 // legPathParkCauses is the engine-native park-reason set the leg-path hold
@@ -122,6 +129,15 @@ type PromoteResult struct {
 	HoldOverridden    bool // leg-path hold detected and explicitly bypassed
 	IntakeEmptySince  *time.Time
 	NoCandidatesSince *time.Time
+
+	// ADR-0033 chain-edge counters (migration 075). They are overwritten
+	// every pass like the ADR-0023 counters; a nonzero RelationsUnavailable
+	// means the pass failed closed and promoted nothing.
+	Blocked              int
+	RelationsUnavailable int
+	BlockerCanceled      int
+	BlockedCycle         int
+	BlockedUnknown       int
 }
 
 // PromoteConfigFromEnv reads the ADR-0023 knob set. An invalid value is
@@ -336,8 +352,8 @@ func promoteBacklog(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider
 		return res, fmt.Errorf("fetching Backlog issues: %w", err)
 	}
 
-	var primary, p3 []Issue
 	notRunnablePrimary, notRunnableP3 := 0, 0
+	eligible := make([]Issue, 0, len(all))
 	for _, iss := range all {
 		if !iss.HasLabel(PipelineLabelName) {
 			continue
@@ -354,6 +370,30 @@ func promoteBacklog(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider
 			} else {
 				notRunnablePrimary++
 			}
+			continue
+		}
+		eligible = append(eligible, iss)
+	}
+
+	// ADR-0033 G2: the chain edge is read before any card is chosen. The
+	// gate fails closed — an unreadable relation graph promotes NOTHING and
+	// says so explicitly, never interpreting a failed read as "unblocked".
+	verdicts, blockCounts, berr := blockedVerdicts(ctx, pool, prov, eligible)
+	res.Blocked = blockCounts.Blocked
+	res.RelationsUnavailable = blockCounts.RelationsUnavailable
+	res.BlockerCanceled = blockCounts.BlockerCanceled
+	res.BlockedCycle = blockCounts.BlockedCycle
+	res.BlockedUnknown = blockCounts.BlockedUnknown
+	if berr != nil {
+		res.HoldReason = PromoteHoldRelationsUnavailable
+		res.Candidates = len(eligible)
+		log.Printf("pipeline: promotion: chain guard failed CLOSED — no card is promotable this tick: %v", berr)
+		return res, nil
+	}
+
+	var primary, p3 []Issue
+	for _, iss := range eligible {
+		if verdicts[iss.ID] != "" {
 			continue
 		}
 		switch iss.Priority {
@@ -406,6 +446,10 @@ func promoteBacklog(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider
 			// There was work in the lane, but none of it carried a runnable
 			// spec. This is a board-quality stall, not starvation.
 			res.HoldReason = PromoteHoldNotRunnable
+		case rawPrimary == 0 && rawP3 == 0 && blockCounts.any():
+			// Every otherwise-eligible card was held by its chain edge. Name
+			// the loudest blocked reason so the heartbeat is actionable.
+			res.HoldReason = blockCounts.holdReason()
 		default:
 			// Nothing in the p1/p2 lane (and no idle-eligible p3): genuine
 			// starvation. A p3 still inside the idle window is the same fact.
@@ -776,15 +820,21 @@ func legPathHold(ctx context.Context, pool *pgxpool.Pool) (bool, error) {
 	return ev.Held, err
 }
 
-// recordPromotionTick writes the pass counters and maintains the two episode
-// anchors. It is idempotent and safe before the first claim tick: the upsert
-// creates the singleton row if the poll-start insert has not landed yet.
+// recordPromotionTick writes the pass counters and maintains the episode
+// anchors (starvation plus the ADR-0033 chain-hold episodes). It is idempotent
+// and safe before the first claim tick: the upsert creates the singleton row
+// if the poll-start insert has not landed yet.
 func recordPromotionTick(ctx context.Context, pool *pgxpool.Pool, res PromoteResult) {
 	_, err := pool.Exec(ctx, `
 		INSERT INTO bridge_heartbeat
 			(id, promote_candidates, promote_promoted, promote_free_slots, promote_hold_reason,
-			 promote_intake_empty_since, promote_no_candidates_since)
-		VALUES (1, $1, $2, $3, $4, $5, $6)
+			 promote_intake_empty_since, promote_no_candidates_since,
+			 promote_blocked, promote_relations_unavailable, promote_blocker_canceled,
+			 promote_blocked_cycle, promote_blocked_unknown,
+			 promote_relations_unavailable_since, promote_blocked_cycle_since)
+		VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
+		        CASE WHEN $8::integer > 0 THEN NOW() END,
+		        CASE WHEN $10::integer > 0 THEN NOW() END)
 		ON CONFLICT (id) DO UPDATE
 		SET promote_candidates         = EXCLUDED.promote_candidates,
 		    promote_promoted           = EXCLUDED.promote_promoted,
@@ -792,9 +842,24 @@ func recordPromotionTick(ctx context.Context, pool *pgxpool.Pool, res PromoteRes
 		    promote_hold_reason        = EXCLUDED.promote_hold_reason,
 		    promote_intake_empty_since = EXCLUDED.promote_intake_empty_since,
 		    promote_no_candidates_since = EXCLUDED.promote_no_candidates_since,
+		    promote_blocked            = EXCLUDED.promote_blocked,
+		    promote_relations_unavailable = EXCLUDED.promote_relations_unavailable,
+		    promote_blocker_canceled    = EXCLUDED.promote_blocker_canceled,
+		    promote_blocked_cycle       = EXCLUDED.promote_blocked_cycle,
+		    promote_blocked_unknown     = EXCLUDED.promote_blocked_unknown,
+		    promote_relations_unavailable_since = CASE
+		        WHEN EXCLUDED.promote_relations_unavailable > 0
+		        THEN COALESCE(bridge_heartbeat.promote_relations_unavailable_since, NOW())
+		        ELSE NULL END,
+		    promote_blocked_cycle_since = CASE
+		        WHEN EXCLUDED.promote_blocked_cycle > 0
+		        THEN COALESCE(bridge_heartbeat.promote_blocked_cycle_since, NOW())
+		        ELSE NULL END,
 		    updated_at                 = NOW()`,
 		res.Candidates, res.Promoted, res.FreeSlots, res.HoldReason,
-		res.IntakeEmptySince, res.NoCandidatesSince)
+		res.IntakeEmptySince, res.NoCandidatesSince,
+		res.Blocked, res.RelationsUnavailable, res.BlockerCanceled,
+		res.BlockedCycle, res.BlockedUnknown)
 	if err != nil {
 		log.Printf("pipeline: heartbeat: promotion outcome: %v", err)
 	}
@@ -904,5 +969,56 @@ func promoteHoldPass(ctx context.Context, pool *pgxpool.Pool, cfg PromoteConfig)
 	Notifyf(ctx, pool,
 		"⏸ Backlog admission held — %d recent p1/p2 Needs Human task(s) were parked by the engine with a leg-path failure (%s). No Backlog card will be admitted until those cards leave Needs Human. This is engine-native evidence (freeze/egress/prompt park reasons), not board prose. The hold is re-announced at most once per 24h; explicit override: `MAQUINISTA_PROMOTE_FORCE_LEG_PATH=1` (logged).",
 		len(ev.TaskIDs), ev.summary())
+	return nil
+}
+
+// promoteChainAlarmPass is the ADR-0033 D2.5/D2.6 alarm: an unreadable
+// relation graph and a blocker cycle each emit one Pipeline-topic note per
+// episode. The guarded UPDATE is the exactly-once claim; recordPromotionTick
+// maintains the episode anchors, and an anchor newer than the last alarm
+// re-arms after a recovery. Local logging stays in blockedVerdicts so every
+// held card remains diagnosable tick by tick.
+func promoteChainAlarmPass(ctx context.Context, pool *pgxpool.Pool) error {
+	var relations int
+	var relationsSince *time.Time
+	err := pool.QueryRow(ctx, `
+		UPDATE bridge_heartbeat
+		SET    promote_relations_alarm_at = NOW()
+		WHERE  id = 1
+		  AND  promote_relations_unavailable > 0
+		  AND  promote_relations_unavailable_since IS NOT NULL
+		  AND  (promote_relations_alarm_at IS NULL
+		        OR promote_relations_alarm_at < promote_relations_unavailable_since)
+		RETURNING promote_relations_unavailable, promote_relations_unavailable_since`).
+		Scan(&relations, &relationsSince)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	} else if err == nil {
+		log.Printf("pipeline: chain alarm: relation graph unavailable — %d issue(s) held since %v", relations, relationsSince)
+		Notifyf(ctx, pool,
+			"🆘 Backlog promotion cannot read chain edges — %d Backlog issue(s) held with `relations_unavailable` since %v. Nothing is promoted until the Linear relation read succeeds again. Chain order is authoritative: an unreadable graph is never treated as unblocked.",
+			relations, relationsSince)
+	}
+
+	var cycle int
+	var cycleSince *time.Time
+	err = pool.QueryRow(ctx, `
+		UPDATE bridge_heartbeat
+		SET    promote_cycle_alarm_at = NOW()
+		WHERE  id = 1
+		  AND  promote_blocked_cycle > 0
+		  AND  promote_blocked_cycle_since IS NOT NULL
+		  AND  (promote_cycle_alarm_at IS NULL
+		        OR promote_cycle_alarm_at < promote_blocked_cycle_since)
+		RETURNING promote_blocked_cycle, promote_blocked_cycle_since`).
+		Scan(&cycle, &cycleSince)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	} else if err == nil {
+		log.Printf("pipeline: chain alarm: blocker cycle — %d issue(s) held since %v", cycle, cycleSince)
+		Notifyf(ctx, pool,
+			"🔁 Backlog promotion blocked by a chain cycle — %d Backlog issue(s) held with `blocked_cycle` since %v. Remove or re-draw the `blocks` relations; a cycle never auto-promotes.",
+			cycle, cycleSince)
+	}
 	return nil
 }

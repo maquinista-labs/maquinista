@@ -534,6 +534,11 @@ func RunBridge(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider, cfg
 					if aerr := promoteStarvationPass(ctx, pool, cfg.Promote.Alarm); aerr != nil {
 						log.Printf("pipeline: promotion starvation pass: %v", aerr)
 					}
+					// ADR-0033 D2.5/D2.6: unreadable relation graphs and cycles
+					// are operator-actionable chain holds, one note per episode.
+					if aerr := promoteChainAlarmPass(ctx, pool); aerr != nil {
+						log.Printf("pipeline: chain hold alarm pass: %v", aerr)
+					}
 				}
 			}
 			nextPromote = tickStart.Add(cfg.Promote.effectiveInterval())
@@ -566,6 +571,24 @@ func claimReady(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider, cf
 	if err != nil {
 		return 0, 0, fmt.Errorf("fetching intake issues: %w", err)
 	}
+	// ADR-0033 G2 defense in depth: a blocked Todo card stays Todo with no
+	// task. Intake fails closed too — an unreadable relation graph claims
+	// nothing this tick (the card is not an error, it is held).
+	guardable := make([]Issue, 0, len(issues))
+	for _, iss := range issues {
+		if ValidateIntakeIssue(iss) == nil {
+			guardable = append(guardable, iss)
+		}
+	}
+	blocked := map[string]string{}
+	if len(guardable) > 0 {
+		verdicts, _, berr := blockedVerdicts(ctx, pool, prov, guardable)
+		if berr != nil {
+			log.Printf("pipeline: intake chain guard failed CLOSED — no Todo card is claimable this tick: %v", berr)
+			return len(issues), 0, nil
+		}
+		blocked = verdicts
+	}
 	claimed := 0
 	for _, iss := range issues {
 		// MAQ-366/MAQ-434: reject cards without a machine queue label before
@@ -576,6 +599,10 @@ func claimReady(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider, cf
 		// never sit in Todo with no task (the ops-validator's stall shape).
 		if err := ValidateIntakeIssue(iss); err != nil {
 			log.Printf("pipeline: intake validator rejected %s (%s): %v", iss.Key, iss.Title, err)
+			continue
+		}
+		if reason := blocked[iss.ID]; reason != "" {
+			log.Printf("pipeline: intake chain guard: %s (%s) stays Todo — %s", iss.Key, iss.Title, reason)
 			continue
 		}
 		plan := planClaimWorktree(cfg, iss)

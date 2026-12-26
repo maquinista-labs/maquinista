@@ -2,7 +2,7 @@
 
 | | |
 |--|--|
-| **Status** | Proposed (design gate; implementation is a separate card gated on this ADR merging) |
+| **Status** | Implemented (2026-12-26, MAQ-480). This design ADR merged as MAQ-479; the code half lives in `internal/pipeline/relations.go`, `promotion.go`, `bridge.go`, `linear.go` and migration `075`. |
 | **Date** | 2026-12-24 |
 | **Deciders** | Otavio (repo owner) |
 | **Scope** | In: how a chain order is represented on the board, how `promoteBacklog` (ADR-0023) reads it, the blocked guard on automatic admission, and the migration of VG-4/VG-5 off manual `p0`. Out: any code change, the VG-4/VG-5 cards themselves, `promoteBacklog` implementation (ADR-0023's impl card), triage/priority policy (G9), the internal `task_deps` DAG. |

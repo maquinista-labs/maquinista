@@ -253,6 +253,88 @@ func (c *LinearClient) BoardIssues(ctx context.Context, teamID string) ([]linear
 	return c.pagedIssues(ctx, doc, map[string]any{"t": teamID})
 }
 
+// BlockedBy implements IssueRelations (ADR-0033): a card's predecessors are
+// its native `blocked by` edges. Linear stores `A blocks B` as a relation with
+// issue=A, relatedIssue=B; B therefore sees it in inverseRelations. Only the
+// `blocks` type is an ordering edge — related/duplicate never gate promotion.
+// The connection is paged to exhaustion: a partial relation graph is an
+// unreadable graph and must hold, never look unblocked. A `blocks` edge whose
+// issue is missing (deleted/archived predecessor) is surfaced as an
+// unknown-state blocker so the guard records blocked_unknown.
+func (c *LinearClient) BlockedBy(ctx context.Context, issueIDs []string) (map[string][]IssueBlocker, error) {
+	out := make(map[string][]IssueBlocker, len(issueIDs))
+	// Top-level issue(id:) is String! (the same live-verified strictness as
+	// issueUpdate/commentCreate above).
+	doc := `query($i: String!, $after: String) { issue(id: $i) {
+	  inverseRelations(first: 250, after: $after) { nodes {
+	    type
+	    issue { id identifier state { name } }
+	  }
+	  pageInfo { hasNextPage endCursor } }
+	} }`
+	for _, id := range issueIDs {
+		blockers := []IssueBlocker{}
+		after := ""
+		for {
+			vars := map[string]any{"i": id}
+			if after != "" {
+				vars["after"] = after
+			}
+			var res struct {
+				Issue struct {
+					InverseRelations struct {
+						Nodes []struct {
+							Type  string `json:"type"`
+							Issue *struct {
+								ID         string `json:"id"`
+								Identifier string `json:"identifier"`
+								State      struct {
+									Name string `json:"name"`
+								} `json:"state"`
+							} `json:"issue"`
+						} `json:"nodes"`
+						PageInfo struct {
+							HasNextPage bool   `json:"hasNextPage"`
+							EndCursor   string `json:"endCursor"`
+						} `json:"pageInfo"`
+					} `json:"inverseRelations"`
+				} `json:"issue"`
+			}
+			if err := c.gql(ctx, doc, vars, &res); err != nil {
+				return nil, err
+			}
+			for _, n := range res.Issue.InverseRelations.Nodes {
+				if !strings.EqualFold(n.Type, "blocks") {
+					continue
+				}
+				if n.Issue == nil {
+					// A blocks edge with no readable predecessor is an
+					// unknown blocker (ADR-0033 D2): hold the successor.
+					blockers = append(blockers, IssueBlocker{Key: "unknown"})
+					continue
+				}
+				state := n.Issue.State.Name
+				blockers = append(blockers, IssueBlocker{
+					ID:    n.Issue.ID,
+					Key:   n.Issue.Identifier,
+					State: state,
+					Done:  stateIsDone(state),
+				})
+			}
+			if !res.Issue.InverseRelations.PageInfo.HasNextPage {
+				break
+			}
+			next := res.Issue.InverseRelations.PageInfo.EndCursor
+			if next == "" || next == after {
+				return nil, fmt.Errorf("pipeline: linear relation page for %s: hasNextPage with no usable cursor", id)
+			}
+			after = next
+		}
+		out[id] = blockers
+	}
+	return out, nil
+}
+
 // PromoteIssueState moves an issue into the named workflow state. It resolves
 // the state id through the issue's own team, so the caller needs no team
 // parameter beyond the issue id (ADR-0023's PromoteIssue seam).
@@ -544,6 +626,11 @@ func (p *linearProvider) BoardIssues(ctx context.Context, teamID string) ([]Oper
 		issues = append(issues, n.toOperatorIssue())
 	}
 	return issues, nil
+}
+
+// BlockedBy implements IssueRelations (ADR-0033): the native relation graph.
+func (p *linearProvider) BlockedBy(ctx context.Context, issueIDs []string) (map[string][]IssueBlocker, error) {
+	return p.client.BlockedBy(ctx, issueIDs)
 }
 
 // OperatorQueueIssues implements OperatorQueueSource (ADR-0017 OC-2).

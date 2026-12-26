@@ -38,6 +38,13 @@ specifics live in the provider implementation (`linear.go` for Linear).
   direct code path can mint a task for an untyped card. Cards already parked
   in Todo are listed by the periodic watcher audit (below) — the safety net
   for invalid cards that predate the validator.
+- **Chain-edge guard (ADR-0033 / G2):** before claiming, the intake reads the
+  provider's native `blocked by` relations (`IssueRelations.BlockedBy`). A
+  card whose predecessor is not Done (or whose mapped task is not `done`)
+  stays in Todo with no task; that is a hold, not an error. A relation-read
+  failure, canceled blocker, unknown blocker state, or cycle holds the card
+  and logs explicitly — the guard fails closed and never reads a failed graph
+  as "unblocked".
 - `ClaimIssue` inserts, in ONE transaction:
   - a `tasks` row — status `ready`, project `MAQUINISTA_TICKETS_PROJECT`
     (fallback `MAQUINISTA_PROJECT`), title `[<Key>] <title>`, metadata
@@ -200,6 +207,35 @@ second opinion. A rejected candidate is logged explicitly
 (`pipeline: promotion: backlog validator rejected <key> (<title>): <reason>`)
 and the pass records `not_runnable` on the heartbeat, never `no_candidates`.
 
+**Chain edges and successor promotion (ADR-0033 / G2).** The order between
+cards is the provider's native `blocks` / `blocked by` relation — never body
+prose. Before choosing candidates, `promoteBacklog` reads the `blocked by` set
+of every otherwise-eligible card (`IssueRelations.BlockedBy`, Linear
+`inverseRelations` of type `blocks`) and drops any card whose blockers are not
+satisfied. A blocker is satisfied when the provider reports it `Done` **or**
+its mapped task is already `done` (local truth may lead the board mirror);
+`Canceled` does not satisfy, and missing/deleted blockers, unknown states,
+cycles, or a failed/partial relation read hold the card. The gate fails
+**closed**: `ErrUnsupported`, a transport/auth error, a partial graph, or a
+cycle promotes nothing and records the matching hold reason
+(`relations_unavailable`, `blocked_cycle`, `blocker_canceled`,
+`blocked_unknown`, `blocked`) with an explicit log line. An unreadable graph
+or a cycle also lands one Pipeline-topic note per episode (the guarded
+`promote_relations_alarm_at` / `promote_cycle_alarm_at` update is the
+claim); a clean pass clears the episode and a fresh hold re-arms.
+The successor enters the **same** pass's candidate set when its last blocker
+reaches Done: `claimReady` runs first in the tick, so worst case Done →
+next claim is two bridge ticks (promote, then claim), capacity permitting; a
+capacity-bound successor stays eligible in Backlog with `no_capacity`.
+
+**Target state.** A chain is a first-class relation on the board: a human
+draws A blocks B, B blocks C once, and the engine promotes the unlocked head
+of the chain as predecessors reach Done; no operator re-prioritization (the
+old "p0 na mão") is part of the mechanism. `p0` returns to its documented
+meaning, "not triaged yet" — it is no longer a chain hold. Existing prose
+markers are documentation only; the one-time migration to relations is an
+operator runbook (ADR-0033 D3), not a runtime parser.
+
 **Capacity is engine-native.** `free_slots = SANDBOX_MAX_VMS − live legs`.
 Live legs come from the sandbox provider's own `Destroyer.LiveLegs`
 enumeration — the same authority `vm_hibernate` uses to evict, not
@@ -248,8 +284,13 @@ must never hold or promote.
 **Heartbeat + starvation alarm (G7).** `bridge_heartbeat` gains
 `promote_candidates`, `promote_promoted`, `promote_free_slots`,
 `promote_hold_reason` ∈ {`no_candidates`, `not_runnable`, `leg_path_hold`,
-`repeat_window`, `no_capacity`}, plus the idle-fill and no-candidate episode
-anchors, the alarm ledger, and the leg-path hold episode/announcement ledger
+`repeat_window`, `no_capacity`, `blocked`, `relations_unavailable`,
+`blocker_canceled`, `blocked_cycle`, `blocked_unknown`}, the ADR-0033 chain
+counters (`promote_blocked`, `promote_relations_unavailable`,
+`promote_blocker_canceled`, `promote_blocked_cycle`,
+`promote_blocked_unknown` — migrations `075`/`076`), plus the idle-fill,
+no-candidate, relation-unavailable and cycle episode anchors and alarm
+ledgers, and the leg-path hold episode/announcement ledger
 (`promote_hold_since`, `promote_hold_notified_at`). `not_runnable` is the
 "Backlog is full of cards, but none has a runnable spec" stall and is
 deliberately distinct from `no_candidates` ("the board has nothing in the
@@ -259,6 +300,9 @@ view reads these next to the existing bridge row. If promotion is enabled, `no_c
 free_slots > 0` persists past `_ALARM`, one 🆘 note lands on the Pipeline
 topic per episode (the guarded `promote_alarm_at` update is the claim); a
 later candidate clears the episode and a fresh starvation re-arms.
+`relations_unavailable` and `blocked_cycle` likewise each emit one note per
+episode, independent of the starvation window, so an unreadable graph or a
+cycle cannot hide behind an ordinary `blocked` hold.
 
 **Rollout.** M0 (this change) lands the pass with flags off and counters on.
 M1 sets `MAQUINISTA_PROMOTE=on` while `maq-promote-hourly` runs
@@ -271,8 +315,8 @@ follow-ups, not part of this PR.
 ## Shelf contracts and daily triage (G9)
 
 Admission reads machine facts — the queue-class label, the board priority,
-ADR-0023's readiness/repeat/capacity gates, and (once G2 lands) the native
-blocked-by relation. It cannot read intent. Each shelf therefore carries an
+ADR-0023's readiness/repeat/capacity gates, and the native blocked-by relation
+(ADR-0033 / G2). It cannot read intent. Each shelf therefore carries an
 explicit contract; a card's shelf is a triage decision, never an accident.
 The target state "Backlog → In Progress with no human push" holds **only**
 for the shelves marked admitted below — a priority value never carries queue
@@ -286,28 +330,24 @@ priority at the default, MAQ-434).
 | Intake | Backlog + `pipeline`, p1 or p2 | Only with `MAQUINISTA_PROMOTE=on`, after the claimable intake is empty, and only when a free slot remains after inflight work, the burst cap allows it, no leg-path hold is active, the repeat window has passed, and the spec is ready | Runnable and spec-ready; leave at least one p1/p2 in Backlog while slots are free. `heal` cards are filed directly into `Todo` (`linear.go`) and claimed there, not promoted from Backlog. |
 | Idle-fill | Backlog + `pipeline`, p3 | Only after the intake has been empty for `MAQUINISTA_PROMOTE_IDLE_FILL` | Runnable, lower-urgency work. The gate is ADR-0023 §Layer 2, implemented by `promoteBacklog` — not redefined here. |
 | Deliberate shelf | Backlog + label, p4 | **No** | Closed on purpose: speculative, gated, or not yet worth a slot. A free slot never drains this shelf. |
-| Untriaged | Backlog p0 ("No priority") | **No** | Post-G2: not triaged yet. Pre-G2 transition: the one allowed manual chain hold (below). This is Backlog admission only: a p0 card already in `Todo` is still claimed and self-healed at the default priority (MAQ-434). |
+| Untriaged | Backlog p0 ("No priority") | **No** | Post-G2: not triaged yet; p0 is never a chain hold (MAQ-480 retired "p0 na mão"). This is Backlog admission only: a p0 card already in `Todo` is still claimed and self-healed at the default priority (MAQ-434). |
 | Unclassified | no queue-class label | **No** | Invisible to intake by construction. The 24 h contract below makes this transient. |
 
 ### p0 policy
 
-**Post-G2 semantics (ADR-0033 D4).** Once the blocked-by guard is live
+**Post-G2 semantics (ADR-0033 D4).** With the blocked-by guard live
 (MAQ-480), Linear priority 0 means exactly "not triaged yet". It is not a
 queue policy, not a chain hold, and never an admission lane. Chain waiting is
 represented by the native relation and reported as `blocked`; p0 only means
-a human still owes the card a priority. The daily-triage contract below is
-how that debt is discharged.
+a human still owes the card a priority. The old manual hold (`p0 na mão`) is
+retired: a successor's order lives in the relation, not its priority. The
+daily-triage contract below is how the priority debt is discharged.
 
-**Transitional rule (until MAQ-480 is live).** A chain successor may still be
-left at p0 as the manual hold (`p0 na mão`) described in ADR-0033 §Context,
-and that is the *only* sanctioned use of p0 as a hold. The card must name its
-predecessor in the body, and the operator must give it a real priority plus
-the machine label when the predecessor is Done. Migration to native relations
-follows ADR-0033 D3 (relations first, dry-run proof, then priority + label,
-then body cleanup). If G2 has to be rolled back, restore p0 on still-held
-successors *before* disabling the guard. A p0 card is therefore either a
-declared chain hold (transitional) or untriaged work waiting for the next
-triage pass — never a third meaning.
+**Rollback note (ADR-0033 D3 step 5).** If G2 must be rolled back to a
+pre-MAQ-480 binary, restore p0 on the still-held successors *before*
+disabling the guard, otherwise the old promoter sees ordinary p2 cards and
+promotes them without the blocked check. Relation data itself is harmless
+and should stay.
 
 ### Daily-triage contract (standing rule)
 
@@ -317,11 +357,9 @@ unmade decision.
 
 - Exactly one queue-class label: `pipeline`, `heal`, or `operator`
   (ADR-0017). No card stays unclassified past the window.
-- A real priority: p1–p4. The sole standing exception is a transitional
-  chain hold (p0 plus its predecessor named in the body), which carries a
-  dated triage comment and gets its real priority when the predecessor is
-  Done. Otherwise p0 is allowed only as an explicitly dated triage note
-  ("not triaged yet, revisit <date>"); it is not a parking spot.
+- A real priority: p1–p4. p0 is allowed only as an explicitly dated triage
+  note ("not triaged yet, revisit <date>"); it is never a chain hold and is
+  not a parking spot.
 - If the card is **not runnable yet** (missing spec, decision, dependency,
   repo/registry, or prerequisite), the triage comment follows the
   **not-runnable branch of the external `maquinista-backlog-triage` skill**:
@@ -336,7 +374,7 @@ unmade decision.
   does not duplicate the eligibility rule.
 - p4 is a decision, not neglect: a card only sits there because triage
   judged it not worth a slot now. Moving it out is a triage action (or the
-  relation becoming Done, once G2 is live), never an admission surprise.
+  relation becoming Done, ADR-0033 / G2), never an admission surprise.
 
 The cadence stays the existing daily triage job (`maq-backlog-daily` / skill
 `maquinista-backlog-triage`, ADR-0023 §Layer 4); this section is the standing

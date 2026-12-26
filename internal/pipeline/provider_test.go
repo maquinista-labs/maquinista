@@ -75,6 +75,11 @@ type fakeTickets struct {
 	probes     []string
 	board      []OperatorIssue
 	boardErr   error
+	// ADR-0033 chain edges. A nil map means every requested issue has an
+	// empty blocker set (unblocked); blockersByIssue overrides specific
+	// cards. blockersErr simulates an unreadable relation graph.
+	blockersByIssue map[string][]IssueBlocker
+	blockersErr     error
 }
 
 func (f *fakeTickets) IntakeIssues(ctx context.Context, teamID string) ([]Issue, error) {
@@ -114,6 +119,17 @@ func (f *fakeTickets) IssueArchived(ctx context.Context, issueID string) (bool, 
 
 func (f *fakeTickets) BoardIssues(ctx context.Context, teamID string) ([]OperatorIssue, error) {
 	return f.board, f.boardErr
+}
+
+func (f *fakeTickets) BlockedBy(ctx context.Context, issueIDs []string) (map[string][]IssueBlocker, error) {
+	if f.blockersErr != nil {
+		return nil, f.blockersErr
+	}
+	out := make(map[string][]IssueBlocker, len(issueIDs))
+	for _, id := range issueIDs {
+		out[id] = f.blockersByIssue[id]
+	}
+	return out, nil
 }
 
 // bareTickets is the pre-MAQ-329 provider shape: TicketProvider without the
