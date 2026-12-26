@@ -391,6 +391,3 @@ func TestPromoteConfigFromEnv(t *testing.T) {
 		t.Fatalf("override config = %+v, want on/30s/idle-off/max 12", c)
 	}
 }
-
-func timePtr(t time.Time) *time.Time { return &t }
-
