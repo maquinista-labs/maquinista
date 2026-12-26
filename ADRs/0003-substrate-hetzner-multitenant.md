@@ -110,7 +110,9 @@ Tenant model, in order of what already exists:
     reach tenant B's anything, nor arbitrary hosts;
   - transcripts egress to a per-tenant prefix; quota enforcement (concurrent
     sandboxes, wall-clock) in the scheduler; cost attribution via per-Model
-    token metering into a `tenant_cost` ledger.
+    token metering into a `tenant_cost` ledger. (2026-12-26: postponed per
+    ADR-0009 Rev 7 — wall-clock quotas only until the core product lanes are
+    adjusted; no metering design now.)
 - **Runner auth-porting**: `~/.claude` creds, gh auth, soul injection move from
   "files on playa" to per-tenant secret refs + Workspace pre-wiring. Budget one
   hard day per runner family — this, not the API calls, is the real cost.

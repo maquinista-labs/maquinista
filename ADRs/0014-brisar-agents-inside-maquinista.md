@@ -51,7 +51,9 @@ layer.
 - **Tenant & cost (from P2, decided 01/12):** every event carries `tenant_id`; projection
   `turn_cost(conversation_id, msg_id, usd, tokens_in, tokens_out)` attributes spend per turn;
   dashboard aggregates per tenant; the per-tenant cap lands at P5b. Without this there is no
-  billing and no fleet brake.
+  billing and no fleet brake. **Stamp (2026-12-26, ADR-0009 Rev 7):** the metering/billing half
+  is postponed — until core lanes land, per-tenant protection is the wall-clock/runtime cap
+  only; `turn_cost` stays a protocol field, no ledger or cost dashboard gets built.
 - Idempotency at the door: `origin_channel='brisar'`, `external_msg_id=<tenant msg id>`.
   New version published → `type=event` recycles the agent's pane (persona change = new session;
   30 s brain cache in the bridge).
