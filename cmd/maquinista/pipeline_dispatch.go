@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/maquinista-labs/maquinista/internal/agentspawn"
@@ -12,6 +14,7 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/sandbox"
 	"github.com/maquinista-labs/maquinista/internal/sidecar"
 	"github.com/maquinista-labs/maquinista/internal/tmux"
+	"github.com/maquinista-labs/maquinista/internal/transcriptcapture"
 )
 
 // pipelineReviewerSpawner adapts agentspawn.SpawnFresh to the dispatch
@@ -47,9 +50,21 @@ var errNoSidecars = errors.New("sidecar manager unavailable, reviewer spawn skip
 // stop + runDir artifact collection, logged so the journal proves
 // teardown, not just retirement.
 func killLegFunc(prov sandbox.Provider) func(session, windowID string) error {
+	return killLegFuncWithCapture(prov, nil)
+}
+
+// killLegFuncWithCapture is killLegFunc with the ADR-0032 transition hook:
+// capture runs host-side BEFORE the pane/VM teardown, so a pipeline retire
+// (reviewer verdict, merger park/merge, freeze, egress) cannot destroy the
+// mirror before the monitor sweep reads it. capture may be nil (tests /
+// flag-off deployments).
+func killLegFuncWithCapture(prov sandbox.Provider, capture func(session, windowID string)) func(session, windowID string) error {
 	return func(session, windowID string) error {
 		if windowID == "" {
 			return nil
+		}
+		if capture != nil {
+			capture(session, windowID)
 		}
 		if sandbox.IsTmuxHandle(windowID) {
 			return tmux.KillWindow(session, windowID)
@@ -62,6 +77,34 @@ func killLegFunc(prov sandbox.Provider) func(session, windowID string) error {
 			return fmt.Errorf("sandbox backend %s lacks Destroyer — VM leg %s cannot be torn down", prov.Backend(), windowID)
 		}
 		return d.Destroy(windowID)
+	}
+}
+
+// transcriptCaptureForLeg maps a retire seam's (session, windowID) to the
+// agent whose transcript must be persisted. Firecracker window ids ARE the
+// agent id; tmux handles resolve through the agents row. The capture is
+// best-effort and flag-gated inside transcriptcapture.CaptureAgent.
+func transcriptCaptureForLeg(pool *pgxpool.Pool, cfg *config.Config) func(session, windowID string) {
+	return func(session, windowID string) {
+		if pool == nil || windowID == "" || !transcriptcapture.Enabled(cfg) {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		agentID := windowID
+		if sandbox.IsTmuxHandle(windowID) {
+			if err := pool.QueryRow(ctx, `
+				SELECT id FROM agents
+				WHERE tmux_session = $1 AND tmux_window = $2
+				ORDER BY started_at DESC NULLS LAST
+				LIMIT 1
+			`, session, windowID).Scan(&agentID); err != nil {
+				return
+			}
+		}
+		if err := transcriptcapture.CaptureAgent(ctx, cfg, pool, agentID, "leg-end"); err != nil {
+			log.Printf("transcript capture leg=%s window=%s: %v", agentID, windowID, err)
+		}
 	}
 }
 

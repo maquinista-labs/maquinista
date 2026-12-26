@@ -98,10 +98,12 @@ rows released to `idle` by the done verb — `last_task_id` preserves the
 leg's task association after `task_id` is cleared) and copies every
 host-side transcript file into the `transcripts` table
 (`internal/transcriptcapture/capture.go`, migrations 074–075). The same
-capture call is wired into the terminal transitions — pipeline freeze/egress
-retires, gateway/CLI/bot stop and archive, sidecar stop, and the reconcile
-VM-destroy sweep — so a destroy cannot beat the throttled monitor sweep
-(which remains the backstop). Sources: the firecracker
+capture call is wired into the terminal transitions — the pipeline retire
+kill seam (reviewer/merger verdicts, freeze/egress retires), gateway/CLI/bot
+stop and archive, sidecar stop, and the reconcile VM-destroy sweep — so a
+destroy cannot beat the throttled monitor sweep (which remains the
+backstop). The kill-seam capture runs before the tmux/VM teardown, so a
+reviewer or merger verdict cannot reap the mirror first. Sources: the firecracker
 mirror `<RunDir>/<agentID>/transcript/*.jsonl` (and the run dir named by
 the VM handle), claude/openclaude `~/.claude/projects/<project>/<session>.jsonl`,
 pi `$PI_CODING_AGENT_DIR/sessions/<cwd-slug>/<ts>_<uuid>.jsonl`, and

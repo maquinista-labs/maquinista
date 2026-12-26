@@ -158,6 +158,33 @@ func TestKillLegFuncRoutesByHandleShape(t *testing.T) {
 	}
 }
 
+// TestKillLegFuncWithCaptureRunsBeforeDestroy pins ADR-0032's transition
+// hook ordering: the host-side transcript capture must complete before the
+// pane/VM teardown, otherwise a pipeline retire can reap the mirror before
+// the monitor sweep reads it.
+func TestKillLegFuncWithCaptureRunsBeforeDestroy(t *testing.T) {
+	prov := &fakeDestroyer{}
+	captured := false
+	kill := killLegFuncWithCapture(prov, func(session, windowID string) {
+		if session != "maquinista" || windowID != "reviewer-t1-r16" {
+			t.Fatalf("capture args = %q/%q", session, windowID)
+		}
+		if len(prov.destroyed) != 0 {
+			t.Fatalf("capture ran after Destroy: %v", prov.destroyed)
+		}
+		captured = true
+	})
+	if err := kill("maquinista", "reviewer-t1-r16"); err != nil {
+		t.Fatalf("kill: %v", err)
+	}
+	if !captured {
+		t.Fatal("capture hook did not run")
+	}
+	if len(prov.destroyed) != 1 || prov.destroyed[0] != "reviewer-t1-r16" {
+		t.Fatalf("destroyed = %v, want the VM id torn down", prov.destroyed)
+	}
+}
+
 // TestTeardownAgentLegDestroysByIDWhenHandleEmpty pins the explicit-resume
 // fix (MAQ-463): a Firecracker row whose handle was already cleared still
 // owns its instance under the agent id, so teardown must Destroy(id) instead

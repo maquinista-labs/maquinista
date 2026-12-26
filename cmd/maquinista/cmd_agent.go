@@ -174,6 +174,9 @@ func runAgentSpawn(id string) error {
 	if perr != nil {
 		return fmt.Errorf("resolve sandbox provider: %w", perr)
 	}
+	// ADR-0032: a respawn ends the old leg too — capture its host-side
+	// transcript before the substrate teardown.
+	captureAgentAtCLITransition(id, "leg-end")
 	if err := teardownAgentLeg(prov, cfg.TmuxSessionName, id, existingWindow); err != nil {
 		return fmt.Errorf("teardown agent instance: %w", err)
 	}

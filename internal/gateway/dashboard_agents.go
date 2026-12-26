@@ -870,6 +870,9 @@ func (s *Server) dashRespawn(ctx context.Context, id string) (bool, error) {
 		}
 		return false, err
 	}
+	// ADR-0032: a respawn ends the old leg too — capture its host-side
+	// transcript before the substrate teardown, not after.
+	s.captureAgentTranscriptAtTransition(ctx, id, "leg-end")
 	if s.cfg.KillLeg != nil {
 		if err := s.cfg.KillLeg(id, windowID); err != nil {
 			return false, fmt.Errorf("teardown agent instance: %w", err)

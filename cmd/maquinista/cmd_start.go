@@ -670,6 +670,9 @@ func runOrchestratorSupervised(ctx context.Context) error {
 	// pending_approval. Register it outside the bridge block; the ticket
 	// provider is optional (nil skips the comment leg).
 	tCfg := pipeline.FromEnv()
+	// ADR-0032: every pipeline retire that tears down a pane/VM captures the
+	// host-side transcript first (the monitor sweep remains the backstop).
+	captureLeg := transcriptCaptureForLeg(pool, cfg)
 	var decisionProv pipeline.TicketProvider
 	if tCfg.Enabled() && pool != nil {
 		// Ticket provider (ADR-0006): board sync, comment approvals and the
@@ -707,7 +710,7 @@ func runOrchestratorSupervised(ctx context.Context) error {
 			// MAQ-335: the kill seam is substrate-aware — a retired VM leg's
 			// teardown goes through the provider's Destroyer, tmux panes die
 			// as before.
-			pipeline.RunDispatch(ctx, pool, dcfg, spawner, killLegFunc(sandboxProv))
+			pipeline.RunDispatch(ctx, pool, dcfg, spawner, killLegFuncWithCapture(sandboxProv, captureLeg))
 		}()
 
 		// Task-scheduler (EX-07): drains 'ready' tasks (created by the
@@ -719,7 +722,7 @@ func runOrchestratorSupervised(ctx context.Context) error {
 				// MAQ-31 freeze arms: pane cleanup on auto-retires.
 				// MAQ-335: substrate-aware — VM legs tear down via Destroyer.
 				SessionName: cfg.TmuxSessionName,
-				KillWindow:  killLegFunc(sandboxProv),
+				KillWindow:  killLegFuncWithCapture(sandboxProv, captureLeg),
 				// MAQ-38 AC 2: freeze-retire notes state whether a pane
 				// existed for the retired id (name-based probe — panes are
 				// created -n <agentID>, and agent ids are never reused).
@@ -773,7 +776,7 @@ func runOrchestratorSupervised(ctx context.Context) error {
 			// MAQ-92 force-approve retire seam: a live fixer's pane is torn
 			// down after the guarded task flip, substrate-aware.
 			mCfg.SessionName = cfg.TmuxSessionName
-			mCfg.KillWindow = killLegFunc(sandboxProv)
+			mCfg.KillWindow = killLegFuncWithCapture(sandboxProv, captureLeg)
 			// Daemon-native merge executor (MAQ-21): the orchestrator drains
 			// merge_queue in-process, oldest entry first, through the same
 			// guarded ProcessMergeGH arms — merge-watcher.service and its
@@ -890,7 +893,7 @@ func runOrchestratorSupervised(ctx context.Context) error {
 	// gh approve/force-approve arms.
 	if pool != nil {
 		runGatewayInProcess(ctx, pool, cfg.GatewayListen,
-			operatorActionDeps(pool, "dashboard", approvalCards, cfg.TmuxSessionName, killLegFunc(sandboxProv)))
+			operatorActionDeps(pool, "dashboard", approvalCards, cfg.TmuxSessionName, killLegFuncWithCapture(sandboxProv, captureLeg)))
 	}
 
 	if cfg.TelegramPolling {
