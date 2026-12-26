@@ -276,6 +276,27 @@ type IssueArchivalProbe interface {
 	IssueArchived(ctx context.Context, issueID string) (bool, error)
 }
 
+// IssuePrioritizer is the optional TicketProvider extension powering the
+// terminal-infrastructure requeue priority repair (MAQ-489). A failed infra
+// stop is mirrored to Backlog so the promoter/intake can retry it; if the
+// card carries no board priority it is invisible to both the p1/p2 promoter
+// and the p3 idle-fill lane and is shelfware until a human re-ranks it.
+// Sync reads the current priority before rewriting it (so a human re-triage
+// is preserved) and then floors work with a pushed artifact at p2.
+// Providers without a priority API simply don't implement it; sync falls
+// back to the priority captured at claim time and, with no writer, leaves
+// the card's priority untouched.
+type IssuePrioritizer interface {
+	// IssuePriority returns the card's current board priority (0 = no
+	// priority). An error is a provider/transport failure; the caller falls
+	// back to metadata rather than guessing.
+	IssuePriority(ctx context.Context, issueID string) (int, error)
+	// SetIssuePriority writes the card priority. It is safe to call again
+	// after a failure: the sync loop's state bookkeeping makes the requeue
+	// retry until both the priority and the column write succeed.
+	SetIssuePriority(ctx context.Context, issueID string, priority int) error
+}
+
 // OperatorIssue is one card in the operator-queue watcher's snapshot
 // (ADR-0017 §2/§4, OC-2): the issue slice plus the board state and the
 // timestamps the aging/anomaly grace windows need. It is deliberately

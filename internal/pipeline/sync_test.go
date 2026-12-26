@@ -555,3 +555,83 @@ func TestSync_DoesNotRegressDoneMapping(t *testing.T) {
 		t.Errorf("last_synced_state = %v, want unchanged %q", last, ColDone.String())
 	}
 }
+
+// TestSync_InfraFailedRequeueRepairsPriority pins the MAQ-489 terminal-infra
+// requeue: the card keeps the human/live priority, pushed work floors at p2,
+// and no requeue is allowed to land at p0 (No priority), where neither the
+// promoter nor idle-fill can see it.
+func TestSync_InfraFailedRequeueRepairsPriority(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	fake := &fakeTickets{
+		cols: fullCols(),
+		priorities: map[string]int{
+			"uuid-keep": 1, // already p1: preserve, no write
+			"uuid-p3pr": 3, // pushed work: floor at p2
+			"uuid-p0pr": 0, // no priority + PR: floor at p2
+			"uuid-p0":   0, // no priority, no artifact: idle-fill shelf, never p0
+			"uuid-p4pr": 4, // pushed work: floor at p2
+			"uuid-branch": 3, // no PR, but the leg was in review: branch pushed
+		},
+	}
+	type case struct {
+		issueID string
+		prURL   string
+		board   int
+		from    string
+		want    int // -1 = must not be written
+	}
+	cases := []case{
+		{"uuid-keep", "", 1, "", -1},
+		{"uuid-p3pr", "https://github.com/o/r/pull/3", 3, "", 2},
+		{"uuid-p0pr", "https://github.com/o/r/pull/4", 0, "", 2},
+		{"uuid-p0", "", 0, "", InfraRequeueUntriagedPriority},
+		{"uuid-p4pr", "https://github.com/o/r/pull/5", 4, "", 2},
+		{"uuid-branch", "", 3, "review", 2},
+	}
+	for _, c := range cases {
+		taskID := "tsk-" + c.issueID
+		seedMappedTask(t, pool, taskID, "failed", c.issueID, "", ColInProgress.String(), 0, -5)
+		execOK(t, pool, `
+			UPDATE tasks
+			SET metadata = jsonb_build_object('stop_reason', 'infra', 'board_priority', $2, 'infra_from_status', $4),
+			    pr_url = $3
+			WHERE id = $1`, taskID, c.board, c.prURL, c.from)
+	}
+
+	n, err := ReconcileOnce(ctx, pool, fake, "team-maq")
+	if err != nil || n != len(cases) {
+		t.Fatalf("pushed=%d err=%v, want %d/nil", n, err, len(cases))
+	}
+
+	got := map[string]int{}
+	for _, p := range fake.priorityUpdates {
+		got[p.issueID] = p.priority
+	}
+	for _, c := range cases {
+		if c.want < 0 {
+			if _, wrote := got[c.issueID]; wrote {
+				t.Errorf("%s: priority rewritten to %d, want preserved without a write", c.issueID, got[c.issueID])
+			}
+			continue
+		}
+		if got[c.issueID] != c.want {
+			t.Errorf("%s: requeue priority = %d, want %d", c.issueID, got[c.issueID], c.want)
+		}
+		if got[c.issueID] == 0 {
+			t.Errorf("%s: requeue wrote p0 (No priority)", c.issueID)
+		}
+	}
+
+	// Every case still reached Backlog: the priority repair must not replace
+	// the state push.
+	backlog := 0
+	for _, u := range fake.updates {
+		if u.columnID == "s-b" {
+			backlog++
+		}
+	}
+	if backlog != len(cases) {
+		t.Fatalf("Backlog state pushes = %d, want %d", backlog, len(cases))
+	}
+}
