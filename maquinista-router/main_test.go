@@ -320,6 +320,72 @@ func TestGateFlowThroughRouter(t *testing.T) {
 	}
 }
 
+func TestSessionEndpointReportsExpiryAndLogoutDropsCookie(t *testing.T) {
+	cfg := testConfig("http://127.0.0.1:1")
+	cfg.AuthMode = "password"
+	cfg.Operators = map[string]Operator{
+		"operator": {Username: "operator", Password: "pw"},
+	}
+	handler := newHandler(cfg)
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/auth/login",
+		strings.NewReader(`{"username":"operator","password":"pw"}`)))
+	cookies := rec.Result().Cookies()
+	if len(cookies) != 1 {
+		t.Fatalf("login cookies = %v; want 1", cookies)
+	}
+	cookie := cookies[0]
+
+	req := httptest.NewRequest(http.MethodGet, "/api/auth/session", nil)
+	req.Header.Set("Cookie", cookie.Name+"="+cookie.Value)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("session status = %d; want 200", rec.Code)
+	}
+	var body map[string]string
+	if err := json.NewDecoder(rec.Body).Decode(&body); err != nil {
+		t.Fatalf("decode session: %v", err)
+	}
+	if body["username"] != "operator" {
+		t.Errorf("session username = %q; want operator", body["username"])
+	}
+	expires, err := time.Parse(time.RFC3339, body["expires_at"])
+	if err != nil {
+		t.Fatalf("session expires_at %q: %v", body["expires_at"], err)
+	}
+	if !expires.After(time.Now()) {
+		t.Errorf("session expires_at = %s; want future", body["expires_at"])
+	}
+
+	logoutReq := httptest.NewRequest(http.MethodPost, "/api/auth/logout", nil)
+	logoutReq.Header.Set("Cookie", cookie.Name+"="+cookie.Value)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, logoutReq)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("logout status = %d; want 200", rec.Code)
+	}
+	var cleared bool
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == sessionCookieName && c.Value == "" {
+			cleared = true
+		}
+	}
+	if !cleared {
+		t.Fatalf("logout cookies = %v; want cleared %s", rec.Result().Cookies(), sessionCookieName)
+	}
+
+	// A replay of the old cookie must not authenticate after logout.
+	replay := httptest.NewRequest(http.MethodGet, "/api/auth/session", nil)
+	replay.Header.Set("Cookie", cookie.Name+"="+cookie.Value)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, replay)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("replayed session status = %d; want 401", rec.Code)
+	}
+}
+
 func TestHostedArtifactsProxyBypassesOperatorAuth(t *testing.T) {
 	var gotPath, gotAuth string
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

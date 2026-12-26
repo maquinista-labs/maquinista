@@ -22,7 +22,9 @@ browser --HTTPS--> brisakube ingress (traefik) --> maquinista-router
   PG connection; only the gateway does on the UI path.
 - **Stateless.** Session cookies are HMAC-signed (`ROUTER_SESSION_SECRET`),
   not database rows. Horizontal replicas share the secret and need nothing
-  else. Logout drops the cookie; there is no server-side session table.
+  else. Logout drops the cookie and records its nonce in a process-local
+  denylist until the cookie's own expiry, so replaying the old cookie against
+  the same replica gets 401; there is still no server-side session table.
 - **Thin proxy.** The router forwards path/method/body to
   `ROUTER_UPSTREAM_URL`, strips browser `Cookie`/`Authorization`, and injects
   its own `Authorization: Bearer mqn_...`. It maps the browser `/api/*`
@@ -52,7 +54,9 @@ browser --HTTPS--> brisakube ingress (traefik) --> maquinista-router
 
 `GET /healthz`, `/health` (liveness), `GET /readyz` (readiness),
 `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/session`, and
-everything else proxied to the gateway (`/api/*` prefix stripped). Login is
+everything else proxied to the gateway (`/api/*` prefix stripped). The session
+response carries the signed-in `username` and the cookie's `expires_at`, which
+the dashboard's `/settings` page reports without decoding the cookie. Login is
 rate-limited per IP; proxied requests have a wider per-IP sliding window.
 Probes are unauthenticated. Gateway `GET /stream` is the SSE transport route
 used by the gate and the UI's live-update path.
