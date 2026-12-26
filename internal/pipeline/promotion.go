@@ -626,7 +626,9 @@ WITH parked AS (
              ORDER BY oc.created_at DESC, oc.id DESC LIMIT 1), '') AS doctor_kind,
            COALESCE((
              SELECT tc.cause FROM task_context tc
-             WHERE tc.task_id = t.id AND tc.kind = 'observation' AND tc.cause IS NOT NULL
+             WHERE tc.task_id = t.id AND tc.kind = 'observation'
+               AND tc.cause = ANY($1)
+               AND tc.created_at > NOW() - INTERVAL '24 hours'
              ORDER BY tc.created_at DESC, tc.id DESC LIMIT 1), '') AS cause,
            COALESCE((
              SELECT tc.content FROM task_context tc
@@ -761,8 +763,11 @@ func promoteHoldPass(ctx context.Context, pool *pgxpool.Pool, cfg PromoteConfig)
 		var cleared *time.Time
 		err := pool.QueryRow(ctx, `
 			UPDATE bridge_heartbeat
-			SET    promote_hold_since = NULL, updated_at = NOW()
-			WHERE  id = 1 AND promote_hold_since IS NOT NULL
+			SET    promote_hold_since = NULL,
+			       promote_hold_notified_at = NULL,
+			       updated_at = NOW()
+			WHERE  id = 1
+			  AND  (promote_hold_since IS NOT NULL OR promote_hold_notified_at IS NOT NULL)
 			RETURNING promote_hold_since`).Scan(&cleared)
 		switch {
 		case err == nil:

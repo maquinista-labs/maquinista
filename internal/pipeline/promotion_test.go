@@ -425,6 +425,42 @@ func TestLegPathHold_ReadsNativeParkReasonNotBoardProse(t *testing.T) {
 	}
 }
 
+// TestLegPathHold_IgnoresStaleCause: an old leg-path observation must not
+// hold admission for a task parked later for an unrelated reason. The cause
+// branch carries the same 24h recency bound as the liveness/watchdog evidence.
+func TestLegPathHold_IgnoresStaleCause(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+
+	execOK(t, pool, `
+		INSERT INTO tasks (id, title, status, priority, metadata)
+		VALUES ('stale-legpath', 'later review park', 'pending_approval', 5,
+		        '{"board_priority": 1}'::jsonb)`)
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, kind, content, cause, created_at)
+		VALUES ('stale-legpath', 'observation', 'old freeze', $1, NOW() - INTERVAL '48 hours')`,
+		CauseFirstTokenStall)
+	held, err := legPathHold(ctx, pool)
+	if err != nil {
+		t.Fatalf("legPathHold: %v", err)
+	}
+	if held {
+		t.Fatal("stale leg-path cause held a newly parked task past the 24h window")
+	}
+
+	// A fresh leg-path cause still holds.
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, kind, content, cause)
+		VALUES ('stale-legpath', 'observation', 'fresh freeze', $1)`, CauseTrueFreeze)
+	held, err = legPathHold(ctx, pool)
+	if err != nil {
+		t.Fatalf("legPathHold fresh: %v", err)
+	}
+	if !held {
+		t.Fatal("fresh leg-path cause did not hold admission")
+	}
+}
+
 // TestPromoteHoldPass_AnnouncesOncePer24h: the hold is never silent, but a
 // persistent hold re-announces only after the 24h window.
 func TestPromoteHoldPass_AnnouncesOncePer24h(t *testing.T) {
@@ -473,6 +509,58 @@ func TestPromoteHoldPass_AnnouncesOncePer24h(t *testing.T) {
 	}
 	if since != nil {
 		t.Fatalf("promote_hold_since = %v after clear, want NULL", since)
+	}
+}
+
+// TestPromoteHoldPass_NewEpisodeWithin24hAnnouncesAgain: clearing a hold ends
+// the episode and resets both anchors, so a fresh hold inside the previous
+// 24h announcement window is announced rather than silently suppressed.
+func TestPromoteHoldPass_NewEpisodeWithin24hAnnouncesAgain(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+
+	execOK(t, pool, `
+		INSERT INTO tasks (id, title, status, priority, metadata)
+		VALUES ('ep-a', 'spawn failed', 'pending_approval', 5, '{"board_priority": 1}'::jsonb)`)
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, kind, content, cause)
+		VALUES ('ep-a', 'observation', 'upstream egress lost', $1)`, CauseEgressLoss)
+
+	cfg := promoteCfg()
+	if err := promoteHoldPass(ctx, pool, cfg.Promote); err != nil {
+		t.Fatalf("episode A announce: %v", err)
+	}
+	if n := len(outboxPipelineNotes(t, pool)); n != 1 {
+		t.Fatalf("episode A notes = %d, want 1", n)
+	}
+
+	// Episode A ends: the parked card leaves Needs Human.
+	execOK(t, pool, `UPDATE tasks SET status = 'ready' WHERE id = 'ep-a'`)
+	if err := promoteHoldPass(ctx, pool, cfg.Promote); err != nil {
+		t.Fatalf("episode A clear: %v", err)
+	}
+	var since, notified *time.Time
+	if err := pool.QueryRow(ctx, `
+		SELECT promote_hold_since, promote_hold_notified_at
+		FROM bridge_heartbeat WHERE id = 1`).Scan(&since, &notified); err != nil {
+		t.Fatalf("read hold anchors: %v", err)
+	}
+	if since != nil || notified != nil {
+		t.Fatalf("anchors after clear = (%v, %v), want both NULL", since, notified)
+	}
+
+	// Episode B starts immediately (inside the 24h window from A's note).
+	execOK(t, pool, `
+		INSERT INTO tasks (id, title, status, priority, metadata)
+		VALUES ('ep-b', 'spawn failed', 'pending_approval', 5, '{"board_priority": 1}'::jsonb)`)
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, kind, content, cause)
+		VALUES ('ep-b', 'observation', 'prompt parked', $1)`, CausePromptParked)
+	if err := promoteHoldPass(ctx, pool, cfg.Promote); err != nil {
+		t.Fatalf("episode B announce: %v", err)
+	}
+	if n := len(outboxPipelineNotes(t, pool)); n != 2 {
+		t.Fatalf("new episode inside 24h was silent, notes = %d, want 2", n)
 	}
 }
 
