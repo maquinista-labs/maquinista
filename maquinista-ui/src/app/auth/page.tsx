@@ -26,7 +26,7 @@ export default async function AuthPage({
         {mode === "telegram" ? (
           <div
             data-testid="auth-telegram-stub"
-            className="rounded border border-amber-500/60 bg-amber-500/10 p-3 text-sm"
+            className="rounded border border-status-warning/60 bg-status-warning/10 p-3 text-sm"
           >
             Telegram magic-link not wired yet. Set
             <code> MAQUINISTA_DASHBOARD_AUTH=password </code>

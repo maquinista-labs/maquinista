@@ -21,7 +21,19 @@ The written plan and offline mockup board live in `docs/design/`:
   single self-contained board with labeled A/B/C variants for the primary screens; open it
   locally, no network required.
 
-Design final before code: this card changes no `src/**` files.
+The plan above is design-only: that card changes no `src/**` files;
+implementation cards (for example MAQ-453 tokens) do.
+
+## Design tokens
+
+[`DESIGN.md`](./DESIGN.md) is the owned token artifact for this slice (MAQ-453,
+ADR-0028 UI-3): Colors, Typography, Layout, Elevation, Shapes, Components for a
+dark-first ops surface. The Tailwind 4 implementation lives in
+[`src/app/tokens.css`](./src/app/tokens.css), imported by `globals.css`; the
+few concrete theme colours used outside CSS (document `themeColor`, PWA
+manifest) live in [`src/lib/design-tokens.ts`](./src/lib/design-tokens.ts).
+Component code uses semantic utilities (`bg-card`, `text-status-success`), not
+palette literals.
 
 ## Build / test
 

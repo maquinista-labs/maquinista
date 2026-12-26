@@ -29,13 +29,13 @@ export function vmStateLabel(state: VmInstanceState): string {
 export function vmStateClass(state: VmInstanceState): string {
   switch (state) {
     case "running":
-      return "border-emerald-500/40 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400";
+      return "border-status-success/40 bg-status-success/10 text-status-success";
     case "adopted":
-      return "border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-400";
+      return "border-status-warning/40 bg-status-warning/10 text-status-warning";
     case "hibernated":
-      return "border-sky-500/40 bg-sky-500/10 text-sky-600 dark:text-sky-400";
+      return "border-status-info/40 bg-status-info/10 text-status-info";
     case "stopped":
-      return "border-zinc-500/40 bg-zinc-500/10 text-zinc-600 dark:text-zinc-400";
+      return "border-status-neutral/40 bg-status-neutral/10 text-status-neutral";
     case "absent":
       return "";
   }
@@ -60,8 +60,7 @@ export function BackendBadge({
         variant={isVm ? "default" : "outline"}
         className={cn(
           size === "lg" ? "h-6 px-2.5 text-[13px]" : "",
-          isVm &&
-            "bg-purple-600/90 text-white dark:bg-purple-500/90",
+          isVm && "bg-backend-vm text-backend-vm-foreground",
         )}
       >
         {isVm ? "vm" : "tmux"}

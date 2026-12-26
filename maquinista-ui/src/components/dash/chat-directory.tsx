@@ -10,14 +10,14 @@ import type { AgentListItem, Channel } from "@/lib/types";
 function statusClass(status: string | undefined): string {
   switch (status) {
     case "working":
-      return "bg-emerald-500";
+      return "bg-status-success";
     case "idle":
-      return "bg-zinc-500";
+      return "bg-status-neutral";
     case "dead":
     case "archived":
-      return "bg-red-500";
+      return "bg-status-danger";
     default:
-      return "bg-amber-500";
+      return "bg-status-warning";
   }
 }
 
