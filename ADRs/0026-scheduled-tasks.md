@@ -13,7 +13,8 @@
   sandbox capacity, run history/verdict surfacing, and the RT-01 guard rails.
   **Product surface:** web app first (ADR-0019/0020), with Telegram as the
   existing notification/delivery leg.
-- **Out of scope:** cron-expression UI polish, billing/metering tiers,
+- **Out of scope:** cron-expression UI polish, billing/metering tiers
+  (postponed product-wide per ADR-0009 Rev 7, 2026-12-26),
   non-Linear providers, migration of legacy internal `direct` jobs to the
   product lane, replaying every missed fire, and a second task/admission state
   machine.
