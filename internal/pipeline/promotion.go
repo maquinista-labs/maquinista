@@ -56,6 +56,12 @@ const (
 	PromoteHoldLegPath      = "leg_path_hold"
 	PromoteHoldRepeatWindow = "repeat_window"
 	PromoteHoldNoCapacity   = "no_capacity"
+	// PromoteHoldNotRunnable names the stalled-because-unfit case: the
+	// Backlog has p1/p2 (or idle-eligible p3) cards, but every one failed the
+	// engine's readiness validator. It is deliberately distinct from
+	// no_candidates so a starved board is not confused with a board full of
+	// title-only cards (MAQ-482).
+	PromoteHoldNotRunnable = "not_runnable"
 )
 
 // legPathParkCauses is the engine-native park-reason set the leg-path hold
@@ -209,20 +215,13 @@ func (c PromoteConfig) effectiveInterval() time.Duration {
 	return c.Interval
 }
 
-// BacklogSpecReady is the readiness gate ADR-0023 ports from the external
-// promoter: a spec is ready when it carries a real description, not just a
-// title. Placeholder-only descriptions are held; an empty body is always a
-// no. (The engine admits by policy — it never invents priorities.)
+// BacklogSpecReady is the boolean form of the engine-owned readiness gate.
+// ValidateBacklogIssue owns the policy (MAQ-482): Problem / Acceptance
+// criteria / Out of scope plus the ~500-character floor, identical to the
+// retired external promoter gate. Kept as a boolean for callers/tests that
+// only need the decision.
 func BacklogSpecReady(iss Issue) bool {
-	desc := strings.TrimSpace(iss.Description)
-	if desc == "" {
-		return false
-	}
-	switch strings.ToLower(desc) {
-	case "tbd", "todo", "coming soon", "n/a":
-		return false
-	}
-	return true
+	return ValidateBacklogIssue(iss) == nil
 }
 
 // promoteLockKey is the singleton advisory-lock key for the admission pass
@@ -338,8 +337,23 @@ func promoteBacklog(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider
 	}
 
 	var primary, p3 []Issue
+	notRunnablePrimary, notRunnableP3 := 0, 0
 	for _, iss := range all {
-		if !iss.HasLabel(PipelineLabelName) || !BacklogSpecReady(iss) {
+		if !iss.HasLabel(PipelineLabelName) {
+			continue
+		}
+		// p1/p2 are always in the lane; p3 enters only under idle fill, but
+		// validate it now so the hold reason can name unfit p3 work too.
+		if iss.Priority != 1 && iss.Priority != 2 && iss.Priority != 3 {
+			continue
+		}
+		if err := ValidateBacklogIssue(iss); err != nil {
+			log.Printf("pipeline: promotion: backlog validator rejected %s (%s): %v", iss.Key, iss.Title, err)
+			if iss.Priority == 3 {
+				notRunnableP3++
+			} else {
+				notRunnablePrimary++
+			}
 			continue
 		}
 		switch iss.Priority {
@@ -383,14 +397,18 @@ func promoteBacklog(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider
 	}
 
 	if len(chosen) == 0 {
+		repeatHeld := rawPrimary > 0 || (idleFill && rawP3 > 0)
+		notRunnable := notRunnablePrimary > 0 || (idleFill && notRunnableP3 > 0)
 		switch {
-		case rawPrimary == 0 && (rawP3 == 0 || !idleFill):
+		case repeatHeld:
+			res.HoldReason = PromoteHoldRepeatWindow
+		case notRunnable:
+			// There was work in the lane, but none of it carried a runnable
+			// spec. This is a board-quality stall, not starvation.
+			res.HoldReason = PromoteHoldNotRunnable
+		default:
 			// Nothing in the p1/p2 lane (and no idle-eligible p3): genuine
 			// starvation. A p3 still inside the idle window is the same fact.
-			res.HoldReason = PromoteHoldNoCandidates
-		case rawPrimary > 0 || rawP3 > 0:
-			res.HoldReason = PromoteHoldRepeatWindow
-		default:
 			res.HoldReason = PromoteHoldNoCandidates
 		}
 	}

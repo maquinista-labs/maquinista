@@ -177,14 +177,28 @@ switch: it fires only when `MAQUINISTA_PROMOTE` is on and not a dry run, so
 the M0 default-off deployment is behavior-identical (counters only).
 
 **Eligibility (ported, not re-invented).** A candidate is state `Backlog` +
-label `pipeline`, a non-empty real description (`BacklogSpecReady`), and
-priority 1 or 2. Idle-fill admits the oldest p3 with the same label/spec only
-after the claimable intake has been empty for `_IDLE_FILL` and only into
-slots left after the p1/p2 pass; p4, p0 and unlabeled cards never enter this
-lane. The 24 h window is durable Postgres state: table `promotions` (migration
-`074`, audit columns issue/key/from/new state/priority/reason/actor/at, actor
-always `engine` inside `promoteBacklog`). A candidate promoted in the window
-is held with `repeat_window`.
+label `pipeline`, a ready spec (`ValidateBacklogIssue`), and priority 1 or 2.
+Idle-fill admits the oldest p3 with the same label/spec only after the
+claimable intake has been empty for `_IDLE_FILL` and only into slots left
+after the p1/p2 pass; p4, p0 and unlabeled cards never enter this lane. The
+24 h window is durable Postgres state: table `promotions` (migration `074`,
+audit columns issue/key/from/new state/priority/reason/actor/at, actor always
+`engine` inside `promoteBacklog`). A candidate promoted in the window is held
+with `repeat_window`.
+
+**Single-gate invariant (MAQ-482, G5).** One validator owns admission
+readiness, in the engine: `ValidateIntakeIssue` remains the Todo queue-label
+guard, and its sibling `ValidateBacklogIssue` (`internal/pipeline/provider.go`)
+is the ONLY readiness authority for Backlog admission, called inside
+`promoteBacklog` before a candidate enters the lane.
+It requires the three sections — Problem, Acceptance criteria, Out of scope —
+plus the ~500-character floor, exact parity with the external promoter's
+gate, not a new policy. The script's own readiness check is retired after
+the M1 shadow-compare window (single-writer law): from then on one validator
+owns admission readiness, in the engine, and no external writer re-applies a
+second opinion. A rejected candidate is logged explicitly
+(`pipeline: promotion: backlog validator rejected <key> (<title>): <reason>`)
+and the pass records `not_runnable` on the heartbeat, never `no_candidates`.
 
 **Capacity is engine-native.** `free_slots = SANDBOX_MAX_VMS − live legs`.
 Live legs come from the sandbox provider's own `Destroyer.LiveLegs`
@@ -233,10 +247,14 @@ must never hold or promote.
 
 **Heartbeat + starvation alarm (G7).** `bridge_heartbeat` gains
 `promote_candidates`, `promote_promoted`, `promote_free_slots`,
-`promote_hold_reason` ∈ {`no_candidates`, `leg_path_hold`,
+`promote_hold_reason` ∈ {`no_candidates`, `not_runnable`, `leg_path_hold`,
 `repeat_window`, `no_capacity`}, plus the idle-fill and no-candidate episode
 anchors, the alarm ledger, and the leg-path hold episode/announcement ledger
-(`promote_hold_since`, `promote_hold_notified_at`). The dashboard liveness
+(`promote_hold_since`, `promote_hold_notified_at`). `not_runnable` is the
+"Backlog is full of cards, but none has a runnable spec" stall and is
+deliberately distinct from `no_candidates` ("the board has nothing in the
+lane"): only the latter feeds the starvation alarm, so an unfit board is
+visible as a readiness problem, not as starvation. The dashboard liveness
 view reads these next to the existing bridge row. If promotion is enabled, `no_candidates &&
 free_slots > 0` persists past `_ALARM`, one 🆘 note lands on the Pipeline
 topic per episode (the guarded `promote_alarm_at` update is the claim); a

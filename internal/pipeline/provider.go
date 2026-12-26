@@ -11,7 +11,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Column is a canonical pipeline column (ADR-0006): the provider-free name
@@ -139,6 +141,77 @@ func ValidateIntakeIssue(iss Issue) error {
 		return fmt.Errorf("card %s is not promotable: missing the `%s` queue label (or `%s`)", iss.Key, PipelineLabelName, HealLabelName)
 	}
 	return nil
+}
+
+// BacklogSpecMinChars is the Backlog readiness floor ADR-0023 inherited from
+// the external promoter. It is a parity constant, not a tunable policy: the
+// engine is now the one owner of admission readiness (MAQ-482), so widening or
+// lowering this changes what the board admits and must be an explicit task.
+const BacklogSpecMinChars = 500
+
+// backlogSpecSections is the frozen readiness shape: a Backlog card must carry
+// all three sections. Matching is line-based and markdown-tolerant (heading
+// markers, emphasis, numbering and a trailing colon are ignored), so the same
+// prose passes as a level-2 heading, a bold label, or a numbered list item.
+var backlogSpecSections = []string{"problem", "acceptance criteria", "out of scope"}
+
+// ValidateBacklogIssue is the Backlog admission readiness validator
+// (MAQ-482). It is the engine-native replacement for the external promoter's
+// spec gate: the card must describe a Problem, Acceptance criteria and Out of
+// scope, and the description must clear the same ~500-character floor.
+// ValidateIntakeIssue stays the Todo queue-label guard; this sibling owns the
+// spec opinion so Backlog admission and intake share one engine boundary
+// instead of a second, external writer.
+func ValidateBacklogIssue(iss Issue) error {
+	desc := strings.TrimSpace(iss.Description)
+	if desc == "" {
+		return fmt.Errorf("card %s has no ready spec: description is empty (needs Problem / Acceptance criteria / Out of scope, at least %d chars)", iss.Key, BacklogSpecMinChars)
+	}
+	for _, section := range backlogSpecSections {
+		if !hasSpecSection(desc, section) {
+			return fmt.Errorf("card %s has no ready spec: missing the %q section (needs Problem / Acceptance criteria / Out of scope, at least %d chars)", iss.Key, section, BacklogSpecMinChars)
+		}
+	}
+	if n := utf8.RuneCountInString(desc); n < BacklogSpecMinChars {
+		return fmt.Errorf("card %s has no ready spec: description has %d chars, need at least %d (Problem / Acceptance criteria / Out of scope)", iss.Key, n, BacklogSpecMinChars)
+	}
+	return nil
+}
+
+// hasSpecSection reports whether desc has a standalone heading for section.
+func hasSpecSection(desc, section string) bool {
+	for _, line := range strings.Split(desc, "\n") {
+		if normalizeSpecHeading(line) == section {
+			return true
+		}
+	}
+	return false
+}
+
+// normalizeSpecHeading turns "## 2. Acceptance criteria:" or "**Problem**"
+// into its section name, leaving prose and body text alone.
+func normalizeSpecHeading(line string) string {
+	line = strings.TrimSpace(line)
+	line = strings.Trim(line, "#*_` \t:")
+	line = strings.TrimSpace(line)
+	// Optional ordered-list prefix ("1." / "2)"). Only strip when the prefix
+	// is numeric, so a prose line is not mistaken for a section heading.
+	if i := strings.IndexAny(line, ".)"); i > 0 {
+		prefix := line[:i]
+		numeric := true
+		for _, r := range prefix {
+			if r < '0' || r > '9' {
+				numeric = false
+				break
+			}
+		}
+		if numeric {
+			line = line[i+1:]
+		}
+	}
+	line = strings.TrimSpace(line)
+	line = strings.Trim(line, "#*_` \t:")
+	return strings.ToLower(strings.Join(strings.Fields(line), " "))
 }
 
 // TicketProvider abstracts the ticket/kanban system (ADR-0006). Adding a new
