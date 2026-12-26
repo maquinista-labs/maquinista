@@ -12,7 +12,7 @@ import (
 )
 
 func chainIssue(n int) Issue {
-	iss := backlogIssue(n, 2, "ready chain member")
+	iss := backlogIssue(n, 2, validBacklogDescription("ready chain member"))
 	iss.Labels = []string{PipelineLabelName}
 	return iss
 }
