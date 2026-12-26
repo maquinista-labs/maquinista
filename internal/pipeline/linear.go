@@ -236,6 +236,23 @@ func (c *LinearClient) BacklogIssues(ctx context.Context, teamID string) ([]line
 	return c.pagedIssues(ctx, doc, map[string]any{"t": teamID})
 }
 
+// BoardIssues returns the machine-labelled cards in the board's open lanes
+// (everything except Done) for the G8 reconciler. The list is deliberately
+// narrow: the reconciler must never touch an operator or untyped card, and a
+// card already in Done has no open-lane contradiction to reconcile.
+func (c *LinearClient) BoardIssues(ctx context.Context, teamID string) ([]linearIssue, error) {
+	doc := `query($t: ID!, $after: String) { issues(
+	  filter: {
+	    team:   { id: { eq: $t } },
+	    state:  { name: { in: ["Backlog", "Todo", "In Progress", "In Review", "Changes Requested", "Ready to Merge", "Needs Human"] } },
+	    labels: { some: { name: { in: ["pipeline", "heal"] } } }
+	  },
+	  first: 250, after: $after
+	) { nodes { id identifier title description url priority createdAt updatedAt state { name } labels { nodes { name } } }
+	    pageInfo { hasNextPage endCursor } } }`
+	return c.pagedIssues(ctx, doc, map[string]any{"t": teamID})
+}
+
 // PromoteIssueState moves an issue into the named workflow state. It resolves
 // the state id through the issue's own team, so the caller needs no team
 // parameter beyond the issue id (ADR-0023's PromoteIssue seam).
@@ -513,6 +530,20 @@ func (p *linearProvider) BacklogIssues(ctx context.Context, teamID string) ([]Is
 // PromoteIssue implements TicketProvider (ADR-0023): Backlog -> Todo.
 func (p *linearProvider) PromoteIssue(ctx context.Context, issueID, toState string) error {
 	return p.client.PromoteIssueState(ctx, issueID, toState)
+}
+
+// BoardIssues implements BoardStateSource (MAQ-483/G8): the open
+// machine-labelled board snapshot the reconciler compares against tasks.
+func (p *linearProvider) BoardIssues(ctx context.Context, teamID string) ([]OperatorIssue, error) {
+	nodes, err := p.client.BoardIssues(ctx, teamID)
+	if err != nil {
+		return nil, err
+	}
+	issues := make([]OperatorIssue, 0, len(nodes))
+	for _, n := range nodes {
+		issues = append(issues, n.toOperatorIssue())
+	}
+	return issues, nil
 }
 
 // OperatorQueueIssues implements OperatorQueueSource (ADR-0017 OC-2).

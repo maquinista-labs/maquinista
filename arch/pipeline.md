@@ -3,10 +3,11 @@
 The ticket-system ↔ maquinista bridge (ADR-0005, ADR-0006): how ticket-system
 issues become tasks, and how task state mirrors back onto the board. Concern
 owner: `internal/pipeline/`. Agents never call the ticket system directly —
-the determinism boundary is the `tasks` state machine, and the sync loop is
-the only writer of board state. Provider-neutral by design (ADR-0006): core
-speaks `TicketProvider` + canonical `Column`; vendor specifics live in the
-provider implementation (`linear.go` for Linear).
+the determinism boundary is the `tasks` state machine, the sync loop is the
+only writer of derived board state, and the G8 reconciler only moves cards
+whose state contradicts the DB (never a body). Provider-neutral by design
+(ADR-0006): core speaks `TicketProvider` + canonical `Column`; vendor
+specifics live in the provider implementation (`linear.go` for Linear).
 
 ## Intake (claim loop)
 
@@ -192,10 +193,13 @@ enumeration — the same authority `vm_hibernate` uses to evict, not
 the explicit deploy-transition fallback when the backend cannot enumerate
 (tmux), never the old external `MAX(db, linear)` guess. Admission is
 `min(free − inflight, burst cap)` under a Postgres advisory lock, so bridge
-replicas cannot spend the same slot twice. Inflight is `ready` work plus
-`claimed` tasks whose task-scoped agent is not live yet — the scheduler
-commits the claim before `EnsureAgent` boots the VM/agent, and a claimed row
-with a live agent is already represented by `LiveLegs`.
+replicas cannot spend the same slot twice. Inflight is now an engine DB fact
+(G8/MAQ-483): `tasks` rows in `ready`, `claimed`, `review`,
+`changes_requested`, or `ready_to_merge`; `pending_approval` is parked and
+has no leg, so it never counts. The old `MAX(db, linear)` survives only as a
+short deploy-transition fallback (`MAQUINISTA_INFLIGHT_FALLBACK_WINDOW`,
+default 10m from process start, 0 off) and logs whenever it
+uses the larger board count; normal admission never reads board cards.
 
 **Leg-path hold is engine-native (G4).** A recent p1/p2 task parked in
 `pending_approval` holds admission when the **motor's own park ledger** says
@@ -224,7 +228,6 @@ external `promote.py` leg-path rule is retired (M2) / shadow-compare only:
 the engine is the sole admission and hold writer, per the ADR-0023
 single-writer law — an external process may read the board and compare, but
 must never hold or promote.
-
 
 **Heartbeat + starvation alarm (G7).** `bridge_heartbeat` gains
 `promote_candidates`, `promote_promoted`, `promote_free_slots`,
@@ -653,7 +656,9 @@ column ids via `TicketProvider.Columns` before pushing (`SetIssueColumn`).
 
 - the board mirror is **purely derived** from `tasks.status` — dispatch
   (below) never writes board state, it only advances task statuses and
-  lets the sync loop mirror them. The explicit `pending_state` override
+  lets the sync loop mirror them. The G8 board reconciler is the one other
+  state writer, limited to the two contradiction classes above and always
+  announced; it never rewrites a body. The explicit `pending_state` override
   mechanism remains as an escape hatch for future manual interventions;
   nothing in the automated loop writes it
 - failed pushes retry with exponential backoff: 15 s base, doubling, 10 min
@@ -683,6 +688,33 @@ column ids via `TicketProvider.Columns` before pushing (`SetIssueColumn`).
   auth) and providers without the capability keep the retry-on-next-tick
   contract unchanged. The board is never unarchived automatically: an
   operator's archive decision wins over a missing comment.
+
+### Board reconciler (G8/MAQ-483)
+
+`pipeline.RunBoardReconciler` runs beside `RunSync` (default 5m cadence)
+through the optional `BoardStateSource` provider extension. With the engine
+as the only admission writer, the board is a projection of `tasks`; the
+reconciler is the cosmetic-hygiene belt for the two contradictions sync
+cannot repair on its own. It moves **state only** and announces every move
+on the Pipeline topic — it never rewrites the body of a mid-flight card
+(the board's §9c law).
+
+- **Ghost In Progress** — a machine-labelled card in `In Progress` with no
+  `ticket_issue_map`/`tasks` row (the MAQ-430/431 shape) is moved to
+  `Backlog` (or `Needs Human` when the board has no Backlog lane). Parking
+  removes the phantom inflight; the engine's admission decides whether the
+  card is real work again. Operator/untyped cards are invisible by
+  construction (the provider snapshot filters machine labels).
+- **Merged but open** — a mapped task with `status='done'` whose card still
+  sits in an open lane is moved to `Done` (the post-merge window the
+  MAQ-353/354 ambiguity exposed).
+- **Evidence, not authority** — every pass records `board_reconcile_runs`
+  (board vs DB inflight, ghost/merged findings, moves, failures) and mirrors
+  the current counts + rolling 24h ghost metric onto `bridge_heartbeat`.
+  The DB remains the admission source; the board count is only compared. A
+  non-zero divergence keeps an episode anchor
+  (`inflight_divergence_since`) and is logged once it ages past 5m; a clean
+  pass resets it. `BoardGhostCount24h` is the before/after regression read.
 
 ## Review dispatch (EX-03)
 
@@ -1507,6 +1539,7 @@ already own a worktree take the plain verb, unchanged.
 | `MAQUINISTA_PROMOTE_IDLE_FILL` | empty-intake window before p3 idle-fill; `0` disables | `30m` |
 | `MAQUINISTA_PROMOTE_ALARM` | starvation alarm after `no_candidates && free_slots > 0` persists this long; `0` disables | `2h` |
 | `MAQUINISTA_PROMOTE_FORCE_LEG_PATH` | explicit, logged override of the engine-native leg-path hold (the script's `--force` equivalent); `MAQUINISTA_PROMOTE_FORCE` is honored as an alias | off |
+| `MAQUINISTA_INFLIGHT_FALLBACK_WINDOW` | G8/MAQ-483 deploy-transition window after process start in which admission may take `MAX(db, board)` inflight; `0` retires the fallback immediately | `10m` |
 | `SANDBOX_MAX_VMS` | capacity ceiling for admission (also the VM hibernation cap; `MAQUINISTA_SANDBOX_MAX_LIVE_VMS` is honored as the legacy alias) | `8` |
 | `MAQUINISTA_OPERATOR_AGING` | operator-watcher aging re-ping window (ADR-0017 §2, OC-2): an active operator card unchanged for this long gets one re-ping on the Operator queue topic | `48h` |
 | `MAQUINISTA_OPERATOR_ANOMALY_GRACE` | grace before an untyped `Todo` card (neither `operator` nor `pipeline`/`heal`) is announced as an anomaly (ADR-0017 §4) | `24h` |

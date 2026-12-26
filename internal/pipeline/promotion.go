@@ -38,6 +38,11 @@ const (
 	// renewed.
 	defaultPromoteHoldAnnounce = 24 * time.Hour
 
+	// defaultInflightFallbackWindow is the deploy-transition window in which
+	// admission may still use MAX(db, board) (G8/MAQ-483). Outside that short
+	// window the DB is the single source; the old MAX guess is retired.
+	defaultInflightFallbackWindow = 10 * time.Minute
+
 	// TodoStateName is the board state intake claims (ADR-0005). Promotion
 	// is Backlog -> Todo; the task row is minted by the next claimReady tick.
 	TodoStateName = "Todo"
@@ -83,6 +88,12 @@ type PromoteConfig struct {
 	// leg-path hold (the script's --force equivalent). It is logged on every
 	// pass in which it bypasses a hold; it never disables the other holds.
 	ForceLegPath bool
+	// InflightFallback is the deploy-transition window after the bridge
+	// heartbeat's birth in which promotion still takes MAX(db, board) for
+	// inflight (G8/MAQ-483). Zero disables the fallback. Normal operation
+	// always uses the engine's tasks rows — a hand-moved ghost can never
+	// inflate the burst cap or idle-fill again.
+	InflightFallback time.Duration
 }
 
 // LegLister is the engine-native capacity source: the same live-leg
@@ -111,15 +122,16 @@ type PromoteResult struct {
 // logged and replaced with its default; a present-but-false flag is off.
 func PromoteConfigFromEnv() PromoteConfig {
 	c := PromoteConfig{
-		Enabled:      envTruthy("MAQUINISTA_PROMOTE"),
-		Interval:     promoteDurationEnv("MAQUINISTA_PROMOTE_INTERVAL", defaultPromoteInterval, promoteIntervalFloor),
-		BurstCap:     promoteIntEnv("MAQUINISTA_PROMOTE_BURST_CAP", defaultPromoteBurstCap),
-		RepeatWindow: promoteDurationEnv("MAQUINISTA_PROMOTE_REPEAT_WINDOW", defaultPromoteRepeatWindow, 0),
-		DryRun:       envTruthy("MAQUINISTA_PROMOTE_DRY_RUN"),
-		IdleFill:     promoteDurationEnvAllowZero("MAQUINISTA_PROMOTE_IDLE_FILL", defaultPromoteIdleFill),
-		Alarm:        promoteDurationEnvAllowZero("MAQUINISTA_PROMOTE_ALARM", defaultPromoteAlarm),
-		MaxLive:      promoteMaxLiveEnv(),
-		ForceLegPath: envTruthy("MAQUINISTA_PROMOTE_FORCE_LEG_PATH") || envTruthy("MAQUINISTA_PROMOTE_FORCE"),
+		Enabled:          envTruthy("MAQUINISTA_PROMOTE"),
+		Interval:         promoteDurationEnv("MAQUINISTA_PROMOTE_INTERVAL", defaultPromoteInterval, promoteIntervalFloor),
+		BurstCap:         promoteIntEnv("MAQUINISTA_PROMOTE_BURST_CAP", defaultPromoteBurstCap),
+		RepeatWindow:     promoteDurationEnv("MAQUINISTA_PROMOTE_REPEAT_WINDOW", defaultPromoteRepeatWindow, 0),
+		DryRun:           envTruthy("MAQUINISTA_PROMOTE_DRY_RUN"),
+		IdleFill:         promoteDurationEnvAllowZero("MAQUINISTA_PROMOTE_IDLE_FILL", defaultPromoteIdleFill),
+		Alarm:            promoteDurationEnvAllowZero("MAQUINISTA_PROMOTE_ALARM", defaultPromoteAlarm),
+		MaxLive:          promoteMaxLiveEnv(),
+		ForceLegPath:     envTruthy("MAQUINISTA_PROMOTE_FORCE_LEG_PATH") || envTruthy("MAQUINISTA_PROMOTE_FORCE"),
+		InflightFallback: promoteDurationEnvAllowZero("MAQUINISTA_INFLIGHT_FALLBACK_WINDOW", defaultInflightFallbackWindow),
 	}
 	return c
 }
@@ -279,14 +291,17 @@ func promoteBacklog(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider
 		return res, nil
 	}
 
-	// ADR-0023 Layer 1.5: free is the motor's raw slot count; work already
-	// queued for a leg is inflight and must be subtracted before this pass
-	// can spend the same slot. That window is ready tasks PLUS claimed tasks
-	// whose agent has not become live yet (the scheduler commits 'claimed'
-	// before EnsureAgent boots the VM/agent).
+	// ADR-0023 Layer 1.5 / G8: free is the motor's raw slot count; work
+	// already queued for or holding a leg is inflight and must be subtracted
+	// before this pass can spend the same slot. Inflight is an engine DB
+	// fact (tasks rows), never a board card count; the old MAX(db, board)
+	// survived only inside the deploy-transition fallback below.
 	inflight, err := admissionInflight(ctx, pool)
 	if err != nil {
 		return res, fmt.Errorf("promotion inflight: %w", err)
+	}
+	if fb, ok := deployInflightFallback(ctx, prov, cfg.TeamID, inflight, p.InflightFallback, processStartedAt, now); ok {
+		inflight = fb
 	}
 	limit := free - inflight
 	if limit <= 0 {
@@ -545,28 +560,70 @@ func engineFreeSlots(ctx context.Context, pool *pgxpool.Pool, cfg TicketsConfig,
 	return free, nil
 }
 
-// admissionInflight is the number of task rows in the queued-to-leg window
-// that have not yet become live legs. It is the ADR-0023 Layer 1.5
-// subtraction between the motor's free-slot count and the number of
-// admissions one pass may make. 'ready' work is queued; a 'claimed' row is
-// still inflight until its task-scoped agent is live (the scheduler commits
-// the claim before EnsureAgent boots the VM, so the gap is real capacity the
-// promoter must not spend twice). A claimed row with a live agent is already
-// represented by LiveLegs and must not be subtracted again.
+// admissionInflight is the number of engine task rows that are queued for a
+// leg or still own one. It is the ADR-0023 Layer 1.5 subtraction between the
+// motor's free-slot count and the number of admissions one pass may make.
+// G8/MAQ-483 makes this a DB fact: ready (queued), claimed (the scheduler
+// commits the claim before EnsureAgent boots the VM), review,
+// changes_requested and ready_to_merge all count. pending_approval is parked
+// with no leg and is deliberately excluded. Counting tasks rows rather than
+// board cards is what stops a hand-moved ghost "In Progress" card from
+// inflating the burst cap or idle-fill.
 func admissionInflight(ctx context.Context, pool *pgxpool.Pool) (int, error) {
 	var inflight int
 	if err := pool.QueryRow(ctx, `
-		SELECT COUNT(*) FROM tasks t
-		WHERE t.status = 'ready'
-		   OR (t.status = 'claimed'
-		       AND NOT EXISTS (
-		            SELECT 1 FROM agents a
-		            WHERE a.task_id = t.id
-		              AND a.status IN ('running','idle','working','spawning','provisioning')
-		       ))`).Scan(&inflight); err != nil {
+		SELECT COUNT(*) FROM tasks
+		WHERE status IN ('ready', 'claimed', 'review', 'changes_requested', 'ready_to_merge')`).
+		Scan(&inflight); err != nil {
 		return 0, err
 	}
 	return inflight, nil
+}
+
+// boardInflightDB is the DB side of the G8 divergence metric: the statuses
+// that correspond to the board's active lanes. ready lives in Todo/Backlog,
+// so it is deliberately not part of this comparison.
+func boardInflightDB(ctx context.Context, pool *pgxpool.Pool) (int, error) {
+	var inflight int
+	if err := pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM tasks
+		WHERE status IN ('claimed', 'review', 'changes_requested', 'ready_to_merge')`).
+		Scan(&inflight); err != nil {
+		return 0, err
+	}
+	return inflight, nil
+}
+
+// processStartedAt is the deploy-transition anchor for the legacy MAX
+// fallback. It is the daemon process's boot time, not the bridge heartbeat's
+// immutable born_at: an existing deployment upgrades in place without a new
+// heartbeat row, so the fallback must expire on its own clock.
+var processStartedAt = time.Now()
+
+// deployInflightFallback returns MAX(db, board) only inside the documented
+// deploy-transition window after process start, and only when the provider
+// can enumerate open board lanes. It never changes normal admission: after
+// the window, with the window disabled, or without a board source the DB
+// value is returned untouched.
+func deployInflightFallback(ctx context.Context, prov TicketProvider, teamID string, db int, window time.Duration, since, now time.Time) (int, bool) {
+	src, ok := prov.(BoardStateSource)
+	if !ok || src == nil || window <= 0 {
+		return db, false
+	}
+	if now.Sub(since) > window {
+		return db, false
+	}
+	issues, err := src.BoardIssues(ctx, teamID)
+	if err != nil {
+		log.Printf("pipeline: promotion inflight fallback: board read: %v", err)
+		return db, false
+	}
+	board := boardActiveCount(issues)
+	if board > db {
+		log.Printf("pipeline: promotion inflight fallback (deploy transition): db=%d board=%d — using MAX for admission", db, board)
+		return board, true
+	}
+	return db, false
 }
 
 // LegPathHoldEvidence is the engine-native explanation for a leg-path hold:
@@ -682,6 +739,7 @@ func legPathHoldEvidence(ctx context.Context, pool *pgxpool.Pool) (LegPathHoldEv
 
 // legPathHold is kept as the boolean façade used by callers/tests that only
 // need the decision; legPathHoldEvidence carries the explanation.
+
 func legPathHold(ctx context.Context, pool *pgxpool.Pool) (bool, error) {
 	ev, err := legPathHoldEvidence(ctx, pool)
 	return ev.Held, err
