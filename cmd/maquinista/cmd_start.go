@@ -658,6 +658,13 @@ func runOrchestratorSupervised(ctx context.Context) error {
 	// pending_approval. Register it outside the bridge block; the ticket
 	// provider is optional (nil skips the comment leg).
 	tCfg := pipeline.FromEnv()
+	// ADR-0023: capacity is the motor's own live-leg enumeration, the same
+	// source vm_hibernate enforces against. A backend without Destroyer
+	// (tmux) leaves this nil and the promotion pass falls back to the
+	// daemon's agents table — never ps/ssh or a board read.
+	if ll, ok := sandboxProv.(pipeline.LegLister); ok {
+		tCfg.LiveLegs = ll
+	}
 	var decisionProv pipeline.TicketProvider
 	if tCfg.Enabled() && pool != nil {
 		// Ticket provider (ADR-0006): board sync, comment approvals and the

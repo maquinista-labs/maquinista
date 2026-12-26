@@ -162,6 +162,12 @@ type fakeProvider struct {
 func (f *fakeProvider) IntakeIssues(ctx context.Context, teamID string) ([]Issue, error) {
 	return nil, nil
 }
+func (f *fakeProvider) BacklogIssues(ctx context.Context, teamID string) ([]Issue, error) {
+	return nil, nil
+}
+func (f *fakeProvider) PromoteIssue(ctx context.Context, issueID, toState string) error {
+	return ErrUnsupported
+}
 func (f *fakeProvider) Columns(ctx context.Context, teamID string) (map[Column]string, error) {
 	return map[Column]string{
 		ColInProgress:       "col-ip",

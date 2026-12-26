@@ -68,7 +68,7 @@ func TestClaim_InsertsTaskRow(t *testing.T) {
 	}
 
 	var status, title, project string
-	var meta map[string]string
+	var meta map[string]any
 	if err := pool.QueryRow(ctx, `
 		SELECT status, title, project_id, metadata FROM tasks
 		WHERE metadata->>'ticket_issue_id' = $1`, iss.ID,
@@ -84,8 +84,11 @@ func TestClaim_InsertsTaskRow(t *testing.T) {
 	if project != "brisa" {
 		t.Errorf("project_id = %q, want brisa", project)
 	}
-	if meta["ticket_url"] != iss.URL {
-		t.Errorf("metadata.ticket_url = %q, want %q", meta["ticket_url"], iss.URL)
+	if got, _ := meta["ticket_url"].(string); got != iss.URL {
+		t.Errorf("metadata.ticket_url = %q, want %q", got, iss.URL)
+	}
+	if got := fmt.Sprint(meta["board_priority"]); got != fmt.Sprint(iss.Priority) {
+		t.Errorf("metadata.board_priority = %q, want %d", got, iss.Priority)
 	}
 }
 

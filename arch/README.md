@@ -40,3 +40,11 @@ tunnel. Decisions: [ADR-0019](../ADRs/0019-monorepo-vertical-slices.md),
 documented in [router.md](router.md); [dashboard.md](dashboard.md) records
 the post-MAQ-89 standalone UI delivery and the decommissioned embedded serve
 path.
+
+The delivery ring is engine-owned end to end (ADR-0023 M0): intake claims
+`Todo`+`pipeline` cards every 60 s and `promoteBacklog` refills that intake
+from `Backlog` on the same tick, capacity-gated by the motor's own live-leg
+count. "Backlog → In Progress with no human push" is what the tree now does
+when `MAQUINISTA_PROMOTE` is on; with the flag off the pass only observes
+(candidates/slots/hold reason on the bridge heartbeat), so rollback is one env
+flip. See [pipeline.md](pipeline.md#backlog-admission--promotebacklog-adr-0023-m0).

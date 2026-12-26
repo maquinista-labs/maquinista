@@ -30,7 +30,7 @@ Status lifecycle: Proposed → Accepted → Deprecated/Superseded.
 | [0020](0020-edge-delivery-topology.md) | Edge & delivery topology — public HTTPS via cloudflared named tunnel, fixed k8s UI tier, movable engine tier | Proposed |
 | [0021](0021-task-worktree-guest-boundary.md) | The task worktree does not cross the guest boundary — pipeline roles stay host-bound through P7; SpawnFresh provider-aware with a default-deny pin | Accepted (2026-12-07) |
 | [0022](0022-sandbox-disk-lifecycle.md) | Bounded sandbox VM lifetime, client-configurable gate workspace root, per-round disk diet | Accepted (2026-12-10) |
-| [0023](0023-backlog-promotion-in-engine.md) | Backlog promotion inside the engine — capacity-triggered admission behind `MAQUINISTA_PROMOTE`, idle-fill for p3, starvation counters | Proposed (amended by 0033 — chain edges + blocked guard) |
+| [0023](0023-backlog-promotion-in-engine.md) | Backlog promotion inside the engine — capacity-triggered admission behind `MAQUINISTA_PROMOTE`, idle-fill for p3, starvation counters | Accepted (M0 implemented, MAQ-478; amended by 0033 — chain edges + blocked guard) |
 | [0024](0024-post-merge-deploy.md) | Post-merge deploy via systemd path unit + hourly binary-freshness alarm; retires the external deploy-sync cron | Accepted (2026-12-14) |
 | [0025](0025-worker-names-and-addressing.md) | Worker names and cross-conversation addressing — durable `(task, role)` aliases over ephemeral pipeline legs | Proposed |
 | [0026](0026-scheduled-tasks.md) | Scheduled tasks — engine-owned cadence, M0 admission reuse (single board admission writer), unattended microVM runs, RT-01 guard rails | Proposed |
