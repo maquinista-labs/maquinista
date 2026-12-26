@@ -259,12 +259,12 @@ func recordBoardReconcile(ctx context.Context, pool *pgxpool.Pool, res BoardReco
 			(id, inflight_db, inflight_board, inflight_divergence_since,
 			 board_ghost_count, board_merged_stuck_count, board_ghost_24h,
 			 board_merged_24h, board_reconciled_at)
-		VALUES (1, $1, $2, CASE WHEN $3 > 0 THEN $4 ELSE NULL END, $5, $6, $7, $8, $4)
+		VALUES (1, $1, $2, CASE WHEN $3 > 0 THEN $4::timestamptz ELSE NULL END, $5, $6, $7, $8, $4::timestamptz)
 		ON CONFLICT (id) DO UPDATE
 		SET inflight_db               = EXCLUDED.inflight_db,
 		    inflight_board            = EXCLUDED.inflight_board,
 		    inflight_divergence_since = CASE WHEN $3 > 0
-		                                     THEN COALESCE(bridge_heartbeat.inflight_divergence_since, $4)
+		                                     THEN COALESCE(bridge_heartbeat.inflight_divergence_since, $4::timestamptz)
 		                                     ELSE NULL END,
 		    board_ghost_count         = EXCLUDED.board_ghost_count,
 		    board_merged_stuck_count  = EXCLUDED.board_merged_stuck_count,
