@@ -116,7 +116,7 @@ func ReconcileBoardOnce(ctx context.Context, pool *pgxpool.Pool, prov TicketProv
 	res.BoardOpen = len(issues)
 	res.BoardInflight = boardActiveCount(issues)
 
-	dbInflight, err := boardInflightDB(ctx, pool)
+	dbInflight, err := boardInflightDB(ctx, pool, teamID)
 	if err != nil {
 		return res, fmt.Errorf("board reconciler: db inflight: %w", err)
 	}

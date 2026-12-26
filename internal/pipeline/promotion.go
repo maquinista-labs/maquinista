@@ -292,10 +292,11 @@ func promoteBacklog(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider
 	}
 
 	// ADR-0023 Layer 1.5 / G8: free is the motor's raw slot count; work
-	// already queued for or holding a leg is inflight and must be subtracted
-	// before this pass can spend the same slot. Inflight is an engine DB
-	// fact (tasks rows), never a board card count; the old MAX(db, board)
-	// survived only inside the deploy-transition fallback below.
+	// queued for a leg that is not live yet is inflight and must be
+	// subtracted before this pass can spend the same slot. Inflight is an
+	// engine DB fact (tasks rows), never a board card count; the old
+	// MAX(db, board) survived only inside the deploy-transition fallback
+	// below.
 	inflight, err := admissionInflight(ctx, pool)
 	if err != nil {
 		return res, fmt.Errorf("promotion inflight: %w", err)
@@ -561,33 +562,46 @@ func engineFreeSlots(ctx context.Context, pool *pgxpool.Pool, cfg TicketsConfig,
 }
 
 // admissionInflight is the number of engine task rows that are queued for a
-// leg or still own one. It is the ADR-0023 Layer 1.5 subtraction between the
-// motor's free-slot count and the number of admissions one pass may make.
+// leg but do not own one yet. It is the ADR-0023 Layer 1.5 subtraction between
+// the motor's free-slot count and the number of admissions one pass may make.
 // G8/MAQ-483 makes this a DB fact: ready (queued), claimed (the scheduler
 // commits the claim before EnsureAgent boots the VM), review,
-// changes_requested and ready_to_merge all count. pending_approval is parked
-// with no leg and is deliberately excluded. Counting tasks rows rather than
-// board cards is what stops a hand-moved ghost "In Progress" card from
-// inflating the burst cap or idle-fill.
+// changes_requested and ready_to_merge all count while they have no live
+// task-scoped agent. A live leg is already part of engineFreeSlots' live
+// count, so subtracting it again through this function would under-admit.
+// pending_approval is parked with no leg and is deliberately excluded.
+// Counting tasks rows rather than board cards is what stops a hand-moved ghost
+// "In Progress" card from inflating the burst cap or idle-fill.
 func admissionInflight(ctx context.Context, pool *pgxpool.Pool) (int, error) {
 	var inflight int
 	if err := pool.QueryRow(ctx, `
-		SELECT COUNT(*) FROM tasks
-		WHERE status IN ('ready', 'claimed', 'review', 'changes_requested', 'ready_to_merge')`).
+		SELECT COUNT(*) FROM tasks t
+		WHERE t.status IN ('ready', 'claimed', 'review', 'changes_requested', 'ready_to_merge')
+		  AND NOT EXISTS (
+		      SELECT 1 FROM agents a
+		      WHERE a.task_id = t.id
+		        AND a.status IN ('running','idle','working','spawning','provisioning')
+		  )`).
 		Scan(&inflight); err != nil {
 		return 0, err
 	}
 	return inflight, nil
 }
 
-// boardInflightDB is the DB side of the G8 divergence metric: the statuses
-// that correspond to the board's active lanes. ready lives in Todo/Backlog,
-// so it is deliberately not part of this comparison.
-func boardInflightDB(ctx context.Context, pool *pgxpool.Pool) (int, error) {
+// boardInflightDB is the DB side of the G8 divergence metric. It covers the
+// same population as the board snapshot: ticket-mapped tasks in statuses that
+// derive an active board lane. ready is included because DerivedStateFor maps
+// it to In Progress, not Todo/Backlog. Unmapped engine tasks have no board
+// card, so counting them would manufacture divergence.
+func boardInflightDB(ctx context.Context, pool *pgxpool.Pool, teamID string) (int, error) {
 	var inflight int
 	if err := pool.QueryRow(ctx, `
-		SELECT COUNT(*) FROM tasks
-		WHERE status IN ('claimed', 'review', 'changes_requested', 'ready_to_merge')`).
+		SELECT COUNT(*)
+		FROM   tasks t
+		JOIN   ticket_issue_map m ON m.task_id = t.id
+		WHERE  m.team_id = $1
+		  AND  t.status IN ('ready', 'claimed', 'review', 'changes_requested', 'ready_to_merge')`,
+		teamID).
 		Scan(&inflight); err != nil {
 		return 0, err
 	}
@@ -739,7 +753,6 @@ func legPathHoldEvidence(ctx context.Context, pool *pgxpool.Pool) (LegPathHoldEv
 
 // legPathHold is kept as the boolean façade used by callers/tests that only
 // need the decision; legPathHoldEvidence carries the explanation.
-
 func legPathHold(ctx context.Context, pool *pgxpool.Pool) (bool, error) {
 	ev, err := legPathHoldEvidence(ctx, pool)
 	return ev.Held, err

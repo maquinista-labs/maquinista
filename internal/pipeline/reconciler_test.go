@@ -14,17 +14,25 @@ func TestAdmissionInflight_EngineStatuses(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
 
-	for _, row := range []struct{ id, status string }{
-		{"inf-ready", "ready"},
-		{"inf-claimed", "claimed"},
-		{"inf-review", "review"},
-		{"inf-changes", "changes_requested"},
-		{"inf-merge", "ready_to_merge"},
-		{"inf-parked", "pending_approval"},
-		{"inf-done", "done"},
-		{"inf-failed", "failed"},
+	for _, row := range []struct {
+		id, status string
+		mapped     bool
+	}{
+		{"inf-ready", "ready", true},
+		{"inf-claimed", "claimed", true},
+		{"inf-review", "review", true},
+		{"inf-changes", "changes_requested", true},
+		{"inf-merge", "ready_to_merge", true},
+		{"inf-parked", "pending_approval", false},
+		{"inf-done", "done", false},
+		{"inf-failed", "failed", false},
 	} {
 		execOK(t, pool, `INSERT INTO tasks (id, title, status) VALUES ($1, $2, $3)`, row.id, row.id, row.status)
+		if row.mapped {
+			execOK(t, pool, `
+				INSERT INTO ticket_issue_map (issue_id, issue_key, team_id, task_id)
+				VALUES ($1, $2, 'team-maq', $3)`, row.id, row.id, row.id)
+		}
 	}
 
 	got, err := admissionInflight(ctx, pool)
@@ -34,14 +42,56 @@ func TestAdmissionInflight_EngineStatuses(t *testing.T) {
 	if got != 5 {
 		t.Fatalf("admissionInflight = %d, want 5 (ready/claimed/review/changes_requested/ready_to_merge)", got)
 	}
-	// The board-comparison count deliberately drops ready (it lives in
-	// Todo/Backlog, not an active lane).
-	got, err = boardInflightDB(ctx, pool)
+	// The board comparison covers the same ticket-mapped population as the
+	// board snapshot, including ready (which derives to In Progress).
+	got, err = boardInflightDB(ctx, pool, "team-maq")
 	if err != nil {
 		t.Fatalf("boardInflightDB: %v", err)
 	}
-	if got != 4 {
-		t.Fatalf("boardInflightDB = %d, want 4 (claimed/review/changes_requested/ready_to_merge)", got)
+	if got != 5 {
+		t.Fatalf("boardInflightDB = %d, want 5 (ready/claimed/review/changes_requested/ready_to_merge)", got)
+	}
+
+	// An unmapped engine task has no board card and must not be counted as
+	// divergence against the board snapshot.
+	execOK(t, pool, `INSERT INTO tasks (id, title, status) VALUES ('inf-untracked', 'untracked', 'claimed')`)
+	got, err = boardInflightDB(ctx, pool, "team-maq")
+	if err != nil {
+		t.Fatalf("boardInflightDB with untracked task: %v", err)
+	}
+	if got != 5 {
+		t.Fatalf("boardInflightDB = %d after untracked claimed task, want 5", got)
+	}
+}
+
+// TestAdmissionInflight_LiveLegsNotDoubleSubtracted: a task whose leg is
+// already live is included in engineFreeSlots' live count. Counting it again
+// as inflight would under-admit by one slot per active task.
+func TestAdmissionInflight_LiveLegsNotDoubleSubtracted(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+
+	for _, row := range []struct{ id, status string }{
+		{"inf-live-claimed", "claimed"},
+		{"inf-live-review", "review"},
+		{"inf-queued-claimed", "claimed"},
+		{"inf-queued-review", "review"},
+	} {
+		execOK(t, pool, `INSERT INTO tasks (id, title, status) VALUES ($1, $2, $3)`, row.id, row.id, row.status)
+	}
+	execOK(t, pool, `
+		INSERT INTO agents (id, tmux_session, tmux_window, task_id, status)
+		VALUES ('agent-live-claimed', 's', 'w1', 'inf-live-claimed', 'working')`)
+	execOK(t, pool, `
+		INSERT INTO agents (id, tmux_session, tmux_window, task_id, status)
+		VALUES ('agent-live-review', 's', 'w2', 'inf-live-review', 'running')`)
+
+	got, err := admissionInflight(ctx, pool)
+	if err != nil {
+		t.Fatalf("admissionInflight: %v", err)
+	}
+	if got != 2 {
+		t.Fatalf("admissionInflight = %d, want 2 (claimed/review queued without a live leg)", got)
 	}
 }
 
@@ -122,8 +172,9 @@ func TestBoardReconciler_DivergenceEpisode(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
 
-	// A mapped ready task (DB board-inflight 0) whose card says In Progress
-	// (board inflight 1) creates divergence without triggering a move.
+	// A mapped ready task whose card is In Progress is the normal shape:
+	// DerivedStateFor maps ready to In Progress, so both sides count it and
+	// there is no false divergence.
 	iss := OperatorIssue{Issue: seedIssue(93), State: ColInProgress.String()}
 	execOK(t, pool, `INSERT INTO tasks (id, title, status) VALUES ('ready-tsk', 'queued', 'ready')`)
 	execOK(t, pool, `
@@ -134,7 +185,19 @@ func TestBoardReconciler_DivergenceEpisode(t *testing.T) {
 	now := time.Now()
 	res, err := ReconcileBoardOnce(ctx, pool, fake, "team-maq", now)
 	if err != nil {
-		t.Fatalf("first pass: %v", err)
+		t.Fatalf("ready pass: %v", err)
+	}
+	if res.Divergence != 0 || res.DivergenceSince != nil {
+		t.Fatalf("ready pass = divergence:%d since:%v, want 0/nil", res.Divergence, res.DivergenceSince)
+	}
+
+	// A parked task whose card stayed In Progress is a genuine contradiction:
+	// the board reports an active card but the mapped DB task is not board
+	// inflight. It is not a ghost, so the pass records it without moving it.
+	execOK(t, pool, `UPDATE tasks SET status = 'pending_approval' WHERE id = 'ready-tsk'`)
+	res, err = ReconcileBoardOnce(ctx, pool, fake, "team-maq", now.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("divergent pass: %v", err)
 	}
 	if res.Divergence != 1 || res.DivergenceSince == nil {
 		t.Fatalf("divergence = %d since=%v, want 1/now", res.Divergence, res.DivergenceSince)
@@ -143,9 +206,9 @@ func TestBoardReconciler_DivergenceEpisode(t *testing.T) {
 
 	// Age the anchor, then run again: the episode is preserved, not reset.
 	execOK(t, pool, `UPDATE bridge_heartbeat SET inflight_divergence_since = NOW() - INTERVAL '10 minutes' WHERE id = 1`)
-	res, err = ReconcileBoardOnce(ctx, pool, fake, "team-maq", now.Add(time.Minute))
+	res, err = ReconcileBoardOnce(ctx, pool, fake, "team-maq", now.Add(2*time.Minute))
 	if err != nil {
-		t.Fatalf("second pass: %v", err)
+		t.Fatalf("second divergent pass: %v", err)
 	}
 	if res.DivergenceSince == nil || !res.DivergenceSince.Before(anchored) {
 		t.Fatalf("divergence anchor reset: got %v, want older than %v", res.DivergenceSince, anchored)
@@ -153,9 +216,9 @@ func TestBoardReconciler_DivergenceEpisode(t *testing.T) {
 
 	// A clean board (task status matches the card lane) clears the anchor.
 	execOK(t, pool, `UPDATE tasks SET status = 'claimed' WHERE id = 'ready-tsk'`)
-	res, err = ReconcileBoardOnce(ctx, pool, fake, "team-maq", now.Add(2*time.Minute))
+	res, err = ReconcileBoardOnce(ctx, pool, fake, "team-maq", now.Add(3*time.Minute))
 	if err != nil {
-		t.Fatalf("third pass: %v", err)
+		t.Fatalf("clean pass: %v", err)
 	}
 	if res.Divergence != 0 || res.DivergenceSince != nil {
 		t.Fatalf("clean pass = divergence:%d since:%v, want 0/nil", res.Divergence, res.DivergenceSince)

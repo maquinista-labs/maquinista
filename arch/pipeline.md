@@ -195,8 +195,10 @@ the explicit deploy-transition fallback when the backend cannot enumerate
 `min(free − inflight, burst cap)` under a Postgres advisory lock, so bridge
 replicas cannot spend the same slot twice. Inflight is now an engine DB fact
 (G8/MAQ-483): `tasks` rows in `ready`, `claimed`, `review`,
-`changes_requested`, or `ready_to_merge`; `pending_approval` is parked and
-has no leg, so it never counts. The old `MAX(db, linear)` survives only as a
+`changes_requested`, or `ready_to_merge` that do **not yet have a live
+task-scoped agent**. A live leg is already in `live` and must not be
+subtracted a second time; `pending_approval` is parked and has no leg, so it
+never counts. The old `MAX(db, linear)` survives only as a
 short deploy-transition fallback (`MAQUINISTA_INFLIGHT_FALLBACK_WINDOW`,
 default 10m from process start, 0 off) and logs whenever it
 uses the larger board count; normal admission never reads board cards.
@@ -711,8 +713,11 @@ on the Pipeline topic — it never rewrites the body of a mid-flight card
 - **Evidence, not authority** — every pass records `board_reconcile_runs`
   (board vs DB inflight, ghost/merged findings, moves, failures) and mirrors
   the current counts + rolling 24h ghost metric onto `bridge_heartbeat`.
-  The DB remains the admission source; the board count is only compared. A
-  non-zero divergence keeps an episode anchor
+  Both sides cover the same population: the DB count joins
+  `ticket_issue_map` (unmapped engine tasks have no board card) and includes
+  `ready`, which derives to `In Progress`; the board count is the machine
+  snapshot of active lanes. The DB remains the admission source; the board
+  count is only compared. A non-zero divergence keeps an episode anchor
   (`inflight_divergence_since`) and is logged once it ages past 5m; a clean
   pass resets it. `BoardGhostCount24h` is the before/after regression read.
 
