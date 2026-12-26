@@ -195,27 +195,55 @@ the explicit deploy-transition fallback when the backend cannot enumerate
 replicas cannot spend the same slot twice. Inflight is `ready` work plus
 `claimed` tasks whose task-scoped agent is not live yet — the scheduler
 commits the claim before `EnsureAgent` boots the VM/agent, and a claimed row
-with a live agent is already represented by `LiveLegs`. A recent p1/p2
-`pending_approval` card naming a broken leg path re-expresses the script's
-leg-path hold from engine rows. The guard reads the board priority captured
-as `metadata.board_priority` at claim time: `tasks.priority` is the engine
-queue class (`DefaultClaimPriority=5`, heal=7), not a copy of the board card.
+with a live agent is already represented by `LiveLegs`.
+
+**Leg-path hold is engine-native (G4).** A recent p1/p2 task parked in
+`pending_approval` holds admission when the **motor's own park ledger** says
+its leg path broke: the newest `task_context.cause` is one of
+`first_token_stall` (prompt submitted, guest never started), `prompt_parked`
+(submit never landed), `true_freeze` (freeze watchdog), `egress_loss`, or
+`llm_error`; or the task carries `metadata.stop_reason=infra`; or the engine
+wrote a dispatch-liveness marker / `watchdog:` verdict on it; or the doctor
+has an open `doctor_stalled_no_artifact` card for it. The decision
+never reads `tasks.title`/`tasks.body` or Linear card prose — reconstructing
+substrate health from the board was the defect ADR-0023 removed. Priority is
+still the board priority captured as `metadata.board_priority` at claim time:
+`tasks.priority` is the engine queue class (`DefaultClaimPriority=5`, heal=7),
+not a copy of the board card.
+
+The hold clears automatically on the first pass after every such parked task
+leaves `Needs Human`. It is announced once per 24h while it persists (the
+guarded `bridge_heartbeat.promote_hold_notified_at` update is the claim, so
+bridge replicas cannot double-post) and the reason is always visible as
+`promote_hold_reason=leg_path_hold` in the heartbeat. An operator override
+equivalent to the old script's `--force` is explicit and logged:
+`MAQUINISTA_PROMOTE_FORCE_LEG_PATH=1` (or `MAQUINISTA_PROMOTE_FORCE=1`)
+bypasses only this hold and emits a log line naming the native evidence.
+`promote_hold_since` marks the current episode and is cleared with it. The
+external `promote.py` leg-path rule is retired (M2) / shadow-compare only:
+the engine is the sole admission and hold writer, per the ADR-0023
+single-writer law — an external process may read the board and compare, but
+must never hold or promote.
+
 
 **Heartbeat + starvation alarm (G7).** `bridge_heartbeat` gains
 `promote_candidates`, `promote_promoted`, `promote_free_slots`,
 `promote_hold_reason` ∈ {`no_candidates`, `leg_path_hold`,
 `repeat_window`, `no_capacity`}, plus the idle-fill and no-candidate episode
-anchors and the alarm ledger. The dashboard liveness view reads these next to
-the existing bridge row. If promotion is enabled, `no_candidates &&
+anchors, the alarm ledger, and the leg-path hold episode/announcement ledger
+(`promote_hold_since`, `promote_hold_notified_at`). The dashboard liveness
+view reads these next to the existing bridge row. If promotion is enabled, `no_candidates &&
 free_slots > 0` persists past `_ALARM`, one 🆘 note lands on the Pipeline
 topic per episode (the guarded `promote_alarm_at` update is the claim); a
 later candidate clears the episode and a fresh starvation re-arms.
 
 **Rollout.** M0 (this change) lands the pass with flags off and counters on.
 M1 sets `MAQUINISTA_PROMOTE=on` while `maq-promote-hourly` runs
-`--dry-run` as a shadow for ≥24 h; M2 deletes the cron and retires
-`~/.hermes/state/maq_promote.json`. M1/M2 are operator follow-ups, not part of
-this PR.
+`--dry-run` as a shadow for ≥24 h; M2 deletes the cron, retires
+`~/.hermes/state/maq_promote.json`, and retires the script's own leg-path
+hold (shadow-compare only — it may not write or hold). The engine leg-path
+hold (G4) is live whenever `MAQUINISTA_PROMOTE` is on. M1/M2 are operator
+follow-ups, not part of this PR.
 
 ## Shelf contracts and daily triage (G9)
 
@@ -1478,6 +1506,7 @@ already own a worktree take the plain verb, unchanged.
 | `MAQUINISTA_PROMOTE_DRY_RUN` | log the admission decision (candidates/slots/chosen ids) and write nothing | off |
 | `MAQUINISTA_PROMOTE_IDLE_FILL` | empty-intake window before p3 idle-fill; `0` disables | `30m` |
 | `MAQUINISTA_PROMOTE_ALARM` | starvation alarm after `no_candidates && free_slots > 0` persists this long; `0` disables | `2h` |
+| `MAQUINISTA_PROMOTE_FORCE_LEG_PATH` | explicit, logged override of the engine-native leg-path hold (the script's `--force` equivalent); `MAQUINISTA_PROMOTE_FORCE` is honored as an alias | off |
 | `SANDBOX_MAX_VMS` | capacity ceiling for admission (also the VM hibernation cap; `MAQUINISTA_SANDBOX_MAX_LIVE_VMS` is honored as the legacy alias) | `8` |
 | `MAQUINISTA_OPERATOR_AGING` | operator-watcher aging re-ping window (ADR-0017 §2, OC-2): an active operator card unchanged for this long gets one re-ping on the Operator queue topic | `48h` |
 | `MAQUINISTA_OPERATOR_ANOMALY_GRACE` | grace before an untyped `Todo` card (neither `operator` nor `pipeline`/`heal`) is announced as an anomaly (ADR-0017 §4) | `24h` |

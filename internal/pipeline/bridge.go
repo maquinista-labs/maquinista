@@ -528,6 +528,9 @@ func RunBridge(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider, cfg
 				// default-off deployment stays behavior-identical to the
 				// pre-ADR bridge: counters are added, notes are not.
 				if perr == nil && cfg.Promote.Enabled && !cfg.Promote.DryRun {
+					if herr := promoteHoldPass(ctx, pool, cfg.Promote); herr != nil {
+						log.Printf("pipeline: promotion hold pass: %v", herr)
+					}
 					if aerr := promoteStarvationPass(ctx, pool, cfg.Promote.Alarm); aerr != nil {
 						log.Printf("pipeline: promotion starvation pass: %v", aerr)
 					}
