@@ -28,6 +28,10 @@ action, never both. Orthogonal metadata labels (`profile:*`, `plan-gate`,
 
 The full queue-class model and the watcher invariants live in
 [`arch/pipeline.md`](../arch/pipeline.md#queue-class-labels-pipeline-heal-operator-adr-0017).
+The shelf policy — which priorities admission may drain, p0's post-G2 meaning,
+and the 24 h label+priority daily-triage contract (including the
+`maquinista-backlog-triage` skill's not-runnable comment) — lives in
+[`arch/pipeline.md` §Shelf contracts and daily triage](../arch/pipeline.md#shelf-contracts-and-daily-triage-g9).
 
 ## File a machine card
 
