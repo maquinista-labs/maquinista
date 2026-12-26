@@ -225,14 +225,17 @@ blocked-by relation. It cannot read intent. Each shelf therefore carries an
 explicit contract; a card's shelf is a triage decision, never an accident.
 The target state "Backlog → In Progress with no human push" holds **only**
 for the shelves marked admitted below — a priority value never carries queue
-policy by itself.
+policy by itself. This table describes **Backlog admission only**
+(`promoteBacklog`); it does not govern cards already in `Todo`, which the
+bridge intake claims independently (and still self-heals on a missing
+priority at the default, MAQ-434).
 
 | Shelf | Board shape | Automatically admitted? | Contract |
 |---|---|---|---|
-| Intake | Backlog + `pipeline`/`heal`, p1 or p2 | Yes, every bridge tick | Runnable and spec-ready; leave at least one p1/p2 in Backlog while slots are free. |
+| Intake | Backlog + `pipeline`, p1 or p2 | Only with `MAQUINISTA_PROMOTE=on`, after the claimable intake is empty, and only when a free slot remains after inflight work, the burst cap allows it, no leg-path hold is active, the repeat window has passed, and the spec is ready | Runnable and spec-ready; leave at least one p1/p2 in Backlog while slots are free. `heal` cards are filed directly into `Todo` (`linear.go`) and claimed there, not promoted from Backlog. |
 | Idle-fill | Backlog + `pipeline`, p3 | Only after the intake has been empty for `MAQUINISTA_PROMOTE_IDLE_FILL` | Runnable, lower-urgency work. The gate is ADR-0023 §Layer 2, implemented by `promoteBacklog` — not redefined here. |
 | Deliberate shelf | Backlog + label, p4 | **No** | Closed on purpose: speculative, gated, or not yet worth a slot. A free slot never drains this shelf. |
-| Untriaged | p0 ("No priority") | **No** | Post-G2: not triaged yet. Pre-G2 transition: the one allowed manual chain hold (below). |
+| Untriaged | Backlog p0 ("No priority") | **No** | Post-G2: not triaged yet. Pre-G2 transition: the one allowed manual chain hold (below). This is Backlog admission only: a p0 card already in `Todo` is still claimed and self-healed at the default priority (MAQ-434). |
 | Unclassified | no queue-class label | **No** | Invisible to intake by construction. The 24 h contract below makes this transient. |
 
 ### p0 policy
@@ -269,8 +272,9 @@ unmade decision.
   Done. Otherwise p0 is allowed only as an explicitly dated triage note
   ("not triaged yet, revisit <date>"); it is not a parking spot.
 - If the card is **not runnable yet** (missing spec, decision, dependency,
-  repo/registry, or prerequisite), the triage comment follows the **§3.7
-  not-runnable branch**: name what is missing, who owns it, and what would
+  repo/registry, or prerequisite), the triage comment follows the
+  **not-runnable branch of the external `maquinista-backlog-triage` skill**:
+  name what is missing, who owns it, and what would
   make the card runnable. Then place it on a deliberate shelf — p4 for
   speculative/blocked machine work, `operator` for a human action — instead
   of masking "not ready" as p0 or an absent label.

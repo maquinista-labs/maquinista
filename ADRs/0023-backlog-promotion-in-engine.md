@@ -87,7 +87,8 @@ p4 is deliberately closed; p0 is "not triaged yet" and never admitted. Until
 ADR-0033's implementation (MAQ-480) is live, a chain successor may be held at
 p0 as the transitional manual hold, with a real priority assigned when its
 predecessor is Done. Every card gets exactly one queue-class label and a real
-priority (or a dated §3.7 not-runnable comment) within 24 h of creation. The
+priority (or a dated `maquinista-backlog-triage` not-runnable comment) within
+24 h of creation. The
 standing contract, including the idle-fill pointer and the target-state shelf
 list, lives in
 [`arch/pipeline.md` §Shelf contracts and daily triage](../arch/pipeline.md#shelf-contracts-and-daily-triage-g9).

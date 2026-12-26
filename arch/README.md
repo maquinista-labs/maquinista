@@ -50,7 +50,7 @@ when `MAQUINISTA_PROMOTE` is on; with the flag off the pass only observes
 flip. The shelves that target state is allowed to drain are intentional:
 p1/p2 intake and gated p3 idle-fill are admitted, p4 is deliberately closed,
 and p0 (post-G2) means "not triaged yet", never an admission lane. A card has
-24 h to get a queue-class label and a real priority (or a dated §3.7
-not-runnable comment). See
+24 h to get a queue-class label and a real priority (or a dated
+`maquinista-backlog-triage` not-runnable comment). See
 [pipeline.md](pipeline.md#backlog-admission--promotebacklog-adr-0023-m0) and
 [pipeline.md §Shelf contracts and daily triage](pipeline.md#shelf-contracts-and-daily-triage-g9).
