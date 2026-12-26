@@ -218,10 +218,13 @@ func TestPromoteBacklog_IdleFillPromotesOldestP3(t *testing.T) {
 	recordPromotionTick(ctx, pool, PromoteResult{IntakeEmptySince: timePtr(time.Now().Add(-31 * time.Minute))})
 
 	cfg := promoteCfg()
-	prov := &fakeTickets{backlog: []Issue{
-		backlogIssue(51, 3, "p3 newer"),
-		backlogIssue(50, 3, "p3 older"),
-	}}
+	// backlogIssue stamps CreatedAt as now-n minutes, so pin the pair
+	// explicitly: uuid-50 must be the older card regardless of its key.
+	older := backlogIssue(50, 3, "p3 older")
+	older.CreatedAt = time.Now().Add(-2 * time.Hour)
+	newer := backlogIssue(51, 3, "p3 newer")
+	newer.CreatedAt = time.Now().Add(-1 * time.Hour)
+	prov := &fakeTickets{backlog: []Issue{newer, older}}
 
 	res, err := promoteBacklog(ctx, pool, prov, cfg, 0, time.Now())
 	if err != nil {
