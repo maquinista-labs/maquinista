@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"strings"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/runner"
 	"github.com/maquinista-labs/maquinista/internal/soul"
 	"github.com/maquinista-labs/maquinista/internal/tmux"
+	"github.com/maquinista-labs/maquinista/internal/transcriptcapture"
 	"github.com/spf13/cobra"
 )
 
@@ -172,6 +174,9 @@ func runAgentSpawn(id string) error {
 	if perr != nil {
 		return fmt.Errorf("resolve sandbox provider: %w", perr)
 	}
+	// ADR-0032: a respawn ends the old leg too — capture its host-side
+	// transcript before the substrate teardown.
+	captureAgentAtCLITransition(id, "leg-end")
 	if err := teardownAgentLeg(prov, cfg.TmuxSessionName, id, existingWindow); err != nil {
 		return fmt.Errorf("teardown agent instance: %w", err)
 	}
@@ -356,6 +361,21 @@ func insertWorkspaceRow(ctx context.Context, tx pgx.Tx, workspaceID, agentID str
 	return nil
 }
 
+// captureAgentAtCLITransition runs the ADR-0032 hook before a CLI stop/
+// archive tears the leg down. Best-effort; the monitor sweep is the backstop.
+func captureAgentAtCLITransition(agentID, reason string) {
+	cfg, err := config.Load()
+	if err != nil {
+		log.Printf("transcript capture: config load: %v", err)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := transcriptcapture.CaptureAgent(ctx, cfg, pool, agentID, reason); err != nil {
+		log.Printf("transcript capture agent=%s reason=%s: %v", agentID, reason, err)
+	}
+}
+
 func runAgentArchive(id string) error {
 	if err := connectDB(); err != nil {
 		return err
@@ -373,6 +393,7 @@ func runAgentArchive(id string) error {
 	if tag.RowsAffected() == 0 {
 		return fmt.Errorf("no such agent: %s", id)
 	}
+	captureAgentAtCLITransition(id, "archive")
 	fmt.Printf("Archived %s\n", id)
 	return nil
 }
@@ -394,6 +415,7 @@ func runAgentKill(id string) error {
 	if tag.RowsAffected() == 0 {
 		return fmt.Errorf("no such agent: %s", id)
 	}
+	captureAgentAtCLITransition(id, "stop")
 	fmt.Printf("Kill requested for %s — the agent_stop NOTIFY will signal the sidecar\n", id)
 	return nil
 }

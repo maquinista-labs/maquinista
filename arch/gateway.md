@@ -94,6 +94,8 @@ All routes are thin SELECT/UPDATE wrappers; `dashboard:read` for GETs and
 | GET | `/agents/{id}` | agent detail |
 | GET/POST | `/agents/{id}/inbox` | list / enqueue dashboard message |
 | GET | `/agents/{id}/outbox`, `/agents/{id}/timeline` | conversation views |
+| GET | `/agents/{id}/transcripts` | persisted transcript versions (ADR-0032; metadata only, bounded `limit`/`offset` paging) |
+| GET | `/agents/{id}/transcripts/{tid}` | one captured runner session JSONL + metadata |
 | POST | `/agents/{id}/interrupt`, `kill`, `respawn`, `rename`, `archive` | agent controls |
 | DELETE | `/agents/{id}/delete` | hard delete |
 | GET/POST | `/agents/{id}/workspaces` | list / create workspace |

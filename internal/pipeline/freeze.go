@@ -1149,6 +1149,10 @@ func retireFrozenAgentTx(ctx context.Context, pool *pgxpool.Pool, agentID, taskI
 	if err := tx.Commit(ctx); err != nil {
 		return false, err
 	}
+	// ADR-0032: capture the leg's host-side transcript at the freeze/retire
+	// transition, after the row update commits but before the caller kills
+	// the pane/VM. The sweep is the backstop; this narrows the destroy race.
+	captureTranscriptAtTransition(ctx, agentID, "freeze")
 	// MAQ-22/MAQ-31: the guarded retire above fired exactly once, so the
 	// 🆘 does too — inside the applied branch, never on a raced no-op.
 	// The note (ids, timings) went to the task_context ledger above; the

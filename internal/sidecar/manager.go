@@ -55,6 +55,10 @@ type Manager struct {
 	// (vmIDRe forbids '@'), so the tmux drive path must never ride prov.
 	tmuxProv sandbox.Provider
 
+	// CaptureTranscript is the ADR-0032 transition hook (wired by the cmd
+	// layer). nil disables capture; the monitor sweep remains the backstop.
+	CaptureTranscript func(ctx context.Context, agentID, reason string) error
+
 	mu        sync.Mutex
 	running   map[string]*managedSidecar
 	parentCtx context.Context
@@ -368,6 +372,11 @@ func (m *Manager) driveTmux(ctx context.Context, agentID, tmuxWindow, text strin
 		} else {
 			log.Printf("sidecar %s: window %s vanished — marked stopped",
 				agentID, tmuxWindow)
+			if m.CaptureTranscript != nil {
+				if err := m.CaptureTranscript(ctx, agentID, "stop"); err != nil {
+					log.Printf("sidecar %s: transcript capture at stop: %v", agentID, err)
+				}
+			}
 		}
 	}
 	return driveErr

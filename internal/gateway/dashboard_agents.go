@@ -827,6 +827,18 @@ func (s *Server) handleDashAgentInterrupt(w http.ResponseWriter, r *http.Request
 	return nil
 }
 
+// captureAgentTranscriptAtTransition invokes the ADR-0032 hook before the
+// caller tears a leg down. Best-effort: capture failure never blocks the
+// operator action; the monitor sweep retries.
+func (s *Server) captureAgentTranscriptAtTransition(ctx context.Context, agentID, reason string) {
+	if s.cfg.TranscriptCapture == nil {
+		return
+	}
+	if err := s.cfg.TranscriptCapture(ctx, agentID, reason); err != nil {
+		log.Printf("gateway: transcript capture agent=%s reason=%s: %v", agentID, reason, err)
+	}
+}
+
 func (s *Server) handleDashAgentKill(w http.ResponseWriter, r *http.Request, _ *Client, id string) error {
 	tag, err := s.pool.Exec(r.Context(), `UPDATE agents SET stop_requested = TRUE WHERE id = $1`, id)
 	if err != nil {
@@ -837,6 +849,7 @@ func (s *Server) handleDashAgentKill(w http.ResponseWriter, r *http.Request, _ *
 		writeJSONStatus(w, http.StatusNotFound, map[string]any{"error": "agent not found", "id": id})
 		return nil
 	}
+	s.captureAgentTranscriptAtTransition(r.Context(), id, "stop")
 	writeJSON(w, map[string]any{"ok": true})
 	return nil
 }
@@ -857,6 +870,9 @@ func (s *Server) dashRespawn(ctx context.Context, id string) (bool, error) {
 		}
 		return false, err
 	}
+	// ADR-0032: a respawn ends the old leg too — capture its host-side
+	// transcript before the substrate teardown, not after.
+	s.captureAgentTranscriptAtTransition(ctx, id, "leg-end")
 	if s.cfg.KillLeg != nil {
 		if err := s.cfg.KillLeg(id, windowID); err != nil {
 			return false, fmt.Errorf("teardown agent instance: %w", err)
@@ -951,6 +967,7 @@ func (s *Server) handleDashAgentArchive(w http.ResponseWriter, r *http.Request, 
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return err
 	}
+	s.captureAgentTranscriptAtTransition(r.Context(), got, "archive")
 	writeJSON(w, map[string]any{"ok": true, "id": got})
 	return nil
 }
@@ -975,6 +992,9 @@ func (s *Server) handleDashAgentDelete(w http.ResponseWriter, r *http.Request, _
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return err
 	}
+	// ADR-0032: capture before the hard delete so the post-mortem record
+	// outlives the agents row.
+	s.captureAgentTranscriptAtTransition(r.Context(), id, "archive")
 	if session != "" && window != "" {
 		if err := tmux.KillWindow(session, window); err != nil {
 			log.Printf("gateway: delete agent %s: kill tmux %s:%s: %v", id, session, window, err)

@@ -43,6 +43,7 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/sidecar"
 	"github.com/maquinista-labs/maquinista/internal/state"
 	"github.com/maquinista-labs/maquinista/internal/taskscheduler"
+	"github.com/maquinista-labs/maquinista/internal/transcriptcapture"
 	"github.com/maquinista-labs/maquinista/internal/tmux"
 	"github.com/spf13/cobra"
 )
@@ -246,7 +247,9 @@ func runOrchestratorSupervised(ctx context.Context) error {
 			cancel()
 			// MAQ-335: reap VM legs whose agent row died while the daemon was
 			// away — the boot-time half of the leak sweep.
-			sweepRetiredVMLegs(context.Background(), pool, prov)
+			sweepRetiredVMLegsWithCapture(context.Background(), pool, prov, func(agentID, reason string) {
+				_ = transcriptcapture.CaptureAgent(context.Background(), cfg, pool, agentID, reason)
+			})
 		}
 
 		// ADR-0018 D5: the doctor. A live agents row whose session_id stayed
@@ -334,6 +337,12 @@ func runOrchestratorSupervised(ctx context.Context) error {
 	}
 
 	mon := monitor.New(cfg, b.State(), ms, sink, pool)
+	// ADR-0032: the same host-side capture call backs the monitor sweep and
+	// the terminal-transition hooks (pipeline freeze/egress retires, gateway
+	// stop/archive, sidecar stop). Flag-off makes every call a no-op.
+	pipeline.SetTranscriptCapture(func(ctx context.Context, agentID, reason string) error {
+		return transcriptcapture.CaptureAgent(ctx, cfg, pool, agentID, reason)
+	})
 	mon.AddSource(claudeSrc)
 	mon.AddSource(opencodeSrc)
 	mon.AddSource(openclaudeSrc)
@@ -385,6 +394,9 @@ func runOrchestratorSupervised(ctx context.Context) error {
 		// second sandboxProvider call, and no tmux fallback for an
 		// explicit firecracker backend.)
 		sidecarMgr = sidecar.NewManager(pool, cfg.TmuxSessionName, activeInboxMap.Set, prov)
+		sidecarMgr.CaptureTranscript = func(ctx context.Context, agentID, reason string) error {
+			return transcriptcapture.CaptureAgent(ctx, cfg, pool, agentID, reason)
+		}
 		if n, err := sidecarMgr.Boot(ctx); err != nil {
 			log.Printf("sidecar manager: boot error: %v", err)
 		} else {
@@ -665,6 +677,9 @@ func runOrchestratorSupervised(ctx context.Context) error {
 	if ll, ok := sandboxProv.(pipeline.LegLister); ok {
 		tCfg.LiveLegs = ll
 	}
+	// ADR-0032: every pipeline retire that tears down a pane/VM captures the
+	// host-side transcript first (the monitor sweep remains the backstop).
+	captureLeg := transcriptCaptureForLeg(pool, cfg)
 	var decisionProv pipeline.TicketProvider
 	if tCfg.Enabled() && pool != nil {
 		// Ticket provider (ADR-0006): board sync, comment approvals and the
@@ -702,7 +717,7 @@ func runOrchestratorSupervised(ctx context.Context) error {
 			// MAQ-335: the kill seam is substrate-aware — a retired VM leg's
 			// teardown goes through the provider's Destroyer, tmux panes die
 			// as before.
-			pipeline.RunDispatch(ctx, pool, dcfg, spawner, killLegFunc(sandboxProv))
+			pipeline.RunDispatch(ctx, pool, dcfg, spawner, killLegFuncWithCapture(sandboxProv, captureLeg))
 		}()
 
 		// Task-scheduler (EX-07): drains 'ready' tasks (created by the
@@ -714,7 +729,7 @@ func runOrchestratorSupervised(ctx context.Context) error {
 				// MAQ-31 freeze arms: pane cleanup on auto-retires.
 				// MAQ-335: substrate-aware — VM legs tear down via Destroyer.
 				SessionName: cfg.TmuxSessionName,
-				KillWindow:  killLegFunc(sandboxProv),
+				KillWindow:  killLegFuncWithCapture(sandboxProv, captureLeg),
 				// MAQ-38 AC 2: freeze-retire notes state whether a pane
 				// existed for the retired id (name-based probe — panes are
 				// created -n <agentID>, and agent ids are never reused).
@@ -768,7 +783,7 @@ func runOrchestratorSupervised(ctx context.Context) error {
 			// MAQ-92 force-approve retire seam: a live fixer's pane is torn
 			// down after the guarded task flip, substrate-aware.
 			mCfg.SessionName = cfg.TmuxSessionName
-			mCfg.KillWindow = killLegFunc(sandboxProv)
+			mCfg.KillWindow = killLegFuncWithCapture(sandboxProv, captureLeg)
 			// Daemon-native merge executor (MAQ-21): the orchestrator drains
 			// merge_queue in-process, oldest entry first, through the same
 			// guarded ProcessMergeGH arms — merge-watcher.service and its
@@ -885,7 +900,7 @@ func runOrchestratorSupervised(ctx context.Context) error {
 	// gh approve/force-approve arms.
 	if pool != nil {
 		runGatewayInProcess(ctx, pool, cfg.GatewayListen,
-			operatorActionDeps(pool, "dashboard", approvalCards, cfg.TmuxSessionName, killLegFunc(sandboxProv)))
+			operatorActionDeps(pool, "dashboard", approvalCards, cfg.TmuxSessionName, killLegFuncWithCapture(sandboxProv, captureLeg)))
 	}
 
 	if cfg.TelegramPolling {
@@ -954,7 +969,9 @@ func runDashboardAgentReconcile(ctx context.Context, cfg *config.Config, pool *p
 			// MAQ-335: reap VM legs whose row died since the last tick —
 			// the periodic half of the leak sweep (covers retires that
 			// raced the boot sweep and stop-deleted rows between boots).
-			sweepRetiredVMLegs(ctx, pool, prov)
+			sweepRetiredVMLegsWithCapture(ctx, pool, prov, func(agentID, reason string) {
+				_ = transcriptcapture.CaptureAgent(ctx, cfg, pool, agentID, reason)
+			})
 		}
 	}
 }

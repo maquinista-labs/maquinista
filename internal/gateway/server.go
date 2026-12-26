@@ -50,6 +50,11 @@ type Config struct {
 	// instead of a silent tmux kill-window. nil leaves the handle untouched
 	// (tests / no provider); the reconcile tick still owns recovery.
 	KillLeg func(agentID, windowID string) error
+	// TranscriptCapture is the ADR-0032 host-side capture hook. The cmd
+	// layer wires it to transcriptcapture.CaptureAgent; nil (tests / flag
+	// off) makes stop/archive transitions skip capture. The monitor sweep
+	// remains the backstop.
+	TranscriptCapture func(ctx context.Context, agentID, reason string) error
 }
 
 // DefaultConfig returns production defaults.

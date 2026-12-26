@@ -54,6 +54,8 @@ maquinista-ui (Next.js)          maquinista-router (operator cookie)
 | GET | `/api/agents/:id/inbox` | List inbox rows (paginated) |
 | GET | `/api/agents/:id/outbox` | List outbox rows (paginated) |
 | GET | `/api/agents/:id/timeline` | Merged inbox+outbox conversation view |
+| GET | `/api/agents/:id/transcripts` | Persisted transcript versions (`transcripts`, ADR-0032; metadata only, bounded `limit`/`offset` paging) |
+| GET | `/api/agents/:id/transcripts/:tid` | One captured runner session JSONL + metadata |
 | POST | `/api/agents/:id/interrupt` | Send interrupt control message |
 | POST | `/api/agents/:id/kill` | Set `stop_requested=TRUE` |
 | POST | `/api/agents/:id/respawn` | Clear `tmux_window`, trigger reconcile |
@@ -136,13 +138,14 @@ isolation but read different datasets:
   expected result today; reconciling the two (badge counts what the page
   shows, or the page gains an agent-mail section) is tracked as a UI bug
   card.
-- **Agent chat tab vs full model transcript.** The chat tab renders
+- **Agent chat tab vs Transcript tab.** The chat tab renders
   `/api/agents/:id/timeline` — merged `agent_inbox`+`agent_outbox` rows,
   i.e. the emission log (assistant text/thinking only, per
-  arch/runners.md §Transcript tailing). It does **not** show tool calls or
-  other model turns; those live in the runner session JSONL and are not
-  persisted. Full-conversation persistence is decided in ADR-0032; until
-  implemented, a stopped/frozen leg's model interaction is unrecoverable.
+  arch/runners.md §Transcript tailing). The **Transcript** tab renders the
+  persisted runner session JSONL from `/api/agents/:id/transcripts[/:tid]`
+  (ADR-0032) — tool calls, tool results, user/soul turns, reasoning — the
+  full model-interaction log for a stopped/frozen/failed leg. Both views
+  carry an explicit label so the two datasets are not confused again.
 
 ## Web channels and DMs (ADR-0012 F-1 / F-2 / S-3a)
 

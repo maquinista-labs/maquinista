@@ -17,10 +17,13 @@ func seedClaimedTask(t *testing.T, pool *pgxpool.Pool, taskID, agentID, metadata
 	`, taskID, agentID, metadataJSON, "task "+taskID); err != nil {
 		t.Fatalf("seed task %s: %v", taskID, err)
 	}
+	// A real claim sets the agent's task_id (ClaimTask). MarkDone's release
+	// clears it, so seed the same precondition here — otherwise the
+	// last_task_id snapshot trigger has nothing to copy.
 	if _, err := pool.Exec(context.Background(), `
-		INSERT INTO agents (id, tmux_session, tmux_window, status, role, runner_type)
-		VALUES ($1, 'sess', $1, 'working', 'implementor', 'pi')
-	`, agentID); err != nil {
+		INSERT INTO agents (id, tmux_session, tmux_window, status, role, task_id, runner_type)
+		VALUES ($1, 'sess', $1, 'working', 'implementor', $2, 'pi')
+	`, agentID, taskID); err != nil {
 		t.Fatalf("seed agent %s: %v", agentID, err)
 	}
 }
@@ -70,6 +73,18 @@ func TestMarkDone_PipelineTaskGoesToReview(t *testing.T) {
 	if agentID != "agent-1" {
 		t.Fatalf("result author = %q, want agent-1", agentID)
 	}
+
+	// The release preserves the leg's task association for transcript
+	// capture even though task_id itself is cleared.
+	var lastTaskID string
+	if err := pool.QueryRow(context.Background(), `
+		SELECT COALESCE(last_task_id, '') FROM agents WHERE id = 'agent-1'
+	`).Scan(&lastTaskID); err != nil {
+		t.Fatalf("caller task association: %v", err)
+	}
+	if lastTaskID != "pipe-1" {
+		t.Fatalf("last_task_id = %q, want pipe-1", lastTaskID)
+	}
 }
 
 // TestMarkDone_RetiresStaleTaskAgents (MAQ-437): done is a terminal resolve
@@ -80,6 +95,14 @@ func TestMarkDone_RetiresStaleTaskAgents(t *testing.T) {
 	pool := migratedPool(t)
 	ctx := context.Background()
 	seedClaimedTask(t, pool, "pipe-2", "agent-3", `{"ticket_issue_id":"uuid-78"}`)
+	// The caller represents a row whose task association was already released;
+	// uq_agents_task_live permits only one non-dead row bound to the task, so
+	// unbind it before seeding the stale row that occupies that live slot.
+	if _, err := pool.Exec(ctx, `
+		UPDATE agents SET task_id = NULL WHERE id = 'agent-3'
+	`); err != nil {
+		t.Fatalf("unbind caller agent: %v", err)
+	}
 	if _, err := pool.Exec(ctx, `
 		INSERT INTO agents (id, tmux_session, tmux_window, status, role, task_id, runner_type)
 		VALUES ('stale-3', 'sess', 'stale-3', 'running', 'fixer', 'pipe-2', 'pi')

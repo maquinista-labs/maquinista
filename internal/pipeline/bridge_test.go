@@ -22,15 +22,30 @@ func testPool(t *testing.T) *pgxpool.Pool {
 	return pool
 }
 
+// initBridge applies the full migration chain to a fresh test database.
+func initBridge(pool *pgxpool.Pool) error {
+	if _, err := db.RunMigrations(pool); err != nil {
+		return fmt.Errorf("RunMigrations: %w", err)
+	}
+	return nil
+}
+
 // testPoolDSN is testPool plus the fresh database's DSN (for the done-script
 // test, which hands it to a subprocess).
 func testPoolDSN(t *testing.T) (*pgxpool.Pool, string) {
 	t.Helper()
-	return dbtest.PgContainerWithInitDSN(t, func(pool *pgxpool.Pool) error {
-		if _, err := db.RunMigrations(pool); err != nil {
-			return fmt.Errorf("RunMigrations: %w", err)
-		}
-		return nil
+	return dbtest.PgContainerWithInitDSN(t, initBridge)
+}
+
+// runBridge runs a database-backed body with a whole-body retry when the
+// shared Postgres container disappears mid-test. Setup-only retries cannot
+// help once the body is executing: the next query then surfaces a raw
+// "unexpected EOF" and reds the package for an infra hiccup rather than a
+// real claim bug.
+func runBridge(t *testing.T, body func(context.Context, *pgxpool.Pool) error) {
+	t.Helper()
+	dbtest.RunWithInit(t, initBridge, func(pool *pgxpool.Pool) error {
+		return body(context.Background(), pool)
 	})
 }
 
@@ -55,98 +70,102 @@ func seedIssue(n int) Issue {
 }
 
 func TestClaim_InsertsTaskRow(t *testing.T) {
-	pool := testPool(t)
-	ctx := context.Background()
+	runBridge(t, func(ctx context.Context, pool *pgxpool.Pool) error {
+		iss := seedIssue(1)
+		created, err := ClaimIssue(ctx, pool, iss, "team-maq", "brisa", nil)
+		if err != nil {
+			return fmt.Errorf("ClaimIssue: %w", err)
+		}
+		if !created {
+			return fmt.Errorf("first claim should create")
+		}
 
-	iss := seedIssue(1)
-	created, err := ClaimIssue(ctx, pool, iss, "team-maq", "brisa", nil)
-	if err != nil {
-		t.Fatalf("ClaimIssue: %v", err)
-	}
-	if !created {
-		t.Fatal("first claim should create")
-	}
-
-	var status, title, project string
-	var meta map[string]any
-	if err := pool.QueryRow(ctx, `
-		SELECT status, title, project_id, metadata FROM tasks
-		WHERE metadata->>'ticket_issue_id' = $1`, iss.ID,
-	).Scan(&status, &title, &project, &meta); err != nil {
-		t.Fatalf("task row: %v", err)
-	}
-	if status != "ready" {
-		t.Errorf("status = %q, want ready (scheduler-claimable)", status)
-	}
-	if want := "[MAQ-101] Do thing 1"; title != want {
-		t.Errorf("title = %q, want %q", title, want)
-	}
-	if project != "brisa" {
-		t.Errorf("project_id = %q, want brisa", project)
-	}
-	if got, _ := meta["ticket_url"].(string); got != iss.URL {
-		t.Errorf("metadata.ticket_url = %q, want %q", got, iss.URL)
-	}
-	if got := fmt.Sprint(meta["board_priority"]); got != fmt.Sprint(iss.Priority) {
-		t.Errorf("metadata.board_priority = %q, want %d", got, iss.Priority)
-	}
+		var status, title, project string
+		var meta map[string]any
+		if err := pool.QueryRow(ctx, `
+			SELECT status, title, project_id, metadata FROM tasks
+			WHERE metadata->>'ticket_issue_id' = $1`, iss.ID,
+		).Scan(&status, &title, &project, &meta); err != nil {
+			return fmt.Errorf("task row: %w", err)
+		}
+		if status != "ready" {
+			return fmt.Errorf("status = %q, want ready (scheduler-claimable)", status)
+		}
+		if want := "[MAQ-101] Do thing 1"; title != want {
+			return fmt.Errorf("title = %q, want %q", title, want)
+		}
+		if project != "brisa" {
+			return fmt.Errorf("project_id = %q, want brisa", project)
+		}
+		if got, _ := meta["ticket_url"].(string); got != iss.URL {
+			return fmt.Errorf("metadata.ticket_url = %q, want %q", got, iss.URL)
+		}
+		if got := fmt.Sprint(meta["board_priority"]); got != fmt.Sprint(iss.Priority) {
+			return fmt.Errorf("metadata.board_priority = %q, want %d", got, iss.Priority)
+		}
+		return nil
+	})
 }
 
 func TestClaim_InsertsMapRow(t *testing.T) {
-	pool := testPool(t)
-	ctx := context.Background()
+	runBridge(t, func(ctx context.Context, pool *pgxpool.Pool) error {
+		iss := seedIssue(2)
+		created, err := ClaimIssue(ctx, pool, iss, "team-maq", "brisa", nil)
+		if err != nil {
+			return fmt.Errorf("ClaimIssue: %w", err)
+		}
+		if !created {
+			return fmt.Errorf("ClaimIssue: created=false, want a fresh claim")
+		}
 
-	iss := seedIssue(2)
-	if created, err := ClaimIssue(ctx, pool, iss, "team-maq", "brisa", nil); err != nil || !created {
-		t.Fatalf("ClaimIssue: created=%v err=%v", created, err)
-	}
-
-	var pend, last *string
-	var attempts int
-	if err := pool.QueryRow(ctx, `
-		SELECT pending_state, last_synced_state, attempts
-		FROM ticket_issue_map WHERE issue_id = $1`, iss.ID,
-	).Scan(&pend, &last, &attempts); err != nil {
-		t.Fatalf("map row: %v", err)
-	}
-	if pend == nil || *pend != ColInProgress.String() {
-		t.Errorf("pending_state = %v, want %q", pend, ColInProgress.String())
-	}
-	if last != nil {
-		t.Errorf("last_synced_state = %v, want NULL on a fresh claim", last)
-	}
-	if attempts != 0 {
-		t.Errorf("attempts = %d, want 0", attempts)
-	}
+		var pend, last *string
+		var attempts int
+		if err := pool.QueryRow(ctx, `
+			SELECT pending_state, last_synced_state, attempts
+			FROM ticket_issue_map WHERE issue_id = $1`, iss.ID,
+		).Scan(&pend, &last, &attempts); err != nil {
+			return fmt.Errorf("map row: %w", err)
+		}
+		if pend == nil || *pend != ColInProgress.String() {
+			return fmt.Errorf("pending_state = %v, want %q", pend, ColInProgress.String())
+		}
+		if last != nil {
+			return fmt.Errorf("last_synced_state = %v, want NULL on a fresh claim", last)
+		}
+		if attempts != 0 {
+			return fmt.Errorf("attempts = %d, want 0", attempts)
+		}
+		return nil
+	})
 }
 
 func TestClaim_Idempotent(t *testing.T) {
-	pool := testPool(t)
-	ctx := context.Background()
+	runBridge(t, func(ctx context.Context, pool *pgxpool.Pool) error {
+		iss := seedIssue(3)
+		if _, err := ClaimIssue(ctx, pool, iss, "team-maq", "brisa", nil); err != nil {
+			return fmt.Errorf("first claim: %w", err)
+		}
+		created, err := ClaimIssue(ctx, pool, iss, "team-maq", "brisa", nil)
+		if err != nil {
+			return fmt.Errorf("second claim: %w", err)
+		}
+		if created {
+			return fmt.Errorf("second claim should not create")
+		}
 
-	iss := seedIssue(3)
-	if _, err := ClaimIssue(ctx, pool, iss, "team-maq", "brisa", nil); err != nil {
-		t.Fatalf("first claim: %v", err)
-	}
-	created, err := ClaimIssue(ctx, pool, iss, "team-maq", "brisa", nil)
-	if err != nil {
-		t.Fatalf("second claim: %v", err)
-	}
-	if created {
-		t.Error("second claim should not create")
-	}
-
-	var tasks, maps int
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM tasks WHERE metadata->>'ticket_issue_id' = $1`, iss.ID).Scan(&tasks); err != nil || tasks != 1 {
-		t.Errorf("tasks rows for issue = %d (err=%v), want exactly 1", tasks, err)
-	}
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM ticket_issue_map WHERE issue_id = $1`, iss.ID).Scan(&maps); err != nil || maps != 1 {
-		t.Errorf("map rows for issue = %d (err=%v), want exactly 1", maps, err)
-	}
-	var pend string
-	if err := pool.QueryRow(ctx, `SELECT pending_state FROM ticket_issue_map WHERE issue_id = $1`, iss.ID).Scan(&pend); err != nil || pend != ColInProgress.String() {
-		t.Errorf("map row changed on re-claim: pend=%q err=%v", pend, err)
-	}
+		var tasks, maps int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM tasks WHERE metadata->>'ticket_issue_id' = $1`, iss.ID).Scan(&tasks); err != nil || tasks != 1 {
+			return fmt.Errorf("tasks rows for issue = %d (err=%v), want exactly 1", tasks, err)
+		}
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM ticket_issue_map WHERE issue_id = $1`, iss.ID).Scan(&maps); err != nil || maps != 1 {
+			return fmt.Errorf("map rows for issue = %d (err=%v), want exactly 1", maps, err)
+		}
+		var pend string
+		if err := pool.QueryRow(ctx, `SELECT pending_state FROM ticket_issue_map WHERE issue_id = $1`, iss.ID).Scan(&pend); err != nil || pend != ColInProgress.String() {
+			return fmt.Errorf("map row changed on re-claim: pend=%q err=%v", pend, err)
+		}
+		return nil
+	})
 }
 
 // TestValidateIntakeIssue pins the MAQ-366/MAQ-434 validator: a card may be
