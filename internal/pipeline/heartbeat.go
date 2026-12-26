@@ -38,7 +38,9 @@ type BridgeHeartbeat struct {
 	StallNotifiedAt *time.Time
 	// ADR-0023 admission counters: written every promoteBacklog pass even
 	// when MAQUINISTA_PROMOTE is off, so starvation is a fact not an
-	// observation. HoldReason is one of the PromoteHold* constants.
+	// observation. HoldReason is one of the PromoteHold* constants;
+	// not_runnable separates an unfit Backlog from genuine starvation
+	// (MAQ-482).
 	PromoteCandidates         int
 	PromotePromoted           int
 	PromoteFreeSlots          int

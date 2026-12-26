@@ -44,6 +44,13 @@ func backlogIssue(n, priority int, desc string) Issue {
 	return iss
 }
 
+// validBacklogDescription builds a spec that clears the engine readiness gate:
+// all three sections plus the ~500-character floor.
+func validBacklogDescription(detail string) string {
+	body := strings.Repeat("Concrete implementation detail for the plan. ", 16)
+	return "## Problem\n" + detail + "\n\n" + body + "\n## Acceptance criteria\n- the change works\n## Out of scope\n- unrelated work\n"
+}
+
 func promotionHeartbeat(t *testing.T, pool *pgxpool.Pool) (candidates, promoted, free int, hold string) {
 	t.Helper()
 	err := pool.QueryRow(context.Background(), `
@@ -73,7 +80,7 @@ func TestPromoteBacklog_FlagOffObservesOnly(t *testing.T) {
 
 	cfg := promoteCfg()
 	cfg.Promote.Enabled = false
-	prov := &fakeTickets{backlog: []Issue{backlogIssue(10, 1, "a ready spec")}}
+	prov := &fakeTickets{backlog: []Issue{backlogIssue(10, 1, validBacklogDescription("a ready spec"))}}
 
 	res, err := promoteBacklog(ctx, pool, prov, cfg, 0, time.Now())
 	if err != nil {
@@ -106,10 +113,10 @@ func TestPromoteBacklog_PromotesInPriorityOrderUnderBurstCap(t *testing.T) {
 	cfg := promoteCfg()
 	cfg.Promote.BurstCap = 2
 	prov := &fakeTickets{backlog: []Issue{
-		backlogIssue(20, 2, "p2 spec"),
-		backlogIssue(21, 1, "p1 newer"),
-		backlogIssue(22, 1, "p1 older"),
-		backlogIssue(23, 2, "another p2"),
+		backlogIssue(20, 2, validBacklogDescription("p2 spec")),
+		backlogIssue(21, 1, validBacklogDescription("p1 newer")),
+		backlogIssue(22, 1, validBacklogDescription("p1 older")),
+		backlogIssue(23, 2, validBacklogDescription("another p2")),
 	}}
 
 	res, err := promoteBacklog(ctx, pool, prov, cfg, 0, time.Now())
@@ -155,7 +162,7 @@ func TestPromoteBacklog_RepeatWindowIsDurable(t *testing.T) {
 
 	cfg := promoteCfg()
 	cfg.Promote.BurstCap = 1
-	prov := &fakeTickets{backlog: []Issue{backlogIssue(30, 1, "ready")}}
+	prov := &fakeTickets{backlog: []Issue{backlogIssue(30, 1, validBacklogDescription("ready"))}}
 	now := time.Now()
 
 	if _, err := promoteBacklog(ctx, pool, prov, cfg, 0, now); err != nil {
@@ -197,7 +204,7 @@ func TestPromoteBacklog_NoCapacityHolds(t *testing.T) {
 
 	cfg := promoteCfg()
 	cfg.LiveLegs = fakeLegLister{legs: []string{"a", "b", "c", "d", "e", "f", "g", "h"}}
-	prov := &fakeTickets{backlog: []Issue{backlogIssue(40, 1, "ready")}}
+	prov := &fakeTickets{backlog: []Issue{backlogIssue(40, 1, validBacklogDescription("ready"))}}
 
 	res, err := promoteBacklog(ctx, pool, prov, cfg, 0, time.Now())
 	if err != nil {
@@ -220,9 +227,9 @@ func TestPromoteBacklog_IdleFillPromotesOldestP3(t *testing.T) {
 	cfg := promoteCfg()
 	// backlogIssue stamps CreatedAt as now-n minutes, so pin the pair
 	// explicitly: uuid-50 must be the older card regardless of its key.
-	older := backlogIssue(50, 3, "p3 older")
+	older := backlogIssue(50, 3, validBacklogDescription("p3 older"))
 	older.CreatedAt = time.Now().Add(-2 * time.Hour)
-	newer := backlogIssue(51, 3, "p3 newer")
+	newer := backlogIssue(51, 3, validBacklogDescription("p3 newer"))
 	newer.CreatedAt = time.Now().Add(-1 * time.Hour)
 	prov := &fakeTickets{backlog: []Issue{newer, older}}
 
@@ -283,11 +290,11 @@ func TestPromoteBacklog_InflightClampsAdmission(t *testing.T) {
 	cfg.Promote.BurstCap = 5 // do not let the burst cap mask the inflight clamp
 	cfg.LiveLegs = fakeLegLister{legs: []string{"vm-a", "vm-b", "vm-c"}}
 	prov := &fakeTickets{backlog: []Issue{
-		backlogIssue(70, 1, "one"),
-		backlogIssue(71, 1, "two"),
-		backlogIssue(72, 1, "three"),
-		backlogIssue(73, 1, "four"),
-		backlogIssue(74, 1, "five"),
+		backlogIssue(70, 1, validBacklogDescription("one")),
+		backlogIssue(71, 1, validBacklogDescription("two")),
+		backlogIssue(72, 1, validBacklogDescription("three")),
+		backlogIssue(73, 1, validBacklogDescription("four")),
+		backlogIssue(74, 1, validBacklogDescription("five")),
 	}}
 
 	res, err := promoteBacklog(ctx, pool, prov, cfg, 0, time.Now())
@@ -312,11 +319,11 @@ func TestPromoteBacklog_ClaimedWithoutLiveAgentIsInflight(t *testing.T) {
 	cfg.Promote.BurstCap = 5 // do not let the burst cap mask the inflight clamp
 	cfg.LiveLegs = fakeLegLister{legs: []string{"vm-a", "vm-b", "vm-c"}}
 	prov := &fakeTickets{backlog: []Issue{
-		backlogIssue(80, 1, "one"),
-		backlogIssue(81, 1, "two"),
-		backlogIssue(82, 1, "three"),
-		backlogIssue(83, 1, "four"),
-		backlogIssue(84, 1, "five"),
+		backlogIssue(80, 1, validBacklogDescription("one")),
+		backlogIssue(81, 1, validBacklogDescription("two")),
+		backlogIssue(82, 1, validBacklogDescription("three")),
+		backlogIssue(83, 1, validBacklogDescription("four")),
+		backlogIssue(84, 1, validBacklogDescription("five")),
 	}}
 
 	res, err := promoteBacklog(ctx, pool, prov, cfg, 0, time.Now())
@@ -579,7 +586,7 @@ func TestPromoteBacklog_LegPathHoldOverride(t *testing.T) {
 
 	cfg := promoteCfg()
 	cfg.Promote.ForceLegPath = true
-	prov := &fakeTickets{backlog: []Issue{backlogIssue(90, 1, "ready")}}
+	prov := &fakeTickets{backlog: []Issue{backlogIssue(90, 1, validBacklogDescription("ready"))}}
 	res, err := promoteBacklog(ctx, pool, prov, cfg, 0, time.Now())
 	if err != nil {
 		t.Fatalf("promoteBacklog override: %v", err)
@@ -589,17 +596,62 @@ func TestPromoteBacklog_LegPathHoldOverride(t *testing.T) {
 	}
 }
 
-// TestBacklogSpecReady pins the readiness gate: a title-only card is not
-// admissible; a real description is.
+// TestBacklogSpecReady pins the engine-owned readiness gate: all three
+// sections plus the script-parity character floor are required (MAQ-482).
 func TestBacklogSpecReady(t *testing.T) {
-	if BacklogSpecReady(Issue{Description: "   "}) {
-		t.Error("empty description accepted")
+	valid := Issue{Key: "MAQ-1", Description: validBacklogDescription("ready")}
+	if err := ValidateBacklogIssue(valid); err != nil {
+		t.Fatalf("ready spec rejected: %v", err)
 	}
-	if BacklogSpecReady(Issue{Description: "TBD"}) {
-		t.Error("placeholder description accepted")
+	if !BacklogSpecReady(valid) {
+		t.Error("boolean readiness disagrees with the validator")
 	}
-	if !BacklogSpecReady(Issue{Description: "## Acceptance\n- the thing works"}) {
-		t.Error("ready spec rejected")
+
+	for _, tc := range []struct {
+		name string
+		desc string
+	}{
+		{"empty", "   "},
+		{"placeholder", "TBD"},
+		{"short with all sections", "## Problem\nx\n## Acceptance criteria\ny\n## Out of scope\nz"},
+		{"missing problem", strings.Replace(valid.Description, "## Problem", "## Context", 1)},
+		{"missing acceptance criteria", strings.Replace(valid.Description, "## Acceptance criteria", "## Notes", 1)},
+		{"missing out of scope", strings.Replace(valid.Description, "## Out of scope", "## Follow-ups", 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := ValidateBacklogIssue(Issue{Key: "MAQ-2", Description: tc.desc}); err == nil {
+				t.Fatalf("unready spec accepted: %q", tc.desc)
+			}
+		})
+	}
+}
+
+// TestPromoteBacklog_NotRunnableHold distinguishes a board full of unfit
+// Backlog cards from genuine starvation (MAQ-482 AC3).
+func TestPromoteBacklog_NotRunnableHold(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	cfg := promoteCfg()
+	prov := &fakeTickets{backlog: []Issue{
+		backlogIssue(90, 1, "title only"),
+		backlogIssue(91, 2, "## Problem\nshort\n## Acceptance criteria\nalso short\n## Out of scope\nshort"),
+	}}
+
+	res, err := promoteBacklog(ctx, pool, prov, cfg, 0, time.Now())
+	if err != nil {
+		t.Fatalf("promoteBacklog: %v", err)
+	}
+	if res.Promoted != 0 || res.Candidates != 0 {
+		t.Fatalf("result = %+v, want no promotions and no runnable candidates", res)
+	}
+	if res.HoldReason != PromoteHoldNotRunnable {
+		t.Fatalf("hold = %q, want %q (not-runnable must not read as starvation)", res.HoldReason, PromoteHoldNotRunnable)
+	}
+
+	recordPromotionTick(ctx, pool, res)
+	_, _, _, hold := promotionHeartbeat(t, pool)
+	if hold != PromoteHoldNotRunnable {
+		t.Fatalf("heartbeat hold = %q, want %q", hold, PromoteHoldNotRunnable)
 	}
 }
 
