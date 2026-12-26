@@ -30,7 +30,7 @@ token with `dashboard:read` / `dashboard:act` scopes (minted in MAQ-87).
 | `GET /readyz` | none | readiness probe |
 | `POST /api/auth/login` | none (rate-limited) | verify operator password, set stateless signed cookie |
 | `POST /api/auth/logout` | none | clear cookie |
-| `GET /api/auth/session` | cookie | `{username}` or 401 |
+| `GET /api/auth/session` | cookie | `{username, expires_at}` or 401 |
 | everything else | operator cookie | reverse proxy to `ROUTER_UPSTREAM_URL`, `Authorization: Bearer <router mqn_>` |
 
 The proxy strips incoming `Cookie` / `Authorization` before forwarding and
@@ -53,7 +53,7 @@ endpoint on the router and no WriteTimeout on its HTTP server.
 | `ROUTER_AUTH_MODE` | `password` | `password`, `identity`, or `none`. `identity` is the MAQ-383 membership path: it uses the same signed session gate and forwards the verified username upstream as a signed `X-Maquinista-Identity`; password stays the credential fallback |
 | `ROUTER_OPERATORS` / `ROUTER_OPERATORS_FILE` | — | JSON array (or one object) of `{username,salt,hash,iter}` |
 | `ROUTER_OPERATOR_USERNAME`, `_SALT`, `_PASSWORD_HASH`, `_ITER`, `_PASSWORD` | — | single-operator fallback |
-| `ROUTER_SESSION_SECRET` | random per process | HMAC key for session cookies; set for replicas |
+| `ROUTER_SESSION_SECRET` | random per process | HMAC key for session cookies; set for a stable key across restarts |
 | `ROUTER_IDENTITY_SECRET` | — | Shared HMAC key for signing `X-Maquinista-Identity`; must match the gateway's `MAQUINISTA_GATEWAY_IDENTITY_SECRET`; required in `identity` mode |
 | `ROUTER_COOKIE_SECURE` | `true` | Secure cookie flag |
 | `ROUTER_RATE_LIMIT_PER_MIN` | `600` | general requests per IP |

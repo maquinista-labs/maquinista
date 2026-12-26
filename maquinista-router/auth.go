@@ -2,8 +2,12 @@
 //
 // The password flow is the dashboard's existing one (PBKDF2-SHA256 over the
 // operator_credentials hash/salt/iter), but the router cannot read Postgres.
-// Credentials arrive as a mounted secret instead. Sessions are stateless,
-// HMAC-signed cookies: no DB writes, no per-replica session table.
+// Credentials arrive as a mounted secret instead. Sessions are HMAC-signed
+// cookies: no DB writes, no session table. Logout records the token hash in a
+// process-local revoked set until its expiry so replaying a logged-out cookie
+// is rejected. That guarantee depends on the router running one pod at a time
+// (deploy/deployment.yaml); a multi-replica deployment would need a shared
+// revocation store.
 package main
 
 import (
@@ -17,6 +21,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -108,16 +113,25 @@ func verifyPassword(op Operator, password string) bool {
 	return subtle.ConstantTimeCompare(derived, expected) == 1
 }
 
-// SessionManager mints and verifies signed cookies without server state.
+// SessionManager mints and verifies signed cookies. It keeps only a small
+// in-memory denylist of logged-out token hashes (until their original expiry);
+// no session rows and no database access.
 type SessionManager struct {
-	key []byte
-	ttl time.Duration
-	now func() time.Time
+	key     []byte
+	ttl     time.Duration
+	now     func() time.Time
+	mu      sync.Mutex
+	revoked map[string]time.Time
 }
 
 func NewSessionManager(secret string, ttl time.Duration) *SessionManager {
 	sum := sha256.Sum256([]byte(secret))
-	return &SessionManager{key: sum[:], ttl: ttl, now: time.Now}
+	return &SessionManager{
+		key:     sum[:],
+		ttl:     ttl,
+		now:     time.Now,
+		revoked: make(map[string]time.Time),
+	}
 }
 
 type sessionPayload struct {
@@ -147,29 +161,84 @@ func (m *SessionManager) Mint(username string) (string, error) {
 }
 
 func (m *SessionManager) Verify(token string) (string, bool) {
+	username, _, ok := m.VerifyWithExpiry(token)
+	return username, ok
+}
+
+// verifyPayload checks the token's signature, shape, and expiry. It does not
+// consult the revoked set, so Revoke can still identify a token it is about
+// to invalidate.
+func (m *SessionManager) verifyPayload(token string) (sessionPayload, bool) {
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 || parts[0] != sessionTokenPrefix {
-		return "", false
+		return sessionPayload{}, false
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
-		return "", false
+		return sessionPayload{}, false
 	}
 	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
 	if err != nil {
-		return "", false
+		return sessionPayload{}, false
 	}
 	if !hmac.Equal(sig, m.sign(raw)) {
-		return "", false
+		return sessionPayload{}, false
 	}
 	var p sessionPayload
 	if err := json.Unmarshal(raw, &p); err != nil {
-		return "", false
+		return sessionPayload{}, false
 	}
 	if p.Username == "" || p.Expires <= m.now().Unix() {
-		return "", false
+		return sessionPayload{}, false
 	}
-	return p.Username, true
+	return p, true
+}
+
+// VerifyWithExpiry is Verify plus the session's expiry, so the session
+// endpoint can report when the stateless cookie stops being accepted.
+func (m *SessionManager) VerifyWithExpiry(token string) (string, time.Time, bool) {
+	p, ok := m.verifyPayload(token)
+	if !ok {
+		return "", time.Time{}, false
+	}
+	m.mu.Lock()
+	_, revoked := m.revoked[revocationKey(token)]
+	m.mu.Unlock()
+	if revoked {
+		return "", time.Time{}, false
+	}
+	return p.Username, time.Unix(p.Expires, 0), true
+}
+
+// Revoke invalidates a signed token until its own expiry. Logout calls this
+// before clearing the cookie so a copied cookie cannot keep authenticating.
+// The denylist is keyed by the token hash, so tokens minted before the nonce
+// claim existed are revoked too.
+func (m *SessionManager) Revoke(token string) bool {
+	p, ok := m.verifyPayload(token)
+	if !ok {
+		return false
+	}
+	expires := time.Unix(p.Expires, 0)
+	now := m.now()
+	m.mu.Lock()
+	if m.revoked == nil {
+		m.revoked = make(map[string]time.Time)
+	}
+	for key, exp := range m.revoked {
+		if !exp.After(now) {
+			delete(m.revoked, key)
+		}
+	}
+	m.revoked[revocationKey(token)] = expires
+	m.mu.Unlock()
+	return true
+}
+
+// revocationKey identifies a session token without storing the token itself.
+func revocationKey(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hexEncode(sum[:])
 }
 
 func (m *SessionManager) sign(raw []byte) []byte {
@@ -179,11 +248,16 @@ func (m *SessionManager) sign(raw []byte) []byte {
 }
 
 func (m *SessionManager) FromRequest(r *http.Request) (string, bool) {
+	username, _, ok := m.FromRequestWithExpiry(r)
+	return username, ok
+}
+
+func (m *SessionManager) FromRequestWithExpiry(r *http.Request) (string, time.Time, bool) {
 	c, err := r.Cookie(sessionCookieName)
 	if err != nil || c.Value == "" {
-		return "", false
+		return "", time.Time{}, false
 	}
-	return m.Verify(c.Value)
+	return m.VerifyWithExpiry(c.Value)
 }
 
 func (m *SessionManager) SetCookie(w http.ResponseWriter, token string, secure bool) {

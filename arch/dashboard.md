@@ -36,6 +36,13 @@ maquinista-ui (Next.js)          maquinista-router (operator cookie)
 `maquinista-ui/deploy/README.md` owns the build/rollout/gate procedure;
 [router.md](router.md) owns the router edge.
 
+In `password`/`telegram` auth modes the sticky header carries an account chip
+(identity from `GET /api/auth/session`) whose menu opens `/settings` and posts
+`POST /api/auth/logout` before landing on `/auth`. Auth mode `none` renders no
+account UI. `/settings` reports the auth mode, signed-in identity, and cookie
+expiry; theme remains the only client-side preference, and gateway token
+management stays on `maquinista gateway token`.
+
 ## Key API routes
 
 > Every route below is mirrored by a gateway endpoint (`dashboard:read` /

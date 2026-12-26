@@ -91,3 +91,14 @@ test.describe("dashboard shell", () => {
     expect(typeof body.pid).toBe("number");
   });
 });
+
+test.describe("settings", () => {
+  test("account settings page renders the auth posture", async ({ page }) => {
+    await page.goto("/settings");
+    await expect(
+      page.getByRole("heading", { name: "Settings" }),
+    ).toBeVisible();
+    await expect(page.getByTestId("settings-auth-mode")).toContainText("none");
+    await expect(page.getByTestId("settings-appearance")).toBeVisible();
+  });
+});

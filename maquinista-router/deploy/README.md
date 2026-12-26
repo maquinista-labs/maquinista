@@ -1,9 +1,14 @@
 # Deploy maquinista-router on brisakube
 
 Implements ADR-0020 Fase 1 / ADR-0019 M1. The router is a stateless
-Deployment (2 replicas), a ClusterIP Service, and a traefik Ingress on the
-interim sslip.io hostname. It reaches the engine-side gateway through the
-Cloudflare tunnel; only the gateway touches Postgres.
+Deployment (exactly 1 replica, `Recreate` rollouts), a ClusterIP Service, and
+a traefik Ingress on the interim sslip.io hostname. It reaches the engine-side
+gateway through the Cloudflare tunnel; only the gateway touches Postgres.
+
+The single-replica constraint is deliberate: logout revocation is an in-memory
+denylist, so a second pod (or a rolling-update surge pod) could still accept a
+cookie that another pod has revoked. Scaling out requires a shared revocation
+store first.
 
 ## 0. Engine-side tunnel
 
@@ -121,4 +126,4 @@ curl -sS http://127.0.0.1:8080/readyz
 
 `ROUTER_AUTH_MODE=password` requires `ROUTER_OPERATORS` (or the single
 `ROUTER_OPERATOR_USERNAME` + `ROUTER_OPERATOR_PASSWORD_HASH` + salt set), and
-`ROUTER_SESSION_SECRET` for a stable multi-replica session key.
+`ROUTER_SESSION_SECRET` for a stable session key across router restarts.
