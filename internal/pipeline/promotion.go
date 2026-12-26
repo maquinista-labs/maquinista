@@ -33,6 +33,10 @@ const (
 	defaultPromoteIdleFill     = 30 * time.Minute
 	defaultPromoteAlarm        = 2 * time.Hour
 	defaultPromoteMaxLive      = 8
+	// defaultPromoteHoldAnnounce is the ADR-0023 24h convention applied to
+	// the leg-path hold: a persistent hold is re-announced, never silently
+	// renewed.
+	defaultPromoteHoldAnnounce = 24 * time.Hour
 
 	// TodoStateName is the board state intake claims (ADR-0005). Promotion
 	// is Backlog -> Todo; the task row is minted by the next claimReady tick.
@@ -49,6 +53,20 @@ const (
 	PromoteHoldNoCapacity   = "no_capacity"
 )
 
+// legPathParkCauses is the engine-native park-reason set the leg-path hold
+// reads. These are causes written by the motor's own freeze/egress/prompt
+// paths (task_context.cause), not words copied from a Linear card. A recent
+// p1/p2 Needs Human task carrying one of these means the spawn substrate —
+// prompt delivery, guest boot, the freeze watchdog, or upstream egress — is
+// unhealthy, so admitting more work would only feed the failure.
+var legPathParkCauses = []string{
+	CauseFirstTokenStall, // prompt submitted, guest never started
+	CausePromptParked,    // prompt text parked, submit never landed
+	CauseTrueFreeze,      // freeze watchdog retired a silent leg
+	CauseEgressLoss,      // upstream model egress lost
+	CauseLLMError,        // terminal model/provider error
+}
+
 // PromoteConfig is the MAQUINISTA_PROMOTE_* contract (ADR-0023). Zero values
 // are deliberately meaningful for BurstCap / IdleFill (no admission / idle
 // fill off); FromEnv supplies the documented defaults.
@@ -61,6 +79,10 @@ type PromoteConfig struct {
 	IdleFill     time.Duration
 	Alarm        time.Duration
 	MaxLive      int
+	// ForceLegPath is the explicit operator override for the engine-native
+	// leg-path hold (the script's --force equivalent). It is logged on every
+	// pass in which it bypasses a hold; it never disables the other holds.
+	ForceLegPath bool
 }
 
 // LegLister is the engine-native capacity source: the same live-leg
@@ -80,6 +102,7 @@ type PromoteResult struct {
 	Planned           int // dry-run decisions (never written)
 	FreeSlots         int
 	HoldReason        string
+	HoldOverridden    bool // leg-path hold detected and explicitly bypassed
 	IntakeEmptySince  *time.Time
 	NoCandidatesSince *time.Time
 }
@@ -96,6 +119,7 @@ func PromoteConfigFromEnv() PromoteConfig {
 		IdleFill:     promoteDurationEnvAllowZero("MAQUINISTA_PROMOTE_IDLE_FILL", defaultPromoteIdleFill),
 		Alarm:        promoteDurationEnvAllowZero("MAQUINISTA_PROMOTE_ALARM", defaultPromoteAlarm),
 		MaxLive:      promoteMaxLiveEnv(),
+		ForceLegPath: envTruthy("MAQUINISTA_PROMOTE_FORCE_LEG_PATH") || envTruthy("MAQUINISTA_PROMOTE_FORCE"),
 	}
 	return c
 }
@@ -225,16 +249,23 @@ func promoteBacklog(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider
 	}
 	res.FreeSlots = free
 
-	// The leg-path guard is the engine-side replacement for the external
-	// script's board scan: a recent high-priority Needs Human card that names
-	// a broken leg path means the spawn substrate is unhealthy, so admitting
-	// more work would only feed the failure.
-	held, err := legPathHold(ctx, pool)
+	// The leg-path guard reads the motor's own park ledger (task_context
+	// causes written by the freeze/egress/prompt paths), never Linear prose.
+	// A recent p1/p2 Needs Human task parked by one of those paths means the
+	// spawn substrate is unhealthy, so admitting more work would only feed
+	// the failure. The hold clears automatically when the parked task leaves
+	// Needs Human; the explicit env override is logged, never silent.
+	evidence, err := legPathHoldEvidence(ctx, pool)
 	if err != nil {
 		log.Printf("pipeline: promotion: leg-path hold probe: %v", err)
-	} else if held {
+	} else if evidence.Held {
 		res.HoldReason = PromoteHoldLegPath
-		return res, nil
+		if !p.ForceLegPath {
+			return res, nil
+		}
+		res.HoldOverridden = true
+		res.HoldReason = ""
+		log.Printf("pipeline: promotion: leg-path hold OVERRIDDEN by MAQUINISTA_PROMOTE_FORCE_LEG_PATH — %s", evidence.summary())
 	}
 
 	// Cost guard (ADR-0023 Layer 1.4): claim first, refill later. A tick with
@@ -538,36 +569,120 @@ func admissionInflight(ctx context.Context, pool *pgxpool.Pool) (int, error) {
 	return inflight, nil
 }
 
-// legPathHold is the engine-native form of the external promoter's rule: a
-// recent p1/p2 Needs Human card whose text names a broken leg path means the
-// spawn substrate is the problem — hold admission until a human clears it.
-// The priority is the BOARD priority captured at claim time: tasks.priority
-// is the engine queue class (DefaultClaimPriority=5 for ordinary claims,
-// HealTaskPriority=7 for heal work) and therefore can never identify a p1/p2
-// card. Older rows without board_priority fall back to tasks.priority.
+// LegPathHoldEvidence is the engine-native explanation for a leg-path hold:
+// the parked task ids/keys and the motor causes that made them evidence.
+// The hold DECISION never reads title/body prose; keys are carried only for
+// the human notification.
+type LegPathHoldEvidence struct {
+	Held    bool
+	TaskIDs []string
+	Keys    []string
+	Causes  []string
+}
+
+func (e LegPathHoldEvidence) summary() string {
+	if !e.Held {
+		return "no leg-path evidence"
+	}
+	parts := make([]string, 0, len(e.TaskIDs))
+	for i, id := range e.TaskIDs {
+		key := id
+		if i < len(e.Keys) && e.Keys[i] != "" {
+			key = e.Keys[i]
+		}
+		cause := "leg-path"
+		if i < len(e.Causes) && e.Causes[i] != "" {
+			cause = e.Causes[i]
+		}
+		parts = append(parts, key+" ("+cause+")")
+	}
+	return "parked Needs Human: " + strings.Join(parts, ", ")
+}
+
+// legPathHoldSQL is the engine-native leg-path predicate. It joins the tasks
+// parked in Needs Human against the motor's own park ledger:
+//
+//   - task_context.cause written by the freeze watchdog / egress / prompt
+//     drive (legPathParkCauses), or
+//   - metadata stop_reason=infra (an explicit infrastructure stop), or
+//   - a dispatch-liveness marker / watchdog verdict the engine itself wrote,
+//   - an open doctor "stalled without artifact" card for the same task.
+//
+// It deliberately never matches titles or bodies: those are the board's
+// prose, the exact reconstruction ADR-0023 removes from admission. The
+// board priority is still read from the claim-time metadata because
+// tasks.priority is the engine queue class, not the Linear priority.
+const legPathHoldSQL = `
+WITH parked AS (
+    SELECT t.id, t.status_since,
+           COALESCE(t.metadata->>'issue_key', '') AS issue_key,
+           COALESCE(t.metadata->>'infra_cause', '') AS infra_cause,
+           COALESCE(t.metadata->>'stop_reason', '') AS stop_reason,
+           COALESCE((
+             SELECT oc.kind FROM operator_cards oc
+             WHERE oc.task_id = t.id AND oc.status = 'open'
+               AND oc.kind = 'doctor_stalled_no_artifact'
+               AND oc.created_at > NOW() - INTERVAL '24 hours'
+             ORDER BY oc.created_at DESC, oc.id DESC LIMIT 1), '') AS doctor_kind,
+           COALESCE((
+             SELECT tc.cause FROM task_context tc
+             WHERE tc.task_id = t.id AND tc.kind = 'observation' AND tc.cause IS NOT NULL
+             ORDER BY tc.created_at DESC, tc.id DESC LIMIT 1), '') AS cause,
+           COALESCE((
+             SELECT tc.content FROM task_context tc
+             WHERE tc.task_id = t.id
+               AND tc.created_at > NOW() - INTERVAL '24 hours'
+               AND (tc.cause = ANY($1) OR tc.kind = 'liveness' OR tc.content LIKE 'watchdog:%')
+             ORDER BY tc.created_at DESC, tc.id DESC LIMIT 1), '') AS evidence
+    FROM tasks t
+    WHERE t.status = 'pending_approval'
+      AND t.status_since > NOW() - INTERVAL '24 hours'
+      AND (CASE WHEN t.metadata ? 'board_priority'
+                THEN (t.metadata->>'board_priority')::int
+                ELSE t.priority END) IN (1, 2)
+)
+SELECT id, issue_key, cause,
+       COALESCE(NULLIF(infra_cause, ''), NULLIF(doctor_kind, ''), stop_reason)
+FROM parked
+WHERE cause = ANY($1)
+   OR infra_cause = ANY($1)
+   OR stop_reason = 'infra'
+   OR doctor_kind <> ''
+   OR evidence <> ''
+ORDER BY status_since DESC, id
+LIMIT 20`
+
+// legPathHoldEvidence reads the native evidence behind the hold. The SQL
+// only selects tasks that are STILL in Needs Human, so leaving the state
+// clears the hold automatically on the next pass.
+func legPathHoldEvidence(ctx context.Context, pool *pgxpool.Pool) (LegPathHoldEvidence, error) {
+	rows, err := pool.Query(ctx, legPathHoldSQL, legPathParkCauses)
+	if err != nil {
+		return LegPathHoldEvidence{}, err
+	}
+	defer rows.Close()
+	var ev LegPathHoldEvidence
+	for rows.Next() {
+		var id, key, cause, fallback string
+		if err := rows.Scan(&id, &key, &cause, &fallback); err != nil {
+			return LegPathHoldEvidence{}, err
+		}
+		if cause == "" {
+			cause = fallback
+		}
+		ev.Held = true
+		ev.TaskIDs = append(ev.TaskIDs, id)
+		ev.Keys = append(ev.Keys, key)
+		ev.Causes = append(ev.Causes, cause)
+	}
+	return ev, rows.Err()
+}
+
+// legPathHold is kept as the boolean façade used by callers/tests that only
+// need the decision; legPathHoldEvidence carries the explanation.
 func legPathHold(ctx context.Context, pool *pgxpool.Pool) (bool, error) {
-	var held bool
-	err := pool.QueryRow(ctx, `
-		SELECT EXISTS (
-			SELECT 1 FROM tasks t
-			WHERE t.status = 'pending_approval'
-			  AND (CASE WHEN t.metadata ? 'board_priority'
-			            THEN (t.metadata->>'board_priority')::int
-			            ELSE t.priority END) IN (1, 2)
-			  AND t.status_since > NOW() - INTERVAL '24 hours'
-			  AND (
-			        t.title ILIKE '%leg path%' OR t.body ILIKE '%leg path%'
-			     OR t.title ILIKE '%leg-path%' OR t.body ILIKE '%leg-path%'
-			     OR COALESCE(t.metadata->>'stop_reason', '') = 'infra'
-			     OR EXISTS (
-			          SELECT 1 FROM task_context tc
-			          WHERE tc.task_id = t.id
-			            AND tc.created_at > NOW() - INTERVAL '24 hours'
-			            AND (tc.content ILIKE '%leg path%' OR tc.content ILIKE '%leg-path%')
-			        )
-			  )
-		)`).Scan(&held)
-	return held, err
+	ev, err := legPathHoldEvidence(ctx, pool)
+	return ev.Held, err
 }
 
 // recordPromotionTick writes the pass counters and maintains the two episode
@@ -625,5 +740,75 @@ func promoteStarvationPass(ctx context.Context, pool *pgxpool.Pool, alarm time.D
 	Notifyf(ctx, pool,
 		"🆘 Backlog promotion starved — no eligible p1/p2 `pipeline` card for over %s while %d sandbox slot(s) are free. Intake is idle because the board has nothing admissible, not because work is running. Triage a p1/p2 into Backlog (or lower `MAQUINISTA_PROMOTE_IDLE_FILL` if p3 work should fill).",
 		DurHuman(alarm), free)
+	return nil
+}
+
+// promoteHoldPass announces the engine-native leg-path hold. The hold itself
+// is decided (and enforced) by promoteBacklog; this pass is the human-visible
+// half ADR-0023 Layer 3 requires: a persistent hold is re-announced at most
+// once per 24h, never silently renewed, and the heartbeat carries the reason
+// as promote_hold_reason=leg_path_hold. The guarded UPDATE on
+// promote_hold_notified_at is the exactly-once-per-window claim, so bridge
+// replicas cannot double-post. Leaving Needs Human clears the hold
+// automatically on the next promoteBacklog pass; this pass records that the
+// episode ended and logs it.
+func promoteHoldPass(ctx context.Context, pool *pgxpool.Pool, cfg PromoteConfig) error {
+	ev, err := legPathHoldEvidence(ctx, pool)
+	if err != nil {
+		return err
+	}
+	if !ev.Held {
+		var cleared *time.Time
+		err := pool.QueryRow(ctx, `
+			UPDATE bridge_heartbeat
+			SET    promote_hold_since = NULL, updated_at = NOW()
+			WHERE  id = 1 AND promote_hold_since IS NOT NULL
+			RETURNING promote_hold_since`).Scan(&cleared)
+		switch {
+		case err == nil:
+			log.Printf("pipeline: promotion: leg-path hold cleared — no p1/p2 Needs Human task carries an engine leg-path park reason")
+		case errors.Is(err, pgx.ErrNoRows):
+			// no active episode (or no heartbeat row yet)
+		default:
+			return err
+		}
+		return nil
+	}
+
+	if cfg.ForceLegPath {
+		log.Printf("pipeline: promotion: leg-path hold OVERRIDDEN by MAQUINISTA_PROMOTE_FORCE_LEG_PATH — %s", ev.summary())
+		return nil
+	}
+
+	// Stamp the episode anchor if this is the first pass that saw it. The
+	// ON CONFLICT arm creates the singleton if promotion start has not yet
+	// written the row (tests and a deploy transition both reach this).
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO bridge_heartbeat (id, promote_hold_since, updated_at)
+		VALUES (1, NOW(), NOW())
+		ON CONFLICT (id) DO UPDATE
+		SET promote_hold_since = COALESCE(bridge_heartbeat.promote_hold_since, NOW()),
+		    updated_at = NOW()`); err != nil {
+		return err
+	}
+
+	var since *time.Time
+	err = pool.QueryRow(ctx, `
+		UPDATE bridge_heartbeat
+		SET    promote_hold_notified_at = NOW(), updated_at = NOW()
+		WHERE  id = 1
+		  AND  (promote_hold_notified_at IS NULL
+		        OR promote_hold_notified_at <= NOW() - make_interval(secs => $1))
+		RETURNING promote_hold_since`, defaultPromoteHoldAnnounce.Seconds()).Scan(&since)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil // already announced inside the window
+		}
+		return err
+	}
+	log.Printf("pipeline: promotion: leg-path hold active since %v — %s; announced (24h window)", since, ev.summary())
+	Notifyf(ctx, pool,
+		"⏸ Backlog admission held — %d recent p1/p2 Needs Human task(s) were parked by the engine with a leg-path failure (%s). No Backlog card will be admitted until those cards leave Needs Human. This is engine-native evidence (freeze/egress/prompt park reasons), not board prose. The hold is re-announced at most once per 24h; explicit override: `MAQUINISTA_PROMOTE_FORCE_LEG_PATH=1` (logged).",
+		len(ev.TaskIDs), ev.summary())
 	return nil
 }

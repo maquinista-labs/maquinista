@@ -331,34 +331,173 @@ func TestPromoteBacklog_ClaimedWithoutLiveAgentIsInflight(t *testing.T) {
 // TestLegPathHold_UsesBoardPriority pins the ADR-0023 Layer 1.6 guard against
 // the real claim shape: a non-heal pipeline task is written at
 // DefaultClaimPriority (5), while the board priority that made it a p1/p2
-// Needs Human card lives in metadata.board_priority.
+// Needs Human card lives in metadata.board_priority. The hold evidence is an
+// engine-written park cause, never the card's prose.
 func TestLegPathHold_UsesBoardPriority(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
 
 	execOK(t, pool, `
 		INSERT INTO tasks (id, title, status, priority, metadata)
-		VALUES ('legpath-p1', 'spawn failed: broken leg path', 'pending_approval', 5,
+		VALUES ('legpath-p1', 'spawn failed', 'pending_approval', 5,
 		        '{"board_priority": 1}'::jsonb)`)
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, kind, content, cause)
+		VALUES ('legpath-p1', 'observation', 'first token never streamed', $1)`, CauseFirstTokenStall)
 	held, err := legPathHold(ctx, pool)
 	if err != nil {
 		t.Fatalf("legPathHold: %v", err)
 	}
 	if !held {
-		t.Fatal("board p1 leg-path card did not hold admission (engine priority 5 masked it)")
+		t.Fatal("board p1 native leg-path card did not hold admission (engine priority 5 masked it)")
 	}
 
 	execOK(t, pool, `DELETE FROM tasks WHERE id = 'legpath-p1'`)
 	execOK(t, pool, `
 		INSERT INTO tasks (id, title, status, priority, metadata)
-		VALUES ('legpath-p3', 'spawn failed: broken leg path', 'pending_approval', 1,
+		VALUES ('legpath-p3', 'spawn failed', 'pending_approval', 1,
 		        '{"board_priority": 3}'::jsonb)`)
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, kind, content, cause)
+		VALUES ('legpath-p3', 'observation', 'first token never streamed', $1)`, CauseFirstTokenStall)
 	held, err = legPathHold(ctx, pool)
 	if err != nil {
 		t.Fatalf("legPathHold p3: %v", err)
 	}
 	if held {
 		t.Fatal("board p3 leg-path card held admission (board priority must win over engine priority)")
+	}
+}
+
+// TestLegPathHold_ReadsNativeParkReasonNotBoardProse pins G4's observer
+// change: a Needs Human card whose Linear title/body says "broken leg path"
+// is NOT evidence. Only the motor's own park ledger is.
+func TestLegPathHold_ReadsNativeParkReasonNotBoardProse(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+
+	execOK(t, pool, `
+		INSERT INTO tasks (id, title, body, status, priority, metadata)
+		VALUES ('prose-only', 'broken leg path', 'the prompt was submitted but the leg path never started',
+		        'pending_approval', 5, '{"board_priority": 1}'::jsonb)`)
+	held, err := legPathHold(ctx, pool)
+	if err != nil {
+		t.Fatalf("legPathHold: %v", err)
+	}
+	if held {
+		t.Fatal("board prose alone held admission; G4 requires engine-native park evidence")
+	}
+
+	// A non-leg native park cause (reviewer request_changes at the round cap)
+	// is not a broken leg path either.
+	execOK(t, pool, `UPDATE tasks SET title = 'review cap' WHERE id = 'prose-only'`)
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, kind, content, cause)
+		VALUES ('prose-only', 'verdict', 'VERDICT: request_changes', 'round_cap')`)
+	held, err = legPathHold(ctx, pool)
+	if err != nil {
+		t.Fatalf("legPathHold non-leg cause: %v", err)
+	}
+	if held {
+		t.Fatal("a non-leg park cause held admission")
+	}
+
+	// The engine's freeze/egress/prompt cause does hold.
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, kind, content, cause)
+		VALUES ('prose-only', 'observation', 'guest never started', $1)`, CauseFirstTokenStall)
+	held, err = legPathHold(ctx, pool)
+	if err != nil {
+		t.Fatalf("legPathHold native cause: %v", err)
+	}
+	if !held {
+		t.Fatal("engine-native first_token_stall park did not hold admission")
+	}
+
+	// Leaving Needs Human clears the hold automatically on the next pass.
+	execOK(t, pool, `UPDATE tasks SET status = 'ready' WHERE id = 'prose-only'`)
+	held, err = legPathHold(ctx, pool)
+	if err != nil {
+		t.Fatalf("legPathHold cleared: %v", err)
+	}
+	if held {
+		t.Fatal("hold survived the parked task leaving Needs Human")
+	}
+}
+
+// TestPromoteHoldPass_AnnouncesOncePer24h: the hold is never silent, but a
+// persistent hold re-announces only after the 24h window.
+func TestPromoteHoldPass_AnnouncesOncePer24h(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+
+	execOK(t, pool, `
+		INSERT INTO tasks (id, title, status, priority, metadata)
+		VALUES ('hold-note', 'spawn failed', 'pending_approval', 5, '{"board_priority": 2}'::jsonb)`)
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, kind, content, cause)
+		VALUES ('hold-note', 'observation', 'upstream egress lost', $1)`, CauseEgressLoss)
+
+	cfg := promoteCfg()
+	if err := promoteHoldPass(ctx, pool, cfg.Promote); err != nil {
+		t.Fatalf("first hold pass: %v", err)
+	}
+	notes := outboxPipelineNotes(t, pool)
+	if len(notes) != 1 || !strings.Contains(notes[0], "leg-path") || !strings.Contains(notes[0], "egress_loss") {
+		t.Fatalf("want one leg-path hold note naming the native cause, got %v", notes)
+	}
+	if err := promoteHoldPass(ctx, pool, cfg.Promote); err != nil {
+		t.Fatalf("second hold pass: %v", err)
+	}
+	if n := len(outboxPipelineNotes(t, pool)); n != 1 {
+		t.Fatalf("same 24h window fired again, notes = %d", n)
+	}
+
+	// Age the announcement past the window: the persistent hold speaks again.
+	execOK(t, pool, `UPDATE bridge_heartbeat SET promote_hold_notified_at = NOW() - INTERVAL '25 hours' WHERE id = 1`)
+	if err := promoteHoldPass(ctx, pool, cfg.Promote); err != nil {
+		t.Fatalf("third hold pass: %v", err)
+	}
+	if n := len(outboxPipelineNotes(t, pool)); n != 2 {
+		t.Fatalf("hold was silent after the 24h window, notes = %d", n)
+	}
+
+	// Clearing the parked card clears the hold anchor.
+	execOK(t, pool, `UPDATE tasks SET status = 'ready' WHERE id = 'hold-note'`)
+	if err := promoteHoldPass(ctx, pool, cfg.Promote); err != nil {
+		t.Fatalf("clear pass: %v", err)
+	}
+	var since *time.Time
+	if err := pool.QueryRow(ctx, `SELECT promote_hold_since FROM bridge_heartbeat WHERE id = 1`).Scan(&since); err != nil {
+		t.Fatalf("read hold since: %v", err)
+	}
+	if since != nil {
+		t.Fatalf("promote_hold_since = %v after clear, want NULL", since)
+	}
+}
+
+// TestPromoteBacklog_LegPathHoldOverride: the explicit --force equivalent
+// bypasses the hold, reports it, and admits the candidate.
+func TestPromoteBacklog_LegPathHoldOverride(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+
+	execOK(t, pool, `
+		INSERT INTO tasks (id, title, status, priority, metadata)
+		VALUES ('hold-force', 'spawn failed', 'pending_approval', 5, '{"board_priority": 1}'::jsonb)`)
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, kind, content, cause)
+		VALUES ('hold-force', 'observation', 'prompt parked', $1)`, CausePromptParked)
+
+	cfg := promoteCfg()
+	cfg.Promote.ForceLegPath = true
+	prov := &fakeTickets{backlog: []Issue{backlogIssue(90, 1, "ready")}}
+	res, err := promoteBacklog(ctx, pool, prov, cfg, 0, time.Now())
+	if err != nil {
+		t.Fatalf("promoteBacklog override: %v", err)
+	}
+	if !res.HoldOverridden || res.Promoted != 1 {
+		t.Fatalf("result = %+v, want hold_overridden=true promoted=1", res)
 	}
 }
 
@@ -431,6 +570,7 @@ func TestPromoteConfigFromEnv(t *testing.T) {
 		"MAQUINISTA_PROMOTE", "MAQUINISTA_PROMOTE_INTERVAL", "MAQUINISTA_PROMOTE_BURST_CAP",
 		"MAQUINISTA_PROMOTE_REPEAT_WINDOW", "MAQUINISTA_PROMOTE_DRY_RUN",
 		"MAQUINISTA_PROMOTE_IDLE_FILL", "MAQUINISTA_PROMOTE_ALARM",
+		"MAQUINISTA_PROMOTE_FORCE", "MAQUINISTA_PROMOTE_FORCE_LEG_PATH",
 		"SANDBOX_MAX_VMS", "MAQUINISTA_SANDBOX_MAX_LIVE_VMS",
 	} {
 		t.Setenv(k, "")
@@ -447,9 +587,10 @@ func TestPromoteConfigFromEnv(t *testing.T) {
 	t.Setenv("MAQUINISTA_PROMOTE", "on")
 	t.Setenv("MAQUINISTA_PROMOTE_INTERVAL", "5s")
 	t.Setenv("MAQUINISTA_PROMOTE_IDLE_FILL", "0")
+	t.Setenv("MAQUINISTA_PROMOTE_FORCE_LEG_PATH", "1")
 	t.Setenv("SANDBOX_MAX_VMS", "12")
 	c = PromoteConfigFromEnv()
-	if !c.Enabled || c.Interval != 30*time.Second || c.IdleFill != 0 || c.MaxLive != 12 {
-		t.Fatalf("override config = %+v, want on/30s/idle-off/max 12", c)
+	if !c.Enabled || c.Interval != 30*time.Second || c.IdleFill != 0 || c.MaxLive != 12 || !c.ForceLegPath {
+		t.Fatalf("override config = %+v, want on/30s/idle-off/max 12/force", c)
 	}
 }
