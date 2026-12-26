@@ -821,17 +821,21 @@ func legPathHold(ctx context.Context, pool *pgxpool.Pool) (bool, error) {
 	return ev.Held, err
 }
 
-// recordPromotionTick writes the pass counters and maintains the two episode
-// anchors. It is idempotent and safe before the first claim tick: the upsert
-// creates the singleton row if the poll-start insert has not landed yet.
+// recordPromotionTick writes the pass counters and maintains the episode
+// anchors (starvation plus the ADR-0033 chain-hold episodes). It is idempotent
+// and safe before the first claim tick: the upsert creates the singleton row
+// if the poll-start insert has not landed yet.
 func recordPromotionTick(ctx context.Context, pool *pgxpool.Pool, res PromoteResult) {
 	_, err := pool.Exec(ctx, `
 		INSERT INTO bridge_heartbeat
 			(id, promote_candidates, promote_promoted, promote_free_slots, promote_hold_reason,
 			 promote_intake_empty_since, promote_no_candidates_since,
 			 promote_blocked, promote_relations_unavailable, promote_blocker_canceled,
-			 promote_blocked_cycle, promote_blocked_unknown)
-		VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+			 promote_blocked_cycle, promote_blocked_unknown,
+			 promote_relations_unavailable_since, promote_blocked_cycle_since)
+		VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
+		        CASE WHEN $8::integer > 0 THEN NOW() END,
+		        CASE WHEN $10::integer > 0 THEN NOW() END)
 		ON CONFLICT (id) DO UPDATE
 		SET promote_candidates         = EXCLUDED.promote_candidates,
 		    promote_promoted           = EXCLUDED.promote_promoted,
@@ -844,6 +848,14 @@ func recordPromotionTick(ctx context.Context, pool *pgxpool.Pool, res PromoteRes
 		    promote_blocker_canceled    = EXCLUDED.promote_blocker_canceled,
 		    promote_blocked_cycle       = EXCLUDED.promote_blocked_cycle,
 		    promote_blocked_unknown     = EXCLUDED.promote_blocked_unknown,
+		    promote_relations_unavailable_since = CASE
+		        WHEN EXCLUDED.promote_relations_unavailable > 0
+		        THEN COALESCE(bridge_heartbeat.promote_relations_unavailable_since, NOW())
+		        ELSE NULL END,
+		    promote_blocked_cycle_since = CASE
+		        WHEN EXCLUDED.promote_blocked_cycle > 0
+		        THEN COALESCE(bridge_heartbeat.promote_blocked_cycle_since, NOW())
+		        ELSE NULL END,
 		    updated_at                 = NOW()`,
 		res.Candidates, res.Promoted, res.FreeSlots, res.HoldReason,
 		res.IntakeEmptySince, res.NoCandidatesSince,
@@ -958,5 +970,56 @@ func promoteHoldPass(ctx context.Context, pool *pgxpool.Pool, cfg PromoteConfig)
 	Notifyf(ctx, pool,
 		"⏸ Backlog admission held — %d recent p1/p2 Needs Human task(s) were parked by the engine with a leg-path failure (%s). No Backlog card will be admitted until those cards leave Needs Human. This is engine-native evidence (freeze/egress/prompt park reasons), not board prose. The hold is re-announced at most once per 24h; explicit override: `MAQUINISTA_PROMOTE_FORCE_LEG_PATH=1` (logged).",
 		len(ev.TaskIDs), ev.summary())
+	return nil
+}
+
+// promoteChainAlarmPass is the ADR-0033 D2.5/D2.6 alarm: an unreadable
+// relation graph and a blocker cycle each emit one Pipeline-topic note per
+// episode. The guarded UPDATE is the exactly-once claim; recordPromotionTick
+// maintains the episode anchors, and an anchor newer than the last alarm
+// re-arms after a recovery. Local logging stays in blockedVerdicts so every
+// held card remains diagnosable tick by tick.
+func promoteChainAlarmPass(ctx context.Context, pool *pgxpool.Pool) error {
+	var relations int
+	var relationsSince *time.Time
+	err := pool.QueryRow(ctx, `
+		UPDATE bridge_heartbeat
+		SET    promote_relations_alarm_at = NOW()
+		WHERE  id = 1
+		  AND  promote_relations_unavailable > 0
+		  AND  promote_relations_unavailable_since IS NOT NULL
+		  AND  (promote_relations_alarm_at IS NULL
+		        OR promote_relations_alarm_at < promote_relations_unavailable_since)
+		RETURNING promote_relations_unavailable, promote_relations_unavailable_since`).
+		Scan(&relations, &relationsSince)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	} else if err == nil {
+		log.Printf("pipeline: chain alarm: relation graph unavailable — %d issue(s) held since %v", relations, relationsSince)
+		Notifyf(ctx, pool,
+			"🆘 Backlog promotion cannot read chain edges — %d Backlog issue(s) held with `relations_unavailable` since %v. Nothing is promoted until the Linear relation read succeeds again. Chain order is authoritative: an unreadable graph is never treated as unblocked.",
+			relations, relationsSince)
+	}
+
+	var cycle int
+	var cycleSince *time.Time
+	err = pool.QueryRow(ctx, `
+		UPDATE bridge_heartbeat
+		SET    promote_cycle_alarm_at = NOW()
+		WHERE  id = 1
+		  AND  promote_blocked_cycle > 0
+		  AND  promote_blocked_cycle_since IS NOT NULL
+		  AND  (promote_cycle_alarm_at IS NULL
+		        OR promote_cycle_alarm_at < promote_blocked_cycle_since)
+		RETURNING promote_blocked_cycle, promote_blocked_cycle_since`).
+		Scan(&cycle, &cycleSince)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	} else if err == nil {
+		log.Printf("pipeline: chain alarm: blocker cycle — %d issue(s) held since %v", cycle, cycleSince)
+		Notifyf(ctx, pool,
+			"🔁 Backlog promotion blocked by a chain cycle — %d Backlog issue(s) held with `blocked_cycle` since %v. Remove or re-draw the `blocks` relations; a cycle never auto-promotes.",
+			cycle, cycleSince)
+	}
 	return nil
 }

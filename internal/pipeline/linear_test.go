@@ -502,32 +502,94 @@ func TestLinearProvider_TodoIssuesPaginates(t *testing.T) {
 
 // TestLinearProvider_BlockedBy pins the ADR-0033 relation read: only native
 // `blocks` inverse relations are predecessors, with their workflow state and
-// canonical Done verdict.
+// canonical Done verdict. A blocks edge whose issue is missing is preserved as
+// an unknown blocker instead of vanishing (the deleted-blocker hold).
 func TestLinearProvider_BlockedBy(t *testing.T) {
 	var cap captured
 	resp := `{"data": {"issue": {"inverseRelations": {"nodes": [
 		{"type": "blocks", "issue": {"id": "u-pred", "identifier": "MAQ-1", "state": {"name": "Done"}}},
 		{"type": "blocks", "issue": {"id": "u-open", "identifier": "MAQ-2", "state": {"name": "Backlog"}}},
-		{"type": "related", "issue": {"id": "u-rel", "identifier": "MAQ-3", "state": {"name": "Todo"}}}
-	]}}}}`
+		{"type": "related", "issue": {"id": "u-rel", "identifier": "MAQ-3", "state": {"name": "Todo"}}},
+		{"type": "blocks", "issue": null}
+	], "pageInfo": {"hasNextPage": false, "endCursor": ""}}}}}`
 	c := stubLinear(t, http.StatusOK, resp, &cap)
 	got, err := c.BlockedBy(context.Background(), []string{"u-child"})
 	if err != nil {
 		t.Fatalf("BlockedBy: %v", err)
 	}
-	for _, want := range []string{"inverseRelations", "type", "identifier", "state { name }"} {
+	for _, want := range []string{"inverseRelations", "pageInfo", "type", "identifier", "state { name }"} {
 		if !strings.Contains(cap.query, want) {
 			t.Errorf("query missing %s in: %s", want, cap.query)
 		}
 	}
 	blockers := got["u-child"]
-	if len(blockers) != 2 {
-		t.Fatalf("blockers = %+v, want only the two `blocks` relations", blockers)
+	if len(blockers) != 3 {
+		t.Fatalf("blockers = %+v, want the two readable `blocks` relations plus the missing one", blockers)
 	}
 	if blockers[0].Key != "MAQ-1" || !blockers[0].Done {
 		t.Errorf("blocker[0] = %+v, want MAQ-1 Done", blockers[0])
 	}
 	if blockers[1].Key != "MAQ-2" || blockers[1].Done {
 		t.Errorf("blocker[1] = %+v, want MAQ-2 not Done", blockers[1])
+	}
+	if blockers[2].Key != "unknown" || blockers[2].State != "" || blockers[2].Done {
+		t.Errorf("blocker[2] = %+v, want a missing blocker with unknown state", blockers[2])
+	}
+}
+
+// TestLinearProvider_BlockedByPaginates pins the fail-closed relation read: a
+// relation connection that reports another page is followed to completion, and
+// a truncated page that cannot advance the cursor is an error rather than a
+// partial (silently unblocked) graph.
+func TestLinearProvider_BlockedByPaginates(t *testing.T) {
+	var vars []map[string]any
+	var queries []string
+	page1 := `{"data": {"issue": {"inverseRelations": {"nodes": [
+		{"type": "blocks", "issue": {"id": "u-pred-1", "identifier": "MAQ-1", "state": {"name": "Done"}}}
+	], "pageInfo": {"hasNextPage": true, "endCursor": "rel-1"}}}}}`
+	page2 := `{"data": {"issue": {"inverseRelations": {"nodes": [
+		{"type": "blocks", "issue": {"id": "u-pred-2", "identifier": "MAQ-2", "state": {"name": "Backlog"}}}
+	], "pageInfo": {"hasNextPage": false, "endCursor": "rel-2"}}}}}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Query     string         `json:"query"`
+			Variables map[string]any `json:"variables"`
+		}
+		b, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(b, &body)
+		queries = append(queries, body.Query)
+		vars = append(vars, body.Variables)
+		w.Header().Set("Content-Type", "application/json")
+		if body.Variables["after"] == nil {
+			_, _ = w.Write([]byte(page1))
+			return
+		}
+		_, _ = w.Write([]byte(page2))
+	}))
+	t.Cleanup(srv.Close)
+
+	c := &LinearClient{HTTPClient: srv.Client(), APIURL: srv.URL, APIKey: "k"}
+	got, err := c.BlockedBy(context.Background(), []string{"u-child"})
+	if err != nil {
+		t.Fatalf("BlockedBy: %v", err)
+	}
+	if len(got["u-child"]) != 2 {
+		t.Fatalf("blockers = %+v, want both relation pages", got["u-child"])
+	}
+	if len(queries) != 2 {
+		t.Fatalf("requests = %d, want 2 relation pages", len(queries))
+	}
+	if !strings.Contains(queries[0], "after: $after") || !strings.Contains(queries[0], "pageInfo") {
+		t.Errorf("relation query must page and select pageInfo: %s", queries[0])
+	}
+	if vars[1]["after"] != "rel-1" {
+		t.Errorf("second page after = %v, want rel-1", vars[1]["after"])
+	}
+
+	// A page that claims another page but gives no cursor cannot be completed;
+	// the read fails closed instead of returning the truncated blocker set.
+	truncated := stubLinear(t, http.StatusOK, `{"data": {"issue": {"inverseRelations": {"nodes": [], "pageInfo": {"hasNextPage": true, "endCursor": ""}}}}}`, nil)
+	if _, err := truncated.BlockedBy(context.Background(), []string{"u-child"}); err == nil || !strings.Contains(err.Error(), "cursor") {
+		t.Fatalf("truncated relation page err = %v, want unusable-cursor error", err)
 	}
 }

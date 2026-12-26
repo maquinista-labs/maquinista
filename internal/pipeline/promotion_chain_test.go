@@ -6,6 +6,7 @@ package pipeline
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 )
@@ -221,6 +222,7 @@ func TestBlockedVerdicts_Reasons(t *testing.T) {
 		{"done", IssueBlocker{ID: "b2", Key: "MAQ-2", State: "Done", Done: true}, ""},
 		{"canceled", IssueBlocker{ID: "b3", Key: "MAQ-3", State: "Canceled"}, PromoteHoldBlockerCanceled},
 		{"unknown state", IssueBlocker{ID: "b4", Key: "MAQ-4", State: ""}, PromoteHoldBlockedUnknown},
+		{"deleted blocker", IssueBlocker{Key: "unknown"}, PromoteHoldBlockedUnknown},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -287,5 +289,84 @@ func TestClaimReady_BlockedCardStaysTodo(t *testing.T) {
 	}
 	if n != 0 {
 		t.Fatalf("blocked Todo card tasks = %d, want 0", n)
+	}
+}
+
+// TestPromoteChainAlarm_RelationsUnavailableExactlyOnce: an unreadable
+// relation graph is loud once per episode, silent while it persists, and
+// re-arms after a successful read and a fresh outage (ADR-0033 D2.5).
+func TestPromoteChainAlarm_RelationsUnavailableExactlyOnce(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+
+	recordPromotionTick(ctx, pool, PromoteResult{
+		RelationsUnavailable: 2,
+		HoldReason:           PromoteHoldRelationsUnavailable,
+	})
+	if err := promoteChainAlarmPass(ctx, pool); err != nil {
+		t.Fatalf("first relation alarm: %v", err)
+	}
+	notes := outboxPipelineNotes(t, pool)
+	if len(notes) != 1 || !strings.Contains(notes[0], "cannot read chain edges") || !strings.Contains(notes[0], "relations_unavailable") {
+		t.Fatalf("want one relation-unavailable note, got %v", notes)
+	}
+	if err := promoteChainAlarmPass(ctx, pool); err != nil {
+		t.Fatalf("second relation alarm: %v", err)
+	}
+	if n := len(outboxPipelineNotes(t, pool)); n != 1 {
+		t.Fatalf("same relation episode fired again, notes = %d", n)
+	}
+
+	// A successful read ends the episode; a later outage is a new one. Put the
+	// previous alarm in the past so the re-arm is deterministic.
+	recordPromotionTick(ctx, pool, PromoteResult{})
+	execOK(t, pool, `UPDATE bridge_heartbeat SET promote_relations_alarm_at = NOW() - INTERVAL '1 hour' WHERE id = 1`)
+	recordPromotionTick(ctx, pool, PromoteResult{
+		RelationsUnavailable: 1,
+		HoldReason:           PromoteHoldRelationsUnavailable,
+	})
+	if err := promoteChainAlarmPass(ctx, pool); err != nil {
+		t.Fatalf("fresh relation alarm: %v", err)
+	}
+	if n := len(outboxPipelineNotes(t, pool)); n != 2 {
+		t.Fatalf("fresh relation episode must fire once more, notes = %d", n)
+	}
+}
+
+// TestPromoteChainAlarm_CycleExactlyOnce: a blocker cycle notes once per
+// episode and re-arms only after the cycle clears (ADR-0033 D2.6).
+func TestPromoteChainAlarm_CycleExactlyOnce(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+
+	recordPromotionTick(ctx, pool, PromoteResult{
+		BlockedCycle: 2,
+		HoldReason:   PromoteHoldBlockedCycle,
+	})
+	if err := promoteChainAlarmPass(ctx, pool); err != nil {
+		t.Fatalf("first cycle alarm: %v", err)
+	}
+	notes := outboxPipelineNotes(t, pool)
+	if len(notes) != 1 || !strings.Contains(notes[0], "chain cycle") || !strings.Contains(notes[0], "blocked_cycle") {
+		t.Fatalf("want one cycle note, got %v", notes)
+	}
+	if err := promoteChainAlarmPass(ctx, pool); err != nil {
+		t.Fatalf("second cycle alarm: %v", err)
+	}
+	if n := len(outboxPipelineNotes(t, pool)); n != 1 {
+		t.Fatalf("same cycle episode fired again, notes = %d", n)
+	}
+
+	recordPromotionTick(ctx, pool, PromoteResult{})
+	execOK(t, pool, `UPDATE bridge_heartbeat SET promote_cycle_alarm_at = NOW() - INTERVAL '1 hour' WHERE id = 1`)
+	recordPromotionTick(ctx, pool, PromoteResult{
+		BlockedCycle: 3,
+		HoldReason:   PromoteHoldBlockedCycle,
+	})
+	if err := promoteChainAlarmPass(ctx, pool); err != nil {
+		t.Fatalf("fresh cycle alarm: %v", err)
+	}
+	if n := len(outboxPipelineNotes(t, pool)); n != 2 {
+		t.Fatalf("fresh cycle episode must fire once more, notes = %d", n)
 	}
 }

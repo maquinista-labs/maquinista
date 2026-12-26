@@ -214,11 +214,15 @@ of every otherwise-eligible card (`IssueRelations.BlockedBy`, Linear
 `inverseRelations` of type `blocks`) and drops any card whose blockers are not
 satisfied. A blocker is satisfied when the provider reports it `Done` **or**
 its mapped task is already `done` (local truth may lead the board mirror);
-`Canceled` does not satisfy, and missing/unknown states, cycles, or a failed
-relation read hold the card. The gate fails **closed**: `ErrUnsupported`, a
-transport/auth error, a partial graph, or a cycle promotes nothing and records
-the matching hold reason (`relations_unavailable`, `blocked_cycle`,
-`blocker_canceled`, `blocked_unknown`, `blocked`) with an explicit log line.
+`Canceled` does not satisfy, and missing/deleted blockers, unknown states,
+cycles, or a failed/partial relation read hold the card. The gate fails
+**closed**: `ErrUnsupported`, a transport/auth error, a partial graph, or a
+cycle promotes nothing and records the matching hold reason
+(`relations_unavailable`, `blocked_cycle`, `blocker_canceled`,
+`blocked_unknown`, `blocked`) with an explicit log line. An unreadable graph
+or a cycle also lands one Pipeline-topic note per episode (the guarded
+`promote_relations_alarm_at` / `promote_cycle_alarm_at` update is the
+claim); a clean pass clears the episode and a fresh hold re-arms.
 The successor enters the **same** pass's candidate set when its last blocker
 reaches Done: `claimReady` runs first in the tick, so worst case Done →
 next claim is two bridge ticks (promote, then claim), capacity permitting; a

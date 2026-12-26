@@ -534,6 +534,11 @@ func RunBridge(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider, cfg
 					if aerr := promoteStarvationPass(ctx, pool, cfg.Promote.Alarm); aerr != nil {
 						log.Printf("pipeline: promotion starvation pass: %v", aerr)
 					}
+					// ADR-0033 D2.5/D2.6: unreadable relation graphs and cycles
+					// are operator-actionable chain holds, one note per episode.
+					if aerr := promoteChainAlarmPass(ctx, pool); aerr != nil {
+						log.Printf("pipeline: chain hold alarm pass: %v", aerr)
+					}
 				}
 			}
 			nextPromote = tickStart.Add(cfg.Promote.effectiveInterval())

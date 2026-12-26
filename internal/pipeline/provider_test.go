@@ -119,6 +119,8 @@ func (f *fakeTickets) IssueArchived(ctx context.Context, issueID string) (bool, 
 
 func (f *fakeTickets) BoardIssues(ctx context.Context, teamID string) ([]OperatorIssue, error) {
 	return f.board, f.boardErr
+}
+
 func (f *fakeTickets) BlockedBy(ctx context.Context, issueIDs []string) (map[string][]IssueBlocker, error) {
 	if f.blockersErr != nil {
 		return nil, f.blockersErr
