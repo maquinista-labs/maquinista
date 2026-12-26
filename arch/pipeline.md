@@ -568,11 +568,16 @@ precision review.
 — done clean/refuse/bypass from both done sinks, each merge-gate leg's
 pass/reject/error, the routing outcome (`retry` when a rejection re-opens the
 task for a fixer, `park` at the round cap, `review` for a VG-4 note), and
-explicit VG-4 clears. The event commits with the guarded transition it
-describes (the merge leg pass events are best-effort after the already-pure
-scan). No daemon and no new state-machine edge: the counters ride the existing
-ledger. `maquinista verify evasion --days N` aggregates them into per-gate
-outcome counts and the ADR revisit rates — assertion removals, same-gate fixer
+explicit VG-4 clears. Events are written at the interaction they describe but
+are deliberately best-effort, not transactional with the state transition:
+merge-leg pass events follow the already-pure scan, a VG-4 clear is recorded
+when it resolves a note or when the merge actually proceeds over the D4 hit,
+the routing event (`retry`/`park`/`review`) runs after its transition commits,
+and the Go done pass/bypass event runs after the guarded done UPDATE commits
+(so a lost claim race or rolled-back transaction records nothing); the pane
+done route puts its pass event in the flipped CTE. No daemon and no new
+state-machine edge: the counters ride the existing ledger. `maquinista verify
+evasion --days N` aggregates them into per-gate outcome counts and the ADR revisit rates — assertion removals, same-gate fixer
 retries, and bypasses (VG-1 silent-success + VG-4 clears) — plus a per-task
 retry list that names cycling candidates.
 

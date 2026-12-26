@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/maquinista-labs/maquinista/internal/verification"
 )
 
 // Task represents a work unit.
@@ -520,7 +521,7 @@ func MarkDone(pool *pgxpool.Pool, taskID, agentID, summary string) error {
 	// release, no retire. The caller turns the typed refusal into the
 	// refused ack/nudge; the agent's round cap/freeze machinery is untouched.
 	ShadowDoneCheck(ctx, pool, taskID, agentID)
-	refusal, bypass := doneGateForClaim(ctx, pool, taskID, agentID)
+	refusal, verdict := doneGateForClaim(ctx, pool, taskID, agentID)
 	if refusal != nil {
 		return refusal
 	}
@@ -559,11 +560,11 @@ func MarkDone(pool *pgxpool.Pool, taskID, agentID, summary string) error {
 	// The done transition proceeds (pipeline tasks land in 'review', whose
 	// dispatch leg syncs the worktree to the PR head); the ledger records
 	// the silent success instead of a refusal/nudge.
-	if bypass != nil {
+	if verdict != nil && verdict.Verdict == verification.DoneBypassed {
 		if _, err = tx.Exec(ctx, `
 			INSERT INTO task_context (task_id, agent_id, kind, content)
 			VALUES ($1, $2, 'verdict', $3)
-		`, taskID, agentID, SilentSuccessNote(*bypass)); err != nil {
+		`, taskID, agentID, SilentSuccessNote(*verdict)); err != nil {
 			return fmt.Errorf("recording silent success: %w", err)
 		}
 	}
@@ -591,7 +592,16 @@ func MarkDone(pool *pgxpool.Pool, taskID, agentID, summary string) error {
 		return fmt.Errorf("retiring task agents: %w", err)
 	}
 
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	// ADR-0031 VG-5: the pass/bypass event describes a done transition that
+	// actually landed. It is best-effort after the commit, matching the pane
+	// script's flipped-CTE placement without letting telemetry abort the done.
+	if verdict != nil {
+		recordDoneGateEvent(ctx, pool, taskID, agentID, *verdict)
+	}
+	return nil
 }
 
 // TaskExecer is the Exec surface shared by *pgxpool.Pool and pgx.Tx, so a

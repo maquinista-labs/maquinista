@@ -87,8 +87,9 @@ func DoneVerdictForTask(ctx context.Context, pool *pgxpool.Pool, taskID string) 
 // doneGateForClaim evaluates D1 only when the done attempt targets the live
 // claim. A replay/stale envelope whose claim already moved must keep the
 // existing no-op semantics instead of being refused for a tree it no longer
-// owns. Returns the bypass verdict (for the silent-success ledger) when the
-// branch already carries the work.
+// owns. Returns the live verdict so MarkDone can write the pass/bypass event
+// after the guarded transition commits; a refusal has no transition, so its
+// event is recorded here.
 func doneGateForClaim(ctx context.Context, pool *pgxpool.Pool, taskID, agentID string) (*DoneRefusedError, *verification.DoneVerdict) {
 	var claimedBy *string
 	if err := pool.QueryRow(ctx, `
@@ -104,12 +105,12 @@ func doneGateForClaim(ctx context.Context, pool *pgxpool.Pool, taskID, agentID s
 	if !ok {
 		return nil, nil
 	}
-	// ADR-0031 VG-5: one per-task event per done-gate interaction. The
-	// shadow_done row below still carries the detailed evidence; this row is
-	// the compact counter the evasion report reads.
-	recordDoneGateEvent(ctx, pool, taskID, agentID, v)
 	switch v.Verdict {
 	case verification.DoneWouldRefuse:
+		// A refusal is a live gate interaction but leaves no transition: write
+		// its event here. Pass/bypass events wait for MarkDone's guarded UPDATE
+		// so a lost claim race or rolled-back tx cannot record a phantom event.
+		recordDoneGateEvent(ctx, pool, taskID, agentID, v)
 		if _, err := pool.Exec(ctx, `
 			INSERT INTO task_context (task_id, agent_id, kind, content)
 			VALUES ($1, $2, 'done_refused', $3)
@@ -117,16 +118,15 @@ func doneGateForClaim(ctx context.Context, pool *pgxpool.Pool, taskID, agentID s
 			log.Printf("verification: done refusal context %s: %v", taskID, err)
 		}
 		return &DoneRefusedError{Worktree: v.Worktree, DirtyFiles: v.DirtyFiles}, nil
-	case verification.DoneBypassed:
-		return nil, &v
 	default:
-		return nil, nil
+		return nil, &v
 	}
 }
 
 // recordDoneGateEvent appends the VG-5 gate_event row for a live done-gate
 // evaluation. Best-effort, like ShadowDoneCheck: instrumentation must never
-// turn a clean done into a refusal.
+// turn a clean done into a refusal, and a pass/bypass row is only written
+// after the guarded done transition has committed.
 func recordDoneGateEvent(ctx context.Context, pool *pgxpool.Pool, taskID, agentID string, v verification.DoneVerdict) {
 	ev := telemetry.Event{Gate: telemetry.GateDone, SHA: v.WorktreeHead}
 	switch {

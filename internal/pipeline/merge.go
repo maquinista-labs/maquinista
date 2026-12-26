@@ -917,6 +917,12 @@ func finishMergeGH(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfig, fan
 		if gateStep == assertionRemovalGateStep && assertionRemovalCleared(ctx, pool, taskID, gatedSHA) {
 			db.AddObservation(pool, taskID, "merger",
 				fmt.Sprintf("assertion-removal tripwire: removed witnesses on %s were explicitly cleared — merge may proceed.", shortSHA(gatedSHA)))
+			// VG-5: record the bypass when the clear actually lets a D4 hit
+			// through. A human approval made before the block exists clears the
+			// SHA without a removal note, so the clear-time recorder skipped it;
+			// this is the interaction that must appear in the report.
+			recordAssertionRemovalClearEvent(ctx, pool, taskID, "merger", gatedSHA,
+				"merge proceeded over an explicitly cleared assertion-removal hit")
 			log.Printf("pipeline: merge %s assertion-removal hit on %s explicitly cleared — proceeding", taskID, shortSHA(gatedSHA))
 		} else {
 			return parkGateFailure(ctx, pool, fan, taskID, entry, gateStep, gateCmd, gateOut)

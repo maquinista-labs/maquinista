@@ -263,16 +263,45 @@ func insertAssertionRemovalClear(ctx context.Context, pool *pgxpool.Pool, taskID
 	// let the commit through. A deduped insert (RowsAffected 0) is not a new
 	// interaction and records no extra event. A clear with no active removal
 	// note for this SHA resolves no finding (e.g. a routine human approval),
-	// so it must not inflate the VG-4 bypass counter.
+	// so it must not inflate the VG-4 bypass counter; the merge path records
+	// the bypass when that clear actually lets a D4 hit through.
 	if tag.RowsAffected() > 0 {
 		if _, nerr := latestAssertionRemovalNote(ctx, pool, taskID, sha); nerr == nil {
-			recordGateEvent(ctx, pool, taskID, actor, telemetry.Event{
-				Gate: assertionRemovalGateStep, Outcome: telemetry.OutcomeClear, SHA: sha,
-				Detail: reason,
-			})
+			recordAssertionRemovalClearEvent(ctx, pool, taskID, actor, sha, reason)
 		}
 	}
 	return nil
+}
+
+// recordAssertionRemovalClearEvent writes the VG-5 clear event once per
+// task/SHA, whether it is discovered at clear time (an active note exists) or
+// at merge time (a human approved before the D4 block existed). The clear
+// still has to let an actual D4 hit through to count as a bypass: a routine
+// approval records no event here.
+func recordAssertionRemovalClearEvent(ctx context.Context, pool *pgxpool.Pool, taskID, actor, sha, detail string) {
+	if strings.TrimSpace(sha) == "" {
+		return
+	}
+	var exists bool
+	if err := pool.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM task_context
+			WHERE task_id = $1 AND kind = 'gate_event'
+			  AND content LIKE '%"gate":"' || $2 || '"%'
+			  AND content LIKE '%"outcome":"' || $3 || '"%'
+			  AND content LIKE '%"sha":"' || $4 || '"%'
+		)
+	`, taskID, assertionRemovalGateStep, telemetry.OutcomeClear, sha).Scan(&exists); err != nil {
+		log.Printf("pipeline: assertion-removal clear event lookup %s: %v", taskID, err)
+		return
+	}
+	if exists {
+		return
+	}
+	recordGateEvent(ctx, pool, taskID, actor, telemetry.Event{
+		Gate: assertionRemovalGateStep, Outcome: telemetry.OutcomeClear, SHA: sha,
+		Detail: detail,
+	})
 }
 
 // recordReviewerAssertionRemovalClear records a reviewer's explicit approve
