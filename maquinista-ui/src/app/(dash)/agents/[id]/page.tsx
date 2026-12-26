@@ -49,10 +49,10 @@ export default async function AgentDetailPage(props: {
     <section
       data-testid="agent-detail-page"
       data-agent-id={id}
-      className="mx-auto max-w-screen-sm px-4 py-4"
+      className="mx-auto w-full max-w-screen-md px-4 py-4 sm:py-6 lg:max-w-4xl"
     >
       <header className="mb-3 flex flex-wrap items-center gap-2">
-        <h2 data-testid="agent-detail-title" className="text-xl font-semibold">
+        <h2 data-testid="agent-detail-title" className="text-title font-semibold sm:text-display">
           {agent ? displayName(agent) : id}
         </h2>
         {agent && (

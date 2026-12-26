@@ -54,7 +54,7 @@ export default async function TaskDetailPage(props: {
     <section
       data-testid="task-detail-page"
       data-task-id={id}
-      className="mx-auto max-w-screen-sm px-4 py-6"
+      className="mx-auto w-full max-w-screen-md px-4 py-4 sm:py-6 lg:max-w-4xl"
     >
       {error && (
         <p
@@ -68,7 +68,7 @@ export default async function TaskDetailPage(props: {
       {task && (
         <div className="flex flex-col gap-3">
           <header className="flex flex-wrap items-center gap-2">
-            <h2 data-testid="task-detail-title" className="text-xl font-semibold">
+            <h2 data-testid="task-detail-title" className="text-title font-semibold sm:text-display">
               {task.title || task.id}
             </h2>
             <Badge variant="secondary" className="font-mono">

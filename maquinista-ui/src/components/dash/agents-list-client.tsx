@@ -212,66 +212,86 @@ export function AgentsListClient({
           )}
         </form>
 
-        <div
-          role="group"
-          aria-label="Filter by state"
-          data-testid="agents-state-filters"
-          className="flex flex-wrap items-center gap-1"
-        >
-          <span className="mr-1 text-xs text-muted-foreground">State</span>
-          {AGENT_STATE_FILTERS.map((option) => (
-            <Button
-              key={option.value}
-              type="button"
-              size="xs"
-              variant={filters.state === option.value ? "secondary" : "outline"}
-              aria-pressed={filters.state === option.value}
-              onClick={() => toggleState(option.value)}
-            >
-              {option.label}
-            </Button>
-          ))}
-        </div>
-
-        <div
-          role="group"
-          aria-label="Filter by role"
-          data-testid="agents-role-filters"
-          className="flex flex-wrap items-center gap-1"
-        >
-          <span className="mr-1 text-xs text-muted-foreground">Role</span>
-          {AGENT_ROLE_FILTERS.map((option) => (
-            <Button
-              key={option.value}
-              type="button"
-              size="xs"
-              variant={filters.role === option.value ? "secondary" : "outline"}
-              aria-pressed={filters.role === option.value}
-              onClick={() => toggleRole(option.value)}
-            >
-              {option.label}
-            </Button>
-          ))}
-        </div>
-
-        {filters.task_status && (
-          <p
-            data-testid="agents-task-status-filter"
-            className="text-xs text-muted-foreground"
+        <div className="flex min-w-0 items-center">
+          <div
+            data-testid="agents-filter-rail"
+            className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto pb-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
           >
-            Task status: {filters.task_status.split("_").join(" ")}
-          </p>
-        )}
+            <div
+              role="group"
+              aria-label="Filter by state"
+              data-testid="agents-state-filters"
+              className="flex shrink-0 items-center gap-1"
+            >
+              <span className="mr-1 text-[11px] leading-none text-muted-foreground">
+                State
+              </span>
+              {AGENT_STATE_FILTERS.map((option) => (
+                <Button
+                  key={option.value}
+                  type="button"
+                  size="xs"
+                  variant={
+                    filters.state === option.value ? "secondary" : "outline"
+                  }
+                  aria-pressed={filters.state === option.value}
+                  onClick={() => toggleState(option.value)}
+                >
+                  {option.label}
+                </Button>
+              ))}
+            </div>
 
-        {defaultView && (
-          <p
-            data-testid="agents-default-view"
-            className="text-xs text-muted-foreground"
-          >
-            Last 7 days · non-stopped. Search or pick a state to include
-            terminated sessions.
-          </p>
-        )}
+            <span
+              aria-hidden
+              className="h-4 w-px shrink-0 bg-border/60"
+            />
+
+            <div
+              role="group"
+              aria-label="Filter by role"
+              data-testid="agents-role-filters"
+              className="flex shrink-0 items-center gap-1"
+            >
+              <span className="mr-1 text-[11px] leading-none text-muted-foreground">
+                Role
+              </span>
+              {AGENT_ROLE_FILTERS.map((option) => (
+                <Button
+                  key={option.value}
+                  type="button"
+                  size="xs"
+                  variant={
+                    filters.role === option.value ? "secondary" : "outline"
+                  }
+                  aria-pressed={filters.role === option.value}
+                  onClick={() => toggleRole(option.value)}
+                >
+                  {option.label}
+                </Button>
+              ))}
+            </div>
+
+            {filters.task_status && (
+              <span
+                data-testid="agents-task-status-filter"
+                className="shrink-0 whitespace-nowrap rounded-md border border-border/60 bg-muted/40 px-2 py-1 text-[11px] text-muted-foreground"
+              >
+                Task status: {filters.task_status.split("_").join(" ")}
+              </span>
+            )}
+
+            {defaultView && (
+              <span
+                data-testid="agents-default-view"
+                title="Last 7 days · non-stopped. Search or pick a state to include terminated sessions."
+                className="shrink-0 whitespace-nowrap text-[11px] text-muted-foreground"
+              >
+                Last 7 days · non-stopped
+              </span>
+            )}
+          </div>
+        </div>
       </div>
 
       <AgentStatusLegend />
@@ -305,7 +325,10 @@ export function AgentsListClient({
         </p>
       )}
 
-      <div data-testid="agents-list" className="flex flex-col gap-3">
+      <div
+        data-testid="agents-list"
+        className="grid gap-2 sm:gap-3 lg:grid-cols-2 lg:items-start"
+      >
         {shown.map((a) => (
           <AgentCard key={a.id} agent={a} />
         ))}

@@ -22,9 +22,9 @@ export default async function InboxPage() {
   }
 
   return (
-    <section className="mx-auto max-w-screen-sm px-4 py-6">
-      <h2 className="mb-1 text-xl font-semibold">Inbox</h2>
-      <p className="mb-4 text-sm text-muted-foreground">
+    <section className="mx-auto w-full max-w-screen-md px-4 py-4 sm:py-6 lg:max-w-4xl">
+      <h2 className="mb-1 text-title font-semibold sm:text-display">Inbox</h2>
+      <p className="mb-3 text-sm text-muted-foreground">
         External signals only — webhook and scheduled job triggers that are
         pending, in-flight, failed, or dead. Agent mail is counted on the
         Agents page.

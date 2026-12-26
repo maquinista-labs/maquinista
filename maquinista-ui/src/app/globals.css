@@ -29,6 +29,13 @@
       min-height: 2.75rem;
       min-width: 2.75rem;
     }
+    /* Inline chips keep a compact visual size; their component supplies a
+       padded ::before hit area that still reaches the 44 px touch target. */
+    button[data-compact-hit="true"],
+    [role="button"][data-compact-hit="true"] {
+      min-height: 0;
+      min-width: 0;
+    }
   }
 
   @media (prefers-reduced-motion: reduce) {

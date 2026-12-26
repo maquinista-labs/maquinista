@@ -52,7 +52,7 @@ export default async function DmPage(props: {
 
   if (!agent) {
     return (
-      <section className="mx-auto max-w-screen-md px-4 py-6">
+      <section className="mx-auto w-full max-w-screen-md px-4 py-4 sm:py-6 lg:max-w-5xl">
         <p
           data-testid="dm-error"
           className="rounded border border-destructive/60 bg-destructive/10 p-3 text-sm text-destructive"
@@ -64,7 +64,7 @@ export default async function DmPage(props: {
   }
 
   return (
-    <section className="mx-auto max-w-screen-md px-4 py-6">
+    <section className="mx-auto w-full max-w-screen-md px-4 py-4 sm:py-6 lg:max-w-5xl">
       <div className="grid gap-4 md:grid-cols-[210px_1fr]">
         <ChatDirectory channels={channels} agents={agents} />
         <DmChat agent={agent} />

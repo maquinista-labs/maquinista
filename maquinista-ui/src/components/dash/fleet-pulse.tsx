@@ -76,8 +76,8 @@ export function FleetPulse({ initial }: { initial?: FleetPulseCounts }) {
   ];
 
   return (
-    <div data-testid="fleet-pulse" className="mb-4 min-w-0">
-      <div className="grid grid-cols-3 gap-2 sm:grid-cols-6">
+    <div data-testid="fleet-pulse" className="mb-3 min-w-0">
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
         {tiles.map((t) => {
           const zero = t.count === 0;
           return (
@@ -91,20 +91,20 @@ export function FleetPulse({ initial }: { initial?: FleetPulseCounts }) {
               onClick={() => router.push(t.href)}
               aria-label={`${t.label}: ${t.count}`}
               className={cn(
-                "flex min-w-0 flex-col items-center justify-center gap-0.5 overflow-hidden rounded-xl border border-border/60 bg-card px-1.5 py-2 text-center transition-colors hover:bg-accent/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                "flex min-w-0 flex-row items-baseline justify-center gap-1 overflow-hidden rounded-lg border border-border/60 bg-card px-2 py-1 text-center transition-colors hover:bg-accent/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                 zero && "border-border/40 bg-muted/30 opacity-60",
               )}
             >
-              <span className="max-w-full break-words text-[10px] leading-tight tracking-wide text-muted-foreground uppercase">
-                {t.label}
-              </span>
               <span
                 className={cn(
-                  "text-lg leading-none font-semibold tabular-nums",
+                  "text-base leading-none font-semibold tabular-nums",
                   zero ? "text-muted-foreground" : "text-foreground",
                 )}
               >
                 {t.count}
+              </span>
+              <span className="min-w-0 truncate text-caption leading-none text-muted-foreground">
+                {t.label}
               </span>
             </button>
           );

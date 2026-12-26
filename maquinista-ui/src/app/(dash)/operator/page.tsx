@@ -22,9 +22,9 @@ export default async function OperatorPage() {
   }
 
   return (
-    <section className="mx-auto max-w-screen-sm px-4 py-6">
-      <h2 className="text-xl font-semibold">Operator</h2>
-      <p className="mb-4 mt-1 text-sm text-muted-foreground">
+    <section className="mx-auto w-full max-w-screen-md px-4 py-4 sm:py-6 lg:max-w-4xl">
+      <h2 className="text-title font-semibold sm:text-display">Operator</h2>
+      <p className="mb-3 mt-1 text-sm text-muted-foreground">
         What do I owe the machine?
       </p>
 

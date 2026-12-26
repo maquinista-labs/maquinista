@@ -17,8 +17,8 @@ export default async function JobsPage() {
   }
 
   return (
-    <section className="mx-auto max-w-screen-sm px-4 py-6">
-      <h2 className="mb-3 text-xl font-semibold">Jobs</h2>
+    <section className="mx-auto w-full max-w-screen-md px-4 py-4 sm:py-6 lg:max-w-4xl">
+      <h2 className="mb-3 text-title font-semibold sm:text-display">Jobs</h2>
 
       {error && (
         <p
