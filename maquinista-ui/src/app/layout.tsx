@@ -4,6 +4,7 @@ import { DashQueryClientProvider } from "@/lib/query-client";
 import { ThemeProvider } from "@/components/theme-provider";
 import { PwaRegister } from "@/components/pwa-register";
 import { Toaster } from "@/components/ui/sonner";
+import { DEFAULT_THEME, THEME_COLORS } from "@/lib/design-tokens";
 import "./globals.css";
 
 const inter = Inter({
@@ -38,14 +39,16 @@ export const metadata: Metadata = {
 // viewport-fit=cover so the bottom nav can reach the notched edge.
 // Zoom is deliberately unrestricted (WCAG 2.2 reflow/resize); mobile form
 // controls use >=16px text so iOS focus-zoom does not fire.
+// Theme colours come from the token source of truth (src/lib/design-tokens.ts)
+// so the browser chrome and the PWA splash cannot drift from tokens.css. The
+// canvas is dark-first, and viewport metadata is server-rendered before a ranged
+// theme is known, so chrome is pinned to the owned dark default (matching the
+// PWA manifest) instead of the OS preference.
 export const viewport: Viewport = {
   width: "device-width",
   initialScale: 1,
   viewportFit: "cover",
-  themeColor: [
-    { media: "(prefers-color-scheme: light)", color: "#ffffff" },
-    { media: "(prefers-color-scheme: dark)", color: "#0a0a0a" },
-  ],
+  themeColor: THEME_COLORS.dark.theme,
 };
 
 export default function RootLayout({
@@ -62,7 +65,7 @@ export default function RootLayout({
       <body className="h-full flex flex-col bg-background text-foreground">
         <ThemeProvider
           attribute="class"
-          defaultTheme="system"
+          defaultTheme={DEFAULT_THEME}
           enableSystem
           disableTransitionOnChange
         >

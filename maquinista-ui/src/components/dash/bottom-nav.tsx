@@ -73,7 +73,7 @@ export function BottomNav({
               {isInbox && inboxCount > 0 && (
                 <span
                   data-testid="nav-inbox-badge"
-                  className="absolute -right-1.5 -top-1.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-red-500 px-0.5 text-[10px] font-bold leading-none text-white"
+                  className="absolute -right-1.5 -top-1.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-status-danger px-0.5 text-[10px] font-bold leading-none text-status-danger-foreground"
                 >
                   {inboxCount > 99 ? "99+" : inboxCount}
                 </span>

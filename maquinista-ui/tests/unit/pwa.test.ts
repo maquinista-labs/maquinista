@@ -3,6 +3,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 
 import manifest from "../../src/app/manifest";
+import { THEME_COLORS } from "../../src/lib/design-tokens";
 import { config } from "../../src/middleware";
 
 // vitest runs with cwd = maquinista-ui (same convention as deploy.test.ts).
@@ -16,8 +17,8 @@ describe("PWA installability (MAQ-446, brisar recipe)", () => {
     expect(m.display).toBe("standalone");
     expect(m.start_url).toBe("/");
     expect(m.scope).toBe("/");
-    expect(m.background_color).toBe("#0a0a0a");
-    expect(m.theme_color).toBe("#0a0a0a");
+    expect(m.background_color).toBe(THEME_COLORS.dark.background);
+    expect(m.theme_color).toBe(THEME_COLORS.dark.theme);
   });
 
   it("manifest: carries 192+512 icons in any and maskable purposes", () => {

@@ -6,8 +6,9 @@ import { useEffect, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 
-// ThemeToggle cycles system → light → dark → system on click. A
-// cycle button beats a dropdown on touch: one tap per state vs
+// ThemeToggle cycles through system, light, and dark in that fixed order on
+// click. Dark is the app default, so the first click leaves dark for system.
+// A cycle button beats a dropdown on touch: one tap per state vs
 // tap-trigger + tap-menuitem, and no portal-escape weirdness with
 // the dropdown library. The current mode is shown via the rendered
 // icon, which is discoverable enough for three states.

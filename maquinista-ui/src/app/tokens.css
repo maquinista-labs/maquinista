@@ -1,0 +1,235 @@
+/*
+ * maquinista-ui design tokens (MAQ-453, ADR-0028 UI-3).
+ *
+ * This is the owned token artifact for the ops dashboard. It is a one-time
+ * snapshot of the *pattern* used by brisar's DESIGN.md @ f81ff17d / ADR-0013,
+ * not a copy of the Aurora brand values. Values are chosen for a dark-first,
+ * density-tolerant live-ops surface: cool graphite chrome, a single cyan
+ * signal accent, and status hues that stay legible at 11–13 px.
+ *
+ * Layering:
+ *   1. `@theme`          — type, spacing, elevation, radii.
+ *   2. `@theme inline`   — semantic colour aliases consumed by Tailwind classes.
+ *   3. `:root, .dark`    — dark theme values (the owned default).
+ *      `.light`           — explicit light theme values.
+ *
+ * Colours live only as semantic values below; there is no decorative raw
+ * palette to drift out of sync. Component code should use semantic utilities
+ * (`bg-card`, `text-status-success`, `border-border`) and never palette
+ * literals (MAQ-451 W-14). Theme colours for the document/PWA metadata mirror
+ * these values in `src/lib/design-tokens.ts`.
+ */
+
+@theme {
+  /* ---- Typography --------------------------------------------------------
+   * Inter for UI/headings, JetBrains Mono for IDs, commands and transcript
+   * tool calls. Micro/caption sizes exist because the operator screens pack
+   * timestamps and metadata; body remains 14 px for scanability.
+   */
+  --text-micro: 0.6875rem;
+  --text-micro--line-height: 1rem;
+  --text-caption: 0.75rem;
+  --text-caption--line-height: 1.125rem;
+  --text-body: 0.875rem;
+  --text-body--line-height: 1.375rem;
+  --text-title: 1rem;
+  --text-title--line-height: 1.5rem;
+  --text-display: 1.25rem;
+  --text-display--line-height: 1.75rem;
+
+  /* ---- Layout -----------------------------------------------------------
+   * Touch is the 44 px WCAG/HIG target used by the nav and thumb-zone
+   * controls. The console cap keeps desktop transcripts from stretching into
+   * unreadably long lines.
+   */
+  --spacing-gutter: 1rem;
+  --spacing-touch: 2.75rem;
+  --spacing-control-sm: 1.75rem;
+  --spacing-control-md: 2rem;
+  --spacing-nav: 3.25rem;
+  --container-console: 90rem;
+  --container-prose: 46rem;
+
+  /* ---- Elevation --------------------------------------------------------
+   * Ops surfaces prefer borders/tonal separation over heavy shadows. These
+   * are the only shadow stops: resting panel, raised panel, and sheet/overlay.
+   */
+  --shadow-elevation-0: none;
+  --shadow-elevation-1: 0 1px 2px 0 rgb(0 0 0 / 0.24);
+  --shadow-elevation-2: 0 8px 24px -12px rgb(0 0 0 / 0.45);
+  --shadow-elevation-3: 0 24px 64px -24px rgb(0 0 0 / 0.6);
+}
+
+@theme inline {
+  --font-sans: var(--font-inter), ui-sans-serif, system-ui, sans-serif;
+  --font-heading: var(--font-inter), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-jetbrains-mono), ui-monospace, SFMono-Regular, monospace;
+
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
+
+  /* Semantic state tokens: components use these instead of palette literals. */
+  --color-status-success: var(--status-success);
+  --color-status-warning: var(--status-warning);
+  --color-status-danger: var(--status-danger);
+  --color-status-danger-foreground: var(--status-danger-foreground);
+  --color-status-info: var(--status-info);
+  --color-status-neutral: var(--status-neutral);
+
+  /* Execution-substrate accent (VM rows), kept out of the status palette. */
+  --color-backend-vm: var(--backend-vm);
+  --color-backend-vm-foreground: var(--backend-vm-foreground);
+
+  /* Destructive is an alias of the danger state for shadcn primitives. */
+  --color-destructive: var(--status-danger);
+  --color-destructive-foreground: var(--status-danger-foreground);
+
+  --color-overlay: var(--overlay);
+
+  --radius-sm: calc(var(--radius) * 0.6);
+  --radius-md: calc(var(--radius) * 0.8);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) * 1.4);
+  --radius-2xl: calc(var(--radius) * 1.8);
+  --radius-3xl: calc(var(--radius) * 2.2);
+  --radius-4xl: calc(var(--radius) * 2.6);
+}
+
+/* Theme-invariant radius; the Tailwind scale in `@theme inline` derives from it. */
+:root {
+  --radius: 0.5rem;
+}
+
+/*
+ * Dark is the owned default: even before next-themes adds a class, the canvas
+ * is the ops graphite, never a white flash. `.light` is the explicit opt-out;
+ * `color-scheme` keeps native scrollbars/controls in the same mode.
+ */
+:root,
+.dark {
+  color-scheme: dark;
+
+  --background: #0b1117;
+  --foreground: #e6edf5;
+  --card: #131b24;
+  --card-foreground: #e6edf5;
+  --popover: #18222d;
+  --popover-foreground: #e6edf5;
+  --primary: #38bdf8;
+  --primary-foreground: #06202c;
+  --secondary: #1c2836;
+  --secondary-foreground: #dbe7f2;
+  --muted: #18222d;
+  --muted-foreground: #94a6b8;
+  --accent: #17293a;
+  --accent-foreground: #e6f6ff;
+  --border: #5b7186;
+  --input: #647c94;
+  --ring: #38bdf8;
+
+  --chart-1: #38bdf8;
+  --chart-2: #34d399;
+  --chart-3: #fbbf24;
+  --chart-4: #f472b6;
+  --chart-5: #a78bfa;
+
+  --sidebar: #0e151d;
+  --sidebar-foreground: #e6edf5;
+  --sidebar-primary: #38bdf8;
+  --sidebar-primary-foreground: #06202c;
+  --sidebar-accent: #18222d;
+  --sidebar-accent-foreground: #e6edf5;
+  --sidebar-border: #263543;
+  --sidebar-ring: #38bdf8;
+
+  --status-success: #34d399;
+  --status-warning: #fbbf24;
+  --status-danger: #fb7185;
+  --status-danger-foreground: #2a0810;
+  --status-info: #60a5fa;
+  --status-neutral: #94a3b8;
+
+  --backend-vm: #a78bfa;
+  --backend-vm-foreground: #1b1030;
+
+  --overlay: rgb(0 0 0 / 0.6);
+}
+
+.light {
+  color-scheme: light;
+
+  --background: #f7f9fb;
+  --foreground: #0f172a;
+  --card: #ffffff;
+  --card-foreground: #0f172a;
+  --popover: #ffffff;
+  --popover-foreground: #0f172a;
+  --primary: #0e7490;
+  --primary-foreground: #ecfeff;
+  --secondary: #e8eef4;
+  --secondary-foreground: #162333;
+  --muted: #edf2f7;
+  --muted-foreground: #526174;
+  --accent: #e0f2fe;
+  --accent-foreground: #0c4a6e;
+  --border: #7b8da0;
+  --input: #6b7e92;
+  --ring: #0891b2;
+
+  --chart-1: #0284c7;
+  --chart-2: #047857;
+  --chart-3: #b45309;
+  --chart-4: #be185d;
+  --chart-5: #6d28d9;
+
+  --sidebar: #eef3f8;
+  --sidebar-foreground: #0f172a;
+  --sidebar-primary: #0e7490;
+  --sidebar-primary-foreground: #ecfeff;
+  --sidebar-accent: #e0f2fe;
+  --sidebar-accent-foreground: #0c4a6e;
+  --sidebar-border: #d5dee7;
+  --sidebar-ring: #0891b2;
+
+  --status-success: #047857;
+  --status-warning: #b45309;
+  --status-danger: #b91c1c;
+  --status-danger-foreground: #ffffff;
+  --status-info: #1d4ed8;
+  --status-neutral: #64748b;
+
+  --backend-vm: #7c3aed;
+  --backend-vm-foreground: #ffffff;
+
+  --overlay: rgb(15 23 42 / 0.35);
+}

@@ -31,7 +31,7 @@ test.describe("agents list — live data", () => {
     await expect(card).toContainText("Fixed the webhook dedup bug");
     await expect(card).toContainText("#planner");
     await expect(page.getByTestId("agent-status-dot").first()).toHaveClass(
-      /bg-emerald-500/,
+      /bg-status-success/,
     );
   });
 
