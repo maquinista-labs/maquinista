@@ -78,7 +78,7 @@ func TestLoadConfigPasswordSessionSecret(t *testing.T) {
 		t.Fatalf("operators = %#v", cfg.Operators)
 	}
 
-	// A configured secret is used verbatim so replicas share sessions.
+	// A configured secret is used verbatim so sessions survive restarts.
 	t.Setenv("ROUTER_SESSION_SECRET", "shared-secret")
 	cfg, err = LoadConfig()
 	if err != nil {
