@@ -124,7 +124,7 @@ func LoadConfig() (*Config, error) {
 				return nil, fmt.Errorf("generating session secret: %w", err)
 			}
 			cfg.SessionSecret = secret
-			log.Printf("maquinista-router: WARNING ROUTER_SESSION_SECRET unset; using a per-process random secret (set it for multi-replica deployments)")
+			log.Printf("maquinista-router: WARNING ROUTER_SESSION_SECRET unset; using a per-process random secret (set it for stable sessions across restarts)")
 		}
 	}
 	if cfg.AuthMode == "identity" && cfg.IdentitySecret == "" {

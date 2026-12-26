@@ -20,11 +20,13 @@ browser --HTTPS--> brisakube ingress (traefik) --> maquinista-router
 - **Zero DB credentials.** Operator credential rows and the router's own
   `mqn_` token arrive as environment/Secret values. The router never opens a
   PG connection; only the gateway does on the UI path.
-- **Stateless.** Session cookies are HMAC-signed (`ROUTER_SESSION_SECRET`),
-  not database rows. Horizontal replicas share the secret and need nothing
-  else. Logout drops the cookie and records its nonce in a process-local
-  denylist until the cookie's own expiry, so replaying the old cookie against
-  the same replica gets 401; there is still no server-side session table.
+- **Stateless, single replica.** Session cookies are HMAC-signed
+  (`ROUTER_SESSION_SECRET`), not database rows. Logout drops the cookie and
+  records its token hash in a process-local denylist until the cookie's own
+  expiry, so replaying the old cookie gets 401; there is still no server-side
+  session table. Because that denylist is in memory, `deploy/deployment.yaml`
+  runs exactly one router pod with `Recreate` rollouts. Scaling past one
+  replica requires moving revocation to a shared store.
 - **Thin proxy.** The router forwards path/method/body to
   `ROUTER_UPSTREAM_URL`, strips browser `Cookie`/`Authorization`, and injects
   its own `Authorization: Bearer mqn_...`. It maps the browser `/api/*`

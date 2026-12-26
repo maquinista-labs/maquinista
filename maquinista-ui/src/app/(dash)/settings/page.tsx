@@ -131,7 +131,7 @@ export default async function SettingsPage() {
             </p>
             <Link
               href="/operator"
-              className="text-primary underline-offset-4 hover:underline"
+              className="inline-flex min-h-11 items-center text-primary underline-offset-4 hover:underline"
             >
               Open the operator queue
             </Link>
