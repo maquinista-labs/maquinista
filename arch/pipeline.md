@@ -217,6 +217,77 @@ M1 sets `MAQUINISTA_PROMOTE=on` while `maq-promote-hourly` runs
 `~/.hermes/state/maq_promote.json`. M1/M2 are operator follow-ups, not part of
 this PR.
 
+## Shelf contracts and daily triage (G9)
+
+Admission reads machine facts — the queue-class label, the board priority,
+ADR-0023's readiness/repeat/capacity gates, and (once G2 lands) the native
+blocked-by relation. It cannot read intent. Each shelf therefore carries an
+explicit contract; a card's shelf is a triage decision, never an accident.
+The target state "Backlog → In Progress with no human push" holds **only**
+for the shelves marked admitted below — a priority value never carries queue
+policy by itself.
+
+| Shelf | Board shape | Automatically admitted? | Contract |
+|---|---|---|---|
+| Intake | Backlog + `pipeline`/`heal`, p1 or p2 | Yes, every bridge tick | Runnable and spec-ready; leave at least one p1/p2 in Backlog while slots are free. |
+| Idle-fill | Backlog + `pipeline`, p3 | Only after the intake has been empty for `MAQUINISTA_PROMOTE_IDLE_FILL` | Runnable, lower-urgency work. The gate is ADR-0023 §Layer 2, implemented by `promoteBacklog` — not redefined here. |
+| Deliberate shelf | Backlog + label, p4 | **No** | Closed on purpose: speculative, gated, or not yet worth a slot. A free slot never drains this shelf. |
+| Untriaged | p0 ("No priority") | **No** | Post-G2: not triaged yet. Pre-G2 transition: the one allowed manual chain hold (below). |
+| Unclassified | no queue-class label | **No** | Invisible to intake by construction. The 24 h contract below makes this transient. |
+
+### p0 policy
+
+**Post-G2 semantics (ADR-0033 D4).** Once the blocked-by guard is live
+(MAQ-480), Linear priority 0 means exactly "not triaged yet". It is not a
+queue policy, not a chain hold, and never an admission lane. Chain waiting is
+represented by the native relation and reported as `blocked`; p0 only means
+a human still owes the card a priority. The daily-triage contract below is
+how that debt is discharged.
+
+**Transitional rule (until MAQ-480 is live).** A chain successor may still be
+left at p0 as the manual hold (`p0 na mão`) described in ADR-0033 §Context,
+and that is the *only* sanctioned use of p0 as a hold. The card must name its
+predecessor in the body, and the operator must give it a real priority plus
+the machine label when the predecessor is Done. Migration to native relations
+follows ADR-0033 D3 (relations first, dry-run proof, then priority + label,
+then body cleanup). If G2 has to be rolled back, restore p0 on still-held
+successors *before* disabling the guard. A p0 card is therefore either a
+declared chain hold (transitional) or untriaged work waiting for the next
+triage pass — never a third meaning.
+
+### Daily-triage contract (standing rule)
+
+Every card gets a triage decision within **24 h of creation**. Leaving it
+unlabeled, at p0, or on the wrong shelf is not a neutral state; it is an
+unmade decision.
+
+- Exactly one queue-class label: `pipeline`, `heal`, or `operator`
+  (ADR-0017). No card stays unclassified past the window.
+- A real priority: p1–p4. The sole standing exception is a transitional
+  chain hold (p0 plus its predecessor named in the body), which carries a
+  dated triage comment and gets its real priority when the predecessor is
+  Done. Otherwise p0 is allowed only as an explicitly dated triage note
+  ("not triaged yet, revisit <date>"); it is not a parking spot.
+- If the card is **not runnable yet** (missing spec, decision, dependency,
+  repo/registry, or prerequisite), the triage comment follows the **§3.7
+  not-runnable branch**: name what is missing, who owns it, and what would
+  make the card runnable. Then place it on a deliberate shelf — p4 for
+  speculative/blocked machine work, `operator` for a human action — instead
+  of masking "not ready" as p0 or an absent label.
+- Runnable but lower-urgency work goes to p3, where idle-fill may admit it
+  after the empty-intake window. The idle-fill gate lives in ADR-0023
+  §Layer 2 (`MAQUINISTA_PROMOTE_IDLE_FILL`, owned by the ADR-0023
+  implementation card); this contract only states which shelf p3 is for and
+  does not duplicate the eligibility rule.
+- p4 is a decision, not neglect: a card only sits there because triage
+  judged it not worth a slot now. Moving it out is a triage action (or the
+  relation becoming Done, once G2 is live), never an admission surprise.
+
+The cadence stays the existing daily triage job (`maq-backlog-daily` / skill
+`maquinista-backlog-triage`, ADR-0023 §Layer 4); this section is the standing
+contract it executes, kept beside the admission docs so the shelf state is
+readable from the engine's own architecture, not only from the skill file.
+
 ## Queue-class labels: `pipeline`, `heal`, `operator` (ADR-0017)
 
 Every active card on team MAQ carries exactly one **queue-class** label.

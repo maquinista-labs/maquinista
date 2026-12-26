@@ -79,3 +79,15 @@ The pass records counters on the heartbeat: `candidates`, `promoted`, `free_slot
 **Negative / risks:** the pass sits in a critical loop — a promoter bug can flood the intake. Mitigations: burst cap, interval floor, dry-run flag, and the free-slot clamp computed from the engine's own accounting rather than a guess. The engine gains board-*write* authority where today it only reads intake, so every transition must be logged with `actor=engine` and its reason — audit is a requirement here, not a nicety. `TicketProvider` grows a method; the interface stays small by degrading to `ErrUnsupported`.
 
 **Revisit triggers:** p3 pool empty for 3 consecutive days (idle-fill has nothing to fill ⇒ raise the priority contract with triage, not the cap); any idle-fill promotion rejected by the gate for spec reasons (readiness heuristic too loose); Linear rate limits at the floor interval.
+
+## Addendum — shelf contracts and daily triage (G9, MAQ-484)
+
+The shelves are explicit: p1/p2 intake and gated p3 idle-fill are admitted;
+p4 is deliberately closed; p0 is "not triaged yet" and never admitted. Until
+ADR-0033's implementation (MAQ-480) is live, a chain successor may be held at
+p0 as the transitional manual hold, with a real priority assigned when its
+predecessor is Done. Every card gets exactly one queue-class label and a real
+priority (or a dated §3.7 not-runnable comment) within 24 h of creation. The
+standing contract, including the idle-fill pointer and the target-state shelf
+list, lives in
+[`arch/pipeline.md` §Shelf contracts and daily triage](../arch/pipeline.md#shelf-contracts-and-daily-triage-g9).
