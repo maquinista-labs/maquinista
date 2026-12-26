@@ -23,6 +23,7 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/db"
 	"github.com/maquinista-labs/maquinista/internal/deploy"
 	"github.com/maquinista-labs/maquinista/internal/git"
+	"github.com/maquinista-labs/maquinista/internal/telemetry"
 )
 
 // Merge modes (PIPELINE_MERGE_MODE). "local" is the legacy MergeNoFF path;
@@ -899,7 +900,12 @@ func finishMergeGH(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfig, fan
 	// dependency. The tree built and tested is gatedSHA — the exact commit a
 	// squash-merge of this PR takes — never the ref itself, which may have
 	// moved since step 1's rebase + lease push.
-	passed, gateStep, gateCmd, gateOut, err := runMergeGate(ctx, wt, gatedSHA, "origin/"+base)
+	passed, gateStep, gateCmd, gateOut, err := runMergeGateTracked(ctx, wt, gatedSHA, "origin/"+base,
+		func(step, outcome string) {
+			recordGateEvent(ctx, pool, taskID, "merger", telemetry.Event{
+				Gate: step, Outcome: outcome, SHA: gatedSHA,
+			})
+		})
 	if err != nil {
 		return failMerge(ctx, pool, fan, entry.ID, taskID, fmt.Sprintf("%s gate could not run: %v", gateStep, err))
 	}

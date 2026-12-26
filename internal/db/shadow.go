@@ -15,6 +15,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/maquinista-labs/maquinista/internal/telemetry"
 	"github.com/maquinista-labs/maquinista/internal/verification"
 )
 
@@ -103,6 +104,10 @@ func doneGateForClaim(ctx context.Context, pool *pgxpool.Pool, taskID, agentID s
 	if !ok {
 		return nil, nil
 	}
+	// ADR-0031 VG-5: one per-task event per done-gate interaction. The
+	// shadow_done row below still carries the detailed evidence; this row is
+	// the compact counter the evasion report reads.
+	recordDoneGateEvent(ctx, pool, taskID, agentID, v)
 	switch v.Verdict {
 	case verification.DoneWouldRefuse:
 		if _, err := pool.Exec(ctx, `
@@ -116,6 +121,29 @@ func doneGateForClaim(ctx context.Context, pool *pgxpool.Pool, taskID, agentID s
 		return nil, &v
 	default:
 		return nil, nil
+	}
+}
+
+// recordDoneGateEvent appends the VG-5 gate_event row for a live done-gate
+// evaluation. Best-effort, like ShadowDoneCheck: instrumentation must never
+// turn a clean done into a refusal.
+func recordDoneGateEvent(ctx context.Context, pool *pgxpool.Pool, taskID, agentID string, v verification.DoneVerdict) {
+	ev := telemetry.Event{Gate: telemetry.GateDone, SHA: v.WorktreeHead}
+	switch {
+	case v.Err != "":
+		ev.Outcome = telemetry.OutcomeError
+		ev.Detail = v.Err
+	case v.Verdict == verification.DoneWouldRefuse:
+		ev.Outcome = telemetry.OutcomeRefuse
+		ev.Detail = "dirty_files=" + strings.Join(v.DirtyFiles, ";")
+	case v.Verdict == verification.DoneBypassed:
+		ev.Outcome = telemetry.OutcomeBypass
+		ev.Detail = v.Bypass
+	default:
+		ev.Outcome = telemetry.OutcomePass
+	}
+	if err := telemetry.Record(ctx, pool, taskID, agentID, ev); err != nil {
+		log.Printf("verification: gate telemetry %s done/%s: %v", taskID, ev.Outcome, err)
 	}
 }
 

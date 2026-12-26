@@ -23,6 +23,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/maquinista-labs/maquinista/internal/db"
+	"github.com/maquinista-labs/maquinista/internal/telemetry"
 )
 
 // gateGoMod is a stdlib-only module: `go build ./...` never touches the
@@ -978,6 +979,99 @@ func TestRunMergeGate_NearMissLogsOnly(t *testing.T) {
 		}
 	}
 	assertNoGateLeak(t, repo)
+}
+
+// TestRunMergeGateTracked_RecordsEveryLegOutcome (VG-5 AC1): the tracked
+// wrapper reports pass for every leg that ran and reject for the failing leg,
+// and stops reporting legs after the failure (they never ran).
+func TestRunMergeGateTracked_RecordsEveryLegOutcome(t *testing.T) {
+	t.Run("all pass", func(t *testing.T) {
+		repo, base := gateRepoAtBase(t,
+			map[string]string{"go.mod": gateGoMod, "main.go": gateMain},
+			map[string]string{"pass_test.go": gatePassingTest})
+		var got []string
+		passed, step, _, _, err := runMergeGateTracked(context.Background(), repo, "HEAD", base,
+			func(gate, outcome string) { got = append(got, gate+"/"+outcome) })
+		if err != nil || !passed {
+			t.Fatalf("clean branch: passed=%v step=%q err=%v", passed, step, err)
+		}
+		want := []string{
+			buildGateStep + "/" + telemetry.OutcomePass,
+			testGateStep + "/" + telemetry.OutcomePass,
+			pseudoAssertionGateStep + "/" + telemetry.OutcomePass,
+			assertionRemovalGateStep + "/" + telemetry.OutcomePass,
+		}
+		if strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Fatalf("events = %v, want %v", got, want)
+		}
+		assertNoGateLeak(t, repo)
+	})
+
+	t.Run("pseudo-assertion rejects and later legs do not run", func(t *testing.T) {
+		repo, base := gateRepoAtBase(t,
+			map[string]string{"go.mod": gateGoMod, "main.go": gateMain},
+			map[string]string{"pseudo_test.go": gatePseudoAssertionTest})
+		var got []string
+		passed, step, _, _, err := runMergeGateTracked(context.Background(), repo, "HEAD", base,
+			func(gate, outcome string) { got = append(got, gate+"/"+outcome) })
+		if err != nil || passed || step != pseudoAssertionGateStep {
+			t.Fatalf("pseudo branch: passed=%v step=%q err=%v", passed, step, err)
+		}
+		want := []string{
+			buildGateStep + "/" + telemetry.OutcomePass,
+			testGateStep + "/" + telemetry.OutcomePass,
+			pseudoAssertionGateStep + "/" + telemetry.OutcomeReject,
+		}
+		if strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Fatalf("events = %v, want %v (no legs after the failure)", got, want)
+		}
+		assertNoGateLeak(t, repo)
+	})
+}
+
+// TestParkGateFailure_RecordsGateEvent (VG-5 AC1): the routing transition
+// writes one gate_event atomically with the task re-open, carrying the gate
+// name, retry outcome, commit, and attempt number.
+func TestParkGateFailure_RecordsGateEvent(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	const taskID = "gfevent1"
+	const sha = "abcdefabcdefabcdefabcdefabcdefabcdefabcd"
+	execOK(t, pool, `
+		INSERT INTO tasks (id, title, status, worktree_path, metadata, review_rounds)
+		VALUES ($1, 'gate event', 'ready_to_merge', '/tmp/wt-gfevent1',
+		        '{"ticket_issue_id":"uuid-gfevent1"}'::jsonb, 2)
+	`, taskID)
+	execOK(t, pool, `
+		INSERT INTO merge_queue (task_id, agent_id, branch, worktree_dir, base_branch, commit_sha)
+		VALUES ($1, 'merger', 'gfevent-branch', '/tmp/wt-gfevent1', 'main', $2)
+	`, taskID, sha)
+	entry, err := db.GetPendingMergeEntryByTask(pool, taskID)
+	if err != nil || entry == nil {
+		t.Fatalf("seeding pending entry: %v (entry %v)", err, entry)
+	}
+	if err := parkGateFailure(ctx, pool, parkFanout{}, taskID, entry, pseudoAssertionGateStep,
+		"pseudo-assertion scan", "foo_test.go:7: [D3a] read never compared"); err != nil {
+		t.Fatalf("parkGateFailure: %v", err)
+	}
+	var content string
+	if err := pool.QueryRow(ctx, `
+		SELECT content FROM task_context
+		WHERE task_id = $1 AND kind = 'gate_event'
+		ORDER BY id DESC LIMIT 1
+	`, taskID).Scan(&content); err != nil {
+		t.Fatalf("gate_event row: %v", err)
+	}
+	for _, want := range []string{
+		`"gate":"` + pseudoAssertionGateStep + `"`,
+		`"outcome":"` + telemetry.OutcomeRetry + `"`,
+		`"sha":"` + sha + `"`,
+		`"attempt":1`,
+	} {
+		if !strings.Contains(content, want) {
+			t.Errorf("gate_event = %q, missing %q", content, want)
+		}
+	}
 }
 
 // ---- helpers ----

@@ -25,6 +25,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/maquinista-labs/maquinista/internal/db"
 	"github.com/maquinista-labs/maquinista/internal/git"
+	"github.com/maquinista-labs/maquinista/internal/telemetry"
 	"github.com/maquinista-labs/maquinista/internal/verification"
 )
 
@@ -246,7 +247,7 @@ func insertAssertionRemovalClear(ctx context.Context, pool *pgxpool.Pool, taskID
 	if err != nil {
 		return err
 	}
-	_, err = pool.Exec(ctx, `
+	tag, err := pool.Exec(ctx, `
 		INSERT INTO task_context (task_id, agent_id, kind, content)
 		SELECT $1, $4, $2, $3
 		WHERE NOT EXISTS (
@@ -254,7 +255,20 @@ func insertAssertionRemovalClear(ctx context.Context, pool *pgxpool.Pool, taskID
 			WHERE task_id = $1 AND kind = $2 AND content LIKE '%"sha":"' || $5 || '"%'
 		)
 	`, taskID, assertionRemovalClearKind, string(raw), actor, sha)
-	return err
+	if err != nil {
+		return err
+	}
+	// ADR-0031 VG-5: a newly recorded clear is a bypass-shaped outcome — the
+	// gate detected removed witnesses but an explicit reviewer/human clear
+	// let the commit through. A deduped insert (RowsAffected 0) is not a new
+	// interaction and records no extra event.
+	if tag.RowsAffected() > 0 {
+		recordGateEvent(ctx, pool, taskID, actor, telemetry.Event{
+			Gate: assertionRemovalGateStep, Outcome: telemetry.OutcomeClear, SHA: sha,
+			Detail: reason,
+		})
+	}
+	return nil
 }
 
 // recordReviewerAssertionRemovalClear records a reviewer's explicit approve

@@ -92,6 +92,18 @@ VALUES (:'task_id', :'agent_id', 'shadow_done', :'content');
 SQL
 }
 
+# ADR-0031 VG-5: record one compact gate_event per live done-gate result so
+# `maquinista verify evasion` counts the done veto alongside the merge legs.
+# The detailed shadow_done row above remains the evidence; this is the counter.
+record_done_gate_event() {
+  local outcome="$1" content
+  content="{\"gate\":\"done\",\"outcome\":\"$outcome\"}"
+  psql "$DB" -q -v task_id="$TASK_ID" -v agent_id="$AGENT_ID" -v content="$content" >/dev/null 2>&1 <<'SQL' || true
+INSERT INTO task_context (task_id, agent_id, kind, content)
+VALUES (:'task_id', :'agent_id', 'gate_event', :'content');
+SQL
+}
+
 # ADR-0031 VG-1 D1: refuse the done verb on a tracked-dirty tree. The task
 # stays claimed (same round), the refusal + dirty file list land in task
 # context, and the one-shot ADR-0008 nudge names the files. The agent commits
@@ -133,11 +145,18 @@ if [ "$EXIT_CODE" -eq 0 ]; then
     # a stale/replayed pane invocation must keep the existing no-op semantics.
     CLAIMED_BY=$(psql "$DB" -t -A -c "SELECT COALESCE(claimed_by,'') FROM tasks WHERE id='$TASK_ID'" 2>/dev/null || true)
     if [ "$CLAIMED_BY" = "$AGENT_ID" ] || [ "$CLAIMED_BY" = "@$AGENT_ID" ]; then
+      record_done_gate_event refuse
       refuse_dirty_done
       echo "✗ Done refused: $TASK_ID has uncommitted tracked files (ADR-0031 VG-1):"
       printf '%s\n' "$DONE_DIRTY" | sed 's/^/    /'
       exit 1
     fi
+  fi
+
+  if [ "$DONE_VERDICT" = "bypassed" ]; then
+    record_done_gate_event bypass
+  else
+    record_done_gate_event pass
   fi
 
   SILENT_CTE=""
