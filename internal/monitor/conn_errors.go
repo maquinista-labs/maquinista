@@ -21,9 +21,8 @@
 // still retires on the normal state transition. Since MAQ-427 the cause is
 // also the pipeline's hand-off: its infra-error pass retires the leg and
 // re-drives it on the same round/episode, then stops the task as an explicit
-// infrastructure failure once the role's infra budget is spent (one re-drive
-// for reviewer/fixer/merger; ImplementorEgressRetryCap for implementor/
-// healer).
+// infrastructure failure once the role's infra budget is spent (both role
+// defaults overridable via MAQUINISTA_INFRA_REDRIVE_CAP, MAQ-489).
 //
 // Detection is tail-based and rides transcript growth, exactly like the
 // turn-end shadow signal: VMSource flags the newest mirror, the detector
@@ -383,9 +382,9 @@ func (m *Monitor) reportLLMErrorRun(sess ActiveSession, count int, lastID string
 	`, taskID, agentID, note, cause); err != nil {
 		log.Printf("monitor: llm-error journal agent=%s task=%s cause=%s: %v", agentID, taskID, cause, err)
 	}
-	redrive := "The pipeline will retire this leg and re-drive it once; a second infra error stops the task as an infrastructure failure instead of parking it at the round cap."
+	redrive := "The pipeline will retire this leg and re-drive it on the same round/episode; after " + itoa(pipeline.InfraRedriveCapFromEnv()) + " infra re-drive(s) the task stops as an infrastructure failure instead of parking it at the round cap."
 	if role == pipeline.WorkerRole || role == pipeline.HealerRole {
-		redrive = "The pipeline will retire this leg and requeue the claim for up to " + itoa(pipeline.ImplementorEgressRetryCap) + " infra re-drives; after that the task stops as an infrastructure failure instead of parking it at the round cap."
+		redrive = "The pipeline will retire this leg and requeue the claim for up to " + itoa(pipeline.ImplementorInfraRedriveCapFromEnv()) + " infra re-drives; after that the task stops as an infrastructure failure instead of parking it at the round cap."
 	}
 	if allConnection {
 		pipeline.NotifyTaskf(ctx, m.pool, taskID,

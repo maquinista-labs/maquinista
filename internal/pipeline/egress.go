@@ -18,8 +18,9 @@
 //     it on the same round/episode (reviewer: same round; fixer: same fix
 //     episode; implementor/healer: claim requeued; merger: same merge
 //     episode) — no true-freeze respawn budget is touched. Reviewer, fixer
-//     and merger get one re-drive; the implementor/healer arm uses the
-//     larger ImplementorEgressRetryCap;
+//     and merger default to one re-drive; the implementor/healer arm uses
+//     the larger ImplementorEgressRetryCap, and both defaults are
+//     overridable via MAQUINISTA_INFRA_REDRIVE_CAP (MAQ-489);
 //  2. once that role's infra-error budget is exhausted, the task stops as an
 //     explicit infrastructure failure (status failed + metadata
 //     stop_reason=infra/infra_cause=<cause> + a verdict row naming the
@@ -186,12 +187,12 @@ func disposeEgressVictim(ctx context.Context, pool *pgxpool.Pool, v egressVictim
 	if err != nil {
 		return err
 	}
-	cap := EgressRetryCap
+	cap := InfraRedriveCapFromEnv()
 	if v.role == WorkerRole || v.role == HealerRole {
 		// Implementor deaths are admission/VM failures first. Give them the
 		// same multi-step ladder the spawn-failure path uses; the ready
 		// requeue below also books the exponential spawn backoff.
-		cap = ImplementorEgressRetryCap
+		cap = ImplementorInfraRedriveCapFromEnv()
 	}
 	if spent >= cap {
 		note := fmt.Sprintf("%s — %s; %d infra re-drive(s) already spent (cap %d), stopping as infrastructure failure — no VERDICT landed",
