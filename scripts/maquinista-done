@@ -106,11 +106,12 @@ record_done_gate_event() {
     -v sha="$DONE_SHA" -v attempt="$DONE_ATTEMPT" -v detail="$detail" >/dev/null 2>&1 <<'SQL' || true
 INSERT INTO task_context (task_id, agent_id, kind, content)
 VALUES (:'task_id', :'agent_id', 'gate_event',
-        -- Cast each JSON fragment to text: text || json has no operator.
-        '{"gate":"done","outcome":' || to_json(:'outcome')::text ||
-        ',"sha":' || COALESCE(to_json(NULLIF(:'sha',''))::text, 'null') ||
+        -- Cast both the JSON fragments and their inputs: text || json has
+        -- no operator, and to_json() cannot resolve an untyped NULLIF arg.
+        '{"gate":"done","outcome":' || to_json((:'outcome')::text)::text ||
+        ',"sha":' || COALESCE(to_json(NULLIF((:'sha')::text,''))::text, 'null') ||
         ',"attempt":' || COALESCE(NULLIF(:'attempt','')::int::text, 'null') ||
-        ',"detail":' || COALESCE(to_json(NULLIF(:'detail',''))::text, 'null') || '}');
+        ',"detail":' || COALESCE(to_json(NULLIF((:'detail')::text,''))::text, 'null') || '}');
 SQL
 }
 
@@ -181,11 +182,12 @@ if [ "$EXIT_CODE" -eq 0 ]; then
   if [ -n "$GATE_OUTCOME" ]; then
     # Keep the JSON compact like telemetry.Event's json.Marshal output: the
     # ledger and its readers treat gate_event content as one stable shape.
-    # Cast each JSON fragment to text: text || json has no operator.
-    GATE_JSON="'{\"gate\":\"done\",\"outcome\":' || to_json('$GATE_OUTCOME')::text ||
-      ',\"sha\":' || COALESCE(to_json(NULLIF('$DONE_SHA',''))::text, 'null') ||
+    # Cast both the JSON fragments and their inputs: text || json has no
+    # operator, and to_json() cannot resolve an untyped NULLIF arg.
+    GATE_JSON="'{\"gate\":\"done\",\"outcome\":' || to_json('$GATE_OUTCOME'::text)::text ||
+      ',\"sha\":' || COALESCE(to_json(NULLIF('$DONE_SHA'::text,''))::text, 'null') ||
       ',\"attempt\":' || COALESCE(NULLIF('$DONE_ATTEMPT','')::int::text, 'null') ||
-      ',\"detail\":' || COALESCE(to_json(NULLIF('$GATE_DETAIL',''))::text, 'null') || '}'"
+      ',\"detail\":' || COALESCE(to_json(NULLIF('$GATE_DETAIL'::text,''))::text, 'null') || '}'"
     GATE_CTE=",
     gate AS (
       INSERT INTO task_context (task_id, agent_id, kind, content)
