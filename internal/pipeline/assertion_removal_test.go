@@ -329,3 +329,57 @@ func TestProcessMergeGH_AssertionRemovalNoteUsesGatedSHAAfterRebase(t *testing.T
 		t.Errorf("note SHA = %q, want gated %q", note.SHA, gated)
 	}
 }
+
+// TestHumanClear_OnlyRecordsActiveRemovalFinding (VG-5): a routine human
+// approve of a head with no assertion-removal note must not manufacture a
+// VG-4 clear row or bypass event. Once a note exists for that head, the same
+// approval records the clear and its telemetry.
+func TestHumanClear_OnlyRecordsActiveRemovalFinding(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	repo := initGateRepo(t, map[string]string{"go.mod": gateGoMod, "main.go": gateMain})
+	sha := gitRun(t, repo, "rev-parse", "HEAD")
+	const taskID = "vg4routine"
+	execOK(t, pool, `
+		INSERT INTO tasks (id, title, status, worktree_path, metadata)
+		VALUES ($1, 'vg4 routine', 'ready_to_merge', $2, '{"ticket_issue_id":"uuid-vg4n"}'::jsonb)
+	`, taskID, repo)
+
+	recordHumanAssertionRemovalClear(ctx, pool, taskID, "operator", "human approved the removed witnesses")
+	if assertionRemovalCleared(ctx, pool, taskID, sha) {
+		t.Fatal("routine approval with no removal note created a clear")
+	}
+	var events int
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*) FROM task_context WHERE task_id = $1 AND kind = 'gate_event'
+	`, taskID).Scan(&events); err != nil {
+		t.Fatal(err)
+	}
+	if events != 0 {
+		t.Fatalf("gate_event rows = %d, want 0 for a routine approval", events)
+	}
+
+	note := assertionRemovalNote{
+		Kind: assertionRemovalNoteKind,
+		SHA:  sha,
+		Removed: []verification.PatternHit{{
+			Rule: "D4", File: "foo_test.go", Line: 7,
+			Text: "assert.Equal(t, want, got)",
+		}},
+	}
+	if err := insertAssertionRemovalNote(ctx, pool, taskID, note); err != nil {
+		t.Fatalf("insert note: %v", err)
+	}
+	recordHumanAssertionRemovalClear(ctx, pool, taskID, "operator", "human approved the removed witnesses")
+	if !assertionRemovalCleared(ctx, pool, taskID, sha) {
+		t.Fatal("approval did not clear the active removal finding")
+	}
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*) FROM task_context WHERE task_id = $1 AND kind = 'gate_event'
+	`, taskID).Scan(&events); err != nil {
+		t.Fatal(err)
+	}
+	if events != 1 {
+		t.Fatalf("gate_event rows = %d, want 1 clear event for the active finding", events)
+	}
+}

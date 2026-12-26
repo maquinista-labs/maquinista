@@ -1601,3 +1601,66 @@ func TestSignalKilledErrDistinguishesSignals(t *testing.T) {
 		t.Fatalf("plain exit 3 classified as signal-killed")
 	}
 }
+
+// TestParkGateFailure_TelemetryFailureDoesNotAbortTransition (VG-5): the gate
+// event is instrumentation, not a load-bearing write. A telemetry insert
+// failure after the transition commits must be logged and swallowed, never
+// roll back the task re-open or the queue failure.
+func TestParkGateFailure_TelemetryFailureDoesNotAbortTransition(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	const taskID = "gfeventfail"
+	const sha = "abcdefabcdefabcdefabcdefabcdefabcdefabcd"
+	execOK(t, pool, `
+		INSERT INTO tasks (id, title, status, worktree_path, metadata, review_rounds)
+		VALUES ($1, 'gate event failure', 'ready_to_merge', '/tmp/wt-gfeventfail',
+		        '{"ticket_issue_id":"uuid-gfeventfail"}'::jsonb, 2)
+	`, taskID)
+	execOK(t, pool, `
+		INSERT INTO merge_queue (task_id, agent_id, branch, worktree_dir, base_branch, commit_sha)
+		VALUES ($1, 'merger', 'gfeventfail-branch', '/tmp/wt-gfeventfail', 'main', $2)
+	`, taskID, sha)
+	entry, err := db.GetPendingMergeEntryByTask(pool, taskID)
+	if err != nil || entry == nil {
+		t.Fatalf("seeding pending entry: %v (entry %v)", err, entry)
+	}
+	execOK(t, pool, `
+		CREATE OR REPLACE FUNCTION reject_gate_event() RETURNS trigger AS $$
+		BEGIN
+			IF NEW.kind = 'gate_event' THEN
+				RAISE EXCEPTION 'gate telemetry unavailable';
+			END IF;
+			RETURN NEW;
+		END;
+		$$ LANGUAGE plpgsql
+	`)
+	execOK(t, pool, `DROP TRIGGER IF EXISTS reject_gate_event ON task_context`)
+	execOK(t, pool, `
+		CREATE TRIGGER reject_gate_event BEFORE INSERT ON task_context
+		FOR EACH ROW EXECUTE FUNCTION reject_gate_event()
+	`)
+	defer func() {
+		execOK(t, pool, `DROP TRIGGER IF EXISTS reject_gate_event ON task_context`)
+		execOK(t, pool, `DROP FUNCTION IF EXISTS reject_gate_event()`)
+	}()
+
+	if err := parkGateFailure(ctx, pool, parkFanout{}, taskID, entry, pseudoAssertionGateStep,
+		"pseudo-assertion scan", "foo_test.go:7: [D3a] read never compared"); err != nil {
+		t.Fatalf("telemetry failure aborted the transition: %v", err)
+	}
+	if got := taskCol(t, pool, taskID, "status"); got != "changes_requested" {
+		t.Fatalf("status = %q, want changes_requested (transition must survive telemetry failure)", got)
+	}
+	if got := entryStatus(t, pool, entry.ID); got != "failed" {
+		t.Fatalf("entry = %q, want failed", got)
+	}
+	var events int
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*) FROM task_context WHERE task_id = $1 AND kind = 'gate_event'
+	`, taskID).Scan(&events); err != nil {
+		t.Fatal(err)
+	}
+	if events != 0 {
+		t.Fatalf("gate_event rows = %d, want 0 (the trigger rejected them)", events)
+	}
+}

@@ -90,3 +90,50 @@ func TestCollect_AggregatesGateInteractions(t *testing.T) {
 		t.Errorf("test gate = %+v, want nil (never ran)", got)
 	}
 }
+
+// TestReport_RatesCountTasksNotEvents guards the denominator: one task
+// cycling five times must not print a 500% retry rate. The rate methods count
+// distinct tasks, so every rate stays within the task denominator.
+func TestReport_RatesCountTasksNotEvents(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	seedTask(t, pool, "cycler")
+
+	for i := 1; i <= 5; i++ {
+		record(t, pool, "cycler", telemetry.Event{
+			Gate: telemetry.GateTest, Outcome: telemetry.OutcomeRetry, Attempt: i,
+		})
+	}
+	record(t, pool, "cycler", telemetry.Event{
+		Gate: telemetry.GateAssertionRemoval, Outcome: telemetry.OutcomeReject,
+	})
+	record(t, pool, "cycler", telemetry.Event{
+		Gate: telemetry.GateAssertionRemoval, Outcome: telemetry.OutcomeClear,
+	})
+
+	r, err := telemetry.Collect(ctx, pool, 7)
+	if err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	if r.Tasks != 1 {
+		t.Fatalf("tasks = %d, want 1", r.Tasks)
+	}
+	if got := r.RetryCount(); got != 1 {
+		t.Errorf("retry tasks = %d, want 1 (five events on one task)", got)
+	}
+	if got := r.Removals(); got != 1 {
+		t.Errorf("removal tasks = %d, want 1", got)
+	}
+	if got := r.BypassCount(); got != 1 {
+		t.Errorf("bypass tasks = %d, want 1", got)
+	}
+	for name, n := range map[string]int{
+		"removal": r.Removals(),
+		"retry":   r.RetryCount(),
+		"bypass":  r.BypassCount(),
+	} {
+		if p := r.Percent(n); p > 100 {
+			t.Errorf("%s rate = %.1f%%, want <= 100%%", name, p)
+		}
+	}
+}

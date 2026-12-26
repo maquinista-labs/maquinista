@@ -371,9 +371,11 @@ func shadowVerdict(content string) string {
 
 // runVerifyEvasion is the VG-5 report: read gate_event rows from the recent
 // window and print per-gate outcome counts plus the three ADR revisit rates.
-// Removals are VG-4 detection events; retries are rejections that routed a
-// task back to a fixer round; bypasses are VG-1 silent-success plus explicit
-// VG-4 clears. The per-task retry table names same-gate cycling candidates.
+// Removals are tasks with a VG-4 detection; retries are tasks with a gate
+// rejection that routed back to a fixer round; bypasses are tasks with a
+// VG-1 silent-success or an explicit VG-4 clear. Rates count distinct tasks,
+// matching the denominator. The per-task retry table names same-gate cycling
+// candidates.
 func runVerifyEvasion() error {
 	if err := connectDB(); err != nil {
 		return err
@@ -405,14 +407,14 @@ func printEvasionReport(r telemetry.Report) {
 	w.Flush()
 
 	fmt.Printf("\nEvasion rates across %d task(s):\n", r.Tasks)
-	fmt.Printf("  assertion removals (VG-4 detections):     %d (%.1f%%)\n",
+	fmt.Printf("  tasks with assertion removals (VG-4):     %d (%.1f%%)\n",
 		r.Removals(), r.Percent(r.Removals()))
-	fmt.Printf("  fixer retries on a gate:                  %d (%.1f%%)\n",
+	fmt.Printf("  tasks with fixer retries on a gate:       %d (%.1f%%)\n",
 		r.RetryCount(), r.Percent(r.RetryCount()))
-	fmt.Printf("  bypasses (VG-1 silent-success + D4 clear): %d (%.1f%%)\n",
+	fmt.Printf("  tasks with bypasses (VG-1 + D4 clear):    %d (%.1f%%)\n",
 		r.BypassCount(), r.Percent(r.BypassCount()))
-	fmt.Printf("    VG-1 silent-success bypasses:            %d\n", r.Total.Bypass)
-	fmt.Printf("    explicit VG-4 clears:                    %d\n", r.Total.Clear)
+	fmt.Printf("    VG-1 silent-success bypass events:       %d\n", r.Total.Bypass)
+	fmt.Printf("    explicit VG-4 clear events:              %d\n", r.Total.Clear)
 
 	if len(r.Retries) == 0 {
 		fmt.Println("\nNo same-gate retry cycling: no gate routed a task back to a fixer in this window.")

@@ -261,12 +261,16 @@ func insertAssertionRemovalClear(ctx context.Context, pool *pgxpool.Pool, taskID
 	// ADR-0031 VG-5: a newly recorded clear is a bypass-shaped outcome — the
 	// gate detected removed witnesses but an explicit reviewer/human clear
 	// let the commit through. A deduped insert (RowsAffected 0) is not a new
-	// interaction and records no extra event.
+	// interaction and records no extra event. A clear with no active removal
+	// note for this SHA resolves no finding (e.g. a routine human approval),
+	// so it must not inflate the VG-4 bypass counter.
 	if tag.RowsAffected() > 0 {
-		recordGateEvent(ctx, pool, taskID, actor, telemetry.Event{
-			Gate: assertionRemovalGateStep, Outcome: telemetry.OutcomeClear, SHA: sha,
-			Detail: reason,
-		})
+		if _, nerr := latestAssertionRemovalNote(ctx, pool, taskID, sha); nerr == nil {
+			recordGateEvent(ctx, pool, taskID, actor, telemetry.Event{
+				Gate: assertionRemovalGateStep, Outcome: telemetry.OutcomeClear, SHA: sha,
+				Detail: reason,
+			})
+		}
 	}
 	return nil
 }
@@ -303,12 +307,16 @@ func recordHumanAssertionRemovalClear(ctx context.Context, pool *pgxpool.Pool, t
 	wt, err := taskWorktreePath(ctx, pool, taskID)
 	if err == nil && wt != "" {
 		if sha := verification.WorktreeHead(wt); sha != "" {
-			shas = append(shas, sha)
 			// Bind this human approval to the accepted head. The gate may see
 			// a rebased/merge-up SHA later, but it only carries this approval
 			// forward when that tree introduces no new witness removals.
 			if err := insertAssertionRemovalApproval(ctx, pool, taskID, sha, actor); err != nil {
 				log.Printf("pipeline: human approval head %s: %v", taskID, err)
+			}
+			// A routine approval of a head with no removal finding is not a
+			// VG-4 clear: only an active note for this SHA needs clearing.
+			if _, nerr := latestAssertionRemovalNote(ctx, pool, taskID, sha); nerr == nil {
+				shas = append(shas, sha)
 			}
 		}
 	}
@@ -323,7 +331,12 @@ func recordHumanAssertionRemovalClear(ctx context.Context, pool *pgxpool.Pool, t
 			shas = append(shas, note.SHA)
 		}
 	}
+	seen := make(map[string]struct{}, len(shas))
 	for _, sha := range shas {
+		if _, ok := seen[sha]; ok {
+			continue
+		}
+		seen[sha] = struct{}{}
 		if err := insertAssertionRemovalClear(ctx, pool, taskID, sha, actor, reason); err != nil {
 			log.Printf("pipeline: human assertion-removal clear %s: %v", taskID, err)
 			continue

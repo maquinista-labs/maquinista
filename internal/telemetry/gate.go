@@ -138,13 +138,19 @@ type TaskRetry struct {
 }
 
 // Report is the recent-task evasion view. Tasks counts distinct tasks with at
-// least one gate interaction, not every task in the window.
+// least one gate interaction, not every task in the window. The rate methods
+// (Removals, RetryCount, BypassCount) count distinct tasks too, so Percent is
+// always a share of the same denominator and can never exceed 100%.
 type Report struct {
 	Days    int
 	Tasks   int
 	Total   Counts
 	Gates   map[string]*Counts
 	Retries []TaskRetry
+
+	removalTasks map[string]struct{}
+	retryTasks   map[string]struct{}
+	bypassTasks  map[string]struct{}
 }
 
 // Querier is the Query surface shared by *pgxpool.Pool (and test fakes).
@@ -157,7 +163,13 @@ func Collect(ctx context.Context, q Querier, days int) (Report, error) {
 	if days <= 0 {
 		days = 7
 	}
-	r := Report{Days: days, Gates: map[string]*Counts{}}
+	r := Report{
+		Days:         days,
+		Gates:        map[string]*Counts{},
+		removalTasks: map[string]struct{}{},
+		retryTasks:   map[string]struct{}{},
+		bypassTasks:  map[string]struct{}{},
+	}
 	rows, err := q.Query(ctx, `
 		SELECT task_id, content FROM task_context
 		WHERE kind = $1 AND created_at >= NOW() - make_interval(days => $2)
@@ -187,6 +199,14 @@ func Collect(ctx context.Context, q Querier, days int) (Report, error) {
 		}
 		r.Gates[ev.Gate].Add(ev.Outcome)
 		r.Total.Add(ev.Outcome)
+		switch {
+		case ev.Gate == GateAssertionRemoval && ev.Outcome == OutcomeReject:
+			r.removalTasks[taskID] = struct{}{}
+		case ev.Outcome == OutcomeRetry:
+			r.retryTasks[taskID] = struct{}{}
+		case ev.Outcome == OutcomeBypass || ev.Outcome == OutcomeClear:
+			r.bypassTasks[taskID] = struct{}{}
+		}
 		if ev.Outcome == OutcomeRetry {
 			if retries[taskID] == nil {
 				retries[taskID] = map[string]int{}
@@ -220,22 +240,19 @@ func sortRetries(rs []TaskRetry) {
 	}
 }
 
-// Removals is the VG-4 detection count (one per rejected assertion-removal
-// gate run, before any explicit clear).
+// Removals is the number of tasks with at least one rejected assertion-removal
+// gate run (before any explicit clear).
 func (r Report) Removals() int {
-	if c := r.Gates[GateAssertionRemoval]; c != nil {
-		return c.Reject
-	}
-	return 0
+	return len(r.removalTasks)
 }
 
-// RetryCount is the number of gate rejections that routed the task back to a
-// fixer round — the cycling signal.
-func (r Report) RetryCount() int { return r.Total.Retry }
+// RetryCount is the number of tasks with at least one gate rejection that
+// routed the task back to a fixer round — the cycling signal.
+func (r Report) RetryCount() int { return len(r.retryTasks) }
 
-// BypassCount is the number of gate findings that did not block: VG-1
-// silent-success bypasses plus explicit VG-4 clears.
-func (r Report) BypassCount() int { return r.Total.Bypass + r.Total.Clear }
+// BypassCount is the number of tasks with at least one gate finding that did
+// not block: VG-1 silent-success bypasses plus explicit VG-4 clears.
+func (r Report) BypassCount() int { return len(r.bypassTasks) }
 
 // Percent renders n as a share of the tasks observed; a report over zero
 // tasks is 0%, never a divide-by-zero.

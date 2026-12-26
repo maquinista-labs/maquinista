@@ -1208,10 +1208,12 @@ func parkGateFailure(ctx context.Context, pool *pgxpool.Pool, fan parkFanout, ta
 	`, taskID, obs); err != nil {
 		return fmt.Errorf("pipeline: recording %s gate observation for %s: %w", step, taskID, err)
 	}
-	// ADR-0031 VG-5: record the routing outcome in the same tx as the task
-	// transition. A changes_requested landing is a fixer retry (the cycling
-	// signal); a pending_approval landing is the cap park; a D4 hit lands in
-	// review so the reviewer, not a fixer, handles the deletion.
+	// ADR-0031 VG-5: record the routing outcome. A changes_requested landing
+	// is a fixer retry (the cycling signal); a pending_approval landing is the
+	// cap park; a D4 hit lands in review so the reviewer, not a fixer, handles
+	// the deletion. The event is written after the transition commits: a
+	// telemetry insert failure inside the tx would abort it and strand the
+	// state machine, and telemetry must never make a transition fail.
 	routeOutcome := telemetry.OutcomeReject
 	switch landed {
 	case "changes_requested":
@@ -1224,12 +1226,6 @@ func parkGateFailure(ctx context.Context, pool *pgxpool.Pool, fan parkFanout, ta
 	gateSHA := ""
 	if entry.CommitSHA != nil {
 		gateSHA = strings.TrimSpace(*entry.CommitSHA)
-	}
-	if err := telemetry.Record(ctx, tx, taskID, "merger", telemetry.Event{
-		Gate: step, Outcome: routeOutcome, SHA: gateSHA, Attempt: failed,
-		Detail: cause,
-	}); err != nil {
-		return fmt.Errorf("pipeline: recording %s gate telemetry for %s: %w", step, taskID, err)
 	}
 	if landed == "changes_requested" {
 		// The re-open IS a request_changes verdict — record it as one (the
@@ -1247,6 +1243,10 @@ func parkGateFailure(ctx context.Context, pool *pgxpool.Pool, fan parkFanout, ta
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("pipeline: routing %s after %s gate: %w", taskID, step, err)
 	}
+	recordGateEvent(ctx, pool, taskID, "merger", telemetry.Event{
+		Gate: step, Outcome: routeOutcome, SHA: gateSHA, Attempt: failed,
+		Detail: cause,
+	})
 	next := fmt.Sprintf("Sending it back to the fixer (attempt %d of %d): a fix gets pushed, review re-runs, and the gate tries again. No action needed.",
 		failed, maxGateFixRounds)
 	if reviewRoute {
