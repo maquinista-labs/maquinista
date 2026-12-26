@@ -330,28 +330,24 @@ priority at the default, MAQ-434).
 | Intake | Backlog + `pipeline`, p1 or p2 | Only with `MAQUINISTA_PROMOTE=on`, after the claimable intake is empty, and only when a free slot remains after inflight work, the burst cap allows it, no leg-path hold is active, the repeat window has passed, and the spec is ready | Runnable and spec-ready; leave at least one p1/p2 in Backlog while slots are free. `heal` cards are filed directly into `Todo` (`linear.go`) and claimed there, not promoted from Backlog. |
 | Idle-fill | Backlog + `pipeline`, p3 | Only after the intake has been empty for `MAQUINISTA_PROMOTE_IDLE_FILL` | Runnable, lower-urgency work. The gate is ADR-0023 §Layer 2, implemented by `promoteBacklog` — not redefined here. |
 | Deliberate shelf | Backlog + label, p4 | **No** | Closed on purpose: speculative, gated, or not yet worth a slot. A free slot never drains this shelf. |
-| Untriaged | Backlog p0 ("No priority") | **No** | Post-G2: not triaged yet. Pre-G2 transition: the one allowed manual chain hold (below). This is Backlog admission only: a p0 card already in `Todo` is still claimed and self-healed at the default priority (MAQ-434). |
+| Untriaged | Backlog p0 ("No priority") | **No** | Post-G2: not triaged yet; p0 is never a chain hold (MAQ-480 retired "p0 na mão"). This is Backlog admission only: a p0 card already in `Todo` is still claimed and self-healed at the default priority (MAQ-434). |
 | Unclassified | no queue-class label | **No** | Invisible to intake by construction. The 24 h contract below makes this transient. |
 
 ### p0 policy
 
-**Post-G2 semantics (ADR-0033 D4).** Once the blocked-by guard is live
+**Post-G2 semantics (ADR-0033 D4).** With the blocked-by guard live
 (MAQ-480), Linear priority 0 means exactly "not triaged yet". It is not a
 queue policy, not a chain hold, and never an admission lane. Chain waiting is
 represented by the native relation and reported as `blocked`; p0 only means
-a human still owes the card a priority. The daily-triage contract below is
-how that debt is discharged.
+a human still owes the card a priority. The old manual hold (`p0 na mão`) is
+retired: a successor's order lives in the relation, not its priority. The
+daily-triage contract below is how the priority debt is discharged.
 
-**Transitional rule (until MAQ-480 is live).** A chain successor may still be
-left at p0 as the manual hold (`p0 na mão`) described in ADR-0033 §Context,
-and that is the *only* sanctioned use of p0 as a hold. The card must name its
-predecessor in the body, and the operator must give it a real priority plus
-the machine label when the predecessor is Done. Migration to native relations
-follows ADR-0033 D3 (relations first, dry-run proof, then priority + label,
-then body cleanup). If G2 has to be rolled back, restore p0 on still-held
-successors *before* disabling the guard. A p0 card is therefore either a
-declared chain hold (transitional) or untriaged work waiting for the next
-triage pass — never a third meaning.
+**Rollback note (ADR-0033 D3 step 5).** If G2 must be rolled back to a
+pre-MAQ-480 binary, restore p0 on the still-held successors *before*
+disabling the guard, otherwise the old promoter sees ordinary p2 cards and
+promotes them without the blocked check. Relation data itself is harmless
+and should stay.
 
 ### Daily-triage contract (standing rule)
 
@@ -361,11 +357,9 @@ unmade decision.
 
 - Exactly one queue-class label: `pipeline`, `heal`, or `operator`
   (ADR-0017). No card stays unclassified past the window.
-- A real priority: p1–p4. The sole standing exception is a transitional
-  chain hold (p0 plus its predecessor named in the body), which carries a
-  dated triage comment and gets its real priority when the predecessor is
-  Done. Otherwise p0 is allowed only as an explicitly dated triage note
-  ("not triaged yet, revisit <date>"); it is not a parking spot.
+- A real priority: p1–p4. p0 is allowed only as an explicitly dated triage
+  note ("not triaged yet, revisit <date>"); it is never a chain hold and is
+  not a parking spot.
 - If the card is **not runnable yet** (missing spec, decision, dependency,
   repo/registry, or prerequisite), the triage comment follows the
   **not-runnable branch of the external `maquinista-backlog-triage` skill**:

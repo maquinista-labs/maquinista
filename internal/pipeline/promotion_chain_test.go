@@ -41,6 +41,15 @@ func (n noRelationsTickets) AddIssueLink(ctx context.Context, issueID, url strin
 	return n.f.AddIssueLink(ctx, issueID, url)
 }
 
+// partialRelationsTickets answers the relation capability but omits requested
+// ids. That is the partial-graph shape blockedVerdicts must hold closed — an
+// absent entry is unreadable, never "no blockers".
+type partialRelationsTickets struct{ *fakeTickets }
+
+func (p partialRelationsTickets) BlockedBy(ctx context.Context, issueIDs []string) (map[string][]IssueBlocker, error) {
+	return map[string][]IssueBlocker{}, nil
+}
+
 // TestPromoteChain_BlockedGuardAndSuccessorOnDone is the G2 integration
 // contract: a -> b -> c. Only the unlocked first card moves; when it reaches
 // Done, b is promoted in that pass and claimed within two ticks; c stays
@@ -192,6 +201,10 @@ func TestPromoteChain_FailsClosed(t *testing.T) {
 		{
 			name: "provider without relations",
 			prov: noRelationsTickets{f: &fakeTickets{backlog: []Issue{chainIssue(95)}}},
+		},
+		{
+			name: "relation graph omits issue",
+			prov: partialRelationsTickets{&fakeTickets{backlog: []Issue{chainIssue(95)}}},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

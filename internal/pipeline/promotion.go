@@ -352,7 +352,6 @@ func promoteBacklog(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider
 		return res, fmt.Errorf("fetching Backlog issues: %w", err)
 	}
 
-	var primary, p3 []Issue
 	notRunnablePrimary, notRunnableP3 := 0, 0
 	eligible := make([]Issue, 0, len(all))
 	for _, iss := range all {
