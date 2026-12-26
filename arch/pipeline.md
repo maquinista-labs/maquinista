@@ -1453,12 +1453,15 @@ round verifies + delivers instead of re-reviewing from scratch.
     tick instead of waiting out `MAQUINISTA_MERGER_LOCK_STALE`. Infra-error
     retires never spend the true-freeze respawn budget, and egress + general
     LLM errors share one re-drive budget so alternating classes cannot chain
-    fresh legs forever. Reviewer/fixer/merger keep `EgressRetryCap` (one
-    re-drive); the implementor/healer arm uses
+    fresh legs forever. Reviewer/fixer/merger default to `EgressRetryCap`
+    (one re-drive); the implementor/healer arm defaults to
     `ImplementorEgressRetryCap` (five) and requeues behind the same
     exponential `spawn_failures`/`spawn_backoff_until` ladder as a failed
     spawn (MAQ-466 — admission/VM outages must not strand a card after two
-    legs).
+    legs). Both defaults are overridden by `MAQUINISTA_INFRA_REDRIVE_CAP`
+    (floor 1, MAQ-489), so a prolonged provider/network flap can be ridden
+    out without a code change; an absent or malformed value preserves the
+    role defaults.
   - when that episode budget is exhausted the task stops as an explicit
     infrastructure failure: status `failed`, metadata `stop_reason=infra` /
     `infra_cause=<cause>`, and a verdict row that names the error class and
@@ -1468,7 +1471,13 @@ round verifies + delivers instead of re-reviewing from scratch.
     distinct from the round-cap `request_changes` park — an error-frozen
     reviewer never read the diff, so no review verdict may be fabricated.
     The sync loop mirrors this stop to **Backlog** (never Needs Human, never
-    the stale In Progress the old skip left behind). The dispatch tick's
+    the stale In Progress the old skip left behind) and, in the same push,
+    repairs the card priority (MAQ-489): the live priority is preserved,
+    work with a pushed branch/PR is floored at p2, and a p0/no-priority
+    card is moved to the p3 idle-fill shelf (never left at p0, which no
+    admission lane reads). The priority write precedes the column move and
+    a failure backs off the whole transition, so the card cannot strand in
+    Backlog at p0. The dispatch tick's
     `recoverInfraFailedPass` also re-arms a failed implementor infra stop
     once (metadata `infra_recovered_at` + an `infra_recovery` ledger
     checkpoint, so the old retry budget — egress, general LLM, first-token
@@ -1607,6 +1616,7 @@ already own a worktree take the plain verb, unchanged.
 | `MAQUINISTA_WATCHDOG_IDLE` | freeze silence bound: a live pipeline agent with no outbox row AND no transcript growth this long (past the spawn grace) is auto-retired and its work re-dispatched (MAQ-31); the effective value is shown on the dashboard health card (MAQ-343) | `30m` |
 | `MAQUINISTA_WATCHDOG_SPAWN` | freeze newborn grace: agents younger than this are never frozen (pi cold boot); also the dispatch-liveness bound (MAQ-54) — a spawn-expecting task with no live agent past this fires its one needs-human note | `10m` |
 | `MAQUINISTA_WATCHDOG_RESPAWN_CAP` | freeze→respawn circuit breaker: after this many `true_freeze` watchdog retires of one episode (task+round for reviewer/fixer, task for implementor) the next freeze parks needs-human instead of re-dispatching; `first_token_stall` (never-streamed) retires do not spend it (MAQ-343) | `3` |
+| `MAQUINISTA_INFRA_REDRIVE_CAP` | infra-error re-drive budget (MAQ-489): overrides both role defaults — reviewer/fixer/merger and implementor/healer — before the task stops as an infrastructure failure; floor 1, malformed/below-floor values fall back to the role default | `1` review legs / `5` implementor |
 | `MAQUINISTA_FIRST_TOKEN_TIMEOUT` | first-token bound at the LLM boundary (MAQ-324): a task leg whose transcript shows no growth this long after a drive is stalling pre-first-token; the sidecar interrupts (ESC) and re-drives the same prompt in place | `2m` |
 | `MAQUINISTA_FIRST_TOKEN_RETRIES` | consecutive stalled windows the sidecar repairs in place before giving up to the freeze watchdog (and filing the stall events) | `2` |
 | `MAQUINISTA_SUBMIT_CONFIRM_TIMEOUT` | drive-path submit measurement (MAQ-342): the transcript watermark must advance this soon after the drive's submit phase; otherwise the sidecar logs a loud `submit UNCONFIRMED` and the first-token watch continues the recovery | `20s` |

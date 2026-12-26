@@ -7,6 +7,7 @@ package pipeline
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -436,5 +437,77 @@ func TestEgressPass_LLMErrorReDrivesThenStops(t *testing.T) {
 	}
 	if !strings.Contains(stopNote, "LLM error") || !strings.Contains(stopNote, "infrastructure") || !strings.Contains(stopNote, "no VERDICT") {
 		t.Fatalf("infra stop note = %q, want LLM error + infrastructure + no VERDICT", stopNote)
+	}
+}
+
+// TestInfraRedriveCapFromEnv pins the MAQ-489 knob: a valid env value
+// overrides both role defaults, while absent/malformed/below-floor values
+// preserve the documented behavior.
+func TestInfraRedriveCapFromEnv(t *testing.T) {
+	t.Setenv(InfraRedriveCapEnv, "") // hermetic: caller env must not decide defaults
+	if got := InfraRedriveCapFromEnv(); got != EgressRetryCap {
+		t.Fatalf("default review cap = %d, want %d", got, EgressRetryCap)
+	}
+	if got := ImplementorInfraRedriveCapFromEnv(); got != ImplementorEgressRetryCap {
+		t.Fatalf("default implementor cap = %d, want %d", got, ImplementorEgressRetryCap)
+	}
+	t.Setenv(InfraRedriveCapEnv, "4")
+	if got := InfraRedriveCapFromEnv(); got != 4 {
+		t.Fatalf("env review cap = %d, want 4", got)
+	}
+	if got := ImplementorInfraRedriveCapFromEnv(); got != 4 {
+		t.Fatalf("env implementor cap = %d, want 4", got)
+	}
+	t.Setenv(InfraRedriveCapEnv, "0")
+	if got := InfraRedriveCapFromEnv(); got != EgressRetryCap {
+		t.Fatalf("below-floor review cap = %d, want default %d", got, EgressRetryCap)
+	}
+	t.Setenv(InfraRedriveCapEnv, "not-a-number")
+	if got := ImplementorInfraRedriveCapFromEnv(); got != ImplementorEgressRetryCap {
+		t.Fatalf("malformed implementor cap = %d, want default %d", got, ImplementorEgressRetryCap)
+	}
+}
+
+// TestEgressPass_EnvCapRidesOutFlap is the behavioral half: with the cap
+// raised to 2, a reviewer survives two infra losses and only the third is
+// terminal. Before MAQ-489 the second loss already stopped the task.
+func TestEgressPass_EnvCapRidesOutFlap(t *testing.T) {
+	t.Setenv(InfraRedriveCapEnv, "2")
+	pool := testPool(t)
+	ctx := context.Background()
+	seedReviewTask(t, pool, "egc", "uuid-egc", "/tmp/wt-egc")
+	execOK(t, pool, `UPDATE tasks SET review_rounds = 1 WHERE id = 'egc'`)
+
+	for i := 1; i <= 2; i++ {
+		agentID := fmt.Sprintf("reviewer-egc-r%d", i)
+		seedReviewer(t, pool, agentID, "egc")
+		execOK(t, pool, `UPDATE agents SET started_at = NOW() - interval '2 minutes' WHERE id = $1`, agentID)
+		execOK(t, pool, `
+			INSERT INTO task_context (task_id, agent_id, kind, content, cause, created_at)
+			VALUES ('egc', $1, 'observation',
+			        'connection-error: reviewer accumulated 3 consecutive assistant "Connection error" entries with zero tokens',
+			        $2, NOW())
+		`, agentID, CauseEgressLoss)
+		if err := egressPass(ctx, pool, "sess", nil); err != nil {
+			t.Fatalf("egressPass %d: %v", i, err)
+		}
+		if got := taskCol(t, pool, "egc", "status"); got != "review" {
+			t.Fatalf("task after loss %d = %q, want review (cap 2 rides out the flap)", i, got)
+		}
+	}
+
+	seedReviewer(t, pool, "reviewer-egc-r3", "egc")
+	execOK(t, pool, `UPDATE agents SET started_at = NOW() - interval '2 minutes' WHERE id = 'reviewer-egc-r3'`)
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, agent_id, kind, content, cause, created_at)
+		VALUES ('egc', 'reviewer-egc-r3', 'observation',
+		        'connection-error: reviewer accumulated 3 consecutive assistant "Connection error" entries with zero tokens',
+		        $1, NOW())
+	`, CauseEgressLoss)
+	if err := egressPass(ctx, pool, "sess", nil); err != nil {
+		t.Fatalf("egressPass 3: %v", err)
+	}
+	if got := taskCol(t, pool, "egc", "status"); got != "failed" {
+		t.Fatalf("task after third egress loss = %q, want failed (cap 2 exhausted)", got)
 	}
 }

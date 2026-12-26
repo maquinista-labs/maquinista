@@ -161,9 +161,10 @@ const (
 	// guest's upstream LLM egress is unreachable and the leg is burning
 	// retries without progress. Unlike first_token_stall this is known WHILE
 	// the leg is still alive, so the egress pass retires it immediately
-	// instead of waiting out the freeze bound. Reviewer/fixer/merger get one
-	// egress re-drive (same round/episode); the implementor/healer arm gets
-	// ImplementorEgressRetryCap. Once that role's budget is exhausted the
+	// instead of waiting out the freeze bound. Reviewer/fixer/merger default
+	// to one egress re-drive (same round/episode); the implementor/healer arm
+	// defaults to ImplementorEgressRetryCap, both overridable via
+	// MAQUINISTA_INFRA_REDRIVE_CAP. Once that role's budget is exhausted the
 	// task stops as an explicit infrastructure failure. Egress retires never
 	// consume the true-freeze respawn budget.
 	CauseEgressLoss = "egress_loss"
@@ -365,22 +366,58 @@ func CountStallRetries(ctx context.Context, pool *pgxpool.Pool, taskID, prefix s
 	return n, err
 }
 
-// EgressRetryCap bounds the egress-loss re-drive: one fresh leg gets one
-// chance to recover; a second egress loss in the same episode is a terminal
-// infrastructure failure. One is enough because the loss is per-leg and
-// intermittent (other legs on the same host kept completing verdicts), so a
-// re-drive exercises a new leg while a second identical loss names a
-// persistent leg/route failure rather than a transient slice.
-const EgressRetryCap = 1
+// InfraRedriveCapEnv tunes the infra-error re-drive budget (MAQ-489).
+// The same knob governs every role's infra re-drive: reviewer/fixer/merger
+// default to one re-drive, implementor/healer to five. A prolonged
+// provider/network flap can be ridden out by raising it without a code
+// change; malformed values and anything below the floor of 1 fall back to
+// the role default and are logged.
+const InfraRedriveCapEnv = "MAQUINISTA_INFRA_REDRIVE_CAP"
 
-// ImplementorEgressRetryCap is the implementor/healer infra-error budget. It
-// is deliberately larger than the review-leg cap: an implementor outage is
-// an admission/VM problem before it is a task problem, and one or two lost
-// legs should not strand a card. Each retry re-enters the ready queue behind
-// the same exponential spawn backoff the spawn-failure ladder uses; only
-// after this many losses does the task stop as an infra failure (whose card
-// the sync loop parks in Backlog, MAQ-466).
-const ImplementorEgressRetryCap = 5
+// DefaultInfraRedriveCap preserves the pre-MAQ-489 review-leg budget: one
+// fresh leg gets one chance to recover; a second infra loss in the same
+// episode is a terminal infrastructure failure. One is enough because the
+// loss is per-leg and intermittent (other legs on the same host kept
+// completing verdicts), so a re-drive exercises a new leg while a second
+// identical loss names a persistent leg/route failure rather than a
+// transient slice.
+const DefaultInfraRedriveCap = 1
+
+// DefaultImplementorInfraRedriveCap preserves the pre-MAQ-489 implementor
+// budget. It is deliberately larger than the review-leg cap: an implementor
+// outage is an admission/VM problem before it is a task problem, and one or
+// two lost legs should not strand a card. Each retry re-enters the ready
+// queue behind the same exponential spawn backoff the spawn-failure ladder
+// uses; only after this many losses does the task stop as an infra failure
+// (whose card the sync loop parks in Backlog, MAQ-466).
+const DefaultImplementorInfraRedriveCap = 5
+
+// EgressRetryCap / ImplementorEgressRetryCap remain the documented role
+// defaults for callers that only need the static value. Runtime budgeting
+// must use the FromEnv functions below.
+const EgressRetryCap = DefaultInfraRedriveCap
+const ImplementorEgressRetryCap = DefaultImplementorInfraRedriveCap
+
+// InfraRedriveCapFromEnv resolves the reviewer/fixer/merger infra budget.
+func InfraRedriveCapFromEnv() int {
+	return infraRedriveCapFromEnv(DefaultInfraRedriveCap)
+}
+
+// ImplementorInfraRedriveCapFromEnv resolves the implementor/healer budget
+// from the same env var, falling back to its own default.
+func ImplementorInfraRedriveCapFromEnv() int {
+	return infraRedriveCapFromEnv(DefaultImplementorInfraRedriveCap)
+}
+
+func infraRedriveCapFromEnv(def int) int {
+	if v := strings.TrimSpace(os.Getenv(InfraRedriveCapEnv)); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 1 {
+			return n
+		}
+		log.Printf("pipeline: infra: invalid %s %q (floor 1), using %d", InfraRedriveCapEnv, v, def)
+	}
+	return def
+}
 
 // CountEgressRetries counts prior egress-loss watchdog retires for one arm
 // episode (round-scoped prefix for reviewer/fixer, task for implementor).
@@ -438,7 +475,8 @@ func StopInfraCauseTx(ctx context.Context, tx pgx.Tx, taskID, fromStatus, cause,
 		    claimed_by = NULL,
 		    claimed_at = NULL,
 		    metadata = COALESCE(metadata, '{}'::jsonb) ||
-		               jsonb_build_object('stop_reason', 'infra', 'infra_cause', $3::text)
+		               jsonb_build_object('stop_reason', 'infra', 'infra_cause', $3::text,
+		                                  'infra_from_status', $2::text)
 		WHERE id = $1 AND status = $2
 	`, taskID, fromStatus, cause)
 	if err != nil {

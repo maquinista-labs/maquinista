@@ -528,6 +528,39 @@ func (c *LinearClient) WorkflowStates(ctx context.Context, teamID string) (map[s
 	return m, nil
 }
 
+// IssuePriority reads an issue's current board priority (0 = no priority).
+// Used by the infra-failure requeue repair (MAQ-489): preserving the live
+// value keeps a human re-triage authoritative instead of replaying the
+// stale claim-time metadata.
+func (c *LinearClient) IssuePriority(ctx context.Context, issueID string) (int, error) {
+	var out struct {
+		Issue struct {
+			Priority int `json:"priority"`
+		} `json:"issue"`
+	}
+	doc := `query($i: String!) { issue(id: $i) { priority } }`
+	if err := c.gql(ctx, doc, map[string]any{"i": issueID}, &out); err != nil {
+		return 0, err
+	}
+	return out.Issue.Priority, nil
+}
+
+// SetIssuePriority writes an issue's board priority. Linear accepts 0..4;
+// the caller owns the policy (MAQ-489 floors terminal infra requeues).
+func (c *LinearClient) SetIssuePriority(ctx context.Context, issueID string, priority int) error {
+	var out struct {
+		IssueUpdate struct {
+			Issue struct {
+				Priority int `json:"priority"`
+			} `json:"issue"`
+		} `json:"issueUpdate"`
+	}
+	doc := `mutation($i: String!, $p: Int!) {
+	  issueUpdate(id: $i, input: { priority: $p }) { issue { priority } }
+	}`
+	return c.gql(ctx, doc, map[string]any{"i": issueID, "p": priority}, &out)
+}
+
 // UpdateIssueState moves an issue to the state with the given id and returns
 // the issue's resulting state name.
 func (c *LinearClient) UpdateIssueState(ctx context.Context, issueID, stateID string) (string, error) {
@@ -665,6 +698,16 @@ func (p *linearProvider) Columns(ctx context.Context, teamID string) (map[Column
 func (p *linearProvider) SetIssueColumn(ctx context.Context, issueID, columnID string) error {
 	_, err := p.client.UpdateIssueState(ctx, issueID, columnID)
 	return err
+}
+
+// IssuePriority implements IssuePrioritizer (MAQ-489).
+func (p *linearProvider) IssuePriority(ctx context.Context, issueID string) (int, error) {
+	return p.client.IssuePriority(ctx, issueID)
+}
+
+// SetIssuePriority implements IssuePrioritizer (MAQ-489).
+func (p *linearProvider) SetIssuePriority(ctx context.Context, issueID string, priority int) error {
+	return p.client.SetIssuePriority(ctx, issueID, priority)
 }
 
 // AddIssueLink implements TicketProvider: the PR link lands as a comment —

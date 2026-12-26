@@ -52,29 +52,39 @@ type linkCall struct {
 	issueID, url string
 }
 
+// priorityCall records one SetIssuePriority invocation (MAQ-489).
+type priorityCall struct {
+	issueID  string
+	priority int
+}
+
 // fakeTickets is the in-memory TicketProvider used by bridge and sync tests.
 // It implements IssueArchivalProbe (MAQ-329): archived carries the per-issue
 // verdict, probeErr simulates a probe failure (transport/auth), probes
 // records every IssueArchived call. An empty archived map means every card
 // is live — the pre-MAQ-329 retry semantics.
 type fakeTickets struct {
-	todo       []Issue
-	todoErr    error
-	backlog    []Issue
-	backlogErr error
-	cols       map[Column]string // canonical column -> provider column id
-	colsErr    error
-	updates    []updCall
-	updErr     error
-	promotes   []updCall
-	promoteErr error
-	links      []linkCall
-	linkErr    error
-	archived   map[string]bool
-	probeErr   error
-	probes     []string
-	board      []OperatorIssue
-	boardErr   error
+	todo             []Issue
+	todoErr          error
+	backlog          []Issue
+	backlogErr       error
+	cols             map[Column]string // canonical column -> provider column id
+	colsErr          error
+	updates          []updCall
+	updErr           error
+	promotes         []updCall
+	promoteErr       error
+	links            []linkCall
+	linkErr          error
+	priorities       map[string]int // current board priority per issue (read seam)
+	priorityUpdates  []priorityCall
+	priorityReadErr  error
+	priorityWriteErr error
+	archived         map[string]bool
+	probeErr         error
+	probes           []string
+	board            []OperatorIssue
+	boardErr         error
 	// ADR-0033 chain edges. A nil map means every requested issue has an
 	// empty blocker set (unblocked); blockersByIssue overrides specific
 	// cards. blockersErr simulates an unreadable relation graph.
@@ -107,6 +117,18 @@ func (f *fakeTickets) SetIssueColumn(ctx context.Context, issueID, columnID stri
 func (f *fakeTickets) AddIssueLink(ctx context.Context, issueID, url string) error {
 	f.links = append(f.links, linkCall{issueID: issueID, url: url})
 	return f.linkErr
+}
+
+func (f *fakeTickets) IssuePriority(ctx context.Context, issueID string) (int, error) {
+	if f.priorityReadErr != nil {
+		return 0, f.priorityReadErr
+	}
+	return f.priorities[issueID], nil
+}
+
+func (f *fakeTickets) SetIssuePriority(ctx context.Context, issueID string, priority int) error {
+	f.priorityUpdates = append(f.priorityUpdates, priorityCall{issueID: issueID, priority: priority})
+	return f.priorityWriteErr
 }
 
 func (f *fakeTickets) IssueArchived(ctx context.Context, issueID string) (bool, error) {

@@ -67,6 +67,10 @@ MAQUINISTA_DEFAULT_AGENT=maquinista
 # MAQUINISTA_WORKSPACE_TMP_DIR=~/maquinista/tmp
 # MAQUINISTA_QUEUE_TOPIC_ID=123       # topic ID for queue status notifications
 # MAQUINISTA_APPROVALS_TOPIC_ID=456   # topic ID for approval requests
+# Pipeline infra-error re-drive budget: overrides both role defaults
+# (reviewer/fixer/merger 1, implementor/healer 5), so a provider/network
+# flap can be ridden out without a code change. Floor 1.
+# MAQUINISTA_INFRA_REDRIVE_CAP=2
 
 # Pipeline bot identity (MAQ-323): when set, every machine comment the
 # daemon posts on PRs (verdicts, pickup markers, merge-up failure notes,
@@ -125,6 +129,8 @@ Common `start` flags:
 Each Telegram **topic** maps to one **tmux window** running a Claude Code session. Send a message in a topic and Maquinista spawns an agent, forwards your text, and streams responses back.
 
 For automated work, the **orchestrator** polls the task queue, spawns agents for ready tasks, and reconciles dead sessions. Tasks flow through: `draft` -> `ready` -> `claimed` -> `done`.
+
+When a pipeline leg dies on infrastructure (a provider/network flap at the LLM boundary) instead of on a review verdict, the task is retried according to `MAQUINISTA_INFRA_REDRIVE_CAP` and then returned to **Backlog** as an infrastructure failure. The requeue preserves the card's live priority, floors work that already pushed a branch/PR at p2, and never writes p0 (No priority) — so a transient outage cannot turn committed work into shelfware.
 
 ## Commands
 

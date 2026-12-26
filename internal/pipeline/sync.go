@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -65,6 +66,60 @@ func DerivedStateFor(status string, hasPR bool, stopReason string) (Column, bool
 		return ColDone, true
 	default:
 		return 0, false
+	}
+}
+
+// InfraRequeueArtifactPriority is the floor for a terminal infra failure
+// whose task already pushed a branch/PR (MAQ-489). Work with an artifact is
+// not speculative: leaving it below p2 makes both the p1/p2 promoter and
+// the p3 idle-fill lane skip it, so it would sit in Backlog forever until a
+// human re-ranked it. p1 is higher urgency and is preserved.
+const InfraRequeueArtifactPriority = 2
+
+// InfraRequeueUntriagedPriority is the fallback for a terminal infra stop
+// whose card has no priority and no recorded artifact: p0 is never written
+// back (it is invisible to every admission lane), so the card lands in the
+// idle-fill shelf instead of becoming shelfware.
+const InfraRequeueUntriagedPriority = 3
+
+// infraRequeuePriority returns the priority a terminal infra stop writes
+// back before the card lands in Backlog. A real existing priority is
+// preserved, except that pushed work is floored at p2 and p0/no-priority is
+// replaced by a lane admission can actually read.
+func infraRequeuePriority(existing int, hasArtifact bool) int {
+	p := existing
+	if p < 1 || p > 4 {
+		p = InfraRequeueUntriagedPriority
+	}
+	if hasArtifact && p > InfraRequeueArtifactPriority {
+		p = InfraRequeueArtifactPriority
+	}
+	return p
+}
+
+// boardPriorityFromMeta parses the claim-time board priority captured in
+// task metadata. A missing/malformed value is 0 ("No priority"); the requeue
+// repair then picks a lane admission can read.
+func boardPriorityFromMeta(s string) int {
+	if n, err := strconv.Atoi(s); err == nil {
+		return n
+	}
+	return 0
+}
+
+// artifactFromInfraStop reports whether the failed leg had already produced
+// reviewable work. A recorded PR is the explicit marker; the pre-stop status
+// covers the local/no-PR flow, where a reviewer/fixer/merger only exists
+// because the branch was pushed.
+func artifactFromInfraStop(hasPR bool, fromStatus string) bool {
+	if hasPR {
+		return true
+	}
+	switch fromStatus {
+	case "review", "changes_requested", "ready_to_merge":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -123,7 +178,9 @@ func ReconcileOnce(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider,
 		SELECT m.issue_id, COALESCE(m.pending_state, ''), COALESCE(m.last_synced_state, ''),
 		       m.attempts, m.next_attempt_at, t.status,
 		       COALESCE(t.pr_url, '') <> '',
-		       COALESCE(t.metadata->>'stop_reason', '')
+		       COALESCE(t.metadata->>'stop_reason', ''),
+		       COALESCE(t.metadata->>'board_priority', '0'),
+		       COALESCE(t.metadata->>'infra_from_status', '')
 		FROM   ticket_issue_map m
 		JOIN   tasks t ON t.id = m.task_id`)
 	if err != nil {
@@ -135,6 +192,11 @@ func ReconcileOnce(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider,
 		issueID  string
 		col      Column
 		attempts int // failures seen before this push attempt
+		// Terminal infra requeue priority repair (MAQ-489). priority == 0
+		// means no repair; priorityCurrent is the live board value when the
+		// provider could read it, -1 when the metadata fallback was used.
+		priority        int
+		priorityCurrent int
 	}
 	var (
 		derivedUpdates [][2]string // issueID, derived canonical name → pending_state
@@ -146,8 +208,10 @@ func ReconcileOnce(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider,
 			attempts                                int
 			nextAttempt                             time.Time
 			hasPR                                   bool
+			boardPriorityMeta                       string
+			infraFromStatus                         string
 		)
-		if err := rows.Scan(&issueID, &pend, &last, &attempts, &nextAttempt, &status, &hasPR, &stopReason); err != nil {
+		if err := rows.Scan(&issueID, &pend, &last, &attempts, &nextAttempt, &status, &hasPR, &stopReason, &boardPriorityMeta, &infraFromStatus); err != nil {
 			return 0, fmt.Errorf("pipeline: sync scan: %w", err)
 		}
 		var wantCol Column
@@ -181,7 +245,26 @@ func ReconcileOnce(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider,
 		if wantCol.String() == last || time.Now().Before(nextAttempt) {
 			continue
 		}
-		pushes = append(pushes, pushJob{issueID: issueID, col: wantCol, attempts: attempts})
+		job := pushJob{issueID: issueID, col: wantCol, attempts: attempts}
+		if wantCol == ColBacklog && status == "failed" && stopReason == "infra" {
+			// The card is being returned to the refill lane, not parked for
+			// a human. Repair the priority in the same push so a flapping
+			// provider outage cannot turn committed work into p0 shelfware.
+			current, known := boardPriorityFromMeta(boardPriorityMeta), false
+			if pr, ok := prov.(IssuePrioritizer); ok {
+				if p, err := pr.IssuePriority(ctx, issueID); err != nil {
+					log.Printf("pipeline: sync %s: read board priority: %v — using claim-time metadata", issueID, err)
+				} else {
+					current, known = p, true
+				}
+			}
+			job.priority = infraRequeuePriority(current, artifactFromInfraStop(hasPR, infraFromStatus))
+			job.priorityCurrent = current
+			if !known {
+				job.priorityCurrent = -1 // cannot prove it is already right
+			}
+		}
+		pushes = append(pushes, job)
 	}
 	if err := rows.Err(); err != nil {
 		return 0, fmt.Errorf("pipeline: sync rows: %w", err)
@@ -212,9 +295,24 @@ func ReconcileOnce(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider,
 			// as a failure so the row backs off instead of hot-looping.
 			log.Printf("pipeline: sync %s: column %q not mapped by provider", p.issueID, p.col.String())
 			colID = ""
-		} else if err := prov.SetIssueColumn(ctx, p.issueID, colID); err != nil {
-			log.Printf("pipeline: sync %s: push %q: %v", p.issueID, p.col.String(), err)
-			colID = ""
+		}
+		// Priority repair happens BEFORE the state move so the card never
+		// lands in Backlog at p0, even between two provider writes (MAQ-489).
+		// A failed priority write backs the whole transition off; retrying
+		// the state-only push next tick would strand the card at p0.
+		if colID != "" && p.priority > 0 {
+			if pr, ok := prov.(IssuePrioritizer); ok && p.priority != p.priorityCurrent {
+				if err := pr.SetIssuePriority(ctx, p.issueID, p.priority); err != nil {
+					log.Printf("pipeline: sync %s: push priority %d: %v", p.issueID, p.priority, err)
+					colID = ""
+				}
+			}
+		}
+		if colID != "" {
+			if err := prov.SetIssueColumn(ctx, p.issueID, colID); err != nil {
+				log.Printf("pipeline: sync %s: push %q: %v", p.issueID, p.col.String(), err)
+				colID = ""
+			}
 		}
 		if colID == "" {
 			if _, err := pool.Exec(ctx, `
