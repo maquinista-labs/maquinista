@@ -97,7 +97,9 @@ func setupWatch(t *testing.T) *pgxpool.Pool {
 // the ledger read would otherwise red the package with "connection refused".
 func runWatch(t *testing.T, body func(context.Context, *pgxpool.Pool) error) {
 	t.Helper()
-	dbtest.RunWithInit(t, initWatch, body)
+	dbtest.RunWithInit(t, initWatch, func(pool *pgxpool.Pool) error {
+		return body(context.Background(), pool)
+	})
 }
 
 // watchConfig is the fast test watch: 150ms windows, two in-place retries.
