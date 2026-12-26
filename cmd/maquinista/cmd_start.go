@@ -769,6 +769,14 @@ func runOrchestratorSupervised(ctx context.Context) error {
 					log.Printf("pipeline: sync: %v", err)
 				}
 			}()
+			// G8/MAQ-483: reconcile ghost In Progress cards and merged-but-open
+			// cards against the engine's tasks rows. State moves only, announced;
+			// never a body rewrite.
+			go func() {
+				if err := pipeline.RunBoardReconciler(ctx, pool, prov, tCfg.TeamID, 0); err != nil && ctx.Err() == nil {
+					log.Printf("pipeline: board reconciler: %v", err)
+				}
+			}()
 			log.Printf("pipeline: ticket bridge started (%s)", tCfg.Provider)
 		}
 

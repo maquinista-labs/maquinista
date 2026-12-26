@@ -73,6 +73,8 @@ type fakeTickets struct {
 	archived   map[string]bool
 	probeErr   error
 	probes     []string
+	board      []OperatorIssue
+	boardErr   error
 }
 
 func (f *fakeTickets) IntakeIssues(ctx context.Context, teamID string) ([]Issue, error) {
@@ -108,6 +110,10 @@ func (f *fakeTickets) IssueArchived(ctx context.Context, issueID string) (bool, 
 		return false, f.probeErr
 	}
 	return f.archived[issueID], nil
+}
+
+func (f *fakeTickets) BoardIssues(ctx context.Context, teamID string) ([]OperatorIssue, error) {
+	return f.board, f.boardErr
 }
 
 // bareTickets is the pre-MAQ-329 provider shape: TicketProvider without the

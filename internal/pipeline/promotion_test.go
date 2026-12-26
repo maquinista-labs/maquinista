@@ -659,6 +659,7 @@ func TestPromoteConfigFromEnv(t *testing.T) {
 		"MAQUINISTA_PROMOTE_REPEAT_WINDOW", "MAQUINISTA_PROMOTE_DRY_RUN",
 		"MAQUINISTA_PROMOTE_IDLE_FILL", "MAQUINISTA_PROMOTE_ALARM",
 		"MAQUINISTA_PROMOTE_FORCE", "MAQUINISTA_PROMOTE_FORCE_LEG_PATH",
+		"MAQUINISTA_INFLIGHT_FALLBACK_WINDOW",
 		"SANDBOX_MAX_VMS", "MAQUINISTA_SANDBOX_MAX_LIVE_VMS",
 	} {
 		t.Setenv(k, "")
@@ -668,7 +669,8 @@ func TestPromoteConfigFromEnv(t *testing.T) {
 		t.Fatalf("flags default = enabled=%v dry=%v, want both off", c.Enabled, c.DryRun)
 	}
 	if c.Interval != time.Minute || c.BurstCap != 3 || c.RepeatWindow != 24*time.Hour ||
-		c.IdleFill != 30*time.Minute || c.Alarm != 2*time.Hour || c.MaxLive != 8 {
+		c.IdleFill != 30*time.Minute || c.Alarm != 2*time.Hour || c.MaxLive != 8 ||
+		c.InflightFallback != 10*time.Minute {
 		t.Fatalf("defaults = %+v", c)
 	}
 

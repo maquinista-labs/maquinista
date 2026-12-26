@@ -215,6 +215,16 @@ type OperatorIssue struct {
 	UpdatedAt time.Time
 }
 
+// BoardStateSource is the optional TicketProvider extension powering the G8
+// board reconciler (MAQ-483). It returns machine-labelled cards in the open
+// board lanes (everything except Done) with their current state, so the
+// reconciler can compare the board to the engine's tasks rows. Providers
+// without this capability skip reconciliation; the DB remains the source of
+// admission truth either way.
+type BoardStateSource interface {
+	BoardIssues(ctx context.Context, teamID string) ([]OperatorIssue, error)
+}
+
 // OperatorQueueSource is the optional TicketProvider extension powering the
 // operator-watcher leg (ADR-0017 OC-2). The snapshot must contain (a) every
 // Todo issue with its labels, so the anomaly guard can see untyped cards,
