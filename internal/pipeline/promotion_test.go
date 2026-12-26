@@ -296,6 +296,69 @@ func TestPromoteBacklog_InflightClampsAdmission(t *testing.T) {
 	}
 }
 
+// TestPromoteBacklog_ClaimedWithoutLiveAgentIsInflight: the scheduler commits
+// 'claimed' before EnsureAgent boots the VM/agent. That row is in the
+// queued-to-leg window but is neither a ready task nor a live leg, so the
+// admission pass must subtract it from the slot count.
+func TestPromoteBacklog_ClaimedWithoutLiveAgentIsInflight(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+
+	execOK(t, pool, `INSERT INTO tasks (id, title, status) VALUES ('claimed-1', 'booting', 'claimed')`)
+	cfg := promoteCfg()
+	cfg.Promote.BurstCap = 5 // do not let the burst cap mask the inflight clamp
+	cfg.LiveLegs = fakeLegLister{legs: []string{"vm-a", "vm-b", "vm-c"}}
+	prov := &fakeTickets{backlog: []Issue{
+		backlogIssue(80, 1, "one"),
+		backlogIssue(81, 1, "two"),
+		backlogIssue(82, 1, "three"),
+		backlogIssue(83, 1, "four"),
+		backlogIssue(84, 1, "five"),
+	}}
+
+	res, err := promoteBacklog(ctx, pool, prov, cfg, 0, time.Now())
+	if err != nil {
+		t.Fatalf("promoteBacklog: %v", err)
+	}
+	if res.FreeSlots != 5 || res.Promoted != 4 {
+		t.Fatalf("result = %+v, want free_slots=5 promoted=4 (5 free - 1 claimed-not-live)", res)
+	}
+}
+
+// TestLegPathHold_UsesBoardPriority pins the ADR-0023 Layer 1.6 guard against
+// the real claim shape: a non-heal pipeline task is written at
+// DefaultClaimPriority (5), while the board priority that made it a p1/p2
+// Needs Human card lives in metadata.board_priority.
+func TestLegPathHold_UsesBoardPriority(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+
+	execOK(t, pool, `
+		INSERT INTO tasks (id, title, status, priority, metadata)
+		VALUES ('legpath-p1', 'spawn failed: broken leg path', 'pending_approval', 5,
+		        '{"board_priority": 1}'::jsonb)`)
+	held, err := legPathHold(ctx, pool)
+	if err != nil {
+		t.Fatalf("legPathHold: %v", err)
+	}
+	if !held {
+		t.Fatal("board p1 leg-path card did not hold admission (engine priority 5 masked it)")
+	}
+
+	execOK(t, pool, `DELETE FROM tasks WHERE id = 'legpath-p1'`)
+	execOK(t, pool, `
+		INSERT INTO tasks (id, title, status, priority, metadata)
+		VALUES ('legpath-p3', 'spawn failed: broken leg path', 'pending_approval', 1,
+		        '{"board_priority": 3}'::jsonb)`)
+	held, err = legPathHold(ctx, pool)
+	if err != nil {
+		t.Fatalf("legPathHold p3: %v", err)
+	}
+	if held {
+		t.Fatal("board p3 leg-path card held admission (board priority must win over engine priority)")
+	}
+}
+
 // TestBacklogSpecReady pins the readiness gate: a title-only card is not
 // admissible; a real description is.
 func TestBacklogSpecReady(t *testing.T) {
@@ -338,21 +401,17 @@ func TestPromoteStarvationAlarm_ExactlyOncePerEpisode(t *testing.T) {
 		t.Fatalf("same episode fired again, notes = %d", n)
 	}
 
-	// New episode: move the anchor past the previous alarm.
-	newSince := time.Now().Add(-time.Hour)
+	// New episode: the anchor must be strictly newer than the previous alarm
+	// (promote_alarm_at < promote_no_candidates_since is the re-arm invariant)
+	// and older than the alarm window. Move both clocks as if the previous
+	// episode had alarmed four hours ago and a fresh starvation began an hour
+	// later.
 	if _, err := pool.Exec(ctx, `
 		UPDATE bridge_heartbeat
-		SET promote_no_candidates_since = $1,
-		    promote_alarm_at = $2
-		WHERE id = 1`, newSince, since.Add(30*time.Minute)); err != nil {
-		t.Fatalf("re-arm episode: %v", err)
-	}
-	// Backdate the new anchor past the alarm window as a fresh episode.
-	if _, err := pool.Exec(ctx, `
-		UPDATE bridge_heartbeat
-		SET promote_no_candidates_since = NOW() - INTERVAL '3 hours'
+		SET promote_no_candidates_since = NOW() - INTERVAL '3 hours',
+		    promote_alarm_at = NOW() - INTERVAL '4 hours'
 		WHERE id = 1`); err != nil {
-		t.Fatalf("backdate new anchor: %v", err)
+		t.Fatalf("re-arm episode: %v", err)
 	}
 	if err := promoteStarvationPass(ctx, pool, 2*time.Hour); err != nil {
 		t.Fatalf("third alarm pass: %v", err)

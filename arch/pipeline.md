@@ -171,7 +171,9 @@ still records counters. `MAQUINISTA_PROMOTE_INTERVAL` throttles the pass
 empty-intake window that unlocks p3 (default 30 m, `0` off), and `_ALARM`
 is the starvation alarm window (default 2 h). `SANDBOX_MAX_VMS` is the
 capacity ceiling. Rollback is flipping `MAQUINISTA_PROMOTE` off — the pass
-keeps observing, no card moves.
+keeps observing, no card moves. The alarm note follows the board-write
+switch: it fires only when `MAQUINISTA_PROMOTE` is on and not a dry run, so
+the M0 default-off deployment is behavior-identical (counters only).
 
 **Eligibility (ported, not re-invented).** A candidate is state `Backlog` +
 label `pipeline`, a non-empty real description (`BacklogSpecReady`), and
@@ -189,20 +191,25 @@ enumeration — the same authority `vm_hibernate` uses to evict, not
 `ps`/`ssh` reconstructed and not a board read. The daemon's `agents` table is
 the explicit deploy-transition fallback when the backend cannot enumerate
 (tmux), never the old external `MAX(db, linear)` guess. Admission is
-`min(free − ready inflight, burst cap)` under a Postgres advisory lock, so
-bridge replicas cannot spend the same slot twice. A recent p1/p2
+`min(free − inflight, burst cap)` under a Postgres advisory lock, so bridge
+replicas cannot spend the same slot twice. Inflight is `ready` work plus
+`claimed` tasks whose task-scoped agent is not live yet — the scheduler
+commits the claim before `EnsureAgent` boots the VM/agent, and a claimed row
+with a live agent is already represented by `LiveLegs`. A recent p1/p2
 `pending_approval` card naming a broken leg path re-expresses the script's
-leg-path hold from engine rows.
+leg-path hold from engine rows. The guard reads the board priority captured
+as `metadata.board_priority` at claim time: `tasks.priority` is the engine
+queue class (`DefaultClaimPriority=5`, heal=7), not a copy of the board card.
 
 **Heartbeat + starvation alarm (G7).** `bridge_heartbeat` gains
 `promote_candidates`, `promote_promoted`, `promote_free_slots`,
 `promote_hold_reason` ∈ {`no_candidates`, `leg_path_hold`,
 `repeat_window`, `no_capacity`}, plus the idle-fill and no-candidate episode
 anchors and the alarm ledger. The dashboard liveness view reads these next to
-the existing bridge row. If `no_candidates && free_slots > 0` persists past
-`_ALARM`, one 🆘 note lands on the Pipeline topic per episode (the guarded
-`promote_alarm_at` update is the claim); a later candidate clears the episode
-and a fresh starvation re-arms.
+the existing bridge row. If promotion is enabled, `no_candidates &&
+free_slots > 0` persists past `_ALARM`, one 🆘 note lands on the Pipeline
+topic per episode (the guarded `promote_alarm_at` update is the claim); a
+later candidate clears the episode and a fresh starvation re-arms.
 
 **Rollout.** M0 (this change) lands the pass with flags off and counters on.
 M1 sets `MAQUINISTA_PROMOTE=on` while `maq-promote-hourly` runs

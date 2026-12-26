@@ -150,7 +150,9 @@ const DefaultClaimPriority = 5
 // the claim: a conflict rolls the whole transaction back and reports
 // created=false. Queue class travels on the claim (MAQ-221): heal-labeled
 // issues claim as healer-role tasks at HealTaskPriority; everything else
-// claims as a plain implementor task at the schema default.
+// claims as a plain implementor task at the schema default. The board
+// priority is captured in task metadata too, because tasks.priority is the
+// engine queue class, not a copy of the board card (ADR-0023 leg-path hold).
 func ClaimIssue(ctx context.Context, pool *pgxpool.Pool, iss Issue, teamID, project string, worktree *string) (bool, error) {
 	return claimIssue(ctx, pool, iss, teamID, project, worktree, "ready", "", false)
 }
@@ -285,7 +287,12 @@ func claimIssue(ctx context.Context, pool *pgxpool.Pool, iss Issue, teamID, proj
 
 	taskID := uuid.NewString()
 	priority := DefaultClaimPriority
-	meta := map[string]any{"ticket_issue_id": iss.ID, "ticket_url": iss.URL, "issue_key": iss.Key}
+	meta := map[string]any{
+		"ticket_issue_id": iss.ID,
+		"ticket_url":      iss.URL,
+		"issue_key":       iss.Key,
+		"board_priority":  iss.Priority,
+	}
 	if iss.Priority <= 0 {
 		// Make the self-heal queryable: a defaulted priority is a board
 		// hygiene fact, not a normal claim.
@@ -516,7 +523,11 @@ func RunBridge(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider, cfg
 					log.Printf("pipeline: promotion tick: %v", perr)
 				}
 				recordPromotionTick(ctx, pool, res)
-				if perr == nil {
+				// The starvation note is a write like any promotion. Gate it
+				// on promotion being on (and not a dry run) so M0's
+				// default-off deployment stays behavior-identical to the
+				// pre-ADR bridge: counters are added, notes are not.
+				if perr == nil && cfg.Promote.Enabled && !cfg.Promote.DryRun {
 					if aerr := promoteStarvationPass(ctx, pool, cfg.Promote.Alarm); aerr != nil {
 						log.Printf("pipeline: promotion starvation pass: %v", aerr)
 					}

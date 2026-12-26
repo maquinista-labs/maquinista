@@ -6,7 +6,9 @@ package pipeline
 // (default off) and logged with actor=engine in the `promotions` table. With
 // the flag off the pass still snapshots candidates/slots/hold reason on the
 // bridge heartbeat — starvation is observable on day one without moving a
-// single card.
+// single card. The starvation NOTE follows the board-write switch: it must
+// not fire on a deployment that never opted into promotion (M0 behavior is
+// identical; only the counters are new).
 
 import (
 	"context"
@@ -247,9 +249,11 @@ func promoteBacklog(ctx context.Context, pool *pgxpool.Pool, prov TicketProvider
 	}
 
 	// ADR-0023 Layer 1.5: free is the motor's raw slot count; work already
-	// queued for a leg (status=ready) is inflight and must be subtracted
-	// before this pass can spend the same slot.
-	inflight, err := readyInflight(ctx, pool)
+	// queued for a leg is inflight and must be subtracted before this pass
+	// can spend the same slot. That window is ready tasks PLUS claimed tasks
+	// whose agent has not become live yet (the scheduler commits 'claimed'
+	// before EnsureAgent boots the VM/agent).
+	inflight, err := admissionInflight(ctx, pool)
 	if err != nil {
 		return res, fmt.Errorf("promotion inflight: %w", err)
 	}
@@ -478,7 +482,7 @@ func unlockPromote(ctx context.Context, conn *pgxpool.Conn) {
 // transition where the provider handle is not wired), fall back to the
 // daemon's agents table — an engine-owned fact, never ps or the board.
 // Ready-but-not-yet-running work is inflight and is subtracted separately by
-// the admission decision (readyInflight), not from this reported slot count.
+// the admission decision (admissionInflight), not from this reported slot count.
 func engineFreeSlots(ctx context.Context, pool *pgxpool.Pool, cfg TicketsConfig, now time.Time) (int, error) {
 	maxLive := cfg.Promote.MaxLive
 	if maxLive <= 0 {
@@ -510,12 +514,25 @@ func engineFreeSlots(ctx context.Context, pool *pgxpool.Pool, cfg TicketsConfig,
 	return free, nil
 }
 
-// readyInflight is the number of claimed/queued task rows that have not yet
-// become live legs. It is the ADR-0023 Layer 1.5 subtraction between the
-// motor's free-slot count and the number of admissions one pass may make.
-func readyInflight(ctx context.Context, pool *pgxpool.Pool) (int, error) {
+// admissionInflight is the number of task rows in the queued-to-leg window
+// that have not yet become live legs. It is the ADR-0023 Layer 1.5
+// subtraction between the motor's free-slot count and the number of
+// admissions one pass may make. 'ready' work is queued; a 'claimed' row is
+// still inflight until its task-scoped agent is live (the scheduler commits
+// the claim before EnsureAgent boots the VM, so the gap is real capacity the
+// promoter must not spend twice). A claimed row with a live agent is already
+// represented by LiveLegs and must not be subtracted again.
+func admissionInflight(ctx context.Context, pool *pgxpool.Pool) (int, error) {
 	var inflight int
-	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM tasks WHERE status = 'ready'`).Scan(&inflight); err != nil {
+	if err := pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM tasks t
+		WHERE t.status = 'ready'
+		   OR (t.status = 'claimed'
+		       AND NOT EXISTS (
+		            SELECT 1 FROM agents a
+		            WHERE a.task_id = t.id
+		              AND a.status IN ('running','idle','working','spawning','provisioning')
+		       ))`).Scan(&inflight); err != nil {
 		return 0, err
 	}
 	return inflight, nil
@@ -524,13 +541,19 @@ func readyInflight(ctx context.Context, pool *pgxpool.Pool) (int, error) {
 // legPathHold is the engine-native form of the external promoter's rule: a
 // recent p1/p2 Needs Human card whose text names a broken leg path means the
 // spawn substrate is the problem — hold admission until a human clears it.
+// The priority is the BOARD priority captured at claim time: tasks.priority
+// is the engine queue class (DefaultClaimPriority=5 for ordinary claims,
+// HealTaskPriority=7 for heal work) and therefore can never identify a p1/p2
+// card. Older rows without board_priority fall back to tasks.priority.
 func legPathHold(ctx context.Context, pool *pgxpool.Pool) (bool, error) {
 	var held bool
 	err := pool.QueryRow(ctx, `
 		SELECT EXISTS (
 			SELECT 1 FROM tasks t
 			WHERE t.status = 'pending_approval'
-			  AND t.priority IN (1, 2)
+			  AND (CASE WHEN t.metadata ? 'board_priority'
+			            THEN (t.metadata->>'board_priority')::int
+			            ELSE t.priority END) IN (1, 2)
 			  AND t.status_since > NOW() - INTERVAL '24 hours'
 			  AND (
 			        t.title ILIKE '%leg path%' OR t.body ILIKE '%leg path%'
