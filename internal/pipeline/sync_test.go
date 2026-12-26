@@ -574,14 +574,14 @@ func TestSync_InfraFailedRequeueRepairsPriority(t *testing.T) {
 			"uuid-branch": 3, // no PR, but the leg was in review: branch pushed
 		},
 	}
-	type case struct {
+	type requeueCase struct {
 		issueID string
 		prURL   string
 		board   int
 		from    string
 		want    int // -1 = must not be written
 	}
-	cases := []case{
+	cases := []requeueCase{
 		{"uuid-keep", "", 1, "", -1},
 		{"uuid-p3pr", "https://github.com/o/r/pull/3", 3, "", 2},
 		{"uuid-p0pr", "https://github.com/o/r/pull/4", 0, "", 2},
