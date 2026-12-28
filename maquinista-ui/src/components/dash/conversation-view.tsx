@@ -23,7 +23,11 @@ const TOOL_EMOJI: Record<string, string> = {
   read_file: "📄",
   read: "📄",
   list_files: "📂",
+  list: "📂",
+  ls: "📂",
   glob: "📁",
+  find: "📁",
+  task: "📋",
   web_search: "🔍",
   websearch: "🔍",
   web_fetch: "🌐",
@@ -33,6 +37,116 @@ const TOOL_EMOJI: Record<string, string> = {
 
 function toolEmoji(name: string): string {
   return TOOL_EMOJI[name.toLowerCase()] ?? "🔮";
+}
+
+const CHAT_EXQUOTE_RE =
+  /(?:\u0002)?EXPQUOTE_START(?:\u0002)?([\s\S]*?)(?:\u0002)?EXPQUOTE_END(?:\u0002)?/g;
+
+// Sanitize expandable-quote markers that may exist in legacy rows or come from
+// non-pi sources: complete pairs become markdown blockquotes, stray tokens are
+// dropped so no EXPQUOTE string ever reaches bubble text.
+function sanitizeBubbleText(text: string): string {
+  let out = text.replace(CHAT_EXQUOTE_RE, (_match, inner: string) => {
+    const body = (inner ?? "").trim();
+    if (!body) return "";
+    return body
+      .split("\n")
+      .map((line) => `> ${line}`)
+      .join("\n");
+  });
+  for (const marker of [
+    "\u0002EXPQUOTE_START\u0002",
+    "\u0002EXPQUOTE_END\u0002",
+    "\u0002EXPQUOTE_START",
+    "\u0002EXPQUOTE_END",
+    "EXPQUOTE_START",
+    "EXPQUOTE_END",
+  ]) {
+    out = out.split(marker).join("");
+  }
+  return out;
+}
+
+// Rewrite generic legacy tool headers to the same per-tool icon the live tool
+// events use, so old and new rows render consistently.
+function normalizeToolHeaders(text: string): string {
+  return text.replace(
+    /^(?:🖥|🔮)\s+\*\*([A-Za-z0-9_.-]+)\*\*/gm,
+    (_match, name: string) => `${toolEmoji(name)} **${name}**`,
+  );
+}
+
+type BubbleSegment = { kind: "text" | "thinking"; text: string };
+
+// splitThinkingBlocks lifts Go-side FormatChatThinking blocks
+// ("> 💭 **Thinking**" + quoted lines) into their own collapsible segment.
+function splitThinkingBlocks(text: string): BubbleSegment[] {
+  const lines = text.split("\n");
+  const segments: BubbleSegment[] = [];
+  let buffer: string[] = [];
+  const flush = () => {
+    const body = buffer.join("\n");
+    if (body.trim()) segments.push({ kind: "text", text: body });
+    buffer = [];
+  };
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].trim() === "> 💭 **Thinking**") {
+      flush();
+      const thought: string[] = [];
+      i++;
+      while (i < lines.length && lines[i].startsWith("> ")) {
+        thought.push(lines[i].slice(2));
+        i++;
+      }
+      i--;
+      segments.push({ kind: "thinking", text: thought.join("\n") });
+    } else {
+      buffer.push(lines[i]);
+    }
+  }
+  flush();
+  if (segments.length === 0) return [{ kind: "text", text }];
+  return segments;
+}
+
+function BubbleBody({ text }: { text: string }) {
+  const cleaned = normalizeToolHeaders(sanitizeBubbleText(text));
+  const segments = splitThinkingBlocks(cleaned);
+  if (segments.length === 1 && segments[0].kind === "text") {
+    return (
+      <ReactMarkdown components={mdComponents} remarkPlugins={[remarkGfm]}>
+        {segments[0].text}
+      </ReactMarkdown>
+    );
+  }
+  return (
+    <div className="flex flex-col gap-1">
+      {segments.map((seg, i) =>
+        seg.kind === "thinking" ? (
+          <details
+            key={i}
+            data-testid="conv-thinking"
+            className="rounded border border-border/50 bg-muted/30 px-2 py-1 text-xs"
+          >
+            <summary className="flex min-h-11 cursor-pointer select-none items-center text-[11px] font-medium text-muted-foreground sm:min-h-0">
+              💭 Thinking
+            </summary>
+            <pre className="mt-1 whitespace-pre-wrap break-words font-sans text-xs opacity-80">
+              {seg.text}
+            </pre>
+          </details>
+        ) : (
+          <ReactMarkdown
+            key={i}
+            components={mdComponents}
+            remarkPlugins={[remarkGfm]}
+          >
+            {seg.text}
+          </ReactMarkdown>
+        ),
+      )}
+    </div>
+  );
 }
 
 // Props: agentId (DM/timeline view), conversationId (single thread), or
@@ -339,7 +453,7 @@ export function ConversationView(props: Props) {
                 >
                   <div className="max-w-[70%] rounded-2xl px-3 py-2 text-sm bg-muted/30 text-foreground border border-border/50 text-right">
                     <p className="leading-snug">
-                      {it.excerpt ?? ""}
+                      {sanitizeBubbleText(it.excerpt ?? "")}
                     </p>
                     <time className="mt-1 block text-[10px] text-muted-foreground">
                       {new Date(it.at).toLocaleTimeString()}
@@ -377,9 +491,7 @@ export function ConversationView(props: Props) {
                   </span>
                 </div>
                 <div className="max-w-[80%] rounded-2xl px-3 py-2 text-sm bg-muted/50 text-foreground border border-border/60">
-                  <ReactMarkdown components={mdComponents} remarkPlugins={[remarkGfm]}>
-                    {it.excerpt ?? "*empty*"}
-                  </ReactMarkdown>
+                  <BubbleBody text={it.excerpt ?? "*empty*"} />
                   <time className="mt-1 block text-[10px] text-muted-foreground text-left">
                     {new Date(it.at).toLocaleTimeString()}
                   </time>

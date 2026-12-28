@@ -822,7 +822,7 @@ func parsePiLineEntries(line []byte) []ParsedEntry {
 					})
 				}
 			case "toolCall":
-				input := piToolInput(c.Arguments)
+				input := piToolInput(c.Name, c.Arguments)
 				out = append(out, ParsedEntry{
 					Role:        m.Role,
 					ContentType: "tool_use",
@@ -888,11 +888,28 @@ func pairPiToolResults(entries []ParsedEntry, pending map[string]PendingTool) []
 }
 
 // piToolInput renders pi's toolCall arguments object for the chat bubble.
-func piToolInput(raw json.RawMessage) string {
+// Known tools are deep-parsed through ExtractToolInput (same seam as opencode);
+// unknown/unparseable inputs fall back to compact JSON so the bubble stays
+// informative instead of blank.
+func piToolInput(toolName string, raw json.RawMessage) string {
 	if len(raw) == 0 || string(raw) == "null" {
 		return ""
 	}
-	return string(raw)
+	if summary := ExtractToolInput(toolName, raw); summary != "" {
+		return summary
+	}
+	var v any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return strings.TrimSpace(string(raw))
+	}
+	if m, ok := v.(map[string]any); ok && len(m) == 0 {
+		return ""
+	}
+	compact, err := json.Marshal(v)
+	if err != nil {
+		return strings.TrimSpace(string(raw))
+	}
+	return string(compact)
 }
 
 // piTextContent returns the first non-empty text block, or "".
