@@ -46,6 +46,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/maquinista-labs/maquinista/internal/db"
 	"github.com/maquinista-labs/maquinista/internal/mailbox"
+	"github.com/maquinista-labs/maquinista/internal/sandbox/gitrelay"
 )
 
 // PRComment is one PR conversation comment (a GitHub issue comment on the
@@ -406,6 +407,13 @@ func resolveCommentHandler(ctx context.Context, hc CommentContext) error {
 	if worktree == "" {
 		return fmt.Errorf("%w: task %s has no worktree — nothing to rebase", ErrNotApplicable, hc.TaskID)
 	}
+	// MAQ-490: the PR-comment endpoint the merger uses from inside a VM.
+	// Best-effort: without a slug the prompt falls back to the generic path
+	// (the spawn's write-back arm already requires an origin slug).
+	prCommentsURL := ""
+	if slug, serr := gitrelay.OriginSlug(ctx, worktree); serr == nil && slug != "" {
+		prCommentsURL = gitrelay.PRCommentsURL(slug, hc.PR)
+	}
 	// MAQ-438: kill any lingering merger session for this task BEFORE the
 	// stale-row cleanup below clears its tmux_window binding. A replaced leg
 	// must not keep rebasing/pushing behind the new session's back.
@@ -458,7 +466,7 @@ func resolveCommentHandler(ctx context.Context, hc CommentContext) error {
 	}
 	// Marker + prompt in one tx AFTER the spawn (fixer ordering): the
 	// external_msg_id dedups a retry; the 'merge' row is the audit trail.
-	if err := recordResolveEpisode(ctx, hc.Pool, agentID, hc.TaskID, hc.CommentID, branch, files); err != nil {
+	if err := recordResolveEpisode(ctx, hc.Pool, agentID, hc.TaskID, hc.CommentID, branch, files, prCommentsURL); err != nil {
 		return fmt.Errorf("pipeline: resolve comment: record episode %s (merger %s spawned, prompt may be missing): %w",
 			hc.TaskID, agentID, err)
 	}
@@ -488,7 +496,7 @@ func latestMergeEntry(ctx context.Context, pool *pgxpool.Pool, taskID string) (s
 // content 'resolve <comment-id>') and enqueues the resolve prompt — one tx,
 // the inbox dedup on (origin_channel, external_msg_id) making a re-resolve
 // of the same comment a no-op even across poller restarts.
-func recordResolveEpisode(ctx context.Context, pool *pgxpool.Pool, agentID, taskID string, commentID int64, branch string, files []string) error {
+func recordResolveEpisode(ctx context.Context, pool *pgxpool.Pool, agentID, taskID string, commentID int64, branch string, files []string, prCommentsURL string) error {
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -503,7 +511,7 @@ func recordResolveEpisode(ctx context.Context, pool *pgxpool.Pool, agentID, task
 	content, err := json.Marshal(map[string]any{
 		"type":    "merge",
 		"task_id": taskID,
-		"prompt":  resolvePromptBody(taskID, branch, files),
+		"prompt":  resolvePromptBody(taskID, branch, files, prCommentsURL),
 	})
 	if err != nil {
 		return err
@@ -523,8 +531,10 @@ func recordResolveEpisode(ctx context.Context, pool *pgxpool.Pool, agentID, task
 
 // resolvePromptBody is the resolve session's briefing. The merger soul
 // carries the method (rebase first, conservative resolution, propose-not-
-// merge); this carries the specifics: the parked branch and conflict files.
-func resolvePromptBody(taskID, branch string, files []string) string {
+// merge); this carries the specifics: the parked branch, conflict files and
+// the in-VM PR-comment endpoint (MAQ-490 — guests have no gh and cannot
+// reach api.github.com).
+func resolvePromptBody(taskID, branch string, files []string, prCommentsURL string) string {
 	b := fmt.Sprintf(
 		"Resolve session for task %s (branch %s): the merge flow parked it. "+
 			"Rebase the branch onto origin/main, resolving every conflict — "+
@@ -535,6 +545,12 @@ func resolvePromptBody(taskID, branch string, files []string) string {
 			"and end by posting the merge proposal comment on the PR — do not merge: "+
 			"the operator's maquinista approve re-runs the merge gate.",
 		taskID, branch)
+	if prCommentsURL != "" {
+		b += fmt.Sprintf("\n\nPR conversation from inside the sandbox (host-injected token, no gh):\n"+
+			"  GET  %s\n"+
+			"  POST %s -H 'Content-Type: application/json' -d '{\"body\":\"…\"}'",
+			prCommentsURL, prCommentsURL)
+	}
 	if len(files) > 0 {
 		b += "\n\nParked conflict files:\n" + strings.Join(files, "\n")
 	}
