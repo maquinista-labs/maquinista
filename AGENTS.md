@@ -29,6 +29,21 @@ and no longer starts a local server/tunnel.
 
 This repo runs as a state machine: builder/fixer → independent review → rebaser/merger (merge queue + quality gates). Recovery from any automated rejection flows through STATE TRANSITIONS — each hands the task to the next role with a round cap and a final `pending_approval` escape (needs human). Never patch a stuck instance by hand (shell SQL UPDATEs, hand-built queue rows, hand-merges): if a case lacks a transition, add the transition, not a one-off. Automated steps must not inherit ambient runtime config (`gateEnv` in `internal/pipeline/mergegate.go`) — a step that behaves differently from a developer shell or CI gates nothing.
 
+## Read discipline (MAQ-495)
+
+Tool output is capped (first 4 KiB + last 4 KiB) precisely because it re-enters
+context on every remaining turn. Ask for less before you run anything:
+
+- Search first: `rg -n '<pattern>' <path>` (or `grep -n`), then read only the
+  ranges around the hits (`read` offset/limit or `sed -n '<start>,<end>p' <file>`).
+  Never dump a whole file with `cat`, a full-range `sed`, or a full-file read.
+- Never run `--help` on a long-running daemon or service; read the checked-in
+  docs/source instead.
+- Never sweep the filesystem (`find /`) or list huge system trees
+  (`ls /usr/bin`); scope the search to the repo or the exact path you need.
+- If a result is truncated, narrow the command. Do not re-run the same dump
+  with a wider range.
+
 ## PR descriptions
 
 Every PR opened in this repo (pipeline agent or human) MUST obey two rules:

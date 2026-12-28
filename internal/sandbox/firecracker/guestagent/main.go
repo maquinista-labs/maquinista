@@ -6,7 +6,8 @@
 // listeners (P4; port numbers live in the shared protocol package):
 //
 //	5001 exec    unchanged P3 semantics: one line = /bin/sh -c <cmd>,
-//	             stdout+stderr streamed live, terminal marker
+//	             stdout+stderr streamed live (head) and capped head+tail
+//	             for large output (MAQ-495), terminal marker
 //	             "__EXIT__:<code>\n", one command per connection,
 //	             handled sequentially.
 //	5002 pty     the agent-process channel: one JSON PTYRequest line, then
@@ -141,7 +142,9 @@ func handleExec(cfd int) {
 		fmt.Fprintf(f, "start: %v\n__EXIT__:-1\n", err)
 		return
 	}
-	_, copyErr := io.Copy(f, stdout)
+	out := newCappedExecWriter(f)
+	_, copyErr := io.Copy(out, stdout)
+	finishErr := out.Finish()
 	waitErr := cmd.Wait()
 	code := 0
 	if waitErr != nil {
@@ -154,8 +157,11 @@ func handleExec(cfd int) {
 	if copyErr != nil {
 		log.Printf("stream copy: %v", copyErr)
 	}
+	if finishErr != nil {
+		log.Printf("output finish: %v", finishErr)
+	}
 	fmt.Fprintf(f, "__EXIT__:%d\n", code)
-	log.Printf("done exit=%d", code)
+	log.Printf("done exit=%d output=%d", code, out.total)
 }
 
 func trimNewline(s string) string {

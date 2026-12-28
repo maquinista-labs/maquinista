@@ -370,6 +370,71 @@ exec node --import /usr/lib/pi-proxy-preload.mjs /usr/lib/node_modules/@mariozec
 EOF
 chmod 755 "$STAGE/usr/bin/pi"
 
+# MAQ-495: cap tool output and carry the read discipline into every guest pi
+# session. The guestagent exec channel has its own head+tail cap; pi's bash
+# tool is a local child process, so the equivalent cap for the actual agent
+# tool path is a pi extension (auto-discovered from ~/.pi/agent/extensions).
+# The same extension appends the discipline to the system prompt each turn,
+# because pi VM spawns do not receive the DB soul via --system-prompt.
+mkdir -p "$STAGE/root/.pi/agent/extensions"
+cat > "$STAGE/root/.pi/agent/extensions/read-discipline.ts" <<'EOF'
+/**
+ * MAQ-495: keep bulk tool output out of the model context.
+ *
+ * The built-in bash tool truncates to 50 KB — still more than the 6-13 KB
+ * full-file/--help/ls dumps that dominated the MAQ-483 resolve leg. This
+ * extension re-caps bash and file-search/read results to 4 KiB head + 4 KiB
+ * tail with a marker that says how much was cut and how to read a range.
+ * It also injects the read discipline into every turn's system prompt.
+ */
+const MAX = 8 * 1024;
+const HEAD = MAX / 2;
+const TAIL = MAX - HEAD;
+
+function capText(text) {
+  const buf = Buffer.from(text, "utf8");
+  if (buf.length <= MAX) return text;
+
+  const omitted = buf.length - HEAD - TAIL;
+  const head = buf.subarray(0, HEAD).toString("utf8");
+  const tail = buf.subarray(buf.length - TAIL).toString("utf8");
+  const marker =
+    `\n\n[guest tool output truncated: ${buf.length} bytes total; kept first ${HEAD} and last ${TAIL} bytes; ${omitted} bytes omitted. ` +
+    'Read a narrower range instead: rg -n \'<pattern>\' <file>, then sed -n \'<start>,<end>p\' <file>. Never re-run the dump with a wider range.]\n\n';
+  return head + marker + tail;
+}
+
+const DISCIPLINE = `
+## Read discipline (MAQ-495)
+- Search before reading: run \`rg -n '<pattern>' <path>\` (or \`grep -n\`) first, then read only the line ranges around hits (\`read\` with offset/limit, or \`sed -n '<start>,<end>p' <file>\`). Never dump a whole file with sed, cat, or a full-range read.
+- Never run \`--help\` on a long-running daemon or service; read the checked-in docs/source instead.
+- Never sweep the filesystem (\`find /\`) or list huge system trees (\`ls /usr/bin\`); scope every search to the repository or the exact path you need.
+- Tool output is capped to its first and last 4 KiB. If a result is truncated, narrow the command; do not re-run the same dump with a wider range.
+`;
+
+export default function (pi) {
+  pi.on("before_agent_start", async (event) => {
+    if (event.systemPrompt.includes("Read discipline (MAQ-495)")) return;
+    return { systemPrompt: event.systemPrompt + "\n" + DISCIPLINE };
+  });
+
+  pi.on("tool_result", async (event) => {
+    if (!["bash", "read", "grep", "find", "ls"].includes(event.toolName)) return;
+    if (!Array.isArray(event.content)) return;
+
+    let changed = false;
+    const content = event.content.map((block) => {
+      if (!block || block.type !== "text" || typeof block.text !== "string") return block;
+      const capped = capText(block.text);
+      if (capped === block.text) return block;
+      changed = true;
+      return { ...block, text: capped };
+    });
+    if (changed) return { content };
+  });
+}
+EOF
+
 echo "== build image ($SIZE) via mke2fs -d"
 rm -f "$OUT"
 MKE2FS=$(command -v mke2fs || echo /sbin/mke2fs)  # ssh non-login shells often miss /sbin in PATH
