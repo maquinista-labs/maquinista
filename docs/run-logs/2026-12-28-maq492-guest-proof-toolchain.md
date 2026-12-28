@@ -30,6 +30,20 @@ and the measured delta (~381 MiB installed) leaves the stage-in fit intact.
 Fallback remains a follow-up only if a real deployment measurement shows the
 per-VM copy cost is unacceptable.
 
+**Module dependencies come through the egress proxy, not a baked cache.**
+The image carries the compiler, not a module cache or a vendor tree — every
+repo brings its own `go.mod`. Spawn/respawn seeds anonymous
+`sandbox_egress_rules` for `proxy.golang.org`, `sum.golang.org`, and
+`storage.googleapis.com` (the redirect target for module zips on a proxy
+cache miss), and the firecracker target env carries
+`GOPROXY=https://proxy.golang.org`, `GOSUMDB=sum.golang.org`,
+`GOTOOLCHAIN=auto`, and `GOMODCACHE=/root/go/pkg/mod`. `GOTOOLCHAIN`
+matters because Alpine 3.21 ships Go 1.23.9 while this repo's `go.mod`
+requires 1.25: the older compiler downloads the matching toolchain through
+the same proxy instead of failing before compiling a package. There is no credentialed fetch here; the rules
+are anonymous and CONNECT tunnels are allowed only for non-credentialed
+allowlist hosts.
+
 ## Measured size delta
 
 Source: Alpine 3.21.3 index cache on the guest, exact package closure from
@@ -69,6 +83,13 @@ the deployment receipt replaces this index-derived number.
   - Comment records the superseding decision, the measured closure, and why
     text search is standardized on `rg` (BusyBox `grep` lacks
     `--exclude-dir`).
+- `internal/agentspawn/agentspawn.go` — `SeedGuestToolchainRules` inserts
+  the three anonymous module-proxy egress rules; `spawnFreshVM` and
+  `reconcile` both call it, and the firecracker env carries `GOPROXY` /
+  `GOSUMDB` / `GOTOOLCHAIN=auto` / `GOMODCACHE`.
+- `cmd/maquinista/reconcile_agents.go` — respawns re-seed the toolchain
+  rules (they bypass `spawnFreshVM`), so pre-deploy agents repair on their
+  first restart.
 - `ADRs/0021-task-worktree-guest-boundary.md` — MAQ-492 update: the proof
   wall now has an in-guest toolchain; host gates remain the authority on the
   pushed tree.
@@ -78,7 +99,12 @@ the deployment receipt replaces this index-derived number.
   comment — no longer claim the guest has no Go toolchain.
 - Migration `077_guest_toolchain_souls.sql` — worker/fixer/merger souls run
   the named proofs in-guest when the toolchain is present; delegating to the
-  host gate is no longer a substitute for a missing in-guest run.
+  host gate is no longer a substitute for a missing in-guest run. The
+  contract keeps an explicit fallback for an image that predates MAQ-492,
+  because the rootfs and daemon roll separately (see ordering below).
+- `internal/db/migration_077_guest_toolchain_test.go` — asserts the new
+  MAQ-492 phrases landed and the old "push is the proof hand-off" text is
+  gone for all three souls (the migration is an exact-string `replace()`).
 
 ## Verification (after deploying the rebuilt image)
 
@@ -93,6 +119,10 @@ rg --version      # ripgrep 14.1.1 (search: use rg, not BusyBox grep)
 Then a resolve leg on a Go repo must produce the real run, e.g.:
 
 ```sh
+go env GOPROXY GOSUMDB GOTOOLCHAIN
+# https://proxy.golang.org
+# sum.golang.org
+# auto
 go build ./...
 go test ./...
 go vet ./...
@@ -106,5 +136,9 @@ scripts/mkrootfs.sh ~/sandbox-assets ~/sandbox-assets/rootfs.img 1536M
 # and refuse if go/make/python3/psql (or jq/rg) are absent.
 ```
 
-**Deploy duty:** rebuild `~/sandbox-assets/rootfs.img` and roll the fleet;
-the currently deployed image still lacks the toolchain.
+**Deploy duty / ordering:** rebuild `~/sandbox-assets/rootfs.img` and roll
+the fleet **before** deploying the daemon that applies migration 077. The
+currently deployed image still lacks the toolchain; until it is replaced,
+the soul contract explicitly allows the host-gate fallback. Once the image
+is rolled, an in-guest run is mandatory and the module-proxy rules make it
+executable.

@@ -99,8 +99,9 @@ install -m 755 "$ASSETS/vsockdone" "$STAGE/usr/bin/vsockdone"
 cat > "$STAGE/usr/bin/maquinista-done" <<'EOF'
 #!/bin/sh
 # Guest completion verb (MAQ-303): wraps vsockdone — no DB in the guest.
-# Proof wall note (ADR-0021): no test suite runs here; the proof argument
-# is the agent's claimed result and the gate stays host-side.
+# Proof wall note (ADR-0021, MAQ-492): the rootfs bakes the proof toolchain
+# (go/make/python3/psql) and spawn seeds the Go module-proxy egress, so the
+# guest runs the named proofs; the host gates still re-run them on the push.
 exec /usr/bin/vsockdone "$@"
 EOF
 chmod 755 "$STAGE/usr/bin/maquinista-done"

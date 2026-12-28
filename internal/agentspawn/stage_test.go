@@ -756,6 +756,20 @@ func TestSpawnFreshImplementorWritebackStage(t *testing.T) {
 	if be.spawnEnv["MAQUINISTA_GIT_BRANCH"] != branch {
 		t.Errorf("MAQUINISTA_GIT_BRANCH = %q, want %q", be.spawnEnv["MAQUINISTA_GIT_BRANCH"], branch)
 	}
+	// MAQ-492: the in-guest proof needs the public module proxy; without
+	// these env values the baked `go` cannot resolve one dependency.
+	if got := be.spawnEnv["GOPROXY"]; got != "https://proxy.golang.org" {
+		t.Errorf("GOPROXY = %q, want the public module proxy", got)
+	}
+	if got := be.spawnEnv["GOSUMDB"]; got != "sum.golang.org" {
+		t.Errorf("GOSUMDB = %q, want sum.golang.org", got)
+	}
+	if got := be.spawnEnv["GOTOOLCHAIN"]; got != "auto" {
+		t.Errorf("GOTOOLCHAIN = %q, want auto (newer go directive downloads via the proxy)", got)
+	}
+	if got := be.spawnEnv["GOMODCACHE"]; got != "/root/go/pkg/mod" {
+		t.Errorf("GOMODCACHE = %q, want the guest-home module cache", got)
+	}
 	for _, poison := range []string{"DATABASE_URL", "MAQUINISTA_DONE"} {
 		if v, ok := be.spawnEnv[poison]; ok {
 			t.Errorf("guest env carries %s=%q", poison, v)
@@ -780,6 +794,18 @@ func TestSpawnFreshImplementorWritebackStage(t *testing.T) {
 	}
 	if n != 1 {
 		t.Errorf("api.z.ai rule rows = %d, want 1 (guest leg starves without it)", n)
+	}
+	// MAQ-492 toolchain rules: guest `go` tunnels to the public module
+	// proxy, checksum DB, and the storage redirect target. All anonymous.
+	for _, host := range guestModuleProxyHosts {
+		if err := pool.QueryRow(context.Background(), `
+			SELECT count(*) FROM sandbox_egress_rules
+			WHERE agent_id='implementor-vm-1' AND host=$1 AND credential_ref IS NULL`, host).Scan(&n); err != nil {
+			t.Fatalf("toolchain rule row %s: %v", host, err)
+		}
+		if n != 1 {
+			t.Errorf("%s rule rows = %d, want 1 (go cannot fetch deps without it)", host, n)
+		}
 	}
 }
 

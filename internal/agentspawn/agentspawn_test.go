@@ -109,6 +109,30 @@ func TestResolveRunnerCmd_DatabaseURLKeysOnTargetNotFleet(t *testing.T) {
 	}
 }
 
+// MAQ-492: a guest has the baked Go toolchain but no module cache. The
+// firecracker target must carry the public proxy settings so `go build`/
+// `go test` can resolve dependencies; tmux panes keep their host Go config.
+func TestResolveRunnerCmd_GuestToolchainEnv(t *testing.T) {
+	cfg := baseConfig()
+	_, guest := ResolveRunnerCmd(cfg, "agent-1", t.TempDir(), false, "", "firecracker")
+	for k, want := range map[string]string{
+		"GOPROXY":     "https://proxy.golang.org",
+		"GOSUMDB":     "sum.golang.org",
+		"GOTOOLCHAIN": "auto",
+		"GOMODCACHE":  "/root/go/pkg/mod",
+	} {
+		if got := guest[k]; got != want {
+			t.Errorf("guest %s = %q, want %q", k, got, want)
+		}
+	}
+	_, host := ResolveRunnerCmd(cfg, "agent-1", t.TempDir(), false, "", "tmux")
+	for _, k := range []string{"GOPROXY", "GOSUMDB", "GOTOOLCHAIN", "GOMODCACHE"} {
+		if v, ok := host[k]; ok {
+			t.Errorf("tmux target unexpectedly carries %s=%q (host Go config must stay untouched)", k, v)
+		}
+	}
+}
+
 // MAQ-41: pipeline roles are task-scoped — SpawnFresh must refuse to mint a
 // row with an empty TaskID instead of silently inserting task_id=NULL (a
 // binding no completion leg can see). The check fires before any pool/tmux

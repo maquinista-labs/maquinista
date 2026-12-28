@@ -28,10 +28,17 @@
 > absent. The rootfs now bakes `go`, `make`, `python3`, and
 > `postgresql17-client` (`psql`) on top of the existing probes — measured
 > +381 MiB installed against Alpine 3.21.3. A guest leg must produce the
-> named `go test`/`go vet` run, not a structural substitute. The host merge
-> quality gate and pre-review compile gate remain the authority on the pushed
-> tree; the in-guest toolchain strengthens the proof, it does not remove that
-> seam. Bake list: `scripts/mkrootfs.sh`; receipt:
+> named `go test`/`go vet` run, not a structural substitute. Module
+> dependencies resolve through the public Go proxy: spawn/respawn seeds
+> anonymous egress rules for `proxy.golang.org`, `sum.golang.org`, and the
+> `storage.googleapis.com` redirect target, and the guest env sets
+> `GOPROXY`/`GOSUMDB`/`GOTOOLCHAIN=auto` (no baked module cache or vendor
+> tree). The host merge quality gate and pre-review compile gate remain the
+> authority on the pushed tree; the in-guest toolchain strengthens the proof,
+> it does not remove that seam. Because the rootfs and daemon roll
+> separately, the soul contract keeps a host-gate fallback only for an image
+> predating MAQ-492; deploy the rebuilt image first. Bake list:
+> `scripts/mkrootfs.sh`; receipt:
 > `docs/run-logs/2026-12-28-maq492-guest-proof-toolchain.md`.
 
 - **Status:** Accepted (2026-12-07); Amended (2026-12-10, MAQ-304 — worker roles guest-capable)
