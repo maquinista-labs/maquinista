@@ -379,11 +379,11 @@ func (hc CommentContext) ack(ctx context.Context) {
 //
 // `maquinista resolve` on a parked PR spawns a merger session (the
 // pipeline-merger soul, migration 035): rebase the branch onto origin/main,
-// resolve the conflict files and the PR's pending review comments, push,
-// and return the merge proposal as its final reply. The HOST posts the
-// proposal (the guest has no GitHub credential). It does NOT merge — the
-// operator's `maquinista approve` re-runs the merge gate on the now-clean
-// branch.
+// resolve the conflict files and the host-fetched PR comments, push, and
+// return the merge proposal as its final reply. The HOST owns the PR
+// conversation and posts the proposal (the guest has no GitHub credential).
+// It does NOT merge — the operator's `maquinista approve` re-runs the merge
+// gate on the now-clean branch.
 // This is the human-triggered arm of the conflict-park path (EX-05 parks
 // pending_approval with the conflict file list; this verb turns that park
 // into work instead of a dead end).
@@ -431,6 +431,9 @@ func resolveCommentHandler(ctx context.Context, hc CommentContext) error {
 		return fmt.Errorf("pipeline: resolve comment: retiring stale agents for %s: %w", hc.TaskID, err)
 	}
 	branch, files := latestMergeEntry(ctx, hc.Pool, hc.TaskID)
+	// The guest has no GitHub credential; the host fetches the PR conversation
+	// once here and injects it into the resolve prompt. Replies stay host-owned.
+	prComments := fetchResolvePRComments(ctx, hc.Source, hc.PR)
 
 	agentID, err := mintAgentID(ctx, hc.Pool, mergerRole, hc.TaskID)
 	if err != nil {
@@ -468,7 +471,7 @@ func resolveCommentHandler(ctx context.Context, hc CommentContext) error {
 	}
 	// Marker + prompt in one tx AFTER the spawn (fixer ordering): the
 	// external_msg_id dedups a retry; the 'merge' row is the audit trail.
-	if err := recordResolveEpisode(ctx, hc.Pool, agentID, hc.TaskID, hc.CommentID, branch, files, prCommentsURL); err != nil {
+	if err := recordResolveEpisode(ctx, hc.Pool, agentID, hc.TaskID, hc.CommentID, branch, files, prCommentsURL, prComments); err != nil {
 		return fmt.Errorf("pipeline: resolve comment: record episode %s (merger %s spawned, prompt may be missing): %w",
 			hc.TaskID, agentID, err)
 	}
@@ -498,7 +501,7 @@ func latestMergeEntry(ctx context.Context, pool *pgxpool.Pool, taskID string) (s
 // content 'resolve <comment-id>') and enqueues the resolve prompt — one tx,
 // the inbox dedup on (origin_channel, external_msg_id) making a re-resolve
 // of the same comment a no-op even across poller restarts.
-func recordResolveEpisode(ctx context.Context, pool *pgxpool.Pool, agentID, taskID string, commentID int64, branch string, files []string, prCommentsURL string) error {
+func recordResolveEpisode(ctx context.Context, pool *pgxpool.Pool, agentID, taskID string, commentID int64, branch string, files []string, prCommentsURL, prComments string) error {
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -513,7 +516,7 @@ func recordResolveEpisode(ctx context.Context, pool *pgxpool.Pool, agentID, task
 	content, err := json.Marshal(map[string]any{
 		"type":    "merge",
 		"task_id": taskID,
-		"prompt":  resolvePromptBody(taskID, branch, files, prCommentsURL),
+		"prompt":  resolvePromptBody(taskID, branch, files, prCommentsURL, prComments),
 	})
 	if err != nil {
 		return err
@@ -534,31 +537,88 @@ func recordResolveEpisode(ctx context.Context, pool *pgxpool.Pool, agentID, task
 // resolvePromptBody is the resolve session's briefing. The merger soul
 // carries the method (rebase first, conservative resolution, propose-not-
 // merge); this carries the specifics: the parked branch, conflict files and
-// the in-VM PR-comment endpoint (MAQ-490 — guests have no gh and cannot
-// reach api.github.com).
-func resolvePromptBody(taskID, branch string, files []string, prCommentsURL string) string {
+// the PR conversation the HOST fetched on the guest's behalf, plus the in-VM
+// PR-comment endpoint (MAQ-490 — guests have no gh and cannot reach
+// api.github.com).
+func resolvePromptBody(taskID, branch string, files []string, prCommentsURL, prComments string) string {
 	b := fmt.Sprintf(
 		"Resolve session for task %s (branch %s): the merge flow parked it. "+
 			"Rebase the branch onto origin/main, resolving every conflict — "+
 			"keep the resolved diff minimal and faithful to the PR's intent. "+
-			"Then read the PR's review conversation and address every unresolved "+
-			"comment thread (reply or resolve each; no new scope). "+
+			"The host owns the PR conversation: do NOT read, reply to, or resolve "+
+			"PR threads yourself — the host has fetched the PR conversation into this "+
+			"prompt and will post your final reply as the merge-proposal comment. Address any "+
+			"comments below that require code changes; no new scope. "+
 			"Re-run the proofs the resolution touched, push with --force-with-lease. "+
 			"Write the merge proposal as your final reply — resolution summary, proofs, and pushed branch. "+
-			"The host posts it on the PR; do NOT post a PR comment yourself. "+
+			"The host posts your final reply on the PR; do NOT post a PR comment yourself. "+
 			"Do not merge: the operator's maquinista approve re-runs the merge gate. "+
 			"End your reply with exactly one line: VERDICT: merged | VERDICT: needs_human.",
 		taskID, branch)
 	if prCommentsURL != "" {
-		b += fmt.Sprintf("\n\nPR conversation from inside the sandbox (host-injected token, no gh):\n"+
-			"  GET  %s\n"+
-			"  POST %s -H 'Content-Type: application/json' -d '{\"body\":\"…\"}'",
-			prCommentsURL, prCommentsURL)
+		b += fmt.Sprintf("\n\nThe PR conversation is readable from inside the sandbox through the scoped relay (host-injected token, no gh):\n"+
+			"  GET %s\n"+
+			"Do not POST: the host owns every PR reply and posts your final reply as the merge proposal.",
+			prCommentsURL)
 	}
 	if len(files) > 0 {
 		b += "\n\nParked conflict files:\n" + strings.Join(files, "\n")
 	}
+	if prComments != "" {
+		b += "\n\n" + prComments
+	}
 	return b
+}
+
+// fetchResolvePRComments loads the PR conversation for the resolve prompt.
+// The guest has no GitHub credential, so the host does this read and injects
+// the human comments as input; it owns every reply on the PR. A GitHub
+// failure logs and returns "" — the resolution is not blocked by the feed.
+func fetchResolvePRComments(ctx context.Context, src CommentSource, pr int) string {
+	if src == nil {
+		return ""
+	}
+	comments, err := src.PRComments(ctx, pr, time.Time{})
+	if err != nil {
+		log.Printf("pipeline: resolve comment: PR #%d comments: %v — prompt ships without them", pr, err)
+		return ""
+	}
+	return renderResolvePRComments(comments)
+}
+
+// renderResolvePRComments renders the host-fetched PR conversation for a
+// resolve session. It reuses the human-comment guard (bots, the pipeline's
+// own markers, empty bodies) and the same per-comment / whole-section caps
+// as the reviewer feed, newest feedback winning when the section overflows.
+func renderResolvePRComments(comments []PRComment) string {
+	kept := make([]PRComment, 0, len(comments))
+	for _, c := range comments {
+		if c.IsBot || isOwnPRComment(c.Body) {
+			continue
+		}
+		body := strings.TrimSpace(c.Body)
+		if body == "" {
+			continue
+		}
+		if runes := []rune(body); len(runes) > maxCommentBodyChars {
+			body = string(runes[:maxCommentBodyChars]) + " …"
+		}
+		c.Body = body
+		kept = append(kept, c)
+	}
+	for len(kept) > 0 && humanCommentsLen(kept) > maxHumanCommentsChars {
+		kept = kept[1:]
+	}
+	if len(kept) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("PR conversation comments the host fetched for this resolve session " +
+		"(input only — the host owns PR replies; address any that require code changes):\n")
+	for _, c := range kept {
+		fmt.Fprintf(&b, "\n- %s (%s):\n%s\n", c.Author, c.CreatedAt.UTC().Format(time.RFC3339), c.Body)
+	}
+	return b.String()
 }
 
 // ---- dispatcher ----

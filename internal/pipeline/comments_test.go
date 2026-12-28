@@ -713,7 +713,9 @@ func TestResolveComment_SpawnsMergerSession(t *testing.T) {
 		                    runner_type, started_at, last_seen, stop_requested)
 		VALUES ($1, 'sess', $1, 'fixer', $2, 'running', 'pi', NOW(), NOW(), FALSE)
 	`, staleAgent, taskID)
-	src := &fakeComments{}
+	src := &fakeComments{comments: map[int][]PRComment{
+		9: []PRComment{{ID: 700, Author: "bob", Body: "please keep the retry loop"}},
+	}}
 	sp := &fakeMergerSpawner{t: t, pool: pool, insertRow: true}
 	d := CommentDeps{
 		Pool:   pool,
@@ -751,13 +753,15 @@ func TestResolveComment_SpawnsMergerSession(t *testing.T) {
 		call.AgentID, fmt.Sprintf("resolve:%s:701", taskID)).Scan(&prompt); err != nil {
 		t.Fatalf("resolve prompt row: %v", err)
 	}
-	for _, want := range []string{"feat/parked", "internal/comments.go", "--force-with-lease", "do not merge", "VERDICT: merged", "host posts"} {
+	for _, want := range []string{"feat/parked", "internal/comments.go", "--force-with-lease", "do not merge", "VERDICT: merged", "host posts", "please keep the retry loop", "host owns PR replies"} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("prompt missing %q", want)
 		}
 	}
-	if strings.Contains(prompt, "end by posting the merge proposal") {
-		t.Error("resolve prompt still requires a guest PR post — the host owns it (MAQ-491)")
+	for _, banned := range []string{"end by posting the merge proposal", "read the PR's review conversation", "reply or resolve each"} {
+		if strings.Contains(prompt, banned) {
+			t.Errorf("resolve prompt still asks the guest to do host GitHub work: %q", banned)
+		}
 	}
 	// The 'merge' audit marker exists.
 	var n int

@@ -658,6 +658,24 @@ type liveResolveSession struct {
 	agentID, session, window, taskID, title, marker string
 }
 
+// frozenResolveSessionsSQL is the resolve arm of the freeze watchdog: a live
+// resolve session (a merger on a pending_approval task whose newest 'merge'
+// marker starts with "resolve ") that has been silent on both liveness
+// channels past the freeze bounds. The task is already at the human gate, so
+// the arm retires the leg and releases its lock instead of parking again.
+const frozenResolveSessionsSQL = `
+SELECT a.id, a.tmux_session, a.tmux_window, t.id, t.title
+FROM agents a
+JOIN tasks t ON t.id = a.task_id
+JOIN LATERAL (
+    SELECT content FROM task_context
+    WHERE task_id = t.id AND kind = 'merge' AND content LIKE 'resolve %'
+    ORDER BY created_at DESC LIMIT 1
+) m ON TRUE
+WHERE a.role = '` + mergerRole + `'
+  AND a.status <> 'dead'
+  AND t.status = 'pending_approval'` + FreezeFilterSQL
+
 // mergerResolveVerdictPass consumes a resolve session once its outbox carries
 // the merger verdict. The host posts the proposal (the guest has no GitHub
 // credential), retires the leg and releases its task lock. A merged verdict
@@ -890,13 +908,15 @@ func retireMerger(ctx context.Context, pool *pgxpool.Pool, agentID string) {
 
 // ---- watchdog arm ----------------------------------------------------------
 
-// mergerWatchdogPass parks a frozen merger episode: a live merger on a
+// mergerWatchdogPass handles both merger freeze shapes: a live merger on a
 // ready_to_merge task with no outbox activity AND no transcript growth for
 // longer than the idle bound, past the spawn grace (same freeze definition
-// as reviewers/fixers, MAQ-31). Unlike reviewer/fixer freezes this still
-// lands needs-human (parkMergerConflict): the money path keeps its human
-// gate, and the conflicted queue entry + marker preserve the episode for a
-// hand-resolve or re-approve.
+// as reviewers/fixers, MAQ-31). Unlike reviewer/fixer freezes the conflict
+// arm still lands needs-human (parkMergerConflict): the money path keeps its
+// human gate, and the conflicted queue entry + marker preserve the episode
+// for a hand-resolve or re-approve. The resolve arm (pending_approval) is
+// already at that gate: it retires the frozen leg, releases the lock and
+// leaves the task parked for a manual re-run.
 func mergerWatchdogPass(ctx context.Context, pool *pgxpool.Pool, idle, spawn time.Duration, sessionName string, killWindow func(session, windowID string) error, fan parkFanout) error {
 	mergers, err := scanLiveMergers(ctx, pool, liveMergersSQL+FreezeFilterSQL, []any{idle.Seconds(), spawn.Seconds()})
 	if err != nil {
@@ -919,6 +939,43 @@ func mergerWatchdogPass(ctx context.Context, pool *pgxpool.Pool, idle, spawn tim
 			fan.notify(ctx, pool, m.taskID, "The merge agent froze mid-conflict-resolution — parked until a human decides.")
 			killReviewerPane(sessionName, m.session, m.window, killWindow)
 		}
+	}
+	return mergerResolveWatchdogPass(ctx, pool, idle, spawn, sessionName, killWindow, fan)
+}
+
+// mergerResolveWatchdogPass retires a frozen resolve session. Resolve's
+// target is pending_approval (the human gate), so there is no further park:
+// release the merger lock and leave the task parked with a notify naming the
+// manual retry (re-run resolve) as the recovery path.
+func mergerResolveWatchdogPass(ctx context.Context, pool *pgxpool.Pool, idle, spawn time.Duration, sessionName string, killWindow func(session, windowID string) error, fan parkFanout) error {
+	rows, err := pool.Query(ctx, frozenResolveSessionsSQL, idle.Seconds(), spawn.Seconds())
+	if err != nil {
+		return err
+	}
+	var sessions []liveResolveSession
+	for rows.Next() {
+		var s liveResolveSession
+		if err := rows.Scan(&s.agentID, &s.session, &s.window, &s.taskID, &s.title); err != nil {
+			rows.Close()
+			return err
+		}
+		sessions = append(sessions, s)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, s := range sessions {
+		label := s.title
+		if label == "" {
+			label = TaskTitle(ctx, pool, s.taskID)
+		}
+		retireMerger(ctx, pool, s.agentID)
+		killReviewerPane(sessionName, s.session, s.window, killWindow)
+		notifyTaskf(ctx, pool, s.taskID, "🆘 Resolve session silent — %s: went silent (~%s with no activity) mid-resolution. The task stays parked; re-run the resolve command when you are ready.",
+			label, DurHuman(idle))
+		fan.notify(ctx, pool, s.taskID, fmt.Sprintf("The resolve session on %s froze — the task remains parked; re-run resolve to retry.", label))
+		log.Printf("pipeline: merger: watchdog retired stalled resolve session %s on %s — task stays pending_approval", s.agentID, s.taskID)
 	}
 	return nil
 }

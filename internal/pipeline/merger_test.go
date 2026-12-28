@@ -707,6 +707,48 @@ func TestMergerPass_StaleMarkerParks(t *testing.T) {
 
 // ---- watchdog ----
 
+func TestMergerWatchdog_RetiresFrozenResolveSession(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	taskID := "resolve-frozen"
+	agentID := "merger-" + taskID
+	execOK(t, pool, `
+		INSERT INTO tasks (id, title, status, worktree_path, pr_url)
+		VALUES ($1, 'frozen resolve', 'pending_approval', '/tmp/wt-resolve-frozen', 'https://github.com/o/r/pull/491')
+	`, taskID)
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, agent_id, kind, content)
+		VALUES ($1, $2, 'merge', 'resolve 42')
+	`, taskID, agentID)
+	seedMerger(t, pool, agentID, taskID, "")
+	execOK(t, pool, `UPDATE agents SET started_at = NOW() - INTERVAL '3 hours' WHERE id = $1`, agentID)
+	execOK(t, pool, `
+		INSERT INTO merger_locks (task_id, agent_id, heartbeat_at, acquired_at)
+		VALUES ($1, $2, NOW(), NOW())
+	`, taskID, agentID)
+
+	if err := mergerWatchdogPass(ctx, pool, 30*time.Minute, 10*time.Minute, "sess", nil, parkFanout{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := mergerAgentStatus(t, pool, agentID); got != "dead" {
+		t.Errorf("resolve session = %s, want retired", got)
+	}
+	if got := taskCol(t, pool, taskID, "status"); got != "pending_approval" {
+		t.Errorf("task = %s, want still pending_approval (the human gate stays)", got)
+	}
+	var locks int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM merger_locks WHERE task_id = $1`, taskID).Scan(&locks); err != nil {
+		t.Fatal(err)
+	}
+	if locks != 0 {
+		t.Errorf("merger locks left = %d, want 0", locks)
+	}
+	texts := pipelineNotifyTextsPool(t, pool)
+	if len(texts) != 1 || !strings.Contains(texts[0], "Resolve session silent") {
+		t.Fatalf("notes = %q, want one resolve-silent note naming the retry", texts)
+	}
+}
+
 func TestMergerWatchdog_ParksFrozenMerger(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
@@ -914,7 +956,7 @@ func TestMergerVerdict_SandboxNamedProofResolveRehearsal(t *testing.T) {
 	seedSandboxMerger(t, pool, agentID, taskID,
 		fmt.Sprintf("kept both sides\nPROOF: host-gate branch=%s sha=%s\nVERDICT: merged\n", branch, sha))
 
-	if err := mergerVerdictPass(ctx, pool, "sess", nil, parkFanout{}); err != nil {
+	if err := mergerVerdictPass(ctx, pool, "sess", nil, parkFanout{}, &fakeGh{}); err != nil {
 		t.Fatal(err)
 	}
 	if !hasMergeVerdictRow(t, pool, taskID, marker.episodeLabel()) {
@@ -964,7 +1006,7 @@ func TestMergerVerdict_SandboxWorkerMissingProofParksAtMergeBoundary(t *testing.
 	seedSandboxMerger(t, pool, agentID, taskID,
 		fmt.Sprintf("kept both sides\nPROOF: host-gate branch=%s sha=%s\nVERDICT: merged\n", branch, sha))
 
-	if err := mergerVerdictPass(ctx, pool, "sess", nil, parkFanout{}); err != nil {
+	if err := mergerVerdictPass(ctx, pool, "sess", nil, parkFanout{}, &fakeGh{}); err != nil {
 		t.Fatal(err)
 	}
 	if !hasMergeVerdictRow(t, pool, taskID, marker.episodeLabel()) {
@@ -1013,7 +1055,7 @@ func TestMergerVerdict_SandboxImprovisedProofParks(t *testing.T) {
 	seedSandboxMerger(t, pool, agentID, taskID,
 		"counted braces with an ad-hoc script\nPROOF: brace-balance files=3\nVERDICT: merged\n")
 
-	if err := mergerVerdictPass(ctx, pool, "sess", nil, parkFanout{}); err != nil {
+	if err := mergerVerdictPass(ctx, pool, "sess", nil, parkFanout{}, &fakeGh{}); err != nil {
 		t.Fatal(err)
 	}
 	if status, _ := taskRow(t, pool, taskID); status != "pending_approval" {
