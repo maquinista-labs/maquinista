@@ -2,7 +2,6 @@
 // origin-thread Telegram card carries (MAQ-445). Reads through the router;
 // this slice holds no database credential.
 
-import Link from "next/link";
 import { notFound } from "next/navigation";
 
 import { Badge } from "@/components/ui/badge";
@@ -81,22 +80,6 @@ export default async function TaskDetailPage(props: {
 
           <p className="text-xs text-muted-foreground">
             task <span className="font-mono">{task.id}</span>
-            {task.ticket_url && (
-              <>
-                {" · "}
-                <Link href={task.ticket_url} target="_blank" rel="noreferrer">
-                  ticket
-                </Link>
-              </>
-            )}
-            {task.pr_url && (
-              <>
-                {" · "}
-                <Link href={task.pr_url} target="_blank" rel="noreferrer">
-                  PR
-                </Link>
-              </>
-            )}
           </p>
 
           <TaskActions
@@ -104,6 +87,8 @@ export default async function TaskDetailPage(props: {
             actions={actions}
             status={task.status}
             statusSince={task.status_since}
+            ticketUrl={task.ticket_url}
+            prUrl={task.pr_url}
           />
 
           {task.body && (
