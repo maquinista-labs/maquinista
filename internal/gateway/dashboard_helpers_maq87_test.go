@@ -35,6 +35,9 @@ func TestDashExcerpt(t *testing.T) {
 	if got := dashExcerpt([]byte(`["a","b"]`), 120); got != `["a","b"]` {
 		t.Fatalf("non-object excerpt = %v", got)
 	}
+	if got := dashExcerpt([]byte(`{"text":"EXPQUOTE_STARTquotedEXPQUOTE_END"}`), 120); got != "quoted" {
+		t.Fatalf("expandable-quote markers leaked into feed excerpt: %v", got)
+	}
 }
 
 func TestDashDeriveVMState(t *testing.T) {

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/maquinista-labs/maquinista/internal/render"
 	"github.com/maquinista-labs/maquinista/internal/tmux"
 )
 
@@ -58,6 +59,7 @@ func dashExcerpt(content []byte, max int) any {
 		b, _ := json.Marshal(v)
 		out = string(b)
 	}
+	out = render.StripExpQuoteMarkers(out)
 	if max > 0 {
 		out = dashTruncate(out, max)
 	}
