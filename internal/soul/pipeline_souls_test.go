@@ -360,3 +360,31 @@ func TestPipelineDispatchExtras(t *testing.T) {
 		}
 	}
 }
+
+// MAQ-495: every role soul carries the shared read discipline, and
+// re-applying the migration must not stack the block twice.
+func TestMigration077_ReadDiscipline(t *testing.T) {
+	ctx, pool := newPipelinePool(t)
+
+	sql, err := os.ReadFile("../db/migrations/077_read_discipline.sql")
+	if err != nil {
+		t.Fatalf("read migration: %v", err)
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := pool.Exec(ctx, string(sql)); err != nil {
+			t.Fatalf("re-apply migration 077 (pass %d): %v", i+1, err)
+		}
+	}
+
+	for _, id := range pipelineTemplateIDs {
+		tpl := mustLoadTemplate(t, ctx, pool, id)
+		if got := strings.Count(tpl.CoreTruths, "Read discipline (MAQ-495)"); got != 1 {
+			t.Errorf("%s: read-discipline block count = %d, want 1", id, got)
+		}
+		for _, want := range []string{"rg -n", "sed -n", "find /", "ls /usr/bin", "--help"} {
+			if !strings.Contains(tpl.CoreTruths, want) {
+				t.Errorf("%s: read discipline missing %q", id, want)
+			}
+		}
+	}
+}
