@@ -1,11 +1,12 @@
 package pipeline
 
-// Pre-review compilation gate (MAQ-362). The guest rootfs has no Go
-// toolchain (ADR-0021), and the review sandbox is read-only, so a branch
-// that does not compile used to reach the reviewer and only fail much later
-// in the merge queue's quality gate — burning review rounds and leg time
-// (MAQ-87 round 2: "go build ./... does not compile"). The host now proves
-// the compiled artifact BEFORE a reviewer leg is spawned:
+// Pre-review compilation gate (MAQ-362). A branch that does not compile used
+// to reach the reviewer and only fail much later in the merge queue's quality
+// gate — burning review rounds and leg time (MAQ-87 round 2: "go build ./...
+// does not compile"). The review sandbox is read-only and the reviewer's job
+// is the diff; since MAQ-492 the guest does carry the proof toolchain, but
+// this host gate is still what proves the compiled artifact BEFORE a reviewer
+// leg is spawned:
 //
 //   - the task branch's fetched remote tip is materialized in the same
 //     throwaway gate tree the merge gate uses (not the task worktree's dirty

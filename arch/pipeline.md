@@ -499,10 +499,10 @@ adding a role there flips its spawns to VMs with no call-site change.
 `reviewer` (MAQ-301 — RO stage snapshot, VERDICT parsed host-side) and
 `implementor`/`fixer`/`merger` (MAQ-304 — all four ADR-0021 unblock
 conditions landed: the credentialed git relay carries pushes, the vsock
-completion channel carries done/pr_create, proofs execute HOST-side on
-the pushed tree (reviewer round + the merge queue's quality gate — no Go
-toolchain in the rootfs, by decision), and stage-in gained the RW
-write-back family: a thin REAL-SHA pack + `task.meta`; the guest branch
+completion channel carries done/pr_create, proofs execute in-guest since
+MAQ-492 (the rootfs bakes go/make/python3/psql) AND the host re-runs them
+on the pushed tree (reviewer round + the merge queue's quality gate), and
+stage-in gained the RW write-back family: a thin REAL-SHA pack + `task.meta`; the guest branch
 is created under the host branch name and pushes land on the exact
 upstream ref the drainer/merge queue address; the merge queue
 reconciles the task worktree with origin/<branch> before any local
@@ -841,9 +841,10 @@ retries, and bypasses (VG-1 silent-success + VG-4 clears) — plus a per-task
 retry list that names cycling candidates.
 
 **Pre-review compile gate (MAQ-362).** Before the spawn pass, a host gate
-proves the review candidate's fetched branch tip compiles — the guest
-rootfs has no Go toolchain (ADR-0021) and the review sandbox is read-only,
-so neither leg could catch a red tree. For every candidate (`review`, no
+proves the review candidate's fetched branch tip compiles, so a red tree
+costs no reviewer leg. The review sandbox is read-only and, even with the
+MAQ-492 in-guest toolchain, a reviewer's job is the diff; this host gate is
+what catches the red tree before spawn. For every candidate (`review`, no
 live reviewer) the gate:
 
 - resolves the task branch and pins `origin/<branch>` to a SHA (`Fetch` +

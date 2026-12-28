@@ -116,18 +116,19 @@ pair is up, and teardown is orphan-clean. Receipt:
 `docs/run-logs/2026-12-07-maq300-e2-concurrent-boot-gate.md`.
 
 **Rootfs size policy (MAQ-295).** A 512 MiB base was evaluated and rejected
-for pipeline-capable images: the baked base content is ~398.7 MiB (MAQ-351),
-and pre-boot stage-in needs either the RO artifacts (`worktree.tar` ~46 MiB +
-`task.bundle` ~36 MiB) or the RW artifacts (`task.pack` ~36 MiB + `task.meta`,
-no tar) under `/stage` while extracting `/work` and `.git`, so a
-512 MiB disk hits ENOSPC (live-found on the P5 cutover, 10/12; the deployed
-image was rebuilt at 1536 MiB). The floor is **≥1536 MiB** for
-pipeline-capable rootfs images. Also, `mke2fs -d` produces a sparse image:
-the apparent `SIZE` shrinking 1G→512M does not shrink the ~415 MiB of
-allocated content blocks that `cp --sparse=always` copies, so it does not by
-itself make per-VM materialize faster or smaller in real bytes; real savings
-need content pruning (apk/npm caches, dev deps) or overlay COW. Receipt and
-measurement details:
+for pipeline-capable images: the pre-MAQ-492 baked base content was ~398.7 MiB
+(MAQ-351), and pre-boot stage-in needs either the RO artifacts
+(`worktree.tar` ~46 MiB + `task.bundle` ~36 MiB) or the RW artifacts
+(`task.pack` ~36 MiB + `task.meta`, no tar) under `/stage` while extracting
+`/work` and `.git`, so a 512 MiB disk hits ENOSPC (live-found on the P5
+cutover, 10/12; the deployed image was rebuilt at 1536 MiB). MAQ-492 bakes the
+proof toolchain, adding a measured ~381 MiB installed (base content ≈780 MiB),
+so the floor remains **≥1536 MiB** with the stage headroom still intact. Also,
+`mke2fs -d` produces a sparse image: the apparent `SIZE` shrinking 1G→512M does
+not shrink the allocated content blocks that `cp --sparse=always` copies, so it
+does not by itself make per-VM materialize faster or smaller in real bytes;
+real savings need content pruning (apk/npm caches, dev deps) or overlay COW.
+Receipt and measurement details:
 `docs/run-logs/2026-12-14-maq295-rootfs-policy.md`.
 
 ## References

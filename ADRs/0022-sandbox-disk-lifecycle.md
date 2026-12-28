@@ -66,13 +66,16 @@ MAQ-295 evaluated the rootfs diet and **rejected a ≤512M baked base**; the pip
 ### Amendment (2026-12-14): rootfs size policy (MAQ-295)
 
 Layer 3 option B is **superseded**: a 512M pipeline image was tried on the P5
-cutover and hit ENOSPC during pre-boot stage-in. The baked base content is
-already ~398.7 MiB, leaving no room for the RO stage (`worktree.tar` +
-`task.bundle`) or the RW stage (`task.pack` + `task.meta`). Keep pipeline-capable
-images at **≥1536M** and do not bake a ≤512M pipeline image. The disk-cost lever
-is content pruning / overlay COW, not the sparse image's apparent `SIZE`
-(shrinking `SIZE` leaves the ~415 MiB of allocated content blocks unchanged).
-Receipt: `docs/run-logs/2026-12-14-maq295-rootfs-policy.md`.
+cutover and hit ENOSPC during pre-boot stage-in. The pre-MAQ-492 baked base
+content was already ~398.7 MiB, leaving no room for the RO stage
+(`worktree.tar` + `task.bundle`) or the RW stage (`task.pack` + `task.meta`).
+MAQ-492 adds a measured ~381 MiB installed proof toolchain (base ≈780 MiB),
+which makes overlay COW / content pruning *more* valuable, not the 512M diet:
+keep pipeline-capable images at **≥1536M**. The disk-cost lever is content
+pruning / overlay COW, not the sparse image's apparent `SIZE` (shrinking
+`SIZE` leaves the allocated content blocks unchanged).
+Receipts: `docs/run-logs/2026-12-14-maq295-rootfs-policy.md` and
+`docs/run-logs/2026-12-28-maq492-guest-proof-toolchain.md`.
 
 ## Task checklist (SD- prefix; in-session, no cards minted)
 

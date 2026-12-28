@@ -105,12 +105,11 @@ type FreshParams struct {
 //     guarded transition (db.MarkDone) stays host-side; `--pr-create`
 //     queues the durable guest_open_pr intent the drainer executes with
 //     the host-held gh token.
-//  3. Proof wall       → resolved by design (MAQ-303's shim comment): the
-//     guest signals done with its claimed result and the PROOF stays
-//     host-side — the reviewer round plus the merge queue's quality gate
-//     (build + test on origin/<branch>) execute the repo gates on the
-//     pushed tree. No Go toolchain in the rootfs, by choice; MAQ-351 bakes
-//     jq + ripgrep for guest probes, not a compiler.
+//  3. Proof wall       → MAQ-492 bakes the proof toolchain (go/make/
+//     python3/psql): the guest runs the repo's named proofs itself instead
+//     of substituting structural checks. The host still re-runs the gates
+//     on the pushed tree (reviewer round + merge queue quality gate), so
+//     the proof seam did not weaken. MAQ-351's jq/ripgrep probes stay.
 //  4. Staging+write-back → stage-in (MAQ-301) for the worktree plus the
 //     MAQ-304 write-back family: RW roles stage a REAL-SHA thin pack and
 //     push through the relay; the next leg stages the authoritative tip

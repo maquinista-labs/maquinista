@@ -7,11 +7,13 @@
 #   $3 = size        : pipeline-capable images require >=1536M (e.g. 1536M)
 #
 # Size note (MAQ-295, docs/run-logs/2026-12-14-maq295-rootfs-policy.md):
-# 512M was evaluated and rejected. The baked content is ~399 MiB and pre-boot
-# /stage does not fit in 512M — RO injects worktree.tar + task.bundle, RW
-# injects task.pack + task.meta. The P5 cutover hit ENOSPC live. Since
-# mke2fs -d writes a sparse image, shrinking SIZE alone also saves no
-# allocated content blocks for cp --sparse=always.
+# 512M was evaluated and rejected. Pre-MAQ-492 baked content was ~399 MiB and
+# pre-boot /stage does not fit in 512M — RO injects worktree.tar + task.bundle,
+# RW injects task.pack + task.meta. MAQ-492 adds the proof toolchain (~381 MiB
+# installed, measured against Alpine 3.21.3's index), so the pipeline floor is
+# unchanged but per-VM allocated content is larger; record the build print. The
+# P5 cutover hit ENOSPC live. Since mke2fs -d writes a sparse image, shrinking
+# SIZE alone also saves no allocated content blocks for cp --sparse=always.
 #
 # Runs UNPRIVILEGED (mke2fs -d populates the image from a staging dir; no
 # root mount needed). The guest boots busybox init with a minimal inittab
@@ -216,21 +218,31 @@ mkdir -p "$STAGE/work"
 # No networking stack of any kind: vsock only.
 rm -rf "$STAGE/etc/network"
 
-echo "== install guest runners: node + pi (z.ai) + git + curl + probes"
+echo "== install guest runners: node + pi (z.ai) + git + curl + probes + proof toolchain"
 # P4-7: the default runner is pi on z.ai GLM (Otavio 03/12 — pi instead of
 # claude/anthropic). The build host needs network here: apk (Alpine CDN)
 # and npm (registry). pi-coding-agent 0.73.1 is the deployed box version —
 # do NOT bump until fork/session equivalence is verified (pi skill).
 #
-# MAQ-351 guest tooling contract: jq + ripgrep are baked because legs use
-# them constantly for JSON/regex probes and they are tiny (Alpine 3.21
-# package payload / installed: jq 152K/348K + oniguruma 181K/535K +
-# ripgrep 1.39M/3.26M ≈ 1.7 MiB download / 4.1 MiB installed; libgcc and
-# libpcre2 are already present as curl/git/node deps). A Go toolchain is
-# deliberately NOT baked: the repo gate stays host-side on the pushed tree
-# (merge quality gate + reviewer round), per ADR-0021 condition 3. Do not
-# add it here without a new weight/ownership decision — it is 250-400 MB
-# uncompressed and taxes every per-VM disk copy.
+# MAQ-351 guest tooling contract (probes) is superseded by MAQ-492: jq +
+# ripgrep stay baked, and the PROOF toolchain is now baked too. Legs kept
+# burning turns hunting for go/make/python3/psql and substituting structural
+# checks (MAQ-483: 18 toolchain-hunt commands, no `go test`, a brace-counter
+# in JS). The guest must be able to run the repo's named proofs; the host
+# merge/pre-review gates still re-run them on the pushed tree, so this does
+# not weaken the proof wall. Measured Alpine 3.21.3 increment from the
+# APKINDEX (`apk add --simulate` on a base guest, 91 MiB -> 472 MiB):
+#
+#   package payload +139.9 MB, installed content +381 MiB, of which go
+#   63.6 MB/191.6 MiB, gcc 53.1 MB/144.1 MiB, musl-dev 3.4 MB/9.9 MiB,
+#   binutils 3.2 MB/10.3 MiB, python3 8.1 MB/23.6 MiB, make 118K/232K,
+#   postgresql17-client 1.3 MB/3.2 MiB (+ small runtime deps).
+#
+# The measured cost is accepted for proof quality (MAQ-492, decided on size:
+# it roughly doubles per-VM content, but every leg gets the real toolchain).
+# Alpine 3.21 names the client package postgresql17-client; `psql` is the
+# contract, not the package spelling. Standardize text search on rg (BusyBox
+# grep lacks --exclude-dir).
 APK="$STAGE/sbin/apk"
 # Alpine ≥3.21 ships a DYNAMIC apk (musl + libcrypto) that can't run on the
 # glibc build host — execute it through the stage's own musl loader with the
@@ -244,12 +256,12 @@ fi
 # can't). The only lossy one is update-ca-certificates — regenerate the bundle
 # by hand right after (guest git does its own TLS inside the CONNECT tunnel).
 STAGE_BYTES_BEFORE_APK=$(du -sb "$STAGE" | cut -f1)
-LD_LIBRARY_PATH="$STAGE/usr/lib" "$LOADER" "$APK" --root "$STAGE" --arch x86_64 --initdb --no-scripts add nodejs npm git curl iproute2 jq ripgrep
+LD_LIBRARY_PATH="$STAGE/usr/lib" "$LOADER" "$APK" --root "$STAGE" --arch x86_64 --initdb --no-scripts add nodejs npm git curl iproute2 jq ripgrep go make python3 postgresql17-client
 STAGE_BYTES_AFTER_APK=$(du -sb "$STAGE" | cut -f1)
 echo "== guest packages: stage content ${STAGE_BYTES_BEFORE_APK} -> ${STAGE_BYTES_AFTER_APK} B (+$((STAGE_BYTES_AFTER_APK - STAGE_BYTES_BEFORE_APK)))"
 mkdir -p "$STAGE/etc/ssl/certs"
 cat "$STAGE"/usr/share/ca-certificates/mozilla/*.crt > "$STAGE/etc/ssl/certs/ca-certificates.crt" 2>/dev/null || true
-for bin in node git curl jq rg; do
+for bin in node git curl jq rg go make python3 psql; do
   if [ ! -x "$STAGE/usr/bin/$bin" ]; then
     echo "mkrootfs: $bin missing or not executable in stage — refusing to bake" >&2
     exit 1

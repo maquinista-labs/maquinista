@@ -21,6 +21,18 @@
 > pushed tree. `jq` and `ripgrep` are baked (≈4 MiB installed) because the
 > probes need them and they carry no material boot/disk cost. Bake list:
 > `scripts/mkrootfs.sh`; record: `docs/run-logs/2026-12-12-maq351-guest-tooling.md`.
+>
+> **Update (2026-12-28, MAQ-492).** The proof wall's guest side is now real:
+> MAQ-483's resolve leg spent 18 commands hunting for a toolchain, skipped the
+> PgContainer tests without `psql`, and rewrote a helper because `python3` was
+> absent. The rootfs now bakes `go`, `make`, `python3`, and
+> `postgresql17-client` (`psql`) on top of the existing probes — measured
+> +381 MiB installed against Alpine 3.21.3. A guest leg must produce the
+> named `go test`/`go vet` run, not a structural substitute. The host merge
+> quality gate and pre-review compile gate remain the authority on the pushed
+> tree; the in-guest toolchain strengthens the proof, it does not remove that
+> seam. Bake list: `scripts/mkrootfs.sh`; receipt:
+> `docs/run-logs/2026-12-28-maq492-guest-proof-toolchain.md`.
 
 - **Status:** Accepted (2026-12-07); Amended (2026-12-10, MAQ-304 — worker roles guest-capable)
 - **Date:** 2026-12-07

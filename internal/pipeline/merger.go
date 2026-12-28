@@ -488,8 +488,8 @@ func mergePromptBody(marker mergeConflictMarker, taskID string) string {
 			"Then PUBLISH the resolution: `git push --force-with-lease origin %s`. This step is NOT optional — "+
 			"the merge queue reads the PUSHED branch; a resolution that was never pushed does not exist for it, "+
 			"and answering VERDICT: merged without a successful push is a contract violation (the episode re-arms and burns attempts). "+
-			"Prove the resolution with the named protocol: where a Go toolchain exists use `PROOF: go-test packages=<touched packages>`; "+
-			"inside a sandbox VM (no toolchain) use `PROOF: host-gate branch=%s sha=<pushed-resolution-commit>` — the queue's quality gate verifies the pushed tree. "+
+			"Prove the resolution with the named protocol: inside a sandbox VM use `PROOF: go-test packages=<touched packages>` — the rootfs bakes the Go toolchain "+
+			"(MAQ-492), so run build/vet/test in-guest; only an image predating MAQ-492 falls back to `PROOF: host-gate branch=%s sha=<pushed-resolution-commit>`, where the queue's quality gate verifies the pushed tree. "+
 			"A docs/config-only resolution may use `PROOF: docs-check checks=<enumerated checks>`. "+
 			"If the proof fails, fix only what the resolution broke. "+
 			"A semantic conflict you cannot resolve mechanically (both sides changed the same logic incompatibly) is a stop: "+
