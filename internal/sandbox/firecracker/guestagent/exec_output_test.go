@@ -109,11 +109,11 @@ func TestHandleExecCapsLargeOutput(t *testing.T) {
 	}
 
 	out := string(data)
-	if !strings.HasSuffix(out, "__EXIT__:0\n") {
+	if !bytes.HasSuffix(data, []byte("__EXIT__:0\n")) {
 		t.Fatalf("missing exit marker, tail = %q", out[max(0, len(out)-200):])
 	}
-	if !strings.HasPrefix(out, "1\n2\n") {
-		t.Fatalf("head lost, got %q", out[:min(200, len(out))])
+	if !bytes.HasPrefix(data, []byte("1\n2\n")) {
+		t.Fatalf("head lost, got %q", data[:min(200, len(data))])
 	}
 	if !strings.Contains(out, "guest exec output truncated") {
 		t.Fatal("large exec output was not capped")
