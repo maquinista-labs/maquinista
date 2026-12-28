@@ -214,6 +214,22 @@ sysfs /sys   sysfs    defaults 0 0
 devpts /dev/pts devpts defaults 0 0
 EOF
 echo "sandbox" > "$STAGE/etc/hostname"
+# Guest-visible environment manifest (MAQ-496, pairs with the environment-
+# manifest card): list the limits a leg must not rediscover by trial. Keep it
+# short and factual — it is read by agents, not prose documentation.
+mkdir -p "$STAGE/etc/maquinista"
+cat > "$STAGE/etc/maquinista/environment.md" <<'EOF'
+# Guest environment manifest
+
+- Git remote: use MAQUINISTA_GIT_REMOTE (plain http://git.relay/...), branch
+  MAQUINISTA_GIT_BRANCH. The host injects credentials; the VM holds no token.
+- Pushes must NOT change .github/** (workflow/CI files). The git relay refuses
+  such a push before it reaches GitHub: workflow files are host/CI-managed and
+  the relay token has no GitHub workflow scope. Push code only; ask the
+  operator for a workflow change.
+- No DATABASE_URL, no gh CLI, no Go toolchain. Completion is the
+  maquinista-done vsock verb; host gates execute build/tests on the pushed tree.
+EOF
 # Runner workspace: P4 spawns agent sessions with cwd=/work.
 mkdir -p "$STAGE/work"
 # No networking stack of any kind: vsock only.

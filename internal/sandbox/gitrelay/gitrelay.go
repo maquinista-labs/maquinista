@@ -48,7 +48,16 @@
 //     will serve — the host-held PAT must not become an open proxy to every
 //     repo it can reach. Empty set = unrestricted (tests / public proofs).
 //   - Push (smart-HTTP receive-pack) streams: chunked request bodies pass
-//     through without buffering, responses flush progressively.
+//     through without buffering, responses flush progressively. Exception
+//     (MAQ-496): a receive-pack POST is spooled to a temp file first so the
+//     relay can refuse a push touching .github/** BEFORE the upstream call;
+//     the same bytes are then forwarded, and every other method still streams.
+//   - Guest pushes may not change .github/** (CI/workflow files). They are
+//     host/CI-managed and the host token has no GitHub workflow scope, so
+//     GitHub would reject the push anyway. The relay spools and diffs the
+//     receive-pack tree (old..new, or the new branch's remote base) and
+//     refuses loudly with a 403 naming the reason; normal code pushes —
+//     including a new branch in a repo that already carries .github — pass.
 //   - Same-host upstream redirects (github repo renames) are followed INSIDE
 //     the relay, re-attaching the credential; a redirect away from the
 //     upstream host is refused loudly — the guest could never follow it (its
@@ -280,6 +289,26 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		r.logger.Printf("GIT RELAY FAIL: %v (path %q) — refusing, upstream untouched", err, path)
 		http.Error(w, "git relay: host credential unavailable; refusing the request (no silent empty-auth)", http.StatusBadGateway)
 		return
+	}
+
+	// MAQ-496: refuse .github/** pushes at the relay, before receive-pack
+	// reaches the upstream. The guard spools the request and leaves req.Body
+	// positioned at 0 so the forwarding path below sends it byte-for-byte.
+	if isReceivePackRequest(req, path) {
+		cleanup, gerr := r.guardReceivePack(req, tok)
+		if cleanup != nil {
+			defer cleanup()
+		}
+		if gerr != nil {
+			status := http.StatusBadGateway
+			var ge *githubGuardError
+			if errors.As(gerr, &ge) {
+				status = ge.status
+			}
+			r.logger.Printf("GIT RELAY REFUSED push (%s): %v", path, gerr)
+			http.Error(w, gerr.Error(), status)
+			return
+		}
 	}
 
 	up := *r.base

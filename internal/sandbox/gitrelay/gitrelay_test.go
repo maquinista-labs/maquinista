@@ -104,10 +104,22 @@ func gitMissing(t *testing.T) {
 // with one file, the way an origin looks before any guest touches it.
 func seedRepo(t testing.TB, reposDir, slug, file, content string) {
 	t.Helper()
+	seedRepoFiles(t, reposDir, slug, map[string]string{file: content})
+}
+
+// seedRepoFiles seeds a bare origin with an arbitrary initial tree.
+func seedRepoFiles(t testing.TB, reposDir, slug string, files map[string]string) {
+	t.Helper()
 	seed := t.TempDir()
 	gitRun(t, seed, seed, "init", "-q", "-b", "main", ".")
-	if err := os.WriteFile(filepath.Join(seed, file), []byte(content), 0o644); err != nil {
-		t.Fatal(err)
+	for file, content := range files {
+		path := filepath.Join(seed, file)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 	gitRun(t, seed, seed, "add", ".")
 	gitRun(t, seed, seed, "commit", "-q", "-m", "seed")
@@ -615,3 +627,105 @@ func TestOriginSlug(t *testing.T) {
 }
 
 // TestRemoteURLShape pins the guest-facing contract the spawn wiring exports.
+
+// TestRelayRejectsGithubWorkflowPush (MAQ-496): a receive-pack touching
+// .github/** is refused AT the relay with a message naming the workflow-scope
+// limit; the upstream never receives the push. Covers both an existing branch
+// (old tip diff) and a new branch (base located through the pushed pack).
+func TestRelayRejectsGithubWorkflowPush(t *testing.T) {
+	gitMissing(t)
+	reposDir := t.TempDir()
+	SetProjectRoot(reposDir)
+	home := t.TempDir()
+
+	seedRepo(t, reposDir, "acme/widget", "README.md", "seed content\n")
+	up := NewTestUpstream(t, reposDir, "workflow-token")
+
+	relay := MustNew(Config{
+		UpstreamBase: up.Base,
+		Creds:        &fakeCreds{m: map[string]string{"github": fakeBasic("x-access-token", "workflow-token")}},
+		AllowedRepos: map[string]bool{"acme/widget": true},
+		Logger:       log.New(io.Discard, "", 0),
+	})
+	remote := mountRelay(t, relay) + "/acme/widget.git"
+	dst := filepath.Join(t.TempDir(), "widget")
+	gitRun(t, filepath.Dir(dst), home, "clone", remote, dst)
+
+	if err := os.MkdirAll(filepath.Join(dst, ".github", "workflows"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dst, ".github", "workflows", "proof.yml"), []byte("on: push\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, dst, home, "add", ".")
+	gitRun(t, dst, home, "commit", "-q", "-m", "proof workflow")
+
+	for _, ref := range []string{"HEAD:refs/heads/proof-new", "HEAD:refs/heads/main"} {
+		out := gitRunExpectFail(t, dst, home, "push", "origin", ref)
+		if !strings.Contains(out, ".github") || !strings.Contains(strings.ToLower(out), "workflow") {
+			t.Fatalf("push %s refusal lost the .github/workflow-scope diagnostic:\n%s", ref, out)
+		}
+	}
+
+	bare := filepath.Join(reposDir, "acme", "widget.git")
+	if out, err := exec.Command("git", "--git-dir", bare, "rev-parse", "--verify", "refs/heads/proof-new").CombinedOutput(); err == nil {
+		t.Fatalf("rejected .github branch reached the upstream: %s", out)
+	}
+	mainTip, err := exec.Command("git", "--git-dir", bare, "rev-parse", "refs/heads/main").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantMain := strings.TrimSpace(gitRun(t, dst, home, "rev-parse", "HEAD^"))
+	if strings.TrimSpace(string(mainTip)) != wantMain {
+		t.Fatalf("rejected .github update moved upstream main: got %s want %s", mainTip, wantMain)
+	}
+	t.Log("github guard ok: .github workflow push refused at the relay; upstream refs untouched")
+}
+
+// TestRelayAllowsMixedPushWhenGithubUnchanged (MAQ-496 regression): a repo
+// that already carries .github must accept normal code pushes, including a
+// new branch, because the diff base is the remote tip, not the empty tree.
+func TestRelayAllowsMixedPushWhenGithubUnchanged(t *testing.T) {
+	gitMissing(t)
+	reposDir := t.TempDir()
+	SetProjectRoot(reposDir)
+	home := t.TempDir()
+
+	seedRepoFiles(t, reposDir, "acme/widget", map[string]string{
+		"README.md":                      "seed content\n",
+		".github/workflows/existing.yml": "on: pull_request\n",
+	})
+	up := NewTestUpstream(t, reposDir, "tok")
+
+	relay := MustNew(Config{
+		UpstreamBase: up.Base,
+		Creds:        &fakeCreds{m: map[string]string{"github": fakeBasic("x-access-token", "tok")}},
+		AllowedRepos: map[string]bool{"acme/widget": true},
+		Logger:       log.New(io.Discard, "", 0),
+	})
+	remote := mountRelay(t, relay) + "/acme/widget.git"
+	dst := filepath.Join(t.TempDir(), "widget")
+	gitRun(t, filepath.Dir(dst), home, "clone", remote, dst)
+
+	for _, f := range []string{"fix.txt", "docs/notes.md"} {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(dst, f)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dst, f), []byte(f+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gitRun(t, dst, home, "add", ".")
+	gitRun(t, dst, home, "commit", "-q", "-m", "mixed code change")
+
+	gitRun(t, dst, home, "push", "-q", "origin", "HEAD:refs/heads/scratch-mixed")
+	gitRun(t, dst, home, "push", "-q", "origin", "HEAD:main")
+
+	bare := filepath.Join(reposDir, "acme", "widget.git")
+	for _, ref := range []string{"refs/heads/scratch-mixed", "refs/heads/main"} {
+		if out, err := exec.Command("git", "--git-dir", bare, "rev-parse", "--verify", ref).CombinedOutput(); err != nil {
+			t.Fatalf("normal push missing %s after relay guard: %v\n%s", ref, err, out)
+		}
+	}
+	t.Log("github guard regression ok: unchanged .github tree does not block code pushes (new and existing branch)")
+}
