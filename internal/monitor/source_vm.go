@@ -41,10 +41,8 @@ type VMSource struct {
 	pendingTools map[string]PendingTool
 	pending      map[string]vmPendingRead
 
-	mu         sync.Mutex
-	piFormat   map[string]bool // mirror path → pi-format (sniffed once per file)
-	lastPI     bool            // format of the most recently read mirror
-	hasLastFmt bool            // lastPI is valid
+	mu       sync.Mutex
+	piFormat map[string]bool // mirror path → pi-format (cached only once the header is readable)
 }
 
 // vmPendingRead carries the file/offset a ReadNewEntries returned but the
@@ -162,11 +160,13 @@ func (v *VMSource) readMirror(session ActiveSession, path string, offset int64, 
 		}
 	}
 
-	pi := v.mirrorIsPI(path)
-	v.mu.Lock()
-	v.lastPI = pi
-	v.hasLastFmt = true
-	v.mu.Unlock()
+	pi, formatKnown := v.mirrorFormat(path)
+	if !formatKnown {
+		// The header has not been written yet (empty or partial first line).
+		// Do not guess claude: leave the watermark untouched and retry once the
+		// runner has flushed its session header.
+		return nil, offset, nil
+	}
 
 	var claudeEntries []*Entry
 	var entries []ParsedEntry
@@ -261,33 +261,40 @@ func (v *VMSource) CommitOffset(session ActiveSession, offset int64) {
 	delete(v.pending, session.Key)
 }
 
-// mirrorIsPI reports whether the mirror holds a pi session transcript:
+// mirrorFormat reports whether the mirror holds a pi session transcript:
 // sniffed from the file's first line (pi writes a {"type":"session",...}
-// header; claude-format transcripts never carry it). The result is cached
-// per path — a mirror's format never changes mid-file.
-func (v *VMSource) mirrorIsPI(path string) bool {
+// header; claude-format transcripts never carry it). ok is false while the
+// first line is empty, partial or unreadable; that result is deliberately
+// not cached, so a mirror polled before its header lands is sniffed again
+// on the next call instead of being pinned to claude forever. A readable
+// first line is cached per path — a mirror's format never changes mid-file.
+func (v *VMSource) mirrorFormat(path string) (pi bool, ok bool) {
 	v.mu.Lock()
 	if pi, ok := v.piFormat[path]; ok {
 		v.mu.Unlock()
-		return pi
+		return pi, true
 	}
 	v.mu.Unlock()
 
-	pi := false
-	if f, err := os.Open(path); err == nil {
-		sc := bufio.NewScanner(f)
-		if sc.Scan() {
-			var h piSessionHeader
-			if json.Unmarshal(sc.Bytes(), &h) == nil && h.Type == "session" {
-				pi = true
-			}
-		}
-		f.Close()
+	f, err := os.Open(path)
+	if err != nil {
+		return false, false
 	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 1024*1024), 1024*1024)
+	if !sc.Scan() {
+		return false, false
+	}
+	var h piSessionHeader
+	if err := json.Unmarshal(sc.Bytes(), &h); err != nil {
+		return false, false
+	}
+	pi = h.Type == "session"
 	v.mu.Lock()
 	v.piFormat[path] = pi
 	v.mu.Unlock()
-	return pi
+	return pi, true
 }
 
 // newestMirror returns the freshest mirror file for an agent — the live one
@@ -350,28 +357,25 @@ func (v *VMSource) formatForWindow(windowID string) (bool, bool) {
 	if !ok {
 		return false, false
 	}
-	return v.mirrorIsPI(newest), true
+	return v.mirrorFormat(newest)
 }
 
 // sniffedFormat reports a single unambiguous format across all current
-// mirrors. Mixed roots (claude + pi VMs) are ambiguous; per-window callers
-// must use MonitorProfileForWindow.
+// mirrors. Mixed roots (claude + pi VMs) are ambiguous and return ok=false;
+// per-window callers must use MonitorProfileForWindow. Mirrors whose header
+// has not landed yet are skipped rather than counted as claude.
 func (v *VMSource) sniffedFormat() (bool, bool) {
-	v.mu.Lock()
-	if v.hasLastFmt {
-		pi := v.lastPI
-		v.mu.Unlock()
-		return pi, true
-	}
-	v.mu.Unlock()
-
 	matches, err := filepath.Glob(filepath.Join(v.root, "*", "transcript", "*.jsonl"))
 	if err != nil || len(matches) == 0 {
 		return false, false
 	}
 	seenPI, seenClaude := false, false
 	for _, m := range matches {
-		if v.mirrorIsPI(m) {
+		pi, ok := v.mirrorFormat(m)
+		if !ok {
+			continue
+		}
+		if pi {
 			seenPI = true
 		} else {
 			seenClaude = true

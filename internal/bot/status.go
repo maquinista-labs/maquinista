@@ -145,12 +145,11 @@ func (sp *StatusPoller) poll() {
 		// helpers keep source-specific heuristics but give VM panes the
 		// profile sniffed from their mirror format, so a pi leg is never
 		// parsed with claude's heuristics.
-		runnerName := sp.bot.state.GetWindowRunner(windowID)
-		src, srcErr := monitor.GetSource(runnerName)
+		src, srcOK := sp.bot.windowSource(windowID)
 
 		// Check interactive UI once per pane
 		var isInteractive bool
-		if srcErr == nil {
+		if srcOK {
 			isInteractive = monitor.IsInteractiveUIForWindow(src, windowID, paneText)
 		} else {
 			isInteractive = monitor.IsInteractiveUI(paneText)
@@ -162,7 +161,7 @@ func (sp *StatusPoller) poll() {
 		var statusText string
 		var hasStatus bool
 		if !isInteractive {
-			if srcErr == nil {
+			if srcOK {
 				statusText, hasStatus = monitor.ExtractStatusLineForWindow(src, windowID, paneText)
 			} else {
 				statusText, hasStatus = monitor.ExtractStatusLine(paneText)
@@ -177,7 +176,7 @@ func (sp *StatusPoller) poll() {
 				sp.missCount[windowID]++
 				sp.mu.Unlock()
 			}
-		} else if srcErr == nil {
+		} else if srcOK {
 			if ui, ok := monitor.ExtractInteractiveContentForWindow(src, windowID, paneText); ok {
 				statusText, hasStatus = interactiveWaitStatus(ui.Name)
 			}

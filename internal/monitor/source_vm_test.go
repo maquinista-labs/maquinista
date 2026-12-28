@@ -200,3 +200,57 @@ func TestVMSource_ClaudeMirrorKeepsClaudeProfile(t *testing.T) {
 		t.Fatalf("claude window got non-claude profile: %+v", prof)
 	}
 }
+
+// TestVMSource_MixedMirrorsAreAmbiguous: sniffedFormat must report "no
+// single format" when claude and pi mirrors coexist, regardless of which
+// mirror was read last. Previously the last read pinned the answer.
+func TestVMSource_MixedMirrorsAreAmbiguous(t *testing.T) {
+	dir := t.TempDir()
+	writeMirror(t, dir, "g-pi", []string{
+		`{"type":"session","version":3,"id":"s1","timestamp":"t","cwd":"/work"}`,
+	}, true)
+	writeMirror(t, dir, "g-claude", []string{
+		`{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}`,
+	}, true)
+
+	vms := NewVMSource(dir, state.NewMonitorState())
+	for _, sess := range []ActiveSession{
+		{Key: "vm:g-pi", WindowID: "g-pi"},
+		{Key: "vm:g-claude", WindowID: "g-claude"},
+	} {
+		if _, _, err := vms.ReadNewEntries(sess, 0); err != nil {
+			t.Fatalf("ReadNewEntries(%s): %v", sess.WindowID, err)
+		}
+	}
+	if pi, ok := vms.sniffedFormat(); ok {
+		t.Fatalf("mixed mirrors claimed unambiguous format pi=%v", pi)
+	}
+}
+
+// TestVMSource_MirrorFormatWaitsForHeader: an empty or partially written
+// first line must not be cached as claude. The status path calls
+// formatForWindow before the monitor reads, so early polls must re-sniff
+// once the pi session header lands.
+func TestVMSource_MirrorFormatWaitsForHeader(t *testing.T) {
+	dir := t.TempDir()
+	p := writeMirror(t, dir, "g-race", nil, false)
+	vms := NewVMSource(dir, state.NewMonitorState())
+
+	if pi, ok := vms.formatForWindow("g-race"); ok {
+		t.Fatalf("empty mirror resolved to format pi=%v", pi)
+	}
+	if err := os.WriteFile(p, []byte(`{"type":"sess`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if pi, ok := vms.formatForWindow("g-race"); ok {
+		t.Fatalf("partial header resolved to format pi=%v", pi)
+	}
+	header := `{"type":"session","version":3,"id":"s1","timestamp":"t","cwd":"/work"}` + "\n"
+	if err := os.WriteFile(p, []byte(header), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pi, ok := vms.formatForWindow("g-race")
+	if !ok || !pi {
+		t.Fatalf("completed pi header resolved pi=%v ok=%v, want pi=true ok=true", pi, ok)
+	}
+}
