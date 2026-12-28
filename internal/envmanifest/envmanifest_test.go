@@ -48,6 +48,31 @@ func TestRenderProofPointerIsRoleSpecific(t *testing.T) {
 	}
 }
 
+func TestRenderOnlyClaimsAbsentTools(t *testing.T) {
+	absent := Render(Options{Role: "implementor", Tools: []Tool{
+		{Name: "git", Version: "2.47.1"},
+	}})
+	if !strings.Contains(absent, "Not installed: Go toolchain, gh, docker, package managers with network access.") {
+		t.Errorf("default bake list should name the absent toolchain/tools:\n%s", absent)
+	}
+
+	// A later image that bakes Go/gh/docker must not keep claiming they are
+	// missing: the negative list is derived from the generated manifest.
+	present := Render(Options{Role: "implementor", Tools: []Tool{
+		{Name: "go", Version: "1.25.0"},
+		{Name: "gh", Version: "2.63.0"},
+		{Name: "docker", Version: "27.3.1"},
+	}})
+	for _, stale := range []string{"Go toolchain", "Not installed: gh", "Not installed: docker"} {
+		if strings.Contains(present, stale) {
+			t.Errorf("manifest still claims %q is absent:\n%s", stale, present)
+		}
+	}
+	if !strings.Contains(present, "Not installed: package managers with network access.") {
+		t.Errorf("networked package managers are always policy-blocked:\n%s", present)
+	}
+}
+
 func TestLoadRootfsManifestPlainAndJSON(t *testing.T) {
 	dir := t.TempDir()
 	plain := filepath.Join(dir, "rootfs.manifest")

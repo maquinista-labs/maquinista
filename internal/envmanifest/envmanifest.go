@@ -70,6 +70,7 @@ func DefaultTools() []Tool {
 		{Name: "curl", Version: "Alpine package (baked)"},
 		{Name: "jq", Version: "Alpine package (baked)"},
 		{Name: "rg (ripgrep)", Version: "Alpine package (baked)"},
+		{Name: "ip", Version: "Alpine package (baked)"},
 		{Name: "node", Version: "Alpine package (baked)"},
 		{Name: "npm", Version: "Alpine package (baked)"},
 		{Name: "pi", Version: "npm @mariozechner/pi-coding-agent (baked)"},
@@ -186,7 +187,8 @@ func Render(opts Options) string {
 	for _, t := range opts.Tools {
 		fmt.Fprintf(&b, "- %s — %s\n", t.Name, t.Version)
 	}
-	b.WriteString("- Not installed: Go toolchain, gh, docker, package managers with network access. The host CI/merge gate executes repo proofs.\n\n")
+	fmt.Fprintf(&b, "- Not installed: %s. The host CI/merge gate executes repo proofs.\n\n",
+		strings.Join(missingCommonTools(opts.Tools), ", "))
 
 	b.WriteString("### Egress rules\n\n")
 	b.WriteString("- git.relay is the ONLY outbound host; api.github.com and package CDNs are blocked.\n")
@@ -216,6 +218,31 @@ func Render(opts Options) string {
 		b.WriteString("\n")
 	}
 	return strings.TrimRight(b.String(), "\n") + "\n"
+}
+
+// missingCommonTools derives the negative facts from the generated list instead
+// of hard-coding them: when a later image bakes Go/gh/docker, the manifest stops
+// claiming it is absent on the very next spawn (MAQ-493 acceptance: image
+// changes cannot drift the text).
+func missingCommonTools(tools []Tool) []string {
+	have := make(map[string]bool, len(tools))
+	for _, t := range tools {
+		have[strings.ToLower(strings.TrimSpace(t.Name))] = true
+	}
+	missing := make([]string, 0, 4)
+	if !have["go"] && !have["golang"] {
+		missing = append(missing, "Go toolchain")
+	}
+	if !have["gh"] {
+		missing = append(missing, "gh")
+	}
+	if !have["docker"] {
+		missing = append(missing, "docker")
+	}
+	// Even an installed package manager has no general network route in the
+	// guest; only the model provider and git.relay are allowlisted.
+	missing = append(missing, "package managers with network access")
+	return missing
 }
 
 func normalizeHosts(hosts []string) []string {
