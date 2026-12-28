@@ -24,6 +24,15 @@ Forbidden evidence classes: ad-hoc brace/bracket/paren balance or counting
 scripts, workflow-file pushes, "looks right"/"seems fine"/visual claims, and
 line/word counts or file existence alone.
 
+## Reviewer-side gate
+
+The reviewer prompt (`buildReviewPrompt`) ships the newest worker completion
+summary / `PROOF:` line under a labelled "PROOF-contract input ONLY" section.
+The `pipeline-reviewer` soul (migration 078) narrows the builder-summary
+prohibition accordingly: implementation claims still come from the diff and
+spec artifacts, while the supplied `PROOF:` line is a contract field the
+reviewer must validate (reject missing/malformed/improvised proofs).
+
 ## Resolve-leg rehearsal
 
 `TestMergerVerdict_SandboxNamedProofResolveRehearsal` in
@@ -36,9 +45,15 @@ to end:
    `PROOF: host-gate branch=<branch> sha=<pushed-commit>` before
    `VERDICT: merged`;
 3. the verdict pass validates the named protocol, consumes the episode, and
-   the normal merge path completes (`done/merged`).
+   the normal merge path completes (`done/merged`) — including the
+   merge-boundary sandbox-worker proof-contract gate against a sandbox
+   implementor result (asserted via the `proof-contract` gate_event pass).
 
-`TestMergerVerdict_SandboxImprovisedProofParks` is the negative control: a
-`PROOF: brace-balance ...` line is gate-red and parks needs-human.
+`TestMergerVerdict_SandboxImprovisedProofParks` is the merger-verdict
+negative control: a `PROOF: brace-balance ...` line is gate-red and parks
+needs-human. `TestMergerVerdict_SandboxWorkerMissingProofParksAtMergeBoundary`
+rehearses the same resolve leg with a sandbox worker result that has no named
+proof: the merge-boundary gate rejects it and routes the task back to the
+fixer (`changes_requested`, entry `failed`, no merge).
 `TestRunProofContractGate` pins the merge-boundary rejection for sandbox
 worker results.

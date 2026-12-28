@@ -1088,7 +1088,7 @@ func reviewPromptBody(taskID string, round int, criteria, humanComments string) 
 			"VERDICT: approve | VERDICT: request_changes | VERDICT: needs_human — and nothing after it. "+
 			"Writing findings is not finishing; delivering the verdict is.",
 		round, taskID)
-	body += "\n\n" + proofcontract.ContractText + "\nReviewer gate: reject a round whose builder/fixer proof line is missing, does not match one of these protocols, or uses a forbidden improvised-evidence class."
+	body += "\n\n" + proofcontract.ContractText + "\nReviewer gate: validate the `PROOF:` line in the supplied Worker completion summary (when present). Reject the round (request_changes) when that proof line is missing, does not match one of these protocols, or uses a forbidden improvised-evidence class; the merge-boundary gate also enforces this deterministically. Judge implementation claims from the diff and spec artifacts, never from the summary prose."
 	if criteria != "" {
 		body += "\n\n" + criteria
 	}

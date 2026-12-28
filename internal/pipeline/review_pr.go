@@ -259,6 +259,13 @@ func buildReviewPrompt(ctx context.Context, pool *pgxpool.Pool, g GhRunner, task
 		}
 		body = reviewPromptBody(taskID, round, criteria, fetchHumanPRComments(ctx, pool, g, taskID, cutoff))
 	}
+	// MAQ-494: the reviewer-side proof-contract gate needs the actual worker
+	// completion summary (and its PROOF line), not a pointer to the PR. The
+	// section is explicitly contract input only — code claims still come
+	// from the diff and spec artifacts.
+	if section := fetchWorkerProofSection(ctx, pool, taskID); section != "" {
+		body += "\n\n" + section
+	}
 	if salvage != "" {
 		body += "\n\n" + renderSalvagedFindings(salvageAgent, salvage)
 	}
@@ -280,6 +287,44 @@ func buildReviewPrompt(ctx context.Context, pool *pgxpool.Pool, g GhRunner, task
 		body += "\n\n" + section
 	}
 	return body
+}
+
+// fetchWorkerProofSection loads the newest worker completion summary
+// (task_context 'result') and renders it for the reviewer prompt. MAQ-494:
+// the reviewer's proof gate cannot be actionable without the PROOF line the
+// builder/fixer shipped; this section is framed as contract input only so the
+// reviewer still judges implementation claims from the diff, never the summary
+// prose. Best-effort: a missing row or read failure ships no section (the
+// deterministic merge-boundary gate still enforces the contract).
+func fetchWorkerProofSection(ctx context.Context, pool *pgxpool.Pool, taskID string) string {
+	var content, role, runnerType string
+	err := pool.QueryRow(ctx, `
+		SELECT tc.content, COALESCE(a.role, ''), COALESCE(a.runner_type, '')
+		FROM task_context tc
+		LEFT JOIN agents a ON a.id = tc.agent_id
+		WHERE tc.task_id = $1 AND tc.kind = 'result'
+		ORDER BY tc.created_at DESC, tc.id DESC
+		LIMIT 1
+	`, taskID).Scan(&content, &role, &runnerType)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ""
+	}
+	if err != nil {
+		log.Printf("pipeline: dispatch: worker result lookup %s: %v (prompt ships without proof summary)", taskID, err)
+		return ""
+	}
+	content = strings.TrimSpace(content)
+	if content == "" {
+		return ""
+	}
+	meta := ""
+	if role != "" {
+		meta += ", role=" + role
+	}
+	if runnerType != "" {
+		meta += ", runner_type=" + runnerType
+	}
+	return fmt.Sprintf("Worker completion summary (newest task_context result%s) — PROOF-contract input ONLY; the diff and spec artifacts remain the authority for code claims:\n%s", meta, content)
 }
 
 // fetchSalvagedFindings loads the task's freshest salvage row — a frozen

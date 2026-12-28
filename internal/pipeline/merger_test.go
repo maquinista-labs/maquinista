@@ -18,6 +18,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/maquinista-labs/maquinista/internal/db"
+	"github.com/maquinista-labs/maquinista/internal/telemetry"
 )
 
 // ---- frozen verdict contract ----
@@ -777,10 +778,51 @@ func seedSandboxMerger(t *testing.T, pool *pgxpool.Pool, agentID, taskID, outbox
 	execOK(t, pool, `UPDATE agents SET runner_type = 'vm' WHERE id = $1`, agentID)
 }
 
+// seedSandboxWorkerResult marks the task's seeded implementor worker as a
+// sandbox VM leg and writes its newest completion result (the row the
+// merge-boundary proof-contract gate reads).
+func seedSandboxWorkerResult(t *testing.T, pool *pgxpool.Pool, taskID, result string) {
+	t.Helper()
+	workerID := "worker-" + taskID
+	execOK(t, pool, `UPDATE agents SET runner_type = 'vm' WHERE id = $1`, workerID)
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, agent_id, kind, content)
+		VALUES ($1, $2, 'result', $3)
+	`, taskID, workerID, result)
+}
+
+// proofContractGateEvents returns this task's proof-contract gate events.
+func proofContractGateEvents(t *testing.T, pool *pgxpool.Pool, taskID string) []string {
+	t.Helper()
+	rows, err := pool.Query(context.Background(), `
+		SELECT content FROM task_context
+		WHERE task_id = $1 AND kind = 'gate_event'
+		  AND content LIKE '%"gate":"' || $2 || '"%'
+		ORDER BY id ASC
+	`, taskID, proofContractGateStep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var content string
+		if err := rows.Scan(&content); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, content)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
 // Rehearsal (MAQ-494 AC 4): one resolve-leg conflict episode completed end to
 // end with the named host-gate protocol. The sandbox merger rebases, keeps
 // both sides, pushes, and names the pushed branch+commit; the verdict is
-// consumed and the normal merge path completes.
+// consumed and the normal merge path — including the merge-boundary
+// sandbox-worker proof-contract gate — completes.
 func TestMergerVerdict_SandboxNamedProofResolveRehearsal(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
@@ -790,6 +832,10 @@ func TestMergerVerdict_SandboxNamedProofResolveRehearsal(t *testing.T) {
 	simulateMergerKeepBoth(t, worktree, "feature.txt", "main wins\nbranch wins\n")
 	branch := gitRun(t, worktree, "rev-parse", "--abbrev-ref", "HEAD")
 	sha := gitRun(t, worktree, "rev-parse", "HEAD")
+	// The sandbox worker's result is the merge-boundary gate's input: it
+	// must carry a valid named protocol for the resolved branch to merge.
+	seedSandboxWorkerResult(t, pool, taskID,
+		fmt.Sprintf("implemented feature\nPROOF: host-gate branch=%s sha=%s\n", branch, sha))
 	agentID := "merger-" + taskID
 	seedSandboxMerger(t, pool, agentID, taskID,
 		fmt.Sprintf("kept both sides\nPROOF: host-gate branch=%s sha=%s\nVERDICT: merged\n", branch, sha))
@@ -818,6 +864,68 @@ func TestMergerVerdict_SandboxNamedProofResolveRehearsal(t *testing.T) {
 	}
 	if gh.mergeCalls != 1 {
 		t.Errorf("gh merge calls = %d, want 1", gh.mergeCalls)
+	}
+	// Assert the merge-boundary sandbox-worker gate actually ran and passed
+	// (not silently skipped because the worker row looked host-side).
+	events := proofContractGateEvents(t, pool, taskID)
+	if len(events) != 1 || !strings.Contains(events[0], `"outcome":"`+telemetry.OutcomePass+`"`) {
+		t.Fatalf("proof-contract gate events = %q, want one pass event for the sandbox worker", events)
+	}
+}
+
+// Negative resolve-leg rehearsal (MAQ-494): a sandbox worker result with no
+// named PROOF line is rejected at the merge boundary after the conflict was
+// resolved, routing the task back to the fixer instead of merging.
+func TestMergerVerdict_SandboxWorkerMissingProofParksAtMergeBoundary(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	entry, taskID, worktree := armMergerConflict(t, pool, "proofworkerbad")
+	marker, _, _ := latestMergeConflict(ctx, pool, taskID)
+
+	simulateMergerKeepBoth(t, worktree, "feature.txt", "main wins\nbranch wins\n")
+	branch := gitRun(t, worktree, "rev-parse", "--abbrev-ref", "HEAD")
+	sha := gitRun(t, worktree, "rev-parse", "HEAD")
+	seedSandboxWorkerResult(t, pool, taskID, "implemented feature without a proof line")
+	agentID := "merger-" + taskID
+	seedSandboxMerger(t, pool, agentID, taskID,
+		fmt.Sprintf("kept both sides\nPROOF: host-gate branch=%s sha=%s\nVERDICT: merged\n", branch, sha))
+
+	if err := mergerVerdictPass(ctx, pool, "sess", nil, parkFanout{}); err != nil {
+		t.Fatal(err)
+	}
+	if !hasMergeVerdictRow(t, pool, taskID, marker.episodeLabel()) {
+		t.Fatal("merger's own host-gate proof must still consume the episode")
+	}
+	claimed, err := db.ClaimMergeEntry(pool)
+	if err != nil || claimed == nil || claimed.ID != entry.ID {
+		t.Fatalf("re-claim: %v (%+v)", err, claimed)
+	}
+	gh := &fakeGh{checks: ChecksGreen}
+	cfg := MergeConfig{Mode: MergeModeGH, AutoMerge: true, MergeAgent: true, Gh: gh}
+	if err := ProcessMergeGH(ctx, pool, cfg, &fakeProvider{}, "team-1", claimed); err != nil {
+		t.Fatal(err)
+	}
+	if status, _ := taskRow(t, pool, taskID); status != "changes_requested" {
+		t.Errorf("task = %s, want changes_requested (worker proof gate routed to fixer)", status)
+	}
+	if got := entryStatus(t, pool, entry.ID); got != "failed" {
+		t.Errorf("entry = %q, want failed", got)
+	}
+	if gh.mergeCalls != 0 {
+		t.Errorf("gh merge calls = %d, want 0", gh.mergeCalls)
+	}
+	events := proofContractGateEvents(t, pool, taskID)
+	var sawReject, sawRetry bool
+	for _, ev := range events {
+		if strings.Contains(ev, `"outcome":"`+telemetry.OutcomeReject+`"`) {
+			sawReject = true
+		}
+		if strings.Contains(ev, `"outcome":"`+telemetry.OutcomeRetry+`"`) {
+			sawRetry = true
+		}
+	}
+	if !sawReject || !sawRetry {
+		t.Fatalf("proof-contract gate events = %q, want reject + retry for the missing worker proof", events)
 	}
 }
 

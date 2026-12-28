@@ -1729,8 +1729,12 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
   is gate-red and routes through the normal fixer transition; host legs are
   left to the build/test gate below, which is their proof. The sandbox
   merger verdict pass applies the same validation to its final reply before
-  consuming `VERDICT: merged`; a bad proof parks needs-human. Per
-  MAQ-471/ADR-0031 the validator is a denylist, never proof itself.
+  consuming `VERDICT: merged`; a bad proof parks needs-human. The reviewer
+  prompt also ships the newest worker completion summary in a
+  "PROOF-contract input ONLY" section (migration 078 narrows the
+  builder-summary boundary) so the reviewer can validate the supplied `PROOF:`
+  line without trusting summary prose for code claims. Per MAQ-471/ADR-0031
+  the validator is a denylist, never proof itself.
 - **Quality gate (MAQ-20 build + MAQ-21 tests + ADR-0031 VG-3/VG-4
   pseudo-assertion and assertion-removal scans, per-repo profile ADR-0016
   R-04)** — between the CI gate and the squash, four legs in order
