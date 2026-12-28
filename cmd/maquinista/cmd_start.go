@@ -356,14 +356,9 @@ func runOrchestratorSupervised(ctx context.Context) error {
 		// MAQ-443 boot reconciliation runs inside Monitor.Run before the first
 		// poll (the VM source triggers it), so the watermark is repaired before
 		// any further mirror bytes are consumed.
-		vmSrc := monitor.NewVMSource(cfg.SandboxRunDir, ms)
-		// Firecracker windows carry the runner name "vm" in state.json. The
-		// status poller and interactive handler resolve their pane profile
-		// through GetSource(window runner); without this alias every VM pane
-		// falls back to ClaudeProfile and a pi approval wait goes unnoticed.
-		// Register the same instance the monitor polls so both paths share the
-		// mirror-format cache.
-		monitor.RegisterSource("vm", vmSrc)
+		vmSrc := registerVMTranscriptSource(cfg.SandboxRunDir, ms)
+		// The same instance serves both bot pane lookups and transcript
+		// polling, so the mirror-format cache is shared.
 		mon.AddSource(vmSrc)
 	}
 	mon.PlanHandler = b.HandlePlanFromMonitor
@@ -990,6 +985,17 @@ func runDashboardAgentReconcile(ctx context.Context, cfg *config.Config, pool *p
 			})
 		}
 	}
+}
+
+// registerVMTranscriptSource wires the VM source under the "vm" runner name
+// firecracker windows carry in state.json, then returns it for AddSource.
+// The status poller and interactive handler resolve a window's pane profile
+// through GetSource(window runner); without this alias every VM pane falls
+// back to ClaudeProfile and a pi approval wait goes unnoticed.
+func registerVMTranscriptSource(runDir string, ms *state.MonitorState) *monitor.VMSource {
+	src := monitor.NewVMSource(runDir, ms)
+	monitor.RegisterSource("vm", src)
+	return src
 }
 
 // sandboxProvider resolves cfg.SandboxBackend to a sandbox provider (P4-7).
