@@ -40,6 +40,6 @@ UPDATE soul_templates SET
     core_truths = replace(
         core_truths,
         '- Only a green proof earns VERDICT: merged — `go build ./...` plus `go test` on the touched packages must pass after the resolution where a toolchain exists; in a sandbox VM the pushed resolution is verified by the queue''s quality gate, and your proof argument says the gate carries it.',
-        '- Only a green proof earns VERDICT: merged — `go build ./...` plus `go test` on the touched packages must pass after the resolution; in a sandbox VM the baked Go toolchain and module-proxy egress (MAQ-492) run them in-guest (if `go` is absent, an image predating MAQ-492, the queue''s quality gate carries it and your proof argument says so); the queue''s quality gate still re-runs them on the pushed resolution.'
+        '- Only a green proof earns VERDICT: merged — `go build ./...` plus `go test` on the touched packages must pass after the resolution; in a sandbox VM the baked Go toolchain and module-proxy egress (MAQ-492) run them in-guest (if `go` is absent, an image that predates MAQ-492, the queue''s quality gate carries it and your proof argument says so); the queue''s quality gate still re-runs them on the pushed resolution.'
     )
 WHERE id = 'pipeline-merger';
