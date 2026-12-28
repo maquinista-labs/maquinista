@@ -1957,6 +1957,18 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
   verb sweeps lingering merger panes before its own spawn. With
   `PIPELINE_MERGE_AGENT=0` (default) conflicts take the MAQ-26 merge-up leg
   above.
+- **Merge-proposal comment (MAQ-491)** — a merger/resolve session's done
+  envelope carries the proposal text as its proof. The host posts that
+  stored text on the task's PR through the existing `GhRunner`
+  (`pipeline.PostMergeProposalComment`, called from the vsock completion
+  handler after `db.MarkDone`), so the required last step no longer depends
+  on guest GitHub access. The comment is session-idempotent: a
+  `task_context` `merge_proposal` marker records a completed post, and a
+  marker carrying the merger agent id is also scanned against the PR's
+  existing comments, so a replayed envelope (lost ack, restart) never
+  duplicates it. The body obeys the PR-comment trim caps (1000 per comment,
+  4000 section). A post failure never fails the done transition; it is
+  logged and surfaced on the task's Pipeline topic.
 - **Human gate** — `PIPELINE_AUTO_MERGE=0` (default) makes every processing
   pass release the entry untouched; `maquinista approve <task>` on a
   `ready_to_merge` task runs the full flow immediately, overriding the gate

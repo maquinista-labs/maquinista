@@ -1000,7 +1000,7 @@ func sandboxProvider(cfg *config.Config, pool *pgxpool.Pool) (sandbox.Provider, 
 		// MAQ-303: the guest→host completion channel — the VM done verb.
 		// One handler for the fleet: envelopes are (task, agent, seq)
 		// deduped and land in the guarded done transition host-side.
-		p.Completion = completion.NewHandler(pool).HandleLine
+		p.Completion = completion.NewHandler(pool, gh.New()).HandleLine
 	}
 	return p, nil
 }

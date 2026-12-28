@@ -18,6 +18,12 @@
 //	            at-least-once, adopt-first, attempts-capped (arch/outbox.md).
 //	            The token never crosses to the guest.
 //
+// MAQ-491 adds one host-side side effect to the done path: a merger/resolve
+// session's proof is the merge proposal, so the handler posts it on the
+// task's PR through the injected GhRunner (pipeline.PostMergeProposalComment)
+// — the guest never needs GitHub access. The post is session-idempotent and
+// its failure is surfaced, never silent.
+//
 // Exactly-once: the idempotency key is (task, agent id, envelope seq). The
 // ledger no-ops duplicate envelopes (lost-ack retries); the DB guards are
 // the second belt — MarkDone's claim check, RecordGuestPRURL's
@@ -49,12 +55,20 @@ import (
 // concurrent use (one listener per live VM; VMs complete independently).
 type Handler struct {
 	pool *pgxpool.Pool
+	gh   pipeline.GhRunner
 	seen ledger
 }
 
-// NewHandler builds the handler over the daemon's pool.
-func NewHandler(pool *pgxpool.Pool) *Handler {
-	return &Handler{pool: pool, seen: newLedger(maxLedgerKeys)}
+// NewHandler builds the handler over the daemon's pool. The optional
+// GhRunner is the host-side PR transport for the merger/resolve proposal
+// comment (MAQ-491); nil keeps the completion channel's original behavior
+// (no GitHub access from this process).
+func NewHandler(pool *pgxpool.Pool, gh ...pipeline.GhRunner) *Handler {
+	h := &Handler{pool: pool, seen: newLedger(maxLedgerKeys)}
+	if len(gh) > 0 {
+		h.gh = gh[0]
+	}
+	return h
 }
 
 // maxLedgerKeys bounds the dedupe ledger. Entries are ~80 bytes; the cap
@@ -182,9 +196,6 @@ func (h *Handler) handleDone(ctx context.Context, agentID string, env protocol.D
 		log.Printf("completion: done transition failed for %s (agent %s): %v", env.Task, agentID, err)
 		return refusedAck(fmt.Sprintf("done transition failed: %v", err))
 	}
-	if h.seen.mark(key) {
-		return mustJSON(protocol.DoneAck{OK: true, Duplicate: true})
-	}
 	if env.PR != "" {
 		fired, err := db.RecordGuestPRURL(ctx, h.pool, env.Task, env.PR)
 		if err != nil {
@@ -197,11 +208,43 @@ func (h *Handler) handleDone(ctx context.Context, agentID string, env protocol.D
 			notifyGuestPR(ctx, h.pool, env.Task, env.PR, agentID)
 		}
 	}
+	// MAQ-491: a merger/resolve session's done envelope carries the merge
+	// proposal as its proof. Post it on the PR from the HOST — the guest has
+	// no GitHub credential. Runs BEFORE the dedupe key is consumed so a lost
+	// ack / failed post can heal on the same-seq retry; the comment marker
+	// makes the replay a no-op. The done transition has already landed, so a
+	// post failure is surfaced (logged + Pipeline note), never a refusal.
+	// The result-row check keeps a wrong-agent envelope (MarkDone no-op) from
+	// posting a proposal for a transition it did not own; a replayed envelope
+	// still finds the row the original transition wrote.
+	if h.doneLanded(ctx, env.Task, agentID) {
+		pipeline.PostMergeProposalComment(ctx, h.pool, h.gh, env.Task, agentID, env.Proof)
+	}
+	if h.seen.mark(key) {
+		return mustJSON(protocol.DoneAck{OK: true, Duplicate: true})
+	}
 	row, err := h.readTask(ctx, env.Task)
 	if err != nil {
 		return mustJSON(protocol.DoneAck{OK: true})
 	}
 	return mustJSON(protocol.DoneAck{OK: true, Status: row.status, PR: row.prURL})
+}
+
+// doneLanded reports whether this agent's done transition wrote its result
+// row (now or on the original delivery a replay is retrying). A wrong-agent
+// envelope no-ops MarkDone and must not trigger side effects that belong to
+// the task's actual completion.
+func (h *Handler) doneLanded(ctx context.Context, taskID, agentID string) bool {
+	var ok bool
+	if err := h.pool.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM task_context
+			WHERE task_id = $1 AND agent_id = $2 AND kind = 'result'
+		)`, taskID, agentID).Scan(&ok); err != nil {
+		log.Printf("completion: result-row check for %s (agent %s): %v", taskID, agentID, err)
+		return false
+	}
+	return ok
 }
 
 // handlePRCreate enqueues the durable guest_open_pr intent. Queueing, not

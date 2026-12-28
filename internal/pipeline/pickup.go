@@ -95,7 +95,8 @@ var pickupMarkers = []struct{ emoji, head, tail string }{
 // isOwnPRComment reports whether body was posted by the pipeline itself:
 // the MAQ-16 verdict comments by their [review round N] marker, the MAQ-25
 // pickup markers by emoji + fragment, the merge-up failure note by its
-// own fragment, and the MAQ-34 park fan-out card by its fixed sentence.
+// own fragment, the MAQ-34 park fan-out card by its fixed sentence, and the
+// MAQ-491 merge-proposal comment by its [merge proposal ...] marker.
 // Defense-in-depth for the author-keyed guard (MAQ-323: bot authors are
 // primary now); it keeps needle-carrying bodies out of the reround trigger
 // and the human-comment feed even when they were posted by a human account
@@ -105,6 +106,12 @@ var pickupMarkers = []struct{ emoji, head, tail string }{
 // re-open the round it reports).
 func isOwnPRComment(body string) bool {
 	if strings.Contains(body, reviewMarkerPrefix) {
+		return true
+	}
+	// MAQ-491: the host-posted merge-proposal comment is machine output too.
+	// The bot author is primary (MAQ-323); this keeps it out of the human
+	// feed and the reround trigger when the token is unset.
+	if strings.Contains(body, "[merge proposal") {
 		return true
 	}
 	for _, m := range pickupMarkers {
