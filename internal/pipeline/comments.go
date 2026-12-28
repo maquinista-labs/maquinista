@@ -552,7 +552,7 @@ func resolvePromptBody(taskID, branch string, files []string, prCommentsURL, prC
 			"Re-run the proofs the resolution touched, push with --force-with-lease. "+
 			"Write the merge proposal as your final reply — resolution summary, proofs, and pushed branch. "+
 			"The host posts your final reply on the PR; do NOT post a PR comment yourself. "+
-			"Do not merge: the operator's maquinista approve re-runs the merge gate. "+
+			"You do not merge: the operator's maquinista approve re-runs the merge gate. "+
 			"End your reply with exactly one line: VERDICT: merged | VERDICT: needs_human.",
 		taskID, branch)
 	if prCommentsURL != "" {
