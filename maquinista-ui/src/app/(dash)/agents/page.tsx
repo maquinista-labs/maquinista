@@ -67,7 +67,7 @@ export default async function AgentsPage({
   return (
     <section className="mx-auto w-full max-w-screen-md px-4 py-4 sm:py-6 lg:max-w-6xl">
       <header className="mb-2 flex items-center gap-2 sm:mb-3">
-        <h2 className="text-title font-semibold">Agents</h2>
+        <h2 className="text-title font-semibold sm:text-display">Agents</h2>
         <div className="ml-auto">
           <SpawnAgent />
         </div>
