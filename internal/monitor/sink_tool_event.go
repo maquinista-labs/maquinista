@@ -27,6 +27,13 @@ func (s *ToolEventSink) Handle(e AgentEvent) {
 		return
 	}
 
+	// Reject ordinary text events before resolving the window to an agent:
+	// they can never produce a tool_event notification, and the DB lookup
+	// was pure overhead on every non-tool transcript entry.
+	if e.Kind != AgentEventTurnError && e.ToolUseID == "" {
+		return
+	}
+
 	ctx := context.Background()
 
 	// Resolve window ID to logical agent ID.
@@ -36,10 +43,6 @@ func (s *ToolEventSink) Handle(e AgentEvent) {
 		return
 	}
 	if agentID == "" {
-		return
-	}
-
-	if e.Kind != AgentEventTurnError && e.ToolUseID == "" {
 		return
 	}
 
