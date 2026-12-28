@@ -2093,7 +2093,11 @@ task via `tasks.pr_url`).
   push `--force-with-lease`, post the merge proposal — **the merger never
   merges**; `approve` re-runs the gate. Exactly-once rides the shared
   comment claim (dedup id `resolve:<task>:<comment>`); an episode marker in
-  `task_context` audits the spawn. Before retiring the task's old agent rows
+  `task_context` audits the spawn. The prompt carries the exact in-VM PR
+  conversation endpoint (`http://git.relay/<owner>/<repo>/pulls/<n>/comments`,
+  MAQ-490): guests have no `gh` and cannot reach `api.github.com`, so listing
+  the thread and posting the merge proposal happen through the same scoped
+  relay as the push. Before retiring the task's old agent rows
   the verb sweeps every lingering merger pane for the task and releases its
   `merger_locks` row (MAQ-438), so a replaced leg cannot keep rebasing or
   pushing behind the new session. Gates: task must be `pending_approval`

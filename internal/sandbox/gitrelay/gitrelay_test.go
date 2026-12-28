@@ -127,6 +127,70 @@ func mountRelay(t testing.TB, r *Relay) string {
 	return srv.URL
 }
 
+// fakePRCommentsAPI is a minimal GitHub REST issue-comments server: it
+// requires the same Basic token shape as the git upstream, records what the
+// relay sent, and returns the JSON the endpoint would. It exists to prove the
+// MAQ-490 surface without a real api.github.com (which guests cannot reach).
+type fakePRCommentsAPI struct {
+	base string
+	tok  string
+
+	mu           sync.Mutex
+	requests     int
+	unauth       int
+	lastMethod   string
+	lastPath     string
+	lastAuth     string
+	lastAccept   string
+	lastType     string
+	lastBody     string
+	postedBodies []string
+}
+
+func newFakePRCommentsAPI(t testing.TB, token string) *fakePRCommentsAPI {
+	t.Helper()
+	a := &fakePRCommentsAPI{tok: fakeBasic("x-access-token", token)}
+	srv := httptest.NewServer(http.HandlerFunc(a.serve))
+	t.Cleanup(srv.Close)
+	a.base = srv.URL
+	return a
+}
+
+func (a *fakePRCommentsAPI) serve(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	a.mu.Lock()
+	a.lastMethod = r.Method
+	a.lastPath = r.URL.Path
+	a.lastAuth = r.Header.Get("Authorization")
+	a.lastAccept = r.Header.Get("Accept")
+	a.lastType = r.Header.Get("Content-Type")
+	a.lastBody = string(body)
+	if a.lastAuth != a.tok {
+		a.unauth++
+		a.mu.Unlock()
+		w.Header().Set("WWW-Authenticate", `Basic realm="api"`)
+		http.Error(w, "fake API: authentication required", http.StatusUnauthorized)
+		return
+	}
+	a.requests++
+	if r.Method == http.MethodPost {
+		if !strings.Contains(string(body), `"body"`) {
+			a.mu.Unlock()
+			http.Error(w, "fake API: POST body is missing its body field", http.StatusBadRequest)
+			return
+		}
+		a.postedBodies = append(a.postedBodies, string(body))
+	}
+	a.mu.Unlock()
+
+	w.Header().Set("Content-Type", "application/json")
+	if r.Method == http.MethodPost {
+		_, _ = w.Write([]byte(`{"id":4242,"body":"created"}`))
+		return
+	}
+	_, _ = w.Write([]byte(`[{"id":4242,"body":"merge proposal","user":{"login":"merger"}}]`))
+}
+
 // ---------------------------------------------------------------- gates
 
 // TestRelayCloneAndPushRoundtrip is THE gate from the ticket: fetch + push of
@@ -384,6 +448,130 @@ func TestRelayFollowsSameHostRedirectRefusesCrossHost(t *testing.T) {
 	t.Log("redirects ok: same-host followed with auth re-attached; cross-host refused loudly")
 }
 
+// TestRelayPRCommentsAPI is the MAQ-490 gate: the two shell commands a
+// merger leg runs from inside a VM — GET the PR conversation, POST the merge
+// proposal — through git.relay, with the host-held token injected and the
+// egress allowlist untouched (the guest never names api.github.com).
+func TestRelayPRCommentsAPI(t *testing.T) {
+	token := "pr-comments-proof-token"
+	api := newFakePRCommentsAPI(t, token)
+	relay := MustNew(Config{
+		APIBase:      api.base,
+		Creds:        &fakeCreds{m: map[string]string{"github": fakeBasic("x-access-token", token)}},
+		AllowedRepos: map[string]bool{"acme/widget": true},
+		Logger:       log.New(io.Discard, "", 0),
+	})
+	base := mountRelay(t, relay)
+
+	// (1) LIST the PR conversation comments.
+	resp, err := http.Get(base + "/acme/widget/pulls/286/comments")
+	if err != nil {
+		t.Fatalf("GET PR comments: %v", err)
+	}
+	listBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET PR comments status %d, want 200: %q", resp.StatusCode, listBody)
+	}
+	if !strings.Contains(string(listBody), "merge proposal") {
+		t.Fatalf("GET PR comments body = %q, want the API JSON forwarded", listBody)
+	}
+	api.mu.Lock()
+	if api.requests != 1 || api.unauth != 0 {
+		api.mu.Unlock()
+		t.Fatalf("API saw %d authenticated / %d bare requests, want 1/0", api.requests, api.unauth)
+	}
+	if api.lastPath != "/repos/acme/widget/issues/286/comments" {
+		api.mu.Unlock()
+		t.Fatalf("API path = %q, want /repos/acme/widget/issues/286/comments", api.lastPath)
+	}
+	if api.lastAuth != fakeBasic("x-access-token", token) {
+		api.mu.Unlock()
+		t.Fatalf("API auth = %q, want the host-held token", api.lastAuth)
+	}
+	if api.lastAccept != "application/vnd.github+json" {
+		api.mu.Unlock()
+		t.Fatalf("API Accept = %q, want the GitHub JSON media type", api.lastAccept)
+	}
+	api.mu.Unlock()
+
+	// (2) POST the merge proposal (git's optional .git suffix also parses).
+	payload := `{"body":"## Merge proposal\n\nGate green."}`
+	resp, err = http.Post(base + "/acme/widget.git/pulls/286/comments", "application/json", strings.NewReader(payload))
+	if err != nil {
+		t.Fatalf("POST PR comment: %v", err)
+	}
+	postBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST PR comment status %d, want 200: %q", resp.StatusCode, postBody)
+	}
+	if !strings.Contains(string(postBody), `"body":"created"`) {
+		t.Fatalf("POST PR comment body = %q, want the created comment JSON", postBody)
+	}
+	api.mu.Lock()
+	if len(api.postedBodies) != 1 || api.postedBodies[0] != payload {
+		api.mu.Unlock()
+		t.Fatalf("API received bodies %q, want the guest payload verbatim", api.postedBodies)
+	}
+	if api.lastMethod != http.MethodPost || api.lastType != "application/json" {
+		api.mu.Unlock()
+		t.Fatalf("API POST method/content-type = %q/%q", api.lastMethod, api.lastType)
+	}
+	api.mu.Unlock()
+
+	// (3) Cross-repo is refused BEFORE the API contact (scope fail-closed).
+	resp, err = http.Get(base + "/secret/other/pulls/286/comments")
+	if err != nil {
+		t.Fatalf("out-of-scope GET: %v", err)
+	}
+	denyBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("out-of-scope PR comments answered %d, want 403", resp.StatusCode)
+	}
+	if !strings.Contains(string(denyBody), "not allowed") {
+		t.Fatalf("scope refusal lost its diagnostic: %q", denyBody)
+	}
+	api.mu.Lock()
+	if api.requests != 2 {
+		api.mu.Unlock()
+		t.Fatalf("API was contacted for an out-of-scope repo (requests=%d)", api.requests)
+	}
+	api.mu.Unlock()
+
+	// (4) A malformed API path does not fall through to the git upstream.
+	resp, err = http.Get(base + "/acme/widget/pulls/not-a-number/comments")
+	if err != nil {
+		t.Fatalf("malformed GET: %v", err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("malformed PR-comments path answered %d, want 404", resp.StatusCode)
+	}
+
+	// (5) Only GET/POST are part of the contract.
+	req, _ := http.NewRequest(http.MethodPut, base + "/acme/widget/pulls/286/comments", strings.NewReader(`{"body":"x"}`))
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("PUT: %v", err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("PUT PR comments answered %d, want 405", resp.StatusCode)
+	}
+
+	api.mu.Lock()
+	if api.requests != 2 {
+		api.mu.Unlock()
+		t.Fatalf("refused paths reached the API (requests=%d, want 2)", api.requests)
+	}
+	api.mu.Unlock()
+	t.Log("PR comments ok: scoped GET + POST through git.relay, host token injected, API never named by the guest")
+}
+
 func TestSlugFromRemoteURL(t *testing.T) {
 	cases := []struct{ in, want string }{
 		{"https://github.com/acme/widget.git", "acme/widget"},
@@ -403,6 +591,9 @@ func TestSlugFromRemoteURL(t *testing.T) {
 	}
 	if got, want := RemoteURL("acme/widget"), "http://git.relay/acme/widget.git"; got != want {
 		t.Errorf("RemoteURL = %q, want %q", got, want)
+	}
+	if got, want := PRCommentsURL("acme/widget", 286), "http://git.relay/acme/widget/pulls/286/comments"; got != want {
+		t.Errorf("PRCommentsURL = %q, want %q", got, want)
 	}
 }
 

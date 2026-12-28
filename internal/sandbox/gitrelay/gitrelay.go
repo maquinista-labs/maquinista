@@ -21,6 +21,21 @@
 // directions. TLS, the token and every credential decision stay on the host;
 // the guest sees only plain http and never holds anything to leak.
 //
+// MAQ-490 adds the PR-comment JSON surface a merger leg needs to read a PR
+// thread and post its merge proposal from inside a VM (where api.github.com
+// is blocked and no `gh` binary exists):
+//
+//	GET  http://git.relay/<org>/<repo>/pulls/<n>/comments
+//	POST http://git.relay/<org>/<repo>/pulls/<n>/comments   {"body":"…"}
+//
+// These map to GitHub's issue-comment REST API (PRs are issues: the same
+// conversation `gh pr comment` writes to) and use the SAME scoped relay and
+// host-held token as git. The API host is never added to the guest egress
+// allowlist — only git.relay is, and the JSON endpoints are served in-process
+// by this handler. Because the path names the repo, the existing fail-closed
+// scope check applies before any API contact; the endpoint shape is exact
+// (no arbitrary API proxying).
+//
 // Contract (ticket gates):
 //
 //   - Fail loud when the token is missing: a log line plus a refusal to the
@@ -52,6 +67,7 @@ import (
 	"net/http"
 	"net/url"
 	"os/exec"
+	"strconv"
 	"strings"
 )
 
@@ -90,6 +106,10 @@ var errRedirectCrossHost = errors.New("git relay: upstream redirect left the ups
 type Config struct {
 	// UpstreamBase is the git server the relay fronts. Default https://github.com.
 	UpstreamBase string
+	// APIBase is the REST API the PR-comment endpoints call. Default
+	// https://api.github.com. It stays host-side: the guest only ever names
+	// git.relay, so adding this surface never widens the egress allowlist.
+	APIBase string
 	// CredRef names the host-held credential. Default DefaultCredRef ("github").
 	CredRef string
 	// Creds resolves CredRef host-side. Never empty in production.
@@ -115,12 +135,14 @@ type Config struct {
 // one up.
 type Relay struct {
 	base     *url.URL
+	apiBase  *url.URL
 	credRef  string
 	creds    CredentialSource
 	allowed  map[string]bool
 	logger   *log.Logger
 	client   *http.Client
 	upstream string // display form for log lines
+	apiHost  string // display form for API log lines
 }
 
 // New builds a Relay from cfg, applying defaults and validating UpstreamBase
@@ -134,6 +156,14 @@ func New(cfg Config) (*Relay, error) {
 	if err != nil || u.Scheme == "" || u.Host == "" {
 		return nil, fmt.Errorf("gitrelay: bad upstream base %q", base)
 	}
+	api := cfg.APIBase
+	if strings.TrimSpace(api) == "" {
+		api = "https://api.github.com"
+	}
+	au, err := url.Parse(api)
+	if err != nil || au.Scheme == "" || au.Host == "" {
+		return nil, fmt.Errorf("gitrelay: bad API base %q", api)
+	}
 	credRef := cfg.CredRef
 	if credRef == "" {
 		credRef = DefaultCredRef
@@ -144,11 +174,13 @@ func New(cfg Config) (*Relay, error) {
 	}
 	r := &Relay{
 		base:     u,
+		apiBase:  au,
 		credRef:  credRef,
 		creds:    cfg.Creds,
 		allowed:  cfg.AllowedRepos,
 		logger:   logger,
 		upstream: u.Host,
+		apiHost:  au.Host,
 	}
 	r.client = cfg.Client
 	if r.client == nil {
@@ -211,6 +243,19 @@ func (r *Relay) CheckCredential(ctx context.Context) error {
 func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	path := req.URL.EscapedPath()
 
+	// MAQ-490: the PR-comment JSON surface. Exact path shape only — this is
+	// not an arbitrary api.github.com proxy. Scoping happens inside the
+	// handler before the API is contacted (same AllowedRepos set as git).
+	if pc, ok := parsePRCommentsPath(req.URL.Path); ok {
+		r.servePRComments(w, req, pc)
+		return
+	}
+	if namesPRCommentsPath(req.URL.Path) {
+		r.logger.Printf("GIT RELAY REFUSED: malformed PR-comments path %q (want /<owner>/<repo>/pulls/<n>/comments)", path)
+		http.Error(w, "git relay: PR-comments path must be /<owner>/<repo>/pulls/<n>/comments", http.StatusNotFound)
+		return
+	}
+
 	// Repo scoping first: the slug decides whether this agent may touch the
 	// repo at all, before any credential work or upstream contact.
 	if slug, ok := slugFromPath(path); ok {
@@ -268,6 +313,111 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 
 	copyResponse(w, resp)
 	r.logger.Printf("git relay: %s %s -> %d (%d bytes)", req.Method, path, resp.StatusCode, resp.ContentLength)
+}
+
+// PRCommentsRequest is the parsed MAQ-490 guest path. Only this exact shape
+// reaches GitHub's REST API: /<owner>/<repo>[/.git]/pulls/<n>/comments.
+type PRCommentsRequest struct {
+	Slug string
+	PR   int
+}
+
+// parsePRCommentsPath parses the guest-facing PR-comment endpoint. The repo
+// may carry git's optional .git suffix (guests already know that spelling
+// from MAQUINISTA_GIT_REMOTE); anything beyond the exact shape is not an API
+// request. PR numbers are positive integers only.
+func parsePRCommentsPath(path string) (PRCommentsRequest, bool) {
+	p := strings.Trim(path, "/")
+	segs := strings.Split(p, "/")
+	if len(segs) != 5 || segs[0] == "" || segs[2] != "pulls" || segs[4] != "comments" {
+		return PRCommentsRequest{}, false
+	}
+	repo := strings.TrimSuffix(segs[1], ".git")
+	if repo == "" {
+		return PRCommentsRequest{}, false
+	}
+	n, err := strconv.Atoi(segs[3])
+	if err != nil || n <= 0 {
+		return PRCommentsRequest{}, false
+	}
+	return PRCommentsRequest{Slug: segs[0] + "/" + repo, PR: n}, true
+}
+
+// namesPRCommentsPath reports whether a path LOOKS like the PR-comment
+// surface but does not parse (wrong segment count, non-numeric PR). Such a
+// request must not fall through to the git upstream: a typo'd API call would
+// otherwise receive an HTML/git 404 and send the leg hunting again.
+func namesPRCommentsPath(path string) bool {
+	segs := strings.Split(strings.Trim(path, "/"), "/")
+	return len(segs) >= 3 && segs[2] == "pulls"
+}
+
+// servePRComments serves the MAQ-490 JSON endpoints:
+//
+//	GET  /<owner>/<repo>/pulls/<n>/comments  -> GitHub issue comments (the
+//	     PR conversation: what `gh pr comment` writes and the merger reads)
+//	POST /<owner>/<repo>/pulls/<n>/comments  -> create one issue comment;
+//	     the guest body is the GitHub JSON payload ({"body":"…"})
+//
+// The API base is host-side. The guest never names api.github.com and no
+// API host is added to its allowlist. Scope + credential failures are loud
+// and happen before any upstream contact, exactly like the git path.
+func (r *Relay) servePRComments(w http.ResponseWriter, req *http.Request, pc PRCommentsRequest) {
+	if len(r.allowed) > 0 && !r.allowed[pc.Slug] {
+		r.logger.Printf("GIT RELAY REFUSED: PR comment on repo %q is not in the allowed set for this agent (path %q)", pc.Slug, req.URL.EscapedPath())
+		http.Error(w, fmt.Sprintf("git relay: repo %q is not allowed for this agent", pc.Slug), http.StatusForbidden)
+		return
+	}
+	if req.Method != http.MethodGet && req.Method != http.MethodPost {
+		http.Error(w, "git relay: PR-comments endpoint supports GET and POST only", http.StatusMethodNotAllowed)
+		return
+	}
+
+	tok, err := r.credential(req.Context())
+	if err != nil {
+		r.logger.Printf("GIT RELAY FAIL: %v (PR comments %s#%d) — refusing, API untouched", err, pc.Slug, pc.PR)
+		http.Error(w, "git relay: host credential unavailable; refusing the request (no silent empty-auth)", http.StatusBadGateway)
+		return
+	}
+
+	up := *r.apiBase
+	up.Path = "/repos/" + pc.Slug + "/issues/" + strconv.Itoa(pc.PR) + "/comments"
+	up.RawQuery = "per_page=100"
+
+	out, err := http.NewRequestWithContext(req.Context(), req.Method, up.String(), req.Body)
+	if err != nil {
+		r.logger.Printf("GIT RELAY FAIL: build PR-comments request for %s#%d: %v", pc.Slug, pc.PR, err)
+		http.Error(w, "git relay: cannot build the API request", http.StatusBadGateway)
+		return
+	}
+	out.ContentLength = req.ContentLength
+	out.Header = upstreamHeaders(req.Header)
+	out.Header.Set("Authorization", tok)
+	// The endpoint is JSON by contract; guests should not need to remember
+	// GitHub's vendor media type. Accept/Content-Type are host defaults only
+	// when the guest did not set them.
+	if out.Header.Get("Accept") == "" {
+		out.Header.Set("Accept", "application/vnd.github+json")
+	}
+	if req.Method == http.MethodPost && out.Header.Get("Content-Type") == "" {
+		out.Header.Set("Content-Type", "application/json")
+	}
+
+	resp, err := r.client.Do(out)
+	if err != nil {
+		if errors.Is(err, errRedirectCrossHost) {
+			r.logger.Printf("GIT RELAY FAIL: API redirect left %q (PR comments %s#%d) — refused loudly", r.apiHost, pc.Slug, pc.PR)
+			http.Error(w, "git relay: API redirect away from the API host refused", http.StatusBadGateway)
+			return
+		}
+		r.logger.Printf("GIT RELAY FAIL: API %s for PR comments %s#%d: %v", r.apiHost, pc.Slug, pc.PR, err)
+		http.Error(w, "git relay: API unreachable", http.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+
+	copyResponse(w, resp)
+	r.logger.Printf("git relay: %s PR comments %s#%d -> %d (%d bytes)", req.Method, pc.Slug, pc.PR, resp.StatusCode, resp.ContentLength)
 }
 
 // credential resolves the host-held token through the wired source.
@@ -355,6 +505,13 @@ func slugFromPath(path string) (string, bool) {
 // MAQUINISTA_GIT_REMOTE.
 func RemoteURL(slug string) string {
 	return "http://" + Host + "/" + slug + ".git"
+}
+
+// PRCommentsURL is the guest-facing PR-comment endpoint (MAQ-490): LIST the
+// PR conversation with GET, POST a comment body with POST. Same plain
+// git.relay origin and the same scoped relay as the git remote.
+func PRCommentsURL(slug string, pr int) string {
+	return "http://" + Host + "/" + slug + "/pulls/" + strconv.Itoa(pr) + "/comments"
 }
 
 // SlugFromRemoteURL derives the "owner/repo" slug from a git remote URL —
