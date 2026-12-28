@@ -3,8 +3,10 @@
 // This file adds a CaptureTurn(pool, ev) helper that writes an
 // agent_turn_costs row from a usage event emitted by the claude
 // runner (or any runner that reports input / output / cache tokens
-// per turn). The helper computes usd_cents AT INSERT TIME from
-// model_rates so historical rows survive pricing changes.
+// per turn). usd_cents are frozen AT INSERT TIME: a runner-reported
+// price (pi's usage.cost) wins, and model_rates is the fallback when
+// the runner did not price the turn. Historical rows therefore survive
+// pricing changes either way.
 //
 // The live monitor loop consumes synthetic "usage" entries through
 // captureAndStripUsage: pi is wired via internal/monitor/source_pi.go;
@@ -43,9 +45,10 @@ type TurnCost struct {
 	OutputUSDCents *int
 }
 
-// CaptureTurn inserts a row into agent_turn_costs using rates from
-// model_rates (latest row at or before FinishedAt). If no rate
-// exists for the model, both usd_cents fields are 0 and the row
+// CaptureTurn inserts a row into agent_turn_costs. Runner-reported
+// cents (InputUSDCents/OutputUSDCents) win when both are set; otherwise
+// rates come from model_rates (latest row at or before FinishedAt). If
+// no rate exists for the model, both usd_cents fields are 0 and the row
 // still lands — visibility over pricing wins, and the operator can
 // backfill via a later rate row.
 func CaptureTurn(ctx context.Context, pool *pgxpool.Pool, t TurnCost) (int64, error) {
@@ -130,8 +133,18 @@ func turnCostFromUsage(agentID string, u *UsageData) TurnCost {
 			// intact rather than dropping the cost.
 			outCents = int(math.Round(c.TotalUSD * 100))
 		}
-		tc.InputUSDCents = &inCents
-		tc.OutputUSDCents = &outCents
+		// pi always emits a cost block, even when it has no pricing metadata
+		// for the model (the checked-in fixture is all zeros on a token-bearing
+		// turn). Treat that as "unknown", not "free", so model_rates still
+		// prices the turn. A genuinely zero-token turn can keep the zero cost.
+		reportedZero := c.InputUSD == 0 && c.OutputUSD == 0 &&
+			c.CacheReadUSD == 0 && c.CacheWriteUSD == 0 && c.TotalUSD == 0
+		hasTokens := u.InputTokens != 0 || u.OutputTokens != 0 ||
+			u.CacheRead != 0 || u.CacheWrite != 0
+		if !reportedZero || !hasTokens {
+			tc.InputUSDCents = &inCents
+			tc.OutputUSDCents = &outCents
+		}
 	}
 	return tc
 }

@@ -18,8 +18,10 @@ type UsageData struct {
 	CacheWrite   int
 	Timestamp    time.Time
 	// Cost is the runner-reported price for this turn when the runner
-	// prices its own tokens (pi). Nil means "use model_rates"; a non-nil
-	// value is authoritative even when all its fields are zero.
+	// prices its own tokens (pi). Nil means "use model_rates". A non-nil
+	// value is authoritative unless all of its cents are zero on a
+	// token-bearing turn: pi emits an all-zero cost block when it has no
+	// pricing metadata, so that case also falls back to model_rates.
 	Cost *UsageCost
 }
 

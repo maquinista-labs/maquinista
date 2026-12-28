@@ -1023,3 +1023,64 @@ func TestPiSource_UsageWithoutCostFallsBackToRates(t *testing.T) {
 		t.Errorf("TurnCost = %+v", tc)
 	}
 }
+
+// The checked-in pi fixture carries an all-zero cost block on a
+// token-bearing turn (pi has no pricing metadata for that model). That is
+// "unknown", not "free": leaving the override unset lets model_rates price
+// the turn instead of writing a $0 row for billable tokens.
+func TestPiSource_AllZeroCostFallsBackToRates(t *testing.T) {
+	line := `{"type":"message","id":"d4fac73c","parentId":"dad7c46c","timestamp":"2026-09-21T14:00:02.000Z","message":{"role":"assistant","content":[{"type":"text","text":"there are 3 files"}],"api":"openai-responses","provider":"openai","model":"google/gemini-2.5-flash","usage":{"input":10,"output":5,"cacheRead":0,"cacheWrite":0,"totalTokens":15,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"timestamp":1790000402000}}`
+	pe := piUsageEntry(t, line)
+	if pe == nil || pe.Usage == nil {
+		t.Fatal("usage entry missing")
+	}
+	if pe.Usage.Cost == nil {
+		t.Fatal("fixture should carry a cost block")
+	}
+	tc := turnCostFromUsage("pi-agent", pe.Usage)
+	if tc.InputUSDCents != nil || tc.OutputUSDCents != nil {
+		t.Errorf("all-zero pi cost should defer to model_rates, got overrides %v/%v", tc.InputUSDCents, tc.OutputUSDCents)
+	}
+	if tc.InputTokens != 10 || tc.OutputTokens != 5 {
+		t.Errorf("TurnCost = %+v", tc)
+	}
+}
+
+func TestPiSource_AllZeroCostUsesModelRates(t *testing.T) {
+	pool := migratedPool(t)
+	ctx := context.Background()
+	seedAgent(t, pool, "pi-zero-cost-agent")
+
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO model_rates
+			(model, input_per_mtok_cents, output_per_mtok_cents,
+			 cache_read_per_mtok_cents, cache_write_per_mtok_cents,
+			 effective_from)
+		VALUES ('pi-zero-model', 2000, 10000, 500, 2000, '2025-01-01')
+		ON CONFLICT DO NOTHING
+	`); err != nil {
+		t.Fatalf("seed model_rates: %v", err)
+	}
+
+	line := `{"type":"message","id":"m-zero","parentId":"m0","timestamp":"2026-09-21T14:00:02.000Z","message":{"role":"assistant","content":[{"type":"text","text":"done"}],"model":"pi-zero-model","usage":{"input":1000,"output":500,"cacheRead":200,"cacheWrite":100,"totalTokens":1800,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}}}}`
+	pe := piUsageEntry(t, line)
+	if pe == nil {
+		t.Fatal("usage entry missing")
+	}
+	id, err := CaptureTurn(ctx, pool, turnCostFromUsage("pi-zero-cost-agent", pe.Usage))
+	if err != nil {
+		t.Fatalf("CaptureTurn: %v", err)
+	}
+
+	var inC, outC int
+	if err := pool.QueryRow(ctx, `
+		SELECT input_usd_cents, output_usd_cents
+		FROM agent_turn_costs WHERE id = $1
+	`, id).Scan(&inC, &outC); err != nil {
+		t.Fatalf("read row: %v", err)
+	}
+	// (1000*2000 + 200*500)/1e6 = 2; (500*10000 + 100*2000)/1e6 = 5.
+	if inC != 2 || outC != 5 {
+		t.Errorf("cents = %d/%d, want model_rates 2/5", inC, outC)
+	}
+}
