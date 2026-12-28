@@ -551,3 +551,47 @@ func TestGuestModelRules_UnknownProviderStaysDenied(t *testing.T) {
 		t.Fatalf("modelProvider = %q, want anthropic", got)
 	}
 }
+
+// MAQ-501: the role egress profile seeds pi.dev universally and api.github.com
+// (credentialed, ref github) for the merger only. Reviewer carries no role
+// extras (model host + universal pi.dev only); implementor/fixer keep the Go
+// module-proxy trio.
+func TestGuestEgressProfile_RoleMatrix(t *testing.T) {
+	hasRule := func(rules []guestEgressRule, host, credRef string) bool {
+		for _, r := range rules {
+			if r.host == host && r.credRef == credRef {
+				return true
+			}
+		}
+		return false
+	}
+	if !hasRule(guestUniversalEgressRules, "pi.dev", "") {
+		t.Error("universal guest seed is missing anonymous pi.dev")
+	}
+
+	merger := guestEgressProfile["merger"]
+	if !hasRule(merger, "api.github.com", "github") {
+		t.Error("merger profile is missing credentialed api.github.com (ref github)")
+	}
+	for _, host := range guestModuleProxyHosts {
+		if !hasRule(merger, host, "") {
+			t.Errorf("merger profile lost anonymous Go proxy host %q", host)
+		}
+	}
+	for _, role := range []string{"implementor", "fixer"} {
+		for _, host := range guestModuleProxyHosts {
+			if !hasRule(guestEgressProfile[role], host, "") {
+				t.Errorf("%s profile lost anonymous Go proxy host %q", role, host)
+			}
+		}
+		if hasRule(guestEgressProfile[role], "api.github.com", "github") {
+			t.Errorf("%s profile unexpectedly carries api.github.com (merger-only)", role)
+		}
+	}
+	if len(guestEgressProfile["reviewer"]) != 0 {
+		t.Errorf("reviewer profile = %+v, want no role extras (model host only)", guestEgressProfile["reviewer"])
+	}
+	if len(guestEgressProfile["not-a-role"]) != 0 {
+		t.Error("unknown role must not inherit any profile rules (default-deny)")
+	}
+}

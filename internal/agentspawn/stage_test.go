@@ -662,6 +662,44 @@ func TestSpawnFreshReviewerStagesWorktree(t *testing.T) {
 	if cwd != sandbox.GuestWorkDir {
 		t.Errorf("agents.cwd = %q, want the guest path (respawn feeds it back)", cwd)
 	}
+	// MAQ-501: every guest gets universal pi.dev + the model rule; the
+	// reviewer profile carries no role extras (no api.github.com, no Go proxy
+	// trio).
+	var n int
+	if err := pool.QueryRow(context.Background(), `
+		SELECT count(*) FROM sandbox_egress_rules
+		WHERE agent_id='reviewer-stage-1' AND host='pi.dev' AND credential_ref IS NULL`).Scan(&n); err != nil {
+		t.Fatalf("pi.dev rule row: %v", err)
+	}
+	if n != 1 {
+		t.Errorf("pi.dev rule rows = %d, want 1 (universal guest seed)", n)
+	}
+	if err := pool.QueryRow(context.Background(), `
+		SELECT count(*) FROM sandbox_egress_rules
+		WHERE agent_id='reviewer-stage-1' AND host='openrouter.ai' AND credential_ref='openrouter'`).Scan(&n); err != nil {
+		t.Fatalf("model rule row: %v", err)
+	}
+	if n != 1 {
+		t.Errorf("model rule rows = %d, want 1", n)
+	}
+	if err := pool.QueryRow(context.Background(), `
+		SELECT count(*) FROM sandbox_egress_rules
+		WHERE agent_id='reviewer-stage-1' AND host='api.github.com'`).Scan(&n); err != nil {
+		t.Fatalf("api.github.com rule check: %v", err)
+	}
+	if n != 0 {
+		t.Errorf("reviewer got %d api.github.com rule rows, want 0 (merger-only)", n)
+	}
+	for _, host := range guestModuleProxyHosts {
+		if err := pool.QueryRow(context.Background(), `
+			SELECT count(*) FROM sandbox_egress_rules
+			WHERE agent_id='reviewer-stage-1' AND host=$1`, host).Scan(&n); err != nil {
+			t.Fatalf("toolchain rule check %s: %v", host, err)
+		}
+		if n != 0 {
+			t.Errorf("reviewer got %d %s rule rows, want 0 (reviewer profile is model host only)", n, host)
+		}
+	}
 }
 
 // A provider WITHOUT the Stager capability must make a guest-capable role's
@@ -806,6 +844,102 @@ func TestSpawnFreshImplementorWritebackStage(t *testing.T) {
 		if n != 1 {
 			t.Errorf("%s rule rows = %d, want 1 (go cannot fetch deps without it)", host, n)
 		}
+	}
+}
+
+// MAQ-501: merger spawn seeds the role profile alongside the universal and
+// model rules — credentialed api.github.com (ref github, resolved host-side
+// via MAQUINISTA_EGRESS_CRED_GITHUB), anonymous pi.dev, the model rule, the
+// Go module-proxy trio and the git.relay seam. Mirrors the gitrelay proof
+// shape: the rule rows are read back from the real DB after a full SpawnFresh.
+func TestSpawnFreshMergerEgressProfile(t *testing.T) {
+	pool := testPoolMigrated(t)
+	wt, _, _ := writebackFixture(t)
+	cmd := exec.Command("git", "-C", wt, "remote", "set-url", "origin", "https://github.com/acme/widget.git")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git remote set-url origin: %v: %s", err, out)
+	}
+
+	cfg := baseConfig()
+	be := &fakeStagedBackend{stager: &recordingStager{}}
+	taskID := "55555555-5555-5555-5555-555555555555"
+	if _, err := pool.Exec(context.Background(),
+		`INSERT INTO tasks (id, title, status, worktree_path) VALUES ($1, 'merger profile fixture', 'claimed', $2)`,
+		taskID, wt); err != nil {
+		t.Fatalf("seed task: %v", err)
+	}
+
+	if _, err := SpawnFresh(context.Background(), pool, cfg, FreshParams{
+		AgentID: "merger-profile-1",
+		CWD:     wt,
+		Role:    "merger",
+		TaskID:  taskID,
+		Prov:    be,
+	}, &fakeAgentSpawner{}); err != nil {
+		t.Fatalf("SpawnFresh(merger): %v", err)
+	}
+	var n int
+	// Universal pi.dev, anonymous.
+	if err := pool.QueryRow(context.Background(), `
+		SELECT count(*) FROM sandbox_egress_rules
+		WHERE agent_id='merger-profile-1' AND host='pi.dev' AND credential_ref IS NULL`).Scan(&n); err != nil {
+		t.Fatalf("pi.dev rule row: %v", err)
+	}
+	if n != 1 {
+		t.Errorf("pi.dev rule rows = %d, want 1", n)
+	}
+	// Merger-specific credentialed GitHub REST.
+	if err := pool.QueryRow(context.Background(), `
+		SELECT count(*) FROM sandbox_egress_rules
+		WHERE agent_id='merger-profile-1' AND host='api.github.com' AND credential_ref='github'`).Scan(&n); err != nil {
+		t.Fatalf("api.github.com rule row: %v", err)
+	}
+	if n != 1 {
+		t.Errorf("api.github.com github rule rows = %d, want 1", n)
+	}
+	// Model host + cred.
+	if err := pool.QueryRow(context.Background(), `
+		SELECT count(*) FROM sandbox_egress_rules
+		WHERE agent_id='merger-profile-1' AND host='openrouter.ai' AND credential_ref='openrouter'`).Scan(&n); err != nil {
+		t.Fatalf("model rule row: %v", err)
+	}
+	if n != 1 {
+		t.Errorf("model rule rows = %d, want 1", n)
+	}
+	// git.relay write-back seam.
+	if err := pool.QueryRow(context.Background(), `
+		SELECT count(*) FROM sandbox_egress_rules
+		WHERE agent_id='merger-profile-1' AND host='git.relay' AND credential_ref IS NULL`).Scan(&n); err != nil {
+		t.Fatalf("git.relay rule row: %v", err)
+	}
+	if n != 1 {
+		t.Errorf("git.relay rule rows = %d, want 1", n)
+	}
+	// Go module-proxy trio kept for merger in-guest proofs.
+	for _, host := range guestModuleProxyHosts {
+		if err := pool.QueryRow(context.Background(), `
+			SELECT count(*) FROM sandbox_egress_rules
+			WHERE agent_id='merger-profile-1' AND host=$1 AND credential_ref IS NULL`, host).Scan(&n); err != nil {
+			t.Fatalf("toolchain rule row %s: %v", host, err)
+		}
+		if n != 1 {
+			t.Errorf("%s rule rows = %d, want 1", host, n)
+		}
+	}
+	// Seeding is idempotent across respawn: a second call inserts nothing.
+	if err := SeedGuestEgressProfile(context.Background(), pool, "merger-profile-1", "merger", ""); err != nil {
+		t.Fatalf("SeedGuestEgressProfile respawn re-seed: %v", err)
+	}
+	var total int
+	if err := pool.QueryRow(context.Background(), `
+		SELECT count(*) FROM sandbox_egress_rules WHERE agent_id='merger-profile-1'`).Scan(&total); err != nil {
+		t.Fatalf("rule count: %v", err)
+	}
+	if want := 1 + 1 + 1 + 1 + len(guestModuleProxyHosts); total != want {
+		t.Errorf("total rule rows after re-seed = %d, want %d (no duplicates)", total, want)
+	}
+	if be.spawnEnv["MAQUINISTA_GIT_REMOTE"] != "http://git.relay/acme/widget.git" {
+		t.Errorf("MAQUINISTA_GIT_REMOTE = %q, want the relay URL", be.spawnEnv["MAQUINISTA_GIT_REMOTE"])
 	}
 }
 

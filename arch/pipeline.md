@@ -2131,9 +2131,10 @@ task via `tasks.pr_url`).
   pass consumes the session's outbox, posts the host proposal, retires the
   leg and releases its lock. The prompt also carries the exact in-VM PR
   conversation endpoint (`http://git.relay/<owner>/<repo>/pulls/<n>/comments`,
-  MAQ-490) as a reference: guests have no `gh` and cannot reach
-  `api.github.com`, so any in-VM PR read goes through the same scoped relay
-  as the push; the host remains the only PR poster. Before retiring the
+  MAQ-490) as a reference: guests have no `gh`, so in-VM PR comments go
+  through the same scoped relay as the push (since MAQ-501 the merger role
+  profile also seeds credentialed `api.github.com` for read-mostly REST);
+  the host remains the only PR poster. Before retiring the
   task's old agent rows
   the verb sweeps every lingering merger pane for the task and releases its
   `merger_locks` row (MAQ-438), so a replaced leg cannot keep rebasing or
