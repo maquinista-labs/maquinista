@@ -21,8 +21,10 @@
 // MAQ-491 adds one host-side side effect to the done path: a merger/resolve
 // session's proof is the merge proposal, so the handler posts it on the
 // task's PR through the injected GhRunner (pipeline.PostMergeProposalComment)
-// — the guest never needs GitHub access. The post is session-idempotent and
-// its failure is surfaced, never silent.
+// — the guest never needs GitHub access. The same host helper is also called
+// by the merger and resolve verdict passes, so a normal guest session that
+// never emits a `done` envelope still gets its proposal posted. The post is
+// task-idempotent and its failure is surfaced, never silent.
 //
 // Exactly-once: the idempotency key is (task, agent id, envelope seq). The
 // ledger no-ops duplicate envelopes (lost-ack retries); the DB guards are

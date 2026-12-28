@@ -380,8 +380,10 @@ func (hc CommentContext) ack(ctx context.Context) {
 // `maquinista resolve` on a parked PR spawns a merger session (the
 // pipeline-merger soul, migration 035): rebase the branch onto origin/main,
 // resolve the conflict files and the PR's pending review comments, push,
-// and post the merge proposal. It does NOT merge — the operator's
-// `maquinista approve` re-runs the merge gate on the now-clean branch.
+// and return the merge proposal as its final reply. The HOST posts the
+// proposal (the guest has no GitHub credential). It does NOT merge — the
+// operator's `maquinista approve` re-runs the merge gate on the now-clean
+// branch.
 // This is the human-triggered arm of the conflict-park path (EX-05 parks
 // pending_approval with the conflict file list; this verb turns that park
 // into work instead of a dead end).
@@ -541,9 +543,11 @@ func resolvePromptBody(taskID, branch string, files []string, prCommentsURL stri
 			"keep the resolved diff minimal and faithful to the PR's intent. "+
 			"Then read the PR's review conversation and address every unresolved "+
 			"comment thread (reply or resolve each; no new scope). "+
-			"Re-run the proofs the resolution touched, push with --force-with-lease, "+
-			"and end by posting the merge proposal comment on the PR — do not merge: "+
-			"the operator's maquinista approve re-runs the merge gate.",
+			"Re-run the proofs the resolution touched, push with --force-with-lease. "+
+			"Write the merge proposal as your final reply — resolution summary, proofs, and pushed branch. "+
+			"The host posts it on the PR; do NOT post a PR comment yourself. "+
+			"Do not merge: the operator's maquinista approve re-runs the merge gate. "+
+			"End your reply with exactly one line: VERDICT: merged | VERDICT: needs_human.",
 		taskID, branch)
 	if prCommentsURL != "" {
 		b += fmt.Sprintf("\n\nPR conversation from inside the sandbox (host-injected token, no gh):\n"+

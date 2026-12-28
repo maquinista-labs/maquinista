@@ -2,17 +2,18 @@ package pipeline
 
 // Merge-proposal PR comment (MAQ-491). Posting the merge proposal on the PR
 // is a required last step of a merger/resolve session, but the guest has no
-// GitHub credential. The host already receives the proposal text in the
-// done envelope (proof), so this file transports that stored content to the
-// PR through the existing GhRunner — no new generation, no guest GitHub
-// access.
+// GitHub credential. The host already receives the proposal text as the
+// session's final outbox reply (and, for a guest `done` envelope, as its
+// proof), so this file transports that stored content to the PR through the
+// existing GhRunner — no new generation, no guest GitHub access. Callers are
+// the merger verdict pass (conflict episodes), the resolve verdict pass
+// (pending_approval sessions) and the vsock completion handler.
 //
-// The comment is idempotent per session: a marker carrying the merger agent
-// id is scanned against the PR's existing comments before posting, so a
-// replayed done envelope (lost ack, daemon restart) never duplicates it.
-// Every failure is loud: logged AND surfaced on the task's Pipeline topic,
-// because a missing proposal comment is exactly the silent failure MAQ-483
-// exposed.
+// The comment is idempotent per task: a per-task advisory lock serializes
+// the check/scan/post/mark sequence, a marker carrying the merger agent id
+// is scanned against the PR's existing comments, and a durable task_context
+// row records the completed post. A replayed done envelope, a replayed
+// verdict or two concurrent deliveries therefore never duplicate it.
 
 import (
 	"context"
@@ -103,6 +104,31 @@ func isMergerDoneAgent(ctx context.Context, pool *pgxpool.Pool, taskID, agentID 
 	return resolve
 }
 
+// lockMergeProposal takes the per-task advisory lock that makes the
+// marker/scan/post/mark sequence atomic across goroutines and daemons. The
+// unlock closure always releases the pool connection; a crashed process
+// releases the session lock with its connection.
+func lockMergeProposal(ctx context.Context, pool *pgxpool.Pool, taskID string) (*pgxpool.Conn, func(), error) {
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	key := "merge-proposal:" + taskID
+	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock(hashtextextended($1, 0))`, key); err != nil {
+		conn.Release()
+		return nil, nil, err
+	}
+	unlock := func() {
+		// The request context may already be cancelled; unlocking must still
+		// run so the pooled connection is not returned with a held lock.
+		if _, err := conn.Exec(context.Background(), `SELECT pg_advisory_unlock(hashtextextended($1, 0))`, key); err != nil {
+			log.Printf("pipeline: merge proposal: unlock %s: %v", taskID, err)
+		}
+		conn.Release()
+	}
+	return conn, unlock, nil
+}
+
 // PostMergeProposalComment posts the done envelope's proof as the
 // merge-proposal comment on the task's PR, host-side. It is a no-op for
 // non-merger agents and for a session whose marker already exists on the
@@ -112,9 +138,25 @@ func PostMergeProposalComment(ctx context.Context, pool *pgxpool.Pool, g GhRunne
 	if !isMergerDoneAgent(ctx, pool, taskID, agentID) {
 		return
 	}
+	// Serialize the whole check → scan → post → mark sequence per task. The
+	// marker alone is not an atomic claim: two concurrent deliveries (a done
+	// retry racing the verdict pass, or two dispatch processes) can both
+	// observe no marker and both scan before either comment lands. A
+	// session-level advisory lock is released automatically if this process
+	// dies, and it serializes across daemons — not just goroutines.
+	conn, unlock, err := lockMergeProposal(ctx, pool, taskID)
+	if err != nil {
+		log.Printf("pipeline: merge proposal: lock for %s (agent %s): %v — refusing to post without the dedupe lock", taskID, agentID, err)
+		notifyTaskf(ctx, pool, taskID,
+			"🆘 Merge proposal comment not posted — %s: could not acquire the proposal dedupe lock (%v). The proposal text is stored in the session output.",
+			taskTitle(ctx, pool, taskID), err)
+		return
+	}
+	defer unlock()
+
 	marker := mergeProposalMarker(agentID)
 	var recorded bool
-	if err := pool.QueryRow(ctx, `
+	if err := conn.QueryRow(ctx, `
 		SELECT EXISTS (
 			SELECT 1 FROM task_context
 			WHERE task_id = $1 AND agent_id = $2 AND kind = $3 AND content = $4
@@ -128,22 +170,22 @@ func PostMergeProposalComment(ctx context.Context, pool *pgxpool.Pool, g GhRunne
 		msg := "no GitHub runner is wired"
 		log.Printf("pipeline: merge proposal: %s for task %s (agent %s) — cannot post", msg, taskID, agentID)
 		notifyTaskf(ctx, pool, taskID,
-			"🆘 Merge proposal comment not posted — %s: %s. The proposal text is stored in the task result; post it manually or retry the done envelope.",
+			"🆘 Merge proposal comment not posted — %s: %s. The proposal text is stored in the session output; post it manually; the host retries a replayed session.",
 			taskTitle(ctx, pool, taskID), msg)
 		return
 	}
-	pr, ok, err := taskPR(ctx, pool, taskID)
+	pr, ok, err := taskPR(ctx, conn, taskID)
 	if err != nil {
 		log.Printf("pipeline: merge proposal: pr_url lookup for %s: %v — cannot post", taskID, err)
 		notifyTaskf(ctx, pool, taskID,
-			"🆘 Merge proposal comment not posted — %s: could not read the task's PR URL (%v). The proposal text is stored in the task result.",
+			"🆘 Merge proposal comment not posted — %s: could not read the task's PR URL (%v). The proposal text is stored in the session output.",
 			taskTitle(ctx, pool, taskID), err)
 		return
 	}
 	if !ok {
 		log.Printf("pipeline: merge proposal: task %s has no PR — cannot post", taskID)
 		notifyTaskf(ctx, pool, taskID,
-			"🆘 Merge proposal comment not posted — %s: the task has no PR URL. The proposal text is stored in the task result.",
+			"🆘 Merge proposal comment not posted — %s: the task has no PR URL. The proposal text is stored in the session output.",
 			taskTitle(ctx, pool, taskID))
 		return
 	}
@@ -151,7 +193,7 @@ func PostMergeProposalComment(ctx context.Context, pool *pgxpool.Pool, g GhRunne
 	if err != nil {
 		log.Printf("pipeline: merge proposal: PR #%d comments for %s: %v — cannot post safely", pr, taskID, err)
 		notifyTaskf(ctx, pool, taskID,
-			"🆘 Merge proposal comment not posted — %s: could not read PR #%d comments to dedupe (%v). The proposal text is stored in the task result.",
+			"🆘 Merge proposal comment not posted — %s: could not read PR #%d comments to dedupe (%v). The proposal text is stored in the session output.",
 			taskTitle(ctx, pool, taskID), pr, err)
 		return
 	}
@@ -171,11 +213,11 @@ func PostMergeProposalComment(ctx context.Context, pool *pgxpool.Pool, g GhRunne
 	if err := g.PRPostComment(ctx, pr, body); err != nil {
 		log.Printf("pipeline: merge proposal: PR #%d comment for %s: %v", pr, taskID, err)
 		notifyTaskf(ctx, pool, taskID,
-			"🆘 Merge proposal comment failed — %s: could not post on PR #%d (%v). The proposal text is stored in the task result; retry the done envelope or post it manually.",
+			"🆘 Merge proposal comment failed — %s: could not post on PR #%d (%v). The proposal text is stored in the session output; a replay retries where the session can be re-read, or post it manually.",
 			taskTitle(ctx, pool, taskID), pr, err)
 		return
 	}
-	if _, err := pool.Exec(ctx, `
+	if _, err := conn.Exec(ctx, `
 		INSERT INTO task_context (task_id, agent_id, kind, content)
 		VALUES ($1, $2, $3, $4)
 	`, taskID, agentID, mergeProposalKind, marker); err != nil {

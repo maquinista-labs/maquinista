@@ -338,6 +338,11 @@ func TestPipelineMergerContract(t *testing.T) {
 	if !strings.Contains(tpl.Boundaries, "rebase --abort") {
 		t.Error("merger boundaries missing the semantic-conflict abort rule")
 	}
+	// MAQ-491: the guest has no GitHub credential — the host posts the
+	// proposal from the session's final reply, and the soul must say so.
+	if !strings.Contains(tpl.Goal, "HOST posts") || !strings.Contains(tpl.Boundaries, "Never post PR comments") {
+		t.Error("merger soul missing the host-owned merge-proposal contract")
+	}
 }
 
 // --- S5: dispatch hints ---

@@ -3,7 +3,9 @@ package pipeline
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 // TestPostMergeProposalComment_PostsAndDedupes is the MAQ-491 contract:
@@ -110,6 +112,79 @@ func TestPostMergeProposalComment_NonMergerNoop(t *testing.T) {
 	if len(g.postedBodies) != 0 {
 		t.Fatalf("posted %d comments, want 0 for a non-merger", len(g.postedBodies))
 	}
+}
+
+// TestPostMergeProposalComment_ConcurrentNoDuplicate pins the atomicity of
+// the check → scan → post → mark sequence: two concurrent deliveries for the
+// same task serialize on the advisory lock, so exactly one comment lands.
+func TestPostMergeProposalComment_ConcurrentNoDuplicate(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO tasks (id, title, status, pr_url)
+		VALUES ('mp-race', 'proposal race', 'review', 'https://github.com/o/r/pull/10')`); err != nil {
+		t.Fatalf("seed task: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO agents (id, tmux_session, tmux_window, status, role, runner_type)
+		VALUES ('merger-mp-race', 'sess', 'win', 'idle', 'merger', 'pi')`); err != nil {
+		t.Fatalf("seed agent: %v", err)
+	}
+	g := &raceProposalGh{}
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			PostMergeProposalComment(ctx, pool, g, "mp-race", "merger-mp-race", "## Merge proposal\n\nchecks green")
+		}()
+	}
+	wg.Wait()
+	if got := g.postedCount(); got != 1 {
+		t.Fatalf("posted %d comments, want 1 (concurrent deliveries must not duplicate)", got)
+	}
+	var markers int
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*) FROM task_context
+		WHERE task_id = 'mp-race' AND kind = $1
+	`, mergeProposalKind).Scan(&markers); err != nil {
+		t.Fatal(err)
+	}
+	if markers != 1 {
+		t.Fatalf("marker rows = %d, want 1", markers)
+	}
+}
+
+// raceProposalGh delays the read/post window enough that an unlocked
+// implementation would let both callers see an empty comment list.
+type raceProposalGh struct {
+	fakeGh
+	mu       sync.Mutex
+	comments []PRComment
+	posts    int
+}
+
+func (f *raceProposalGh) PRComments(context.Context, int, time.Time) ([]PRComment, error) {
+	f.mu.Lock()
+	out := append([]PRComment(nil), f.comments...)
+	f.mu.Unlock()
+	time.Sleep(20 * time.Millisecond)
+	return out, nil
+}
+
+func (f *raceProposalGh) PRPostComment(_ context.Context, _ int, body string) error {
+	f.mu.Lock()
+	f.posts++
+	f.comments = append(f.comments, PRComment{ID: int64(f.posts), Body: body})
+	f.mu.Unlock()
+	time.Sleep(20 * time.Millisecond)
+	return nil
+}
+
+func (f *raceProposalGh) postedCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.posts
 }
 
 // TestIsOwnPRComment_MergeProposal keeps the host-posted proposal out of

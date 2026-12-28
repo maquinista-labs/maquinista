@@ -1957,18 +1957,23 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
   verb sweeps lingering merger panes before its own spawn. With
   `PIPELINE_MERGE_AGENT=0` (default) conflicts take the MAQ-26 merge-up leg
   above.
-- **Merge-proposal comment (MAQ-491)** — a merger/resolve session's done
-  envelope carries the proposal text as its proof. The host posts that
-  stored text on the task's PR through the existing `GhRunner`
-  (`pipeline.PostMergeProposalComment`, called from the vsock completion
-  handler after `db.MarkDone`), so the required last step no longer depends
-  on guest GitHub access. The comment is session-idempotent: a
-  `task_context` `merge_proposal` marker records a completed post, and a
-  marker carrying the merger agent id is also scanned against the PR's
-  existing comments, so a replayed envelope (lost ack, restart) never
-  duplicates it. The body obeys the PR-comment trim caps (1000 per comment,
-  4000 section). A post failure never fails the done transition; it is
-  logged and surfaced on the task's Pipeline topic.
+- **Merge-proposal comment (MAQ-491)** — the host owns the final PR comment
+  for both a conflict-merger episode (the `VERDICT: merged` row consumed by
+  `mergerVerdictPass`) and a human-triggered resolve session (a live merger
+  on a `pending_approval` task carrying a `resolve <comment-id>` marker,
+  consumed by `mergerResolveVerdictPass`). The session's final reply is the
+  proposal text; the host posts it on the task's PR through the existing
+  `GhRunner` (`pipeline.PostMergeProposalComment`). The vsock completion
+  handler keeps the same call for a merger `done` envelope. Guests no longer
+  post it themselves — the merger soul and resolve prompt instruct them to
+  end with the proposal + verdict, and a stale guest post is not required.
+  The comment is session-idempotent: a per-task advisory lock makes the
+  check → PR-comment scan → post → `task_context` `merge_proposal` marker
+  sequence atomic across goroutines and daemons, so a replayed
+  envelope/verdict or two concurrent deliveries never duplicate it. The body
+  obeys the PR-comment trim caps (1000 per comment, 4000 section). A post
+  failure never fails the state transition; it is logged and surfaced on the
+  task's Pipeline topic.
 - **Human gate** — `PIPELINE_AUTO_MERGE=0` (default) makes every processing
   pass release the entry untouched; `maquinista approve <task>` on a
   `ready_to_merge` task runs the full flow immediately, overriding the gate
@@ -2117,14 +2122,18 @@ task via `tasks.pr_url`).
   prompt carries the parked branch plus the exact conflict file list from
   `merge_queue.conflict_files`, and directs: rebase onto origin/main,
   resolve every conflict, address every unresolved review-comment thread,
-  push `--force-with-lease`, post the merge proposal — **the merger never
-  merges**; `approve` re-runs the gate. Exactly-once rides the shared
-  comment claim (dedup id `resolve:<task>:<comment>`); an episode marker in
-  `task_context` audits the spawn. The prompt carries the exact in-VM PR
+  push `--force-with-lease`, return the merge proposal as the final reply
+  with a `VERDICT: merged | VERDICT: needs_human` line — **the merger never merges**;
+  the host posts the proposal and `approve` re-runs the gate. Exactly-once
+  rides the shared comment claim (dedup id `resolve:<task>:<comment>`); an
+  episode marker in `task_context` audits the spawn, and the resolve verdict
+  pass consumes the session's outbox, posts the host proposal, retires the
+  leg and releases its lock. The prompt also carries the exact in-VM PR
   conversation endpoint (`http://git.relay/<owner>/<repo>/pulls/<n>/comments`,
-  MAQ-490): guests have no `gh` and cannot reach `api.github.com`, so listing
-  the thread and posting the merge proposal happen through the same scoped
-  relay as the push. Before retiring the task's old agent rows
+  MAQ-490) as a reference: guests have no `gh` and cannot reach
+  `api.github.com`, so any in-VM PR read goes through the same scoped relay
+  as the push; the host remains the only PR poster. Before retiring the
+  task's old agent rows
   the verb sweeps every lingering merger pane for the task and releases its
   `merger_locks` row (MAQ-438), so a replaced leg cannot keep rebasing or
   pushing behind the new session. Gates: task must be `pending_approval`

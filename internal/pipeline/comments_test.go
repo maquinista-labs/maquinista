@@ -751,10 +751,13 @@ func TestResolveComment_SpawnsMergerSession(t *testing.T) {
 		call.AgentID, fmt.Sprintf("resolve:%s:701", taskID)).Scan(&prompt); err != nil {
 		t.Fatalf("resolve prompt row: %v", err)
 	}
-	for _, want := range []string{"feat/parked", "internal/comments.go", "--force-with-lease", "do not merge"} {
+	for _, want := range []string{"feat/parked", "internal/comments.go", "--force-with-lease", "do not merge", "VERDICT: merged", "host posts"} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("prompt missing %q", want)
 		}
+	}
+	if strings.Contains(prompt, "end by posting the merge proposal") {
+		t.Error("resolve prompt still requires a guest PR post — the host owns it (MAQ-491)")
 	}
 	// The 'merge' audit marker exists.
 	var n int
