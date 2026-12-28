@@ -414,7 +414,11 @@ func GuestEnvironmentManifest(ctx context.Context, pool *pgxpool.Pool, assetsDir
 		}
 	}
 	var conflicts []string
-	if pool != nil && taskID != "" {
+	// Only the resolve leg carries parked conflicts. The task_context marker
+	// survives the queue entry (release/re-enqueue and later episodes), so a
+	// later implementor/fixer spawn must not inherit a stale conflict list
+	// from an earlier merger episode.
+	if pool != nil && taskID != "" && role == "merger" {
 		// The armed resolve episode is the task_context marker; it survives
 		// the merge_queue entry being released/re-enqueued, so it is the
 		// authoritative list a merger must not re-derive by hand.

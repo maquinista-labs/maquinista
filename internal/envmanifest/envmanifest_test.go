@@ -18,16 +18,19 @@ func TestRenderCarriesTheKnownFacts(t *testing.T) {
 		Header,
 		"git — 2.47.1",
 		"pi — 0.73.1",
-		"git.relay is the ONLY outbound host; api.github.com and package CDNs are blocked.",
+		"Allowlisted egress hosts for this session (from sandbox_egress_rules): git.relay, openrouter.ai",
+		"Model-provider calls and the git relay use these rules",
+		"git.relay is the dedicated repository fetch/push host, not a general-purpose web host",
 		"Credentials are host-side",
 		"Never grep /proc/*/environ",
-		"Allowlisted hosts for this session",
-		"git.relay, openrouter.ai",
 		"host CI and the merge quality gate",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("manifest missing %q:\n%s", want, out)
 		}
+	}
+	if strings.Contains(out, "git.relay is the ONLY outbound host") {
+		t.Errorf("manifest still contradicts the live allowlist:\n%s", out)
 	}
 	if strings.Count(out, "git.relay, openrouter.ai") != 1 {
 		t.Errorf("allowed hosts were not de-duplicated:\n%s", out)
@@ -36,7 +39,9 @@ func TestRenderCarriesTheKnownFacts(t *testing.T) {
 
 func TestRenderProofPointerIsRoleSpecific(t *testing.T) {
 	reviewer := Render(Options{Role: "reviewer"})
-	if !strings.Contains(reviewer, "VERDICT: approve") || strings.Contains(reviewer, "--force-with-lease") {
+	if !strings.Contains(reviewer, "VERDICT: approve") ||
+		!strings.Contains(reviewer, "VERDICT: needs_human") ||
+		strings.Contains(reviewer, "--force-with-lease") {
 		t.Errorf("reviewer proof pointer wrong:\n%s", reviewer)
 	}
 	merger := Render(Options{Role: "merger", ConflictFiles: []string{"internal/a.go", "web/b.ts"}})
@@ -45,6 +50,20 @@ func TestRenderProofPointerIsRoleSpecific(t *testing.T) {
 	}
 	if !strings.Contains(merger, "internal/a.go") || !strings.Contains(merger, "web/b.ts") {
 		t.Errorf("parked conflict list missing:\n%s", merger)
+	}
+}
+
+func TestRenderEgressDerivesFromAllowlist(t *testing.T) {
+	empty := Render(Options{Role: "implementor", Tools: []Tool{{Name: "git", Version: "2.47.1"}}})
+	if !strings.Contains(empty, "No egress hosts are allowlisted for this session") {
+		t.Errorf("empty allowlist should be stated as blocked, not implied open:\n%s", empty)
+	}
+	if strings.Contains(empty, "Allowlisted egress hosts for this session") {
+		t.Errorf("empty allowlist still rendered an allowed-hosts line:\n%s", empty)
+	}
+	withModel := Render(Options{Role: "reviewer", Tools: []Tool{{Name: "git", Version: "2.47.1"}}, AllowedHosts: []string{"openrouter.ai"}})
+	if !strings.Contains(withModel, "Allowlisted egress hosts for this session (from sandbox_egress_rules): openrouter.ai") {
+		t.Errorf("model-provider allowlist missing from egress text:\n%s", withModel)
 	}
 }
 

@@ -9,7 +9,8 @@
 // Guest delivery has two halves:
 //   - agentspawn stages the rendered Markdown as /stage/guest_manifest.md;
 //     rc.sandbox installs it as /work/.pi/APPEND_SYSTEM.md, which pi appends
-//     to its system prompt.
+//     to its system prompt. The guest bootstrap also excludes /.pi/ from git
+//     so the generated layer can never enter a task commit.
 //   - `maquinista soul render` includes the same layer for task-scoped guest
 //     agents (cwd == /work), so a spawned agent's prompt can be inspected
 //     host-side.
@@ -18,6 +19,7 @@ package envmanifest
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -29,7 +31,8 @@ const (
 	StageFileName = "guest_manifest.md"
 	// GuestAppendPath is where rc.sandbox installs the manifest inside the
 	// guest worktree. pi loads project .pi/APPEND_SYSTEM.md into the system
-	// prompt without replacing the runner's own prompt.
+	// prompt without replacing the runner's own prompt; /.pi/ is git-excluded
+	// by the guest bootstrap because it is prompt input, not task content.
 	GuestAppendPath = ".pi/APPEND_SYSTEM.md"
 
 	// Header is the stable section heading. Tests and the acceptance check
@@ -82,6 +85,7 @@ func DefaultTools() []Tool {
 // DefaultTools rather than failing a spawn.
 func LoadRootfsTools(assetsDir string) []Tool {
 	assetsDir = strings.TrimSpace(assetsDir)
+	var rejected []string
 	// The image mkrootfs.sh actually boots is rootfs.img, so its generated
 	// manifest wins over any older/alternate spelling left in the assets dir.
 	// A stale rootfs.manifest must never mask the tools of the deployed image.
@@ -94,15 +98,22 @@ func LoadRootfsTools(assetsDir string) []Tool {
 		if assetsDir == "" {
 			break
 		}
-		tools, err := LoadRootfsManifest(filepath.Join(assetsDir, name))
+		path := filepath.Join(assetsDir, name)
+		tools, err := LoadRootfsManifest(path)
 		if err == nil && len(tools) > 0 {
 			return tools
+		}
+		if err != nil && !os.IsNotExist(err) {
+			rejected = append(rejected, fmt.Sprintf("%s: %v", path, err))
 		}
 	}
 	// A custom image name (rootfs-maqNNN.img) writes <image>.manifest next
 	// to the asset. Prefer a JSON manifest, else the first plain one.
 	if assetsDir != "" {
 		entries, err := os.ReadDir(assetsDir)
+		if err != nil && !os.IsNotExist(err) {
+			rejected = append(rejected, fmt.Sprintf("%s: %v", assetsDir, err))
+		}
 		if err == nil {
 			for _, wantJSON := range []bool{true, false} {
 				for _, e := range entries {
@@ -112,12 +123,25 @@ func LoadRootfsTools(assetsDir string) []Tool {
 					if wantJSON != strings.HasSuffix(e.Name(), ".json") {
 						continue
 					}
-					if tools, err := LoadRootfsManifest(filepath.Join(assetsDir, e.Name())); err == nil && len(tools) > 0 {
+					path := filepath.Join(assetsDir, e.Name())
+					tools, err := LoadRootfsManifest(path)
+					if err == nil && len(tools) > 0 {
 						return tools
+					}
+					if err != nil {
+						rejected = append(rejected, fmt.Sprintf("%s: %v", path, err))
 					}
 				}
 			}
 		}
+	}
+	// Never fall back silently: a missing/corrupt generated manifest changes
+	// what the guest is told about its image, so the drift must be visible in
+	// the daemon log even though the spawn continues.
+	if len(rejected) > 0 {
+		log.Printf("envmanifest: no usable rootfs manifest in %q (%s) — falling back to DefaultTools", assetsDir, strings.Join(rejected, "; "))
+	} else {
+		log.Printf("envmanifest: no rootfs manifest found in %q — falling back to DefaultTools", assetsDir)
 	}
 	return DefaultTools()
 }
@@ -194,12 +218,14 @@ func Render(opts Options) string {
 		strings.Join(missingCommonTools(opts.Tools), ", "))
 
 	b.WriteString("### Egress rules\n\n")
-	b.WriteString("- git.relay is the ONLY outbound host; api.github.com and package CDNs are blocked.\n")
 	b.WriteString("- Outbound HTTP goes through the host egress proxy at 127.0.0.1:3128; there is no direct NIC route.\n")
 	if hosts := normalizeHosts(opts.AllowedHosts); len(hosts) > 0 {
-		fmt.Fprintf(&b, "- Allowlisted hosts for this session (from sandbox_egress_rules): %s\n", strings.Join(hosts, ", "))
+		fmt.Fprintf(&b, "- Allowlisted egress hosts for this session (from sandbox_egress_rules): %s. Model-provider calls and the git relay use these rules; nothing else is allowed.\n", strings.Join(hosts, ", "))
+	} else {
+		b.WriteString("- No egress hosts are allowlisted for this session (from sandbox_egress_rules): all outbound host traffic is blocked by policy.\n")
 	}
-	b.WriteString("- Do not probe github.com/api.github.com/CDNs: a refusal is policy, not a transient network failure.\n\n")
+	b.WriteString("- git.relay is the dedicated repository fetch/push host, not a general-purpose web host. api.github.com and package CDNs are never allowlisted.\n")
+	b.WriteString("- Any host not listed above is blocked by policy; a refusal is policy, not a transient network failure.\n\n")
 
 	b.WriteString("### Credential policy\n\n")
 	b.WriteString("- Credentials are host-side in the egress layer. No token, PAT, API key or DB credential exists inside this VM.\n")
@@ -273,7 +299,7 @@ func ProofProtocol(role, override string) string {
 	switch role {
 	case "reviewer":
 		return "- Read checks.md and verify every proof claim against the diff in /work. " +
-			"End with exactly one VERDICT line: VERDICT: approve or VERDICT: request_changes.\n" +
+			"End with exactly one VERDICT line: VERDICT: approve, VERDICT: request_changes, or VERDICT: needs_human.\n" +
 			"- The branch is already staged read-only; no push and no local toolchain proof is expected.\n"
 	case "merger":
 		return "- Resolve the rebase conflict, preserve both sides' semantics, and push the resolved branch with `git push --force-with-lease origin <branch>` BEFORE the verdict.\n" +

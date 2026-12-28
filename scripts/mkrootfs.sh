@@ -125,6 +125,18 @@ mount -t devtmpfs none /dev 2>/dev/null || true
 mkdir -p /dev/pts
 mount -t devpts devpts /dev/pts 2>/dev/null || true
 hostname sandbox
+
+# MAQ-493: a guest that cannot install its generated environment manifest
+# must not boot as a healthy session — its runner would start with wrong
+# egress/credential facts. Fail loud on the serial console and stop init
+# here (power off; if that is unavailable, keep sysinit from returning so
+# the guest-agent never respawns into a manifest-less session).
+manifest_fatal() {
+  echo "MANIFEST-FAILED: $*" >&2
+  sync
+  poweroff -f 2>/dev/null || reboot -f 2>/dev/null || true
+  exec /bin/sleep 31536000
+}
 # P4-7 egress: the loopback forwarder is the guest's first TCP user (the
 # exec/pty/follow channels are all vsock), and nothing here brings lo up —
 # the 127.0.0.1 address stays assigned but its route is gone, so the forwarder
@@ -213,8 +225,25 @@ fi
 # resolve leg) the parked conflict files. Copy even when no worktree was
 # staged: the facts are about the VM, not the task.
 if [ -f /stage/guest_manifest.md ]; then
-  mkdir -p /work/.pi
-  cp /stage/guest_manifest.md /work/.pi/APPEND_SYSTEM.md || echo "MANIFEST-FAILED: copy /stage/guest_manifest.md" >&2
+  if ! mkdir -p /work/.pi; then
+    manifest_fatal "mkdir /work/.pi"
+  fi
+  # The generated prompt layer is not task content: exclude /.pi/ from git
+  # status/diff so a write-back guest's broad `git add -A` can never capture
+  # the manifest in a task commit on the PR branch.
+  if git -C /work rev-parse --git-dir >/dev/null 2>&1; then
+    if ! mkdir -p /work/.git/info; then
+      manifest_fatal "mkdir /work/.git/info"
+    fi
+    if ! grep -qxF '/.pi/' /work/.git/info/exclude 2>/dev/null; then
+      if ! printf '%s\n' '# MAQ-493 generated environment manifest' '/.pi/' >> /work/.git/info/exclude; then
+        manifest_fatal "append /.pi/ to .git/info/exclude"
+      fi
+    fi
+  fi
+  if ! cp /stage/guest_manifest.md /work/.pi/APPEND_SYSTEM.md; then
+    manifest_fatal "copy /stage/guest_manifest.md"
+  fi
 fi
 EOF
 chmod 755 "$STAGE/etc/rc.sandbox"
@@ -495,8 +524,8 @@ mv "$manifest_tmp" "$STAGE/etc/maquinista/tools.manifest"
 cp "$STAGE/etc/maquinista/tools.manifest" "$OUT.manifest"
 echo "== tool manifest: $OUT.manifest"
 for bin in node npm git curl jq rg ip pi; do
-  if ! grep -q "^${bin} " "$OUT.manifest"; then
-    echo "mkrootfs: tool manifest missing ${bin} — refusing to bake a drifting manifest" >&2
+  if ! awk -v b="$bin" '$1 == b && $2 != "" { found = 1 } END { exit !found }' "$OUT.manifest"; then
+    echo "mkrootfs: tool manifest missing or versionless ${bin} — refusing to bake a drifting manifest" >&2
     exit 1
   fi
 done
