@@ -494,6 +494,8 @@ func mergePromptBody(marker mergeConflictMarker, taskID string) string {
 			"If the proof fails, fix only what the resolution broke. "+
 			"A semantic conflict you cannot resolve mechanically (both sides changed the same logic incompatibly) is a stop: "+
 			"run `git rebase --abort`, leave the worktree clean, and end with VERDICT: needs_human. "+
+			"Write the merge proposal as your final reply: what you resolved, the proofs you ran, and the pushed branch. "+
+			"The host posts that reply on the PR — do NOT post a PR comment yourself. "+
 			"End your reply with exactly one line: VERDICT: merged | VERDICT: needs_human.\n\n"+
 			"%s\n\nConflicting files:\n%s",
 		marker.Attempt, taskID, marker.Branch, marker.Base, marker.Branch, marker.Branch, proofcontract.ContractText, strings.Join(marker.Files, "\n"))
@@ -551,7 +553,7 @@ type liveMerger struct {
 	marker                                  mergeConflictMarker
 }
 
-func mergerVerdictPass(ctx context.Context, pool *pgxpool.Pool, sessionName string, killWindow func(session, windowID string) error, fan parkFanout) error {
+func mergerVerdictPass(ctx context.Context, pool *pgxpool.Pool, sessionName string, killWindow func(session, windowID string) error, fan parkFanout, g GhRunner) error {
 	mergers, err := scanLiveMergers(ctx, pool, liveMergersSQL, nil)
 	if err != nil {
 		return err
@@ -592,6 +594,11 @@ func mergerVerdictPass(ctx context.Context, pool *pgxpool.Pool, sessionName stri
 					continue
 				}
 			}
+			// The host owns the PR comment: the guest has no GitHub credential.
+			// Post BEFORE consuming the episode, matching the reviewer verdict
+			// path — a crash between the two heals on the next tick, while the
+			// other order would lose the comment as the agent retires.
+			PostMergeProposalComment(ctx, pool, g, m.taskID, m.agentID, verdictText)
 			applied, err := applyMergerMerged(ctx, pool, m.agentID, m.taskID, m.marker)
 			if err != nil {
 				log.Printf("pipeline: merger: apply merged verdict %s: %v", m.taskID, err)
@@ -629,6 +636,100 @@ func mergerVerdictPass(ctx context.Context, pool *pgxpool.Pool, sessionName stri
 	return nil
 }
 
+// resolveMergersSQL drives the human-triggered resolve-session verdict pass.
+// A resolve session is a live merger on a parked task whose latest 'merge'
+// marker starts with "resolve ". It is NOT an armed conflict episode (no
+// merge_conflict JSON, task is pending_approval), so the conflict verdict
+// pass would never see it.
+const resolveMergersSQL = `
+SELECT a.id, a.tmux_session, a.tmux_window, t.id, t.title, m.content
+FROM agents a
+JOIN tasks t ON t.id = a.task_id
+JOIN LATERAL (
+    SELECT content FROM task_context
+    WHERE task_id = t.id AND kind = 'merge' AND content LIKE 'resolve %'
+    ORDER BY created_at DESC LIMIT 1
+) m ON TRUE
+WHERE a.role = '` + mergerRole + `'
+  AND a.status <> 'dead'
+  AND t.status = 'pending_approval'`
+
+type liveResolveSession struct {
+	agentID, session, window, taskID, title, marker string
+}
+
+// frozenResolveSessionsSQL is the resolve arm of the freeze watchdog: a live
+// resolve session (a merger on a pending_approval task whose newest 'merge'
+// marker starts with "resolve ") that has been silent on both liveness
+// channels past the freeze bounds. The task is already at the human gate, so
+// the arm retires the leg and releases its lock instead of parking again.
+const frozenResolveSessionsSQL = `
+SELECT a.id, a.tmux_session, a.tmux_window, t.id, t.title
+FROM agents a
+JOIN tasks t ON t.id = a.task_id
+JOIN LATERAL (
+    SELECT content FROM task_context
+    WHERE task_id = t.id AND kind = 'merge' AND content LIKE 'resolve %'
+    ORDER BY created_at DESC LIMIT 1
+) m ON TRUE
+WHERE a.role = '` + mergerRole + `'
+  AND a.status <> 'dead'
+  AND t.status = 'pending_approval'` + FreezeFilterSQL
+
+// mergerResolveVerdictPass consumes a resolve session once its outbox carries
+// the merger verdict. The host posts the proposal (the guest has no GitHub
+// credential), retires the leg and releases its task lock. A merged verdict
+// leaves the task parked pending_approval — the resolve verb's contract is
+// to prepare the branch, not to approve or merge it; the operator still runs
+// the normal approve path afterwards.
+func mergerResolveVerdictPass(ctx context.Context, pool *pgxpool.Pool, sessionName string, killWindow func(session, windowID string) error, fan parkFanout, g GhRunner) error {
+	rows, err := pool.Query(ctx, resolveMergersSQL)
+	if err != nil {
+		return err
+	}
+	var sessions []liveResolveSession
+	for rows.Next() {
+		var s liveResolveSession
+		if err := rows.Scan(&s.agentID, &s.session, &s.window, &s.taskID, &s.title, &s.marker); err != nil {
+			rows.Close()
+			return err
+		}
+		sessions = append(sessions, s)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	for _, s := range sessions {
+		verdict, proof, found, malformed := latestMergeVerdict(ctx, pool, s.agentID)
+		if malformed {
+			log.Printf("pipeline: merger: resolve session %s emitted a malformed VERDICT line — waiting for a well-formed one", s.agentID)
+		}
+		if !found {
+			continue
+		}
+		label := s.title
+		if label == "" {
+			label = TaskTitle(ctx, pool, s.taskID)
+		}
+		switch verdict {
+		case VerdictMerged:
+			PostMergeProposalComment(ctx, pool, g, s.taskID, s.agentID, proof)
+			retireMerger(ctx, pool, s.agentID)
+			notifyTaskf(ctx, pool, s.taskID, "🔧 Resolve session finished — %s: the session resolved the branch and returned its merge proposal for the host to post on the PR. The task stays parked; approve when you are ready to re-run the merge gate.", label)
+			log.Printf("pipeline: merger: resolve verdict merged on %s (%s) — session retired, task still parked", s.taskID, s.agentID)
+		case VerdictNeedsHuman:
+			retireMerger(ctx, pool, s.agentID)
+			notifyTaskf(ctx, pool, s.taskID, "🆘 Resolve session needs you — %s: the session could not finish the resolution mechanically; the task is still parked for you.", label)
+			fan.notify(ctx, pool, s.taskID, "The resolve session could not finish the resolution mechanically — the task remains parked for a human.")
+			log.Printf("pipeline: merger: resolve verdict needs_human on %s (%s) — session retired, task still parked", s.taskID, s.agentID)
+		}
+		killReviewerPane(sessionName, s.session, s.window, killWindow)
+	}
+	return nil
+}
+
 func scanLiveMergers(ctx context.Context, pool *pgxpool.Pool, sql string, args []any) ([]liveMerger, error) {
 	rows, err := pool.Query(ctx, sql, args...)
 	if err != nil {
@@ -651,7 +752,8 @@ func scanLiveMergers(ctx context.Context, pool *pgxpool.Pool, sql string, args [
 }
 
 // latestMergeVerdict scans the merger's newest assistant outbox rows,
-// newest first; the first well-formed verdict wins.
+// newest first; the first well-formed verdict wins. It also returns that
+// row's full text — the merge proposal the host posts on the PR.
 func latestMergeVerdict(ctx context.Context, pool *pgxpool.Pool, agentID string) (verdict, text string, found, malformed bool) {
 	rows, err := pool.Query(ctx, `
 		SELECT content->>'text' FROM agent_outbox
@@ -806,13 +908,15 @@ func retireMerger(ctx context.Context, pool *pgxpool.Pool, agentID string) {
 
 // ---- watchdog arm ----------------------------------------------------------
 
-// mergerWatchdogPass parks a frozen merger episode: a live merger on a
+// mergerWatchdogPass handles both merger freeze shapes: a live merger on a
 // ready_to_merge task with no outbox activity AND no transcript growth for
 // longer than the idle bound, past the spawn grace (same freeze definition
-// as reviewers/fixers, MAQ-31). Unlike reviewer/fixer freezes this still
-// lands needs-human (parkMergerConflict): the money path keeps its human
-// gate, and the conflicted queue entry + marker preserve the episode for a
-// hand-resolve or re-approve.
+// as reviewers/fixers, MAQ-31). Unlike reviewer/fixer freezes the conflict
+// arm still lands needs-human (parkMergerConflict): the money path keeps its
+// human gate, and the conflicted queue entry + marker preserve the episode
+// for a hand-resolve or re-approve. The resolve arm (pending_approval) is
+// already at that gate: it retires the frozen leg, releases the lock and
+// leaves the task parked for a manual re-run.
 func mergerWatchdogPass(ctx context.Context, pool *pgxpool.Pool, idle, spawn time.Duration, sessionName string, killWindow func(session, windowID string) error, fan parkFanout) error {
 	mergers, err := scanLiveMergers(ctx, pool, liveMergersSQL+FreezeFilterSQL, []any{idle.Seconds(), spawn.Seconds()})
 	if err != nil {
@@ -835,6 +939,43 @@ func mergerWatchdogPass(ctx context.Context, pool *pgxpool.Pool, idle, spawn tim
 			fan.notify(ctx, pool, m.taskID, "The merge agent froze mid-conflict-resolution — parked until a human decides.")
 			killReviewerPane(sessionName, m.session, m.window, killWindow)
 		}
+	}
+	return mergerResolveWatchdogPass(ctx, pool, idle, spawn, sessionName, killWindow, fan)
+}
+
+// mergerResolveWatchdogPass retires a frozen resolve session. Resolve's
+// target is pending_approval (the human gate), so there is no further park:
+// release the merger lock and leave the task parked with a notify naming the
+// manual retry (re-run resolve) as the recovery path.
+func mergerResolveWatchdogPass(ctx context.Context, pool *pgxpool.Pool, idle, spawn time.Duration, sessionName string, killWindow func(session, windowID string) error, fan parkFanout) error {
+	rows, err := pool.Query(ctx, frozenResolveSessionsSQL, idle.Seconds(), spawn.Seconds())
+	if err != nil {
+		return err
+	}
+	var sessions []liveResolveSession
+	for rows.Next() {
+		var s liveResolveSession
+		if err := rows.Scan(&s.agentID, &s.session, &s.window, &s.taskID, &s.title); err != nil {
+			rows.Close()
+			return err
+		}
+		sessions = append(sessions, s)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, s := range sessions {
+		label := s.title
+		if label == "" {
+			label = TaskTitle(ctx, pool, s.taskID)
+		}
+		retireMerger(ctx, pool, s.agentID)
+		killReviewerPane(sessionName, s.session, s.window, killWindow)
+		notifyTaskf(ctx, pool, s.taskID, "🆘 Resolve session silent — %s: went silent (~%s with no activity) mid-resolution. The task stays parked; re-run the resolve command when you are ready.",
+			label, DurHuman(idle))
+		fan.notify(ctx, pool, s.taskID, fmt.Sprintf("The resolve session on %s froze — the task remains parked; re-run resolve to retry.", label))
+		log.Printf("pipeline: merger: watchdog retired stalled resolve session %s on %s — task stays pending_approval", s.agentID, s.taskID)
 	}
 	return nil
 }

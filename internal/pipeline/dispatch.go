@@ -331,8 +331,11 @@ func RunDispatch(ctx context.Context, pool *pgxpool.Pool, cfg DispatchConfig, sp
 		if err := mergerPassWith(ctx, pool, spawn, fan, cfg.SessionName, killWindow); err != nil {
 			log.Printf("pipeline: dispatch: merger spawn pass: %v", err)
 		}
-		if err := mergerVerdictPass(ctx, pool, cfg.SessionName, killWindow, fan); err != nil {
+		if err := mergerVerdictPass(ctx, pool, cfg.SessionName, killWindow, fan, cfg.Gh); err != nil {
 			log.Printf("pipeline: dispatch: merger verdict pass: %v", err)
+		}
+		if err := mergerResolveVerdictPass(ctx, pool, cfg.SessionName, killWindow, fan, cfg.Gh); err != nil {
+			log.Printf("pipeline: dispatch: resolve verdict pass: %v", err)
 		}
 		// MAQ-427: turn the monitor's fresh egress-loss signal into a leg
 		// transition before the freeze watchdog can burn the respawn budget.
