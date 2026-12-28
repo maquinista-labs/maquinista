@@ -1,4 +1,4 @@
-package maquinista
+package main
 
 import (
 	"testing"

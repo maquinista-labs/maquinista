@@ -127,12 +127,14 @@ func (p *PiRunner) EnvOverrides() map[string]string { return map[string]string{}
 // OpenCode).
 func (p *PiRunner) HasSessionHook() bool { return false }
 
-// MonitorProfile: PI-00 probe findings (pi v0.73.1, live observation).
-// The TUI draws '─' (U+2500) chrome separator lines like Claude plus a
-// bottom bar (cwd + context meter + "model • thinking"). No input-area
-// spinner was observed across idle/busy/compaction//login//tree panes,
-// and no interactive UI (permission/plan) screens were captured. The
-// profile therefore ships empty — nil runes/patterns make every helper
-// "never match", so pi panes flow through unparsed instead of being
-// misclassified (exactly how OpenCodeProfile started; see OC-06).
+// MonitorProfile: PI-00 probe findings (pi v0.73.1) plus the MAQ-515
+// approval-screen round. The TUI draws '─' (U+2500) chrome separator lines
+// like Claude plus a bottom bar (cwd + context meter + "model • thinking").
+// No input-area spinner was observed across idle/busy/compaction//login
+// //tree panes, so status extraction stays spinner-gated. Approvals are not
+// a built-in pi screen: extensions render them with ctx.ui.confirm/select,
+// producing a Yes/No selector. PiProfile models that selector (plus
+// extension confirms and OAuth login) so a waiting pane is surfaced; the
+// sandbox guest also disables extension discovery (runner profile
+// --no-extensions) as the YOLO posture. See monitor.PiProfile.
 func (p *PiRunner) MonitorProfile() monitor.MonitorProfile { return monitor.PiProfile() }
