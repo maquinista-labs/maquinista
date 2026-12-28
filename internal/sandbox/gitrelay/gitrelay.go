@@ -52,6 +52,10 @@
 //     (MAQ-496): a receive-pack POST is spooled to a temp file first so the
 //     relay can refuse a push touching .github/** BEFORE the upstream call;
 //     the same bytes are then forwarded, and every other method still streams.
+//     The spool is capped (maxReceivePackSpoolBytes) so a guest cannot fill
+//     the host's temp filesystem; an oversized push is refused with 413.
+//     Inspection fetches scope the host token to the upstream scheme+host, so
+//     a cross-host redirect cannot carry it outside the relay's redirect guard.
 //   - Guest pushes may not change .github/** (CI/workflow files). They are
 //     host/CI-managed and the host token has no GitHub workflow scope, so
 //     GitHub would reject the push anyway. The relay spools and diffs the

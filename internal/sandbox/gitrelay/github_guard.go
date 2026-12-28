@@ -27,12 +27,19 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 )
+
+// maxReceivePackSpoolBytes caps the host-side temp file a receive-pack is
+// spooled into before inspection. Legitimate pushes fit comfortably; an
+// unbounded spool would let a guest consume host disk. The limit is checked
+// before AND during the copy because chunked requests have no declared size.
+const maxReceivePackSpoolBytes int64 = 1 << 30 // 1 GiB
 
 // githubGuardError classifies a guard outcome: status 403 is the deliberate
 // .github refusal, other statuses are fail-closed inspection failures so an
@@ -58,6 +65,13 @@ func guardInspectError(format string, args ...any) error {
 	return &githubGuardError{status: 502, msg: "git relay: cannot verify push before upstream (fail closed): " + fmt.Sprintf(format, args...)}
 }
 
+func guardTooLarge(size int64) error {
+	return &githubGuardError{
+		status: http.StatusRequestEntityTooLarge,
+		msg:    fmt.Sprintf("git relay: receive-pack request is at least %d bytes; the guard spool cap is %d bytes", size, maxReceivePackSpoolBytes),
+	}
+}
+
 type receiveCommand struct {
 	old string
 	new string
@@ -80,11 +94,21 @@ func (r *Relay) guardReceivePack(req *http.Request, tok string) (func(), error) 
 		_ = os.Remove(name)
 	}
 
-	n, err := io.Copy(f, req.Body)
+	if req.ContentLength > maxReceivePackSpoolBytes {
+		_ = req.Body.Close()
+		cleanup()
+		return nil, guardTooLarge(req.ContentLength)
+	}
+
+	n, err := io.Copy(f, io.LimitReader(req.Body, maxReceivePackSpoolBytes+1))
 	_ = req.Body.Close()
 	if err != nil {
 		cleanup()
 		return nil, guardInspectError("spool receive-pack body: %v", err)
+	}
+	if n > maxReceivePackSpoolBytes {
+		cleanup()
+		return nil, guardTooLarge(n)
 	}
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		cleanup()
@@ -168,14 +192,17 @@ func (r *Relay) inspectReceivePack(ctx context.Context, spool *os.File, total, p
 		idxPath, err = r.indexIncomingPack(ctx, repoDir, spool, packOffset, packSize)
 		if err != nil {
 			// A thin delta base outside the old tip / shallow boundary:
-			// fetch the old commits by exact hash, then every advertised
-			// head at depth 1 (covers sibling task branches), and retry.
+			// fetch the old commits by exact hash WITH their history (a
+			// depth-1 fetch only deepens to the old tip, not the older
+			// blobs a rebase/force push may delta against), then every
+			// advertised head in full (covers sibling task branches) and
+			// retry. The full fetch is deliberately a retry-only cost.
 			for _, c := range cmds {
 				if !isZeroHash(c.old) {
-					fetchDepth(c.old)
+					_ = r.fetchGuardRef(ctx, repoDir, repoURL, tok, false, c.old)
 				}
 			}
-			_ = r.fetchGuardRef(ctx, repoDir, repoURL, tok, true, "+refs/heads/*:refs/remotes/guard/*")
+			_ = r.fetchGuardAllHeads(ctx, repoDir, repoURL, tok)
 			idxPath, err = r.indexIncomingPack(ctx, repoDir, spool, packOffset, packSize)
 			if err != nil {
 				return guardInspectError("index incoming pack: %v", err)
@@ -378,23 +405,60 @@ func resolveGuardCommit(ctx context.Context, repoDir, rev string) (string, error
 }
 
 // fetchGuardRef fetches one ref/oid into the inspection repo with the host
-// token. Depth 1 is enough for a diff base; the index-pass retry broadens the
-// base set when a thin delta points elsewhere.
+// token. Depth 1 gives a cheap diff base; the index-pass retry re-fetches
+// with depth=false (full history) when a thin delta points at an older object.
 func (r *Relay) fetchGuardRef(ctx context.Context, repoDir, repoURL, tok string, depth bool, ref string) error {
-	args := []string{"-c", "credential.helper=", "fetch", "--no-tags", "--quiet"}
+	args := []string{"fetch", "--no-tags", "--quiet"}
 	if depth {
 		args = append(args, "--depth=1")
 	}
 	args = append(args, repoURL, ref)
+	return r.guardFetch(ctx, repoDir, repoURL, tok, args...)
+}
+
+// fetchGuardAllHeads fetches every advertised head into the inspection repo.
+// It must be a FULL fetch: a plain fetch into an already-shallow repo keeps the
+// shallow boundary, so an older thin-pack base stays absent. --unshallow is
+// only valid while the inspection repo is shallow.
+func (r *Relay) fetchGuardAllHeads(ctx context.Context, repoDir, repoURL, tok string) error {
+	args := []string{"fetch", "--no-tags", "--quiet"}
+	if _, err := os.Stat(filepath.Join(repoDir, "shallow")); err == nil {
+		args = append(args, "--unshallow")
+	}
+	args = append(args, repoURL, "+refs/heads/*:refs/remotes/guard/*")
+	return r.guardFetch(ctx, repoDir, repoURL, tok, args...)
+}
+
+// guardFetch runs a fetch with the host token scoped to the upstream URL's
+// scheme+host. A bare http.extraHeader applies to EVERY request git makes,
+// including a cross-host redirect; URL-scoped config keeps the token on the
+// upstream host (same-host repo renames still get it) and matches the relay's
+// own same-host redirect guard.
+func (r *Relay) guardFetch(ctx context.Context, repoDir, repoURL, tok string, args ...string) error {
+	key, err := guardAuthHeaderKey(repoURL)
+	if err != nil {
+		return err
+	}
+	args = append([]string{"-c", "credential.helper="}, args...)
 	// The token goes through environment config, not argv: a failed fetch
 	// must never put the host credential into a process listing or log line.
 	env := []string{
 		"GIT_CONFIG_COUNT=1",
-		"GIT_CONFIG_KEY_0=http.extraHeader",
+		"GIT_CONFIG_KEY_0=" + key,
 		"GIT_CONFIG_VALUE_0=Authorization: " + tok,
 	}
-	_, err := guardGitWithEnv(ctx, repoDir, nil, env, args...)
+	_, err = guardGitWithEnv(ctx, repoDir, nil, env, args...)
 	return err
+}
+
+// guardAuthHeaderKey scopes the Authorization extraHeader to the upstream
+// scheme+host so redirects to another host never receive the host token.
+func guardAuthHeaderKey(repoURL string) (string, error) {
+	u, err := url.Parse(repoURL)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "", fmt.Errorf("invalid upstream URL %q for guard fetch", repoURL)
+	}
+	return "http." + u.Scheme + "://" + u.Host + ".extraHeader", nil
 }
 
 // guardRepoURL maps the guest's receive-pack path to the upstream repo URL for
@@ -526,7 +590,12 @@ func parseReceivePack(f *os.File) (cmds []receiveCommand, shallow []string, pack
 			continue
 		}
 	}
-	return cmds, shallow, consumed - int64(br.Buffered()), nil
+	// br may have read ahead into its buffer, but `consumed` counts bytes
+	// already DELIVERED to the parser. The first unread request byte (the
+	// `PACK` signature, or EOF when the push has no pack) is therefore at
+	// file offset `consumed`; subtracting br.Buffered() would point into the
+	// command section and make index-pack reject every push.
+	return cmds, shallow, consumed, nil
 }
 
 // isReceivePackRequest identifies a push (not a fetch/clone) on the smart-
