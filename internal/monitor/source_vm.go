@@ -20,8 +20,8 @@ import (
 // transcriptMirror). This source discovers those mirrors and parses them
 // in the runner's own format: the mirror is byte-identical to the guest's
 // session file, so claude-format mirrors reuse the claude parser and
-// pi-format mirrors (sniffed from the pi session header) reuse parsePiLine
-// — exactly what PiSource reads on the host (P4-7: pi + z.ai is the
+// pi-format mirrors (sniffed from the pi session header) reuse the pi
+// parser — exactly what PiSource reads on the host (P4-7: pi + z.ai is the
 // default sandbox runner).
 //
 // It is purely additive: the tmux path keeps its own sources (claude / pi /
@@ -166,25 +166,26 @@ func (v *VMSource) readMirror(session ActiveSession, path string, offset int64, 
 	var bytesRead int64
 	var lastLineLen int
 	var lastLineParsed bool
+	var lastLineEntryStart int
 	for scanner.Scan() {
 		line := scanner.Bytes()
 		lastLineLen = len(line)
 		lineStart := offset + bytesRead
 		bytesRead += int64(len(line)) + 1
 		if pi {
-			// pi format: parsePiLine yields the conversation entries
-			// directly (the same parser PiSource uses on the host);
-			// session-header and metadata lines parse to nil and are
-			// skipped.
-			if pe := parsePiLine(line); pe != nil {
-				if pe.MessageID == "" {
-					pe.MessageID = fmt.Sprintf("%s@%d", filepath.Base(path), lineStart)
+			// pi format: parsePiLineEntries yields every conversation
+			// entry on the line (the same parser PiSource uses on the
+			// host); session-header and metadata lines parse to nil and
+			// are skipped.
+			lastLineEntryStart = len(entries)
+			parsed := parsePiLineEntries(line)
+			for i := range parsed {
+				if parsed[i].MessageID == "" {
+					parsed[i].MessageID = fmt.Sprintf("%s@%d", filepath.Base(path), lineStart)
 				}
-				entries = append(entries, *pe)
-				lastLineParsed = true
-			} else {
-				lastLineParsed = false
 			}
+			entries = append(entries, parsed...)
+			lastLineParsed = len(parsed) > 0
 			continue
 		}
 		lastLineParsed = false
@@ -214,10 +215,11 @@ func (v *VMSource) readMirror(session ActiveSession, path string, offset int64, 
 		// flushed), drop that entry too: it is re-read on the next poll.
 		if bytesRead > 0 && !endsWithNewline(f, newOffset) && lastLineLen > 0 {
 			newOffset -= int64(lastLineLen) + 1
-			if lastLineParsed && len(entries) > 0 {
-				entries = entries[:len(entries)-1]
+			if lastLineParsed {
+				entries = entries[:lastLineEntryStart]
 			}
 		}
+		entries = pairPiToolResults(entries, v.pendingTools)
 		if trackPending {
 			v.pending[session.Key] = vmPendingRead{path: path, offset: newOffset}
 		}
