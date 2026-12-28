@@ -19,7 +19,7 @@
 TB-01 (schema + invariants)
  ├── TB-02 (native provider core)
  │    ├── TB-03 (optional capabilities)
- │    │    ├── TB-04 (factory/config/wiring)
+ │    │    ├── TB-04 (factory/config/wiring)   [also blocked by TB-02]
  │    │    └── TB-06 (gateway API + Tasks surface)
  │    └── TB-05 (ownership guard + operator verbs)
  │         └── TB-06 (write verbs)
@@ -39,6 +39,7 @@ TB-04 + TB-06 + TB-09 ──> TB-10 (soak, arch docs, Linear demotion)
 | TB-01 | TB-05 |
 | TB-01 | TB-07 |
 | TB-02 | TB-03 |
+| TB-02 | TB-04 |
 | TB-02 | TB-05 |
 | TB-03 | TB-04 |
 | TB-03 | TB-06 |
