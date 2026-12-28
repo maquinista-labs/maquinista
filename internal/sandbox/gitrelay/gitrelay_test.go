@@ -174,6 +174,11 @@ func (a *fakePRCommentsAPI) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	a.requests++
 	if r.Method == http.MethodPost {
+		if !strings.Contains(string(body), `"body"`) {
+			a.mu.Unlock()
+			http.Error(w, "fake API: POST body is missing its body field", http.StatusBadRequest)
+			return
+		}
 		a.postedBodies = append(a.postedBodies, string(body))
 	}
 	a.mu.Unlock()
@@ -500,6 +505,9 @@ func TestRelayPRCommentsAPI(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("POST PR comment status %d, want 200: %q", resp.StatusCode, postBody)
+	}
+	if !strings.Contains(string(postBody), `"body":"created"`) {
+		t.Fatalf("POST PR comment body = %q, want the created comment JSON", postBody)
 	}
 	api.mu.Lock()
 	if len(api.postedBodies) != 1 || api.postedBodies[0] != payload {
