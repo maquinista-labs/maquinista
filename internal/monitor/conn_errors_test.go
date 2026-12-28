@@ -310,3 +310,69 @@ func TestDetectAgentErrors_NonConnectionUsesLLMErrorCause(t *testing.T) {
 		t.Fatalf("new run after recovery did not fire: %s", out)
 	}
 }
+
+// TestDetectAgentErrors_SurfacesTurnErrorBubbleWithoutOutbox pins MAQ-517:
+// a single terminal error (even a connection error below the N-consecutive
+// pipeline threshold) emits a dashboard bubble naming the error, while the
+// agent_outbox stays untouched so the watchdog contract is unchanged.
+func TestDetectAgentErrors_SurfacesTurnErrorBubbleWithoutOutbox(t *testing.T) {
+	pool := migratedPool(t)
+	seedTurnEndTask(t, pool, "task-bubble-1")
+	seedTurnEndAgent(t, pool, "fix-bubble-1", "@bubble1", "fixer", "task-bubble-1", "running")
+
+	outbox := NewOutboxSink(pool, nil)
+	tool := NewToolEventSink(pool)
+	sink := NewMultiSink()
+	sink.Add(outbox)
+	sink.Add(tool)
+	m := newTurnEndMonitor(pool)
+	m.sink = sink
+
+	done := make(chan []map[string]any, 1)
+	go func() { done <- collectNotifications(t, tool, 1, 5*time.Second) }()
+	time.Sleep(50 * time.Millisecond) // let LISTEN attach before the notify
+
+	sess := ActiveSession{Key: "vm:fix-bubble-1", WindowID: "@bubble1"}
+	message := "Connection reset by peer"
+	src := stubAgentErrorSource{
+		count: 1, lastID: "e-bubble-1", at: time.Now().Add(-10 * time.Millisecond),
+		message: message, allConnection: true,
+	}
+	out := captureLog(t, func() { m.detectAgentErrors(src, sess) })
+	for _, want := range []string{"turn-error bubble", "agent=fix-bubble-1", "e-bubble-1", message} {
+		if !strings.Contains(out, want) {
+			t.Errorf("bubble log missing %q; got: %s", want, out)
+		}
+	}
+
+	notifs := <-done
+	if len(notifs) != 1 {
+		t.Fatalf("got %d notifications, want 1 turn-error bubble", len(notifs))
+	}
+	if notifs[0]["type"] != "turn_error" {
+		t.Errorf("type = %v, want turn_error", notifs[0]["type"])
+	}
+	if got, _ := notifs[0]["message"].(string); !strings.Contains(got, message) {
+		t.Errorf("bubble message = %q, want it to contain %q", got, message)
+	}
+	if notifs[0]["agent_id"] != "fix-bubble-1" {
+		t.Errorf("agent_id = %v, want fix-bubble-1", notifs[0]["agent_id"])
+	}
+
+	// The event reached OutboxSink too, but its formatter drops turn errors.
+	m.sink.FlushSession(sess.WindowID)
+	var targetOutbox int
+	if err := pool.QueryRow(context.Background(), `
+		SELECT count(*) FROM agent_outbox WHERE agent_id='fix-bubble-1'`).Scan(&targetOutbox); err != nil {
+		t.Fatalf("count outbox: %v", err)
+	}
+	if targetOutbox != 0 {
+		t.Fatalf("agent_outbox rows = %d, want 0 (watchdog semantics unchanged)", targetOutbox)
+	}
+
+	// Same error entry on the next poll is deduped: no duplicate bubble.
+	out = captureLog(t, func() { m.detectAgentErrors(src, sess) })
+	if strings.Contains(out, "turn-error bubble") {
+		t.Fatalf("duplicate bubble for the same error entry: %s", out)
+	}
+}

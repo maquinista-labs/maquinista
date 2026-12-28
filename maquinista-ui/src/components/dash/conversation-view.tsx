@@ -7,9 +7,14 @@ import remarkGfm from "remark-gfm";
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 
 import { cn } from "@/lib/utils";
-import { useAgentLive, useAgentStatus, formatElapsed } from "@/lib/use-agent-live";
+import {
+  useAgentLive,
+  useAgentStatus,
+  useAgentTurnErrors,
+  formatElapsed,
+} from "@/lib/use-agent-live";
 import { useDashStreamStatus } from "@/lib/sse";
-import type { LiveToolCall } from "@/lib/use-agent-live";
+import type { LiveToolCall, LiveTurnError } from "@/lib/use-agent-live";
 import type { ConversationItem } from "@/lib/types";
 import type { SystemPromptEnvelope } from "@/lib/system-prompt";
 import { decodeSystemPromptEnvelope } from "@/lib/system-prompt";
@@ -311,6 +316,8 @@ export function ConversationView(props: Props) {
 
   // Live tool events from SSE — appended inline below historical items.
   const liveEvents = useAgentLive(liveAgentId ?? "");
+  // MAQ-517: dashboard-only turn-error bubbles (never in agent_outbox).
+  const liveTurnErrors = useAgentTurnErrors(liveAgentId ?? "");
   // Terminal spinner status — shown as a "thinking" indicator between tool calls.
   const agentStatus = useAgentStatus(liveAgentId ?? "");
 
@@ -352,7 +359,7 @@ export function ConversationView(props: Props) {
       }
     });
     return () => cancelAnimationFrame(raf);
-  }, [q.data, liveEvents.length, reduceMotion]);
+  }, [q.data, liveEvents.length, liveTurnErrors.length, reduceMotion]);
 
   if (q.isLoading) {
     return (
@@ -376,7 +383,8 @@ export function ConversationView(props: Props) {
   }
   const items = q.data?.items ?? [];
 
-  const isEmpty = items.length === 0 && liveEvents.length === 0;
+  const isEmpty =
+    items.length === 0 && liveEvents.length === 0 && liveTurnErrors.length === 0;
   if (isEmpty) {
     return (
       <p
@@ -391,9 +399,10 @@ export function ConversationView(props: Props) {
   // Build a unified timeline: DB inbox/outbox items + live SSE tool events,
   // sorted chronologically so tool calls appear between the messages they
   // belong to rather than piling up at the bottom.
-  type DbEntry  = { kind: "db";   item: ConversationItem; at: number };
-  type ToolEntry = { kind: "tool"; call: LiveToolCall;      at: number };
-  type Entry = DbEntry | ToolEntry;
+  type DbEntry    = { kind: "db";    item: ConversationItem; at: number };
+  type ToolEntry  = { kind: "tool";  call: LiveToolCall;      at: number };
+  type ErrorEntry = { kind: "error"; err: LiveTurnError;      at: number };
+  type Entry = DbEntry | ToolEntry | ErrorEntry;
 
   const timeline: Entry[] = [
     ...items.map((item): DbEntry => ({
@@ -405,6 +414,11 @@ export function ConversationView(props: Props) {
       kind: "tool",
       call,
       at: call.startedAt.getTime(),
+    })),
+    ...liveTurnErrors.map((err): ErrorEntry => ({
+      kind: "error",
+      err,
+      at: err.at.getTime(),
     })),
   ].sort((a, b) => a.at - b.at);
 
@@ -500,6 +514,38 @@ export function ConversationView(props: Props) {
                   <time className="mt-1 block text-[10px] text-muted-foreground text-left">
                     {new Date(it.at).toLocaleTimeString()}
                   </time>
+                </div>
+              </motion.div>
+            );
+          }
+
+          if (entry.kind === "error") {
+            // MAQ-517 dashboard-only system bubble: a terminal error turn
+            // end, emitted from the transcript tail and never persisted to
+            // agent_outbox (watchdog liveness is untouched).
+            return (
+              <motion.div
+                key={`turn-error-${entry.err.id}`}
+                data-testid={`conv-turn-error-${entry.err.id}`}
+                className="flex w-full justify-start"
+                initial={reduceMotion ? false : { opacity: 0, y: 10, scale: 0.97 }}
+                animate={reduceMotion ? undefined : { opacity: 1, y: 0, scale: 1 }}
+                exit={reduceMotion ? undefined : { opacity: 0, scale: 0.95, y: -4 }}
+                transition={reduceMotion ? { duration: 0 } : { type: "spring", stiffness: 380, damping: 30 }}
+              >
+                <div className="flex max-w-[80%] items-start gap-2 rounded-2xl border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-foreground">
+                  <span className="shrink-0 text-base leading-none">⚠️</span>
+                  <div>
+                    <p className="font-medium text-destructive">
+                      Turn ended with error
+                    </p>
+                    <p className="mt-0.5 whitespace-pre-wrap break-words text-xs">
+                      {entry.err.message}
+                    </p>
+                    <time className="mt-1 block text-[10px] text-muted-foreground">
+                      {entry.err.at.toLocaleTimeString()}
+                    </time>
+                  </div>
                 </div>
               </motion.div>
             );

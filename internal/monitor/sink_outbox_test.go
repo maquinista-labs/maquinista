@@ -188,3 +188,16 @@ func TestOutboxSink_SkipsUnknownAgent(t *testing.T) {
 		t.Errorf("rows=%d, want 0 for unknown agent", count)
 	}
 }
+
+// TestOutboxTextForEvent_TurnErrorIsDashboardOnly pins the MAQ-517 contract:
+// the terminal-error system bubble is dashboard transport, never persistent
+// chat history. Empty text means no outbox row and no watchdog liveness.
+func TestOutboxTextForEvent_TurnErrorIsDashboardOnly(t *testing.T) {
+	if got := outboxTextForEvent(AgentEvent{
+		Kind: AgentEventTurnError,
+		Role: "assistant",
+		Text: "429 Rate limit exceeded",
+	}); got != "" {
+		t.Fatalf("outboxTextForEvent(turn_error) = %q, want empty (dashboard-only)", got)
+	}
+}

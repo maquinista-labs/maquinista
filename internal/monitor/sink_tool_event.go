@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log"
+	"strings"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -19,7 +20,7 @@ func (s *ToolEventSink) Handle(e AgentEvent) {
 	if e.ChatID != 0 {
 		return
 	}
-	if s.pool == nil || e.AgentID == "" || e.ToolUseID == "" {
+	if s.pool == nil || e.AgentID == "" {
 		return
 	}
 	if e.IsStale {
@@ -38,7 +39,17 @@ func (s *ToolEventSink) Handle(e AgentEvent) {
 		return
 	}
 
+	if e.Kind != AgentEventTurnError && e.ToolUseID == "" {
+		return
+	}
+
 	switch e.Kind {
+	case AgentEventTurnError:
+		// MAQ-517: dashboard-only system bubble; conversation rendering
+		// listens for this type on the same tool_event transport channel.
+		if strings.TrimSpace(e.Text) != "" {
+			s.notifyTurnError(ctx, agentID, e.MessageID, e.Text)
+		}
 	case AgentEventToolPaired:
 		// Both tool_use + tool_result seen in the same poll cycle (already completed).
 		// Only emit tool_result (with tool_input included) so the frontend can either
@@ -50,6 +61,23 @@ func (s *ToolEventSink) Handle(e AgentEvent) {
 		s.notify(ctx, agentID, "tool_use", e.ToolName, e.ToolUseID, e.ToolInput, "", false)
 	case AgentEventToolResult:
 		s.notify(ctx, agentID, "tool_result", e.ToolName, e.ToolUseID, "", e.Text, e.IsError)
+	}
+}
+
+func (s *ToolEventSink) notifyTurnError(ctx context.Context, agentID, entryID, message string) {
+	if len(message) > 500 {
+		message = message[:500] + "…"
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"agent_id": agentID,
+		"type":     "turn_error",
+		"entry_id": entryID,
+		"message":  message,
+		"text":     message,
+		"is_error": true,
+	})
+	if _, err := s.pool.Exec(ctx, "SELECT pg_notify($1, $2)", "tool_event", string(payload)); err != nil {
+		log.Printf("tool_event sink: pg_notify turn_error: %v", err)
 	}
 }
 

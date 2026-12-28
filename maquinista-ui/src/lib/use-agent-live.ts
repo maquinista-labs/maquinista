@@ -16,9 +16,20 @@ export type LiveToolCall = {
   elapsedMs?: number;
 };
 
+// LiveTurnError is a dashboard-only system bubble emitted when a leg ends a
+// turn on a terminal runner/API error (MAQ-517). It is transport-only: the
+// monitor never writes these to agent_outbox, so they do not affect the
+// watchdog.
+export type LiveTurnError = {
+  id: string;          // transcript error entry id (dedup key)
+  message: string;
+  at: Date;
+};
+
 // useAgentLive subscribes to tool_event DOM events and returns a merged
 // list of tool calls. tool_use creates a new "running" entry; the paired
-// tool_result updates it in-place to "done"/"error".
+// tool_result updates it in-place to "done"/"error". turn_error events are
+// handled by useAgentTurnErrors.
 export function useAgentLive(agentId: string): LiveToolCall[] {
   const [calls, setCalls] = useState<LiveToolCall[]>([]);
 
@@ -34,22 +45,23 @@ export function useAgentLive(agentId: string): LiveToolCall[] {
 
       if (detail.type === "tool_use") {
         const call: LiveToolCall = {
-          id: detail.tool_use_id,
-          toolName: detail.tool_name,
+          id: detail.tool_use_id ?? "",
+          toolName: detail.tool_name ?? "tool",
           toolInput: detail.tool_input,
           status: "running",
           startedAt: new Date(),
         };
         setCalls((prev) => [...prev, call]);
-      } else {
+      } else if (detail.type === "tool_result") {
         // tool_result — find and update the matching tool_use, or create a done
         // entry directly if no prior tool_use exists (same-cycle paired event).
+        const id = detail.tool_use_id ?? "";
         const endedAt = new Date();
         setCalls((prev) => {
-          const existing = prev.find((c) => c.id === detail.tool_use_id);
+          const existing = prev.find((c) => c.id === id);
           if (existing) {
             return prev.map((c) =>
-              c.id === detail.tool_use_id
+              c.id === id
                 ? {
                     ...c,
                     status: detail.is_error ? ("error" as const) : ("done" as const),
@@ -62,8 +74,8 @@ export function useAgentLive(agentId: string): LiveToolCall[] {
           }
           // No prior tool_use entry — create a done entry directly.
           const done: LiveToolCall = {
-            id: detail.tool_use_id,
-            toolName: detail.tool_name,
+            id,
+            toolName: detail.tool_name ?? "tool",
             toolInput: detail.tool_input,
             status: detail.is_error ? "error" : "done",
             result: detail.text,
@@ -107,6 +119,33 @@ export function useAgentLive(agentId: string): LiveToolCall[] {
   }, [calls]);
 
   return calls;
+}
+
+// useAgentTurnErrors subscribes to the turn_error tool_event kind and returns
+// the dashboard-only terminal-error bubbles for one agent (MAQ-517).
+export function useAgentTurnErrors(agentId: string): LiveTurnError[] {
+  const [errors, setErrors] = useState<LiveTurnError[]>([]);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || !agentId) return;
+
+    const handler = (e: Event) => {
+      const detail = (e as CustomEvent<ToolEventPayload>).detail;
+      if (detail.agent_id !== agentId || detail.type !== "turn_error") return;
+      const message = detail.message ?? detail.text ?? "terminal error";
+      const id = detail.entry_id ?? `${Date.now()}`;
+      setErrors((prev) =>
+        prev.some((err) => err.id === id)
+          ? prev
+          : [...prev, { id, message, at: new Date() }],
+      );
+    };
+
+    window.addEventListener("maq:tool_event", handler);
+    return () => window.removeEventListener("maq:tool_event", handler);
+  }, [agentId]);
+
+  return errors;
 }
 
 // useAgentStatus subscribes to agent_status CustomEvents and returns the current

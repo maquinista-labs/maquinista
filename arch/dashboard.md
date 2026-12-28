@@ -294,4 +294,7 @@ preserved:
   budget (MAQ-520).
 - **Ephemeral:** `tool_event` / `agent_status` stay direct NOTIFY frames and
   are re-dispatched as DOM `CustomEvent`s; nothing is read back on the receive
-  side.
+  side. `tool_event` also carries the MAQ-517 `turn_error` system bubble: the
+  monitor's transcript-tail error detector emits it for a single terminal
+  error turn end, so the Chat tab names the failure without writing
+  `agent_outbox` (the watchdog liveness log stays untouched).
