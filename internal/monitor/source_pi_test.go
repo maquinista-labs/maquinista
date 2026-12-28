@@ -207,13 +207,43 @@ func TestPiSource_OffsetIncremental(t *testing.T) {
 
 // --- PiProfile (C11, C12) ---
 
-func TestPiProfile_Empty(t *testing.T) {
+func TestPiProfile_ModelsApproval(t *testing.T) {
 	prof := PiProfile()
 	if prof.SeparatorRunes != nil {
-		t.Errorf("SeparatorRunes = %v, want nil", prof.SeparatorRunes)
+		t.Errorf("SeparatorRunes = %v, want nil (dialog borders share the rune; keep chrome unstripped)", prof.SeparatorRunes)
 	}
-	if prof.UIPatterns != nil {
-		t.Errorf("UIPatterns = %v, want nil", prof.UIPatterns)
+	if len(prof.UIPatterns) == 0 {
+		t.Fatal("UIPatterns empty; pi approval prompt must be modeled (MAQ-515)")
+	}
+	found := false
+	for _, pat := range prof.UIPatterns {
+		if pat.Name == "PiApproval" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("PiProfile missing PiApproval pattern: %+v", prof.UIPatterns)
+	}
+}
+
+func TestPiProfile_ApprovalPane(t *testing.T) {
+	pane, err := os.ReadFile(filepath.Join("testdata", "pi", "pane_approval.txt"))
+	if err != nil {
+		t.Fatalf("fixture: %v", err)
+	}
+	prof := PiProfile()
+	if !IsInteractiveUIFor(string(pane), prof) {
+		t.Fatal("pi approval fixture was not detected as interactive UI")
+	}
+	ui, ok := ExtractInteractiveContentFor(string(pane), prof)
+	if !ok {
+		t.Fatal("pi approval fixture did not extract interactive content")
+	}
+	if ui.Name != "PiApproval" {
+		t.Errorf("ui.Name = %q, want PiApproval", ui.Name)
+	}
+	if !strings.Contains(ui.Content, "Allow?") {
+		t.Errorf("extracted content missing approval prompt: %q", ui.Content)
 	}
 }
 

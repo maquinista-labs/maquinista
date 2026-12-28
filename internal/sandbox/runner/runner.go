@@ -63,8 +63,22 @@ var profiles = map[string]Profile{
 		// host-side (rule credential_ref ZAI / OPENROUTER →
 		// MAQUINISTA_EGRESS_CRED_*), so no real key ever enters the VM.
 		// Spawn merges Env into the guest env caller-wins.
-		Name:           "pi",
-		Binary:         "pi",
+		//
+		// MAQ-515 approval policy (the YOLO posture, matching claude's
+		// --dangerously-skip-permissions): pi has no built-in approval
+		// prompt/flag — its TUI approvals come from extensions via
+		// ctx.ui.confirm/select, and an unanswered one wedges the leg until
+		// the watchdog freezes it. --no-extensions disables extension
+		// discovery (including any repo .pi/settings.json packages), so no
+		// approval gate can block the guest. The one extension we still
+		// need, MAQ-495's read-discipline, is loaded explicitly; explicit
+		// -e paths work with --no-extensions (verified pi 0.73.1 --help).
+		Name:   "pi",
+		Binary: "pi",
+		Args: []string{
+			"--no-extensions",
+			"--extension", "/root/.pi/agent/extensions/read-discipline.ts",
+		},
 		Env: map[string]string{
 			"ZAI_API_KEY":        "sandbox-egress-placeholder",
 			"OPENROUTER_API_KEY": "sandbox-egress-placeholder",

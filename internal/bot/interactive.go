@@ -45,7 +45,14 @@ func (b *Bot) handleInteractiveUI(chatID int64, threadID int, userID int64, wind
 		return
 	}
 
-	ui, ok := monitor.ExtractInteractiveContent(paneText)
+	// Pick the pane profile from the window's source (VM sources sniff the
+	// agent's mirror format); otherwise a pi approval dialog detected by
+	// IsInteractiveUI would fail to extract here and no card would post.
+	profile := monitor.ClaudeProfile()
+	if src, err := monitor.GetSource(b.state.GetWindowRunner(windowID)); err == nil {
+		profile = monitor.ProfileForWindow(src, windowID)
+	}
+	ui, ok := monitor.ExtractInteractiveContentFor(paneText, profile)
 	if !ok {
 		return
 	}

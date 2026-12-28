@@ -142,3 +142,55 @@ func TestVMSource_PIMidAppendHoldback(t *testing.T) {
 		t.Errorf("entry text = %+v", entries2[0])
 	}
 }
+
+// TestVMSource_PIApprovalProfile: a pi-format mirror selects PiProfile for
+// pane parsing, so an extension approval prompt is detected even though it
+// matches none of claude's patterns (MAQ-515).
+func TestVMSource_PIApprovalProfile(t *testing.T) {
+	dir := t.TempDir()
+	header := `{"type":"session","version":3,"id":"s1","timestamp":"t","cwd":"/work"}`
+	writeMirror(t, dir, "g-pi", []string{header}, true)
+
+	pane, err := os.ReadFile(filepath.Join("testdata", "pi", "pane_approval.txt"))
+	if err != nil {
+		t.Fatalf("approval fixture: %v", err)
+	}
+	vms := NewVMSource(dir, state.NewMonitorState())
+
+	if IsInteractiveUIFor(string(pane), ClaudeProfile()) {
+		t.Fatal("fixture unexpectedly matches ClaudeProfile; profile-selection test is not meaningful")
+	}
+	if !vms.IsInteractiveUI(string(pane)) {
+		t.Fatal("VMSource.IsInteractiveUI missed pi approval after sniffing a pi mirror")
+	}
+	prof := vms.MonitorProfileForWindow("g-pi")
+	if !IsInteractiveUIFor(string(pane), prof) {
+		t.Fatal("MonitorProfileForWindow(pi) did not use PiProfile")
+	}
+	ui, ok := ExtractInteractiveContentFor(string(pane), prof)
+	if !ok || ui.Name != "PiApproval" {
+		t.Fatalf("extracted = %+v, %v; want PiApproval", ui, ok)
+	}
+}
+
+// TestVMSource_ClaudeMirrorKeepsClaudeProfile: a claude-format mirror must
+// not inherit pi's approval patterns just because the VM source handles pi
+// too.
+func TestVMSource_ClaudeMirrorKeepsClaudeProfile(t *testing.T) {
+	dir := t.TempDir()
+	writeMirror(t, dir, "g-claude", []string{
+		`{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}`,
+	}, true)
+
+	pane, err := os.ReadFile(filepath.Join("testdata", "pi", "pane_approval.txt"))
+	if err != nil {
+		t.Fatalf("approval fixture: %v", err)
+	}
+	vms := NewVMSource(dir, state.NewMonitorState())
+	if vms.IsInteractiveUI(string(pane)) {
+		t.Fatal("VMSource applied pi approval patterns to a claude mirror")
+	}
+	if prof := vms.MonitorProfileForWindow("g-claude"); len(prof.UIPatterns) != len(ClaudeProfile().UIPatterns) {
+		t.Fatalf("claude window got non-claude profile: %+v", prof)
+	}
+}

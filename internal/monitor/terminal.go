@@ -66,22 +66,67 @@ func OpenCodeProfile() MonitorProfile {
 
 // PiProfile returns the pi coding agent's TUI parsing parameters
 // (badlogic/pi-mono, observed live v0.73.1; PI-00 in
-// plans/active/pi-integration.md).
+// plans/active/pi-integration.md; approval-screen round MAQ-515).
 //
 // Observed layout: the TUI draws '─' (U+2500) chrome separator lines like
 // Claude, plus a bottom bar with cwd, a context meter and
 // "model • thinking". No input-area spinner was observed across idle,
-// busy, compaction, /login and /tree panes, and no interactive UI
-// (permission/plan) screens were captured. The profile therefore ships
-// empty — nil runes/patterns make every helper "never match", so pi panes
-// flow through unparsed instead of being misclassified (mirrors how
-// OpenCodeProfile started under OC-06).
+// busy, compaction, /login and /tree panes. We deliberately do not key
+// chrome parsing on those separators yet: pi's dialog borders are the same
+// rune, and stripping from the topmost separator can cut into an open
+// dialog. Status extraction stays spinner-gated (empty SpinnerChars), so
+// nothing here matches on idle panes.
+//
+// Interactive screens (PI-00 round 2): pi itself has no built-in
+// permission popup — approvals come from extensions calling
+// ctx.ui.confirm/select. Those render as a bordered selector: the prompt
+// (e.g. permission-gate's "⚠️ Dangerous command: ... Allow?"), the
+// Yes/No options, and a key-hint line ("↑↓ navigate  enter select  esc
+// cancel"). PiProfile models that approval dialog plus the OAuth
+// login/input dialog so a wedged pi pane is surfaced instead of silently
+// freezing. The VM guest additionally runs with extension discovery
+// disabled (internal/sandbox/runner pi profile — the YOLO posture), so
+// the detection is a safety net rather than the only mitigation.
 func PiProfile() MonitorProfile {
 	return MonitorProfile{
 		SpinnerChars:    "",
 		SeparatorRunes:  nil,
 		MinSeparatorLen: 0,
-		UIPatterns:      nil,
+		UIPatterns: []UIPattern{
+			{
+				// Extension approval gates (permission-gate.ts and friends)
+				// use a Yes/No selector. Keep the approval-word top markers
+				// narrow so normal transcript text cannot match; accept both
+				// the key-hint footer and bare Yes/No dialogs as the bottom.
+				Name: "PiApproval",
+				TopMarkers: []string{
+					"Allow?",
+					"Dangerous command",
+					"Do you want to proceed?",
+					"Do you want to allow",
+					"Approve this",
+					"Permission required",
+				},
+				BotMarkers: []string{"navigate", "select", "cancel", "Yes", "No"},
+			},
+			{
+				// Extension confirm dialogs ("Clear session?", "Switch
+				// session?") have the same selector chrome but no approval
+				// wording. They also wedge a leg, so they count as
+				// interactive waits.
+				Name:       "PiExtensionConfirm",
+				TopMarkers: []string{"Confirm?", "Are you sure?", "Clear session?", "Switch session?", "Fork from entry"},
+				BotMarkers: []string{"navigate", "select", "cancel", "Yes", "No"},
+			},
+			{
+				// OAuth/API-key login dialog: "Login to <provider>" plus a
+				// cancel/close or submit hint. A VM leg waiting here has no
+				// way to complete without the operator.
+				Name:       "PiLogin",
+				TopMarkers: []string{"Login to "},
+				BotMarkers: []string{"navigate", "to cancel", "to close", "to submit"},
+			},
+		},
 	}
 }
 

@@ -988,6 +988,10 @@ func piTextContent(content []piContent) string {
 	return ""
 }
 
+// MonitorProfile lets the bot resolve pi panes through the shared
+// profile-aware status/interactive path instead of hardcoded claude defaults.
+func (p *PiSource) MonitorProfile() MonitorProfile { return PiProfile() }
+
 func (p *PiSource) ExtractStatusLine(paneText string) (string, bool) {
 	return ExtractStatusLineFor(paneText, PiProfile())
 }
