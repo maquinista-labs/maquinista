@@ -32,6 +32,16 @@ const (
 	proofContractGateCmd = "named PROOF protocol"
 )
 
+// builderProofRole reports whether a role's completion summary carries the
+// named PROOF contract. Only implementor/worker/fixer legs are prompted for
+// it (their souls and round prompts name the protocol); healers, reviewers
+// and mergers have separate contracts and must never be rejected for a
+// missing builder PROOF line. Shared with the reviewer prompt so that gate
+// matches the merge-boundary gate exactly.
+func builderProofRole(role string) bool {
+	return role == WorkerRole || role == "worker" || role == fixerRole
+}
+
 // guestWorkerProof loads the newest worker result for a task and reports
 // whether it came from a sandbox leg. A missing result/agent row is not an
 // error: legacy/host tasks simply have no text proof to enforce.
@@ -51,7 +61,7 @@ func guestWorkerProof(ctx context.Context, pool *pgxpool.Pool, taskID string) (r
 	if err != nil {
 		return "", "", false, fmt.Errorf("proof contract: load newest worker result: %w", err)
 	}
-	sandbox = runnerType == "vm" && (role == "implementor" || role == "worker" || role == "fixer")
+	sandbox = runnerType == "vm" && builderProofRole(role)
 	return role, proof, sandbox, nil
 }
 

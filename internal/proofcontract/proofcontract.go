@@ -159,18 +159,23 @@ func Validate(text, role string) (Statement, error) {
 		}
 	case ProtocolDocsCheck:
 		checks := strings.Split(st.Field("checks"), ",")
-		if len(checks) == 0 || strings.TrimSpace(st.Field("checks")) == "" {
+		if strings.TrimSpace(st.Field("checks")) == "" {
 			return Statement{}, fmt.Errorf("proof contract: docs-check requires checks=<comma-separated enumerated checks>")
 		}
+		valid := 0
 		for _, c := range checks {
 			c = strings.TrimSpace(c)
 			if c == "" {
 				continue
 			}
 			if structuralChecks[c] || strings.HasPrefix(c, CheckFileExistsPref) && len(c) > len(CheckFileExistsPref) {
+				valid++
 				continue
 			}
 			return Statement{}, fmt.Errorf("proof contract: docs-check %q is not enumerated (allowed: diff-check, diff-scope, no-workflow-edit, links, yaml-parse, file-exists:<path>)", c)
+		}
+		if valid == 0 {
+			return Statement{}, fmt.Errorf("proof contract: docs-check requires at least one enumerated check (allowed: diff-check, diff-scope, no-workflow-edit, links, yaml-parse, file-exists:<path>)")
 		}
 	default:
 		return Statement{}, fmt.Errorf("proof contract: unknown protocol %q (one of: %s, %s, %s)", st.Protocol, ProtocolGoTest, ProtocolHostGate, ProtocolDocsCheck)

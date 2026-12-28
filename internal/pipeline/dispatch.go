@@ -1053,6 +1053,13 @@ func reviewerStallReuseRound(ctx context.Context, pool *pgxpool.Pool, taskID str
 	return round, true, nil
 }
 
+// reviewerProofGateText is appended only when buildReviewPrompt actually
+// supplied a builder/fixer completion summary. Showing it on result-less
+// review paths would instruct the reviewer to reject for a PROOF line that
+// cannot exist (and that the merge-boundary gate deliberately does not
+// require).
+const reviewerProofGateText = "Reviewer gate: validate the `PROOF:` line in the supplied Worker completion summary. Reject the round (request_changes) when that proof line is missing, does not match one of these protocols, or uses a forbidden improvised-evidence class; the merge-boundary gate also enforces this deterministically. Judge implementation claims from the diff and spec artifacts, never from the summary prose."
+
 // reviewPromptBody is the per-round task briefing. The reviewer soul carries
 // the full method + verdict contract; this carries the round specifics. PR
 // hygiene is explicitly OUT of the reviewer's scope (MAQ-363): the pipeline
@@ -1088,7 +1095,6 @@ func reviewPromptBody(taskID string, round int, criteria, humanComments string) 
 			"VERDICT: approve | VERDICT: request_changes | VERDICT: needs_human — and nothing after it. "+
 			"Writing findings is not finishing; delivering the verdict is.",
 		round, taskID)
-	body += "\n\n" + proofcontract.ContractText + "\nReviewer gate: validate the `PROOF:` line in the supplied Worker completion summary (when present). Reject the round (request_changes) when that proof line is missing, does not match one of these protocols, or uses a forbidden improvised-evidence class; the merge-boundary gate also enforces this deterministically. Judge implementation claims from the diff and spec artifacts, never from the summary prose."
 	if criteria != "" {
 		body += "\n\n" + criteria
 	}

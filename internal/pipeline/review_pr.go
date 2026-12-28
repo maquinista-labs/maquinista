@@ -29,6 +29,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/maquinista-labs/maquinista/internal/proofcontract"
 )
 
 // reviewCommentMarker renders the dedup key stamped at the top of every
@@ -262,9 +263,13 @@ func buildReviewPrompt(ctx context.Context, pool *pgxpool.Pool, g GhRunner, task
 	// MAQ-494: the reviewer-side proof-contract gate needs the actual worker
 	// completion summary (and its PROOF line), not a pointer to the PR. The
 	// section is explicitly contract input only — code claims still come
-	// from the diff and spec artifacts.
+	// from the diff and spec artifacts. The gate text is conditional on the
+	// section: review entries with no builder/fixer result (silent-success
+	// retire, manual MarkReview, PR-comment round, purged agent, healer) have
+	// no PROOF line to judge and must not be told to reject for one.
 	if section := fetchWorkerProofSection(ctx, pool, taskID); section != "" {
 		body += "\n\n" + section
+		body += "\n\n" + proofcontract.ContractText + "\n" + reviewerProofGateText
 	}
 	if salvage != "" {
 		body += "\n\n" + renderSalvagedFindings(salvageAgent, salvage)
@@ -289,13 +294,15 @@ func buildReviewPrompt(ctx context.Context, pool *pgxpool.Pool, g GhRunner, task
 	return body
 }
 
-// fetchWorkerProofSection loads the newest worker completion summary
+// fetchWorkerProofSection loads the newest builder/fixer completion summary
 // (task_context 'result') and renders it for the reviewer prompt. MAQ-494:
 // the reviewer's proof gate cannot be actionable without the PROOF line the
 // builder/fixer shipped; this section is framed as contract input only so the
 // reviewer still judges implementation claims from the diff, never the summary
-// prose. Best-effort: a missing row or read failure ships no section (the
-// deterministic merge-boundary gate still enforces the contract).
+// prose. Best-effort: a missing row, read failure, or a non-builder role
+// (healer/reviewer/merger/purged agent) ships no section — those rounds carry
+// no builder PROOF contract. The deterministic merge-boundary gate enforces
+// the same role scope.
 func fetchWorkerProofSection(ctx context.Context, pool *pgxpool.Pool, taskID string) string {
 	var content, role, runnerType string
 	err := pool.QueryRow(ctx, `
@@ -311,6 +318,9 @@ func fetchWorkerProofSection(ctx context.Context, pool *pgxpool.Pool, taskID str
 	}
 	if err != nil {
 		log.Printf("pipeline: dispatch: worker result lookup %s: %v (prompt ships without proof summary)", taskID, err)
+		return ""
+	}
+	if !builderProofRole(role) {
 		return ""
 	}
 	content = strings.TrimSpace(content)

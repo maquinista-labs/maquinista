@@ -23,6 +23,7 @@ func TestRunProofContractGate(t *testing.T) {
 		wantErr  string
 	}{
 		{"host skipped", "pi", "implementor", "shipped", true, ""},
+		{"sandbox healer skipped", "vm", "healer", "shipped without proof", true, ""},
 		{"sandbox host-gate", "vm", "implementor", "done\nPROOF: host-gate branch=maq494 sha=3573ab2", true, ""},
 		{"sandbox go-test", "vm", "fixer", "done\nPROOF: go-test packages=./internal/pipeline", true, ""},
 		{"sandbox missing", "vm", "implementor", "shipped it", false, "no named PROOF"},

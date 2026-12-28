@@ -39,6 +39,7 @@ func TestValidate_RejectsMissingAndImprovisedEvidence(t *testing.T) {
 		{"host-gate without sha", "PROOF: host-gate branch=maq494", "requires branch"},
 		{"bad host-gate sha", "PROOF: host-gate branch=maq494 sha=not-a-sha", "not a git commit id"},
 		{"docs not enumerated", "PROOF: docs-check checks=diff-check,my-script", "not enumerated"},
+		{"docs no checks", "PROOF: docs-check checks=,,,", "at least one enumerated check"},
 		{"multiple", "PROOF: go-test packages=./...\nPROOF: host-gate branch=b sha=1234567", "exactly one"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
