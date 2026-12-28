@@ -82,11 +82,14 @@ func DefaultTools() []Tool {
 // DefaultTools rather than failing a spawn.
 func LoadRootfsTools(assetsDir string) []Tool {
 	assetsDir = strings.TrimSpace(assetsDir)
+	// The image mkrootfs.sh actually boots is rootfs.img, so its generated
+	// manifest wins over any older/alternate spelling left in the assets dir.
+	// A stale rootfs.manifest must never mask the tools of the deployed image.
 	for _, name := range []string{
-		RootfsManifestName,
-		"rootfs.manifest",
-		"rootfs.img.manifest.json",
 		"rootfs.img.manifest",
+		"rootfs.img.manifest.json",
+		"rootfs.manifest",
+		RootfsManifestName,
 	} {
 		if assetsDir == "" {
 			break

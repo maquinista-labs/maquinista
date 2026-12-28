@@ -104,9 +104,15 @@ func TestLoadRootfsToolsPrefersGeneratedManifestAndFallsBack(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "rootfs.manifest"), []byte("rg 14.1.1\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// mkrootfs.sh writes <image>.manifest next to the booted rootfs.img.
+	// When a stale alternate manifest is also present, the deployed image
+	// must win — otherwise an image refresh silently reports old tools.
+	if err := os.WriteFile(filepath.Join(dir, "rootfs.img.manifest"), []byte("git 2.47.1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	tools := LoadRootfsTools(dir)
-	if len(tools) != 1 || tools[0].Name != "rg" {
-		t.Fatalf("generated manifest not preferred: %#v", tools)
+	if len(tools) != 1 || tools[0].Name != "git" {
+		t.Fatalf("deployed image manifest not preferred over stale alternate: %#v", tools)
 	}
 	fallback := LoadRootfsTools(t.TempDir())
 	if len(fallback) == 0 {
