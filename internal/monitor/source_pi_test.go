@@ -231,6 +231,9 @@ func TestPiProfile_ApprovalPane(t *testing.T) {
 	if err != nil {
 		t.Fatalf("fixture: %v", err)
 	}
+	if !strings.Contains(string(pane), "Allow?") {
+		t.Fatalf("approval fixture missing prompt: %q", string(pane))
+	}
 	prof := PiProfile()
 	if !IsInteractiveUIFor(string(pane), prof) {
 		t.Fatal("pi approval fixture was not detected as interactive UI")

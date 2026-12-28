@@ -155,6 +155,9 @@ func TestVMSource_PIApprovalProfile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("approval fixture: %v", err)
 	}
+	if !strings.Contains(string(pane), "Allow?") {
+		t.Fatalf("approval fixture missing prompt: %q", string(pane))
+	}
 	vms := NewVMSource(dir, state.NewMonitorState())
 
 	if IsInteractiveUIFor(string(pane), ClaudeProfile()) {
@@ -185,6 +188,9 @@ func TestVMSource_ClaudeMirrorKeepsClaudeProfile(t *testing.T) {
 	pane, err := os.ReadFile(filepath.Join("testdata", "pi", "pane_approval.txt"))
 	if err != nil {
 		t.Fatalf("approval fixture: %v", err)
+	}
+	if !strings.Contains(string(pane), "Allow?") {
+		t.Fatalf("approval fixture missing prompt: %q", string(pane))
 	}
 	vms := NewVMSource(dir, state.NewMonitorState())
 	if vms.IsInteractiveUI(string(pane)) {
