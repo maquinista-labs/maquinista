@@ -43,6 +43,7 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/db"
 	gitrepo "github.com/maquinista-labs/maquinista/internal/git"
 	"github.com/maquinista-labs/maquinista/internal/mailbox"
+	"github.com/maquinista-labs/maquinista/internal/proofcontract"
 )
 
 // Verdict vocabulary — frozen contract (role-souls AC 8, arch/pipeline.md).
@@ -1087,6 +1088,7 @@ func reviewPromptBody(taskID string, round int, criteria, humanComments string) 
 			"VERDICT: approve | VERDICT: request_changes | VERDICT: needs_human — and nothing after it. "+
 			"Writing findings is not finishing; delivering the verdict is.",
 		round, taskID)
+	body += "\n\n" + proofcontract.ContractText + "\nReviewer gate: reject a round whose builder/fixer proof line is missing, does not match one of these protocols, or uses a forbidden improvised-evidence class."
 	if criteria != "" {
 		body += "\n\n" + criteria
 	}
@@ -2232,9 +2234,9 @@ func fixerPromptBody(taskID string, round int, findings, doneVerb string) string
 		"Fix round for task %s (review round %d failed). The findings to resolve follow. "+
 			"Your cwd is the task worktree — same branch, same PR as the rounds before. "+
 			"Resolve every finding, re-run the affected proofs, and push. "+
-			"Finish with: %s %s \"<summary naming the findings resolved>\".\n\n"+
-			"Findings:\n%s",
-		taskID, round, doneVerb, taskID, findings)
+			"Finish with: %s %s \"<summary naming the findings resolved and carrying the PROOF line>\".\n\n"+
+			"%s\n\nFindings:\n%s",
+		taskID, round, doneVerb, taskID, proofcontract.ContractText, findings)
 }
 
 func enqueueFixPrompt(ctx context.Context, tx pgx.Tx, agentID, taskID string, round int, reviewerAgent string) error {

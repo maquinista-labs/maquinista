@@ -765,3 +765,86 @@ func worktreeOf(t *testing.T, pool *pgxpool.Pool, taskID string) string {
 	}
 	return wt
 }
+
+// ---- MAQ-494: named proof protocol on the resolve leg ----
+
+// seedSandboxMerger is seedMerger with the guest runner marker: the proof
+// contract gate applies to sandbox merger rounds only (host rounds are proven
+// by the queue's build/test gate).
+func seedSandboxMerger(t *testing.T, pool *pgxpool.Pool, agentID, taskID, outboxText string) {
+	t.Helper()
+	seedMerger(t, pool, agentID, taskID, outboxText)
+	execOK(t, pool, `UPDATE agents SET runner_type = 'vm' WHERE id = $1`, agentID)
+}
+
+// Rehearsal (MAQ-494 AC 4): one resolve-leg conflict episode completed end to
+// end with the named host-gate protocol. The sandbox merger rebases, keeps
+// both sides, pushes, and names the pushed branch+commit; the verdict is
+// consumed and the normal merge path completes.
+func TestMergerVerdict_SandboxNamedProofResolveRehearsal(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	entry, taskID, worktree := armMergerConflict(t, pool, "proofresolve")
+	marker, _, _ := latestMergeConflict(ctx, pool, taskID)
+
+	simulateMergerKeepBoth(t, worktree, "feature.txt", "main wins\nbranch wins\n")
+	branch := gitRun(t, worktree, "rev-parse", "--abbrev-ref", "HEAD")
+	sha := gitRun(t, worktree, "rev-parse", "HEAD")
+	agentID := "merger-" + taskID
+	seedSandboxMerger(t, pool, agentID, taskID,
+		fmt.Sprintf("kept both sides\nPROOF: host-gate branch=%s sha=%s\nVERDICT: merged\n", branch, sha))
+
+	if err := mergerVerdictPass(ctx, pool, "sess", nil, parkFanout{}); err != nil {
+		t.Fatal(err)
+	}
+	if !hasMergeVerdictRow(t, pool, taskID, marker.episodeLabel()) {
+		t.Fatal("named host-gate proof must let the merged verdict consume the episode")
+	}
+	if got := mergerAgentStatus(t, pool, agentID); got != "dead" {
+		t.Errorf("merger = %s, want retired", got)
+	}
+
+	claimed, err := db.ClaimMergeEntry(pool)
+	if err != nil || claimed == nil || claimed.ID != entry.ID {
+		t.Fatalf("re-claim: %v (%+v)", err, claimed)
+	}
+	gh := &fakeGh{checks: ChecksGreen}
+	cfg := MergeConfig{Mode: MergeModeGH, AutoMerge: true, MergeAgent: true, Gh: gh}
+	if err := ProcessMergeGH(ctx, pool, cfg, &fakeProvider{}, "team-1", claimed); err != nil {
+		t.Fatal(err)
+	}
+	if status, prState := taskRow(t, pool, taskID); status != "done" || prState != "merged" {
+		t.Errorf("task = %s/%s, want done/merged", status, prState)
+	}
+	if gh.mergeCalls != 1 {
+		t.Errorf("gh merge calls = %d, want 1", gh.mergeCalls)
+	}
+}
+
+// A sandbox merger that invents evidence is gate-red: the episode parks
+// needs-human instead of handing the resolution to the merge queue.
+func TestMergerVerdict_SandboxImprovisedProofParks(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	entry, taskID, _ := armMergerConflict(t, pool, "proofbad")
+	agentID := "merger-" + taskID
+	seedSandboxMerger(t, pool, agentID, taskID,
+		"counted braces with an ad-hoc script\nPROOF: brace-balance files=3\nVERDICT: merged\n")
+
+	if err := mergerVerdictPass(ctx, pool, "sess", nil, parkFanout{}); err != nil {
+		t.Fatal(err)
+	}
+	if status, _ := taskRow(t, pool, taskID); status != "pending_approval" {
+		t.Errorf("task = %s, want pending_approval (proof-contract gate red)", status)
+	}
+	if got := entryStatus(t, pool, entry.ID); got != "conflict" {
+		t.Errorf("entry = %q, want conflict", got)
+	}
+	if got := mergerAgentStatus(t, pool, agentID); got != "dead" {
+		t.Errorf("merger = %s, want retired", got)
+	}
+	texts := pipelineNotifyTextsPool(t, pool)
+	if len(texts) < 2 || !strings.Contains(texts[len(texts)-1], "Proof contract") {
+		t.Fatalf("notes = %q, want a proof-contract park note", texts)
+	}
+}

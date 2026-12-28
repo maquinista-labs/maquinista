@@ -22,6 +22,7 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/mailbox"
 	"github.com/maquinista-labs/maquinista/internal/orchestrator"
 	"github.com/maquinista-labs/maquinista/internal/pipeline"
+	"github.com/maquinista-labs/maquinista/internal/proofcontract"
 	"github.com/maquinista-labs/maquinista/internal/sandbox"
 )
 
@@ -820,7 +821,8 @@ func enqueueWorkOnTask(ctx context.Context, pool *pgxpool.Pool, agentID, taskID 
 				b.WriteString(*body)
 				b.WriteString("\n\n")
 			}
-			fmt.Fprintf(b, "(You are the task's implementor running inside a sandbox VM: $MAQUINISTA_TASK_ID carries this task id for the completion verbs, $MAQUINISTA_GIT_REMOTE/$MAQUINISTA_GIT_BRANCH the push seam.)")
+			fmt.Fprintf(b, "(You are the task's implementor running inside a sandbox VM: $MAQUINISTA_TASK_ID carries this task id for the completion verbs, $MAQUINISTA_GIT_REMOTE/$MAQUINISTA_GIT_BRANCH the push seam.)\n\n")
+			b.WriteString(proofcontract.ContractText)
 			prompt = b.String()
 		}
 	}

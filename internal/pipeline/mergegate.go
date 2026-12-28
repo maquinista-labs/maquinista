@@ -1130,6 +1130,9 @@ func parkGateFailure(ctx context.Context, pool *pgxpool.Pool, fan parkFanout, ta
 		// D4 attaches a structured reviewer note naming the removed lines and
 		// blocks until a reviewer/human clear is recorded for this commit.
 		recordAssertionRemovalGateNote(ctx, pool, taskID, entry, output)
+	case proofContractGateStep:
+		cause, outLabel, stepHead = "does not carry a valid named proof protocol",
+			fmt.Sprintf("Proof contract violation (%d lines)", maxBuildErrLines), "Proof contract"
 	}
 	// The queue row is the first place an operator looks, and the only
 	// durable record of WHY this branch was refused: the header alone made
