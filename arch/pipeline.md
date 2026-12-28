@@ -509,7 +509,11 @@ reconciles the task worktree with origin/<branch> before any local
 operation — `git.SyncBranchToRemote`, the clobber guard (fast-forward /
 keep unpushed / reset a clean divergence / defer a dirty one)). Write-back
 roles refuse to spawn without the git relay armed. Stage failure kills
-the spawn loud (no tmux fallback, no empty-VM boot). `healer` and
+the spawn loud (no tmux fallback, no empty-VM boot). Every guest stage also
+carries the generated environment manifest (MAQ-493): tools from the
+deployed rootfs manifest, live egress/credential policy, the role's proof
+pointer and any armed merge-conflict file list; `rc.sandbox` installs it as
+`/work/.pi/APPEND_SYSTEM.md` so the runner starts with those facts. `healer` and
 `arbiter` stay host-bound; the pin is default-deny for any new role.
 Rollback stays one map edit + restart (tmux remains the sanctioned
 fallback through P7, ADR-0010).

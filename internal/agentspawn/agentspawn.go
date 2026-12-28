@@ -11,6 +11,7 @@ package agentspawn
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/maquinista-labs/maquinista/internal/config"
+	"github.com/maquinista-labs/maquinista/internal/envmanifest"
 	"github.com/maquinista-labs/maquinista/internal/memory"
 	"github.com/maquinista-labs/maquinista/internal/monitor"
 	"github.com/maquinista-labs/maquinista/internal/runner"
@@ -385,6 +387,75 @@ func ArmGitRelay(ctx context.Context, pool *pgxpool.Pool, agentID, worktree stri
 	return gitrelay.RemoteURL(slug), b, nil
 }
 
+// GuestEnvironmentManifest renders the generated environment manifest for a
+// sandbox guest (MAQ-493). Facts come from the deployed rootfs manifest plus
+// the agent's live egress and merge-conflict rows; it is never hand-edited
+// soul text. A failing lookup degrades to the facts we do have (the session
+// still boots with tools/credential policy/proof pointer) and is logged —
+// a manifest query must not block an otherwise valid spawn.
+func GuestEnvironmentManifest(ctx context.Context, pool *pgxpool.Pool, assetsDir, agentID, taskID, role string) []byte {
+	allowed := []string{}
+	if pool != nil && agentID != "" {
+		rows, err := pool.Query(ctx, `SELECT host FROM sandbox_egress_rules WHERE agent_id=$1 ORDER BY host`, agentID)
+		if err != nil {
+			log.Printf("agentspawn: environment manifest egress rules for %s: %v (continuing)", agentID, err)
+		} else {
+			for rows.Next() {
+				var host string
+				if err := rows.Scan(&host); err == nil {
+					allowed = append(allowed, host)
+				}
+			}
+			rows.Close()
+			if err := rows.Err(); err != nil {
+				log.Printf("agentspawn: environment manifest egress rows for %s: %v (continuing)", agentID, err)
+			}
+		}
+	}
+	var conflicts []string
+	if pool != nil && taskID != "" {
+		// The armed resolve episode is the task_context marker; it survives
+		// the merge_queue entry being released/re-enqueued, so it is the
+		// authoritative list a merger must not re-derive by hand.
+		var raw string
+		if err := pool.QueryRow(ctx, `SELECT content FROM task_context
+			WHERE task_id=$1 AND kind='merge_conflict' ORDER BY created_at DESC LIMIT 1`, taskID).Scan(&raw); err == nil {
+			var marker struct {
+				Files []string `json:"files"`
+			}
+			if jerr := json.Unmarshal([]byte(raw), &marker); jerr == nil {
+				conflicts = append(conflicts, marker.Files...)
+			}
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			log.Printf("agentspawn: environment manifest conflict marker for %s: %v (continuing)", taskID, err)
+		}
+		// Fallback for rows parked by the queue before/without a marker.
+		if len(conflicts) == 0 {
+			rows, err := pool.Query(ctx, `SELECT DISTINCT f FROM merge_queue mq, unnest(COALESCE(mq.conflict_files, '{}')) AS f
+				WHERE mq.task_id=$1 AND mq.status='conflict' ORDER BY f`, taskID)
+			if err != nil {
+				log.Printf("agentspawn: environment manifest conflicts for %s: %v (continuing)", taskID, err)
+			} else {
+				for rows.Next() {
+					var f string
+					if err := rows.Scan(&f); err == nil {
+						conflicts = append(conflicts, f)
+					}
+				}
+				rows.Close()
+				if err := rows.Err(); err != nil {
+					log.Printf("agentspawn: environment manifest conflict rows for %s: %v (continuing)", taskID, err)
+				}
+			}
+		}
+	}
+	return []byte(envmanifest.Render(envmanifest.Options{
+		Role: role, TaskID: taskID,
+		Tools: envmanifest.LoadRootfsTools(assetsDir),
+		AllowedHosts: allowed, ConflictFiles: conflicts,
+	}))
+}
+
 // guestEnvFrom shapes the spawn environment for a VM guest. The guest PTY
 // replaces the child environment entirely (protocol contract), so host-shaped
 // values are poison: PATH carries a "$PATH" literal only tmux expands plus
@@ -496,7 +567,8 @@ func spawnFreshVM(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config, p
 			}
 			gitRemote, gitBranch = r, b
 		}
-		if err := StageWorktreeInto(stager, p.AgentID, p.CWD, role, gitRemote); err != nil {
+		manifest := GuestEnvironmentManifest(ctx, pool, cfg.SandboxAssetsDir, p.AgentID, p.TaskID, role)
+		if err := StageWorktreeIntoWithManifest(stager, p.AgentID, p.CWD, role, gitRemote, manifest); err != nil {
 			return "", err
 		}
 	}

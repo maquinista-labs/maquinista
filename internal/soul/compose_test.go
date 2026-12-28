@@ -124,3 +124,29 @@ func TestCompose_NoSoul_ReturnsEmpty(t *testing.T) {
 		t.Errorf("expected empty output for missing soul, got %d bytes:\n%s", len(out), out)
 	}
 }
+
+// TestCompose_ManifestLayer pins MAQ-493 ordering: the generated environment
+// manifest is a first-class prompt layer, present before the env hints.
+func TestCompose_ManifestLayer(t *testing.T) {
+	out := Compose(PromptLayers{
+		Soul:     Soul{Name: "guest", Role: "reviewer", Goal: "review"},
+		Manifest: "## Environment manifest\n\n- git.relay is the ONLY outbound host",
+		Env:      EnvHints{Platform: "sandbox"},
+	}, 0)
+	idxManifest := strings.Index(out, "## Environment manifest")
+	idxEnv := strings.Index(out, "## Environment\n")
+	if idxManifest < 0 || idxEnv < 0 {
+		t.Fatalf("manifest or env section missing:\n%s", out)
+	}
+	if idxManifest > idxEnv {
+		t.Errorf("manifest should precede env hints: manifest=%d env=%d", idxManifest, idxEnv)
+	}
+	if !strings.Contains(out, "git.relay is the ONLY outbound host") {
+		t.Error("manifest body missing")
+	}
+	// A raw manifest without a heading still gets the standard heading.
+	raw := Compose(PromptLayers{Soul: Soul{Name: "guest", Role: "reviewer"}, Manifest: "plain fact"}, 0)
+	if !strings.Contains(raw, "## Environment manifest\n\nplain fact") {
+		t.Errorf("raw manifest heading not added:\n%s", raw)
+	}
+}

@@ -9,6 +9,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/maquinista-labs/maquinista/internal/agentspawn"
+	"github.com/maquinista-labs/maquinista/internal/envmanifest"
+	"github.com/maquinista-labs/maquinista/internal/sandbox"
 	"github.com/maquinista-labs/maquinista/internal/soul"
 	"github.com/spf13/cobra"
 )
@@ -452,14 +455,29 @@ func runSoulRender(agentID string) error {
 		`SELECT COALESCE(runner_type,'') FROM agents WHERE id=$1`, agentID,
 	).Scan(&runnerType)
 
+	cwd := lookupAgentCWD(ctx, agentID)
 	env := soul.EnvHints{
 		Platform: os.Getenv("MAQUINISTA_PLATFORM"),
-		CWD:      lookupAgentCWD(ctx, agentID),
+		CWD:      cwd,
 	}
 
-	composed, err := soul.ComposeForAgent(
+	// MAQ-493: a spawned sandbox guest sees its generated environment
+	// manifest in the system prompt. Gate on the guest substrate (cwd is the
+	// VM work dir, or the row carries the VM runner marker) so host panes
+	// keep the host facts and are not polluted with VM-only rules.
+	manifest := ""
+	if cwd == sandbox.GuestWorkDir || runnerType == "vm" {
+		var role, taskID string
+		_ = pool.QueryRow(ctx,
+			`SELECT COALESCE(role,''), COALESCE(task_id,'') FROM agents WHERE id=$1`, agentID,
+		).Scan(&role, &taskID)
+		manifest = string(agentspawn.GuestEnvironmentManifest(
+			ctx, pool, envmanifest.DefaultAssetsDir(), agentID, taskID, role))
+	}
+
+	composed, err := soul.ComposeForAgentWithManifest(
 		ctx, pool, pool, agentID,
-		env, modelFamilyGuidance(runnerType), nil, soulRenderMaxChars,
+		env, modelFamilyGuidance(runnerType), nil, manifest, soulRenderMaxChars,
 	)
 	if err != nil {
 		if errors.Is(err, soul.ErrNotFound) {
