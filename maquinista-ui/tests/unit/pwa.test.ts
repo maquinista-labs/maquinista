@@ -77,3 +77,36 @@ describe("PWA installability (MAQ-446, brisar recipe)", () => {
     expect(sw).not.toContain("respondWith");
   });
 });
+
+describe("branding surfaces (MAQ-497)", () => {
+  it("ships a multi-size favicon.ico derived from the mark", () => {
+    const ico = readFileSync(resolve(process.cwd(), "src/app/favicon.ico"));
+    // ICONDIR: reserved=0, type=1 (icon), count=N; then one 16-byte entry each.
+    expect(ico.readUInt16LE(0)).toBe(0);
+    expect(ico.readUInt16LE(2)).toBe(1);
+    const count = ico.readUInt16LE(4);
+    expect(count).toBeGreaterThanOrEqual(3);
+    const sizes = new Set<number>();
+    for (let i = 0; i < count; i++) {
+      const entry = 6 + i * 16;
+      sizes.add(ico[entry] === 0 ? 256 : ico[entry]);
+      expect(ico.readUInt16LE(entry + 4)).toBe(1); // planes
+      expect(ico.readUInt16LE(entry + 6)).toBe(32); // bits per pixel
+      expect(ico.readUInt32LE(entry + 8)).toBeGreaterThan(100); // bytes
+    }
+    for (const size of [16, 32, 48]) {
+      expect(sizes.has(size), `${size}px`).toBe(true);
+    }
+  });
+
+  it("auth page renders the mark above the title", () => {
+    const auth = read("src/app/auth/page.tsx");
+    expect(auth).toContain('src="/icon-192.png"');
+    expect(auth).toContain('alt="maquinista"');
+    expect(auth).toContain("width={48}");
+    // The logo must come before the heading in document order.
+    expect(auth.indexOf('alt="maquinista"')).toBeLessThan(
+      auth.indexOf("<h1"),
+    );
+  });
+});

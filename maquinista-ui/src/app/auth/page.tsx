@@ -2,6 +2,8 @@
 // posts to /api/auth/login; on success the Route Handler sets a
 // session cookie and the page redirects to ?next or /agents.
 
+import Image from "next/image";
+
 import { LoginForm } from "@/components/dash/login-form";
 
 export const dynamic = "force-dynamic";
@@ -21,6 +23,14 @@ export default async function AuthPage({
         data-testid="auth-panel"
         className="w-full max-w-sm rounded-2xl border border-border/60 bg-card p-6 shadow-sm"
       >
+        <Image
+          src="/icon-192.png"
+          alt="maquinista"
+          width={48}
+          height={48}
+          priority
+          className="mb-3 h-12 w-12 rounded-xl ring-1 ring-border/60"
+        />
         <h1 className="mb-1 text-xl font-semibold">maquinista</h1>
         <p className="mb-4 text-sm text-muted-foreground">Sign in to continue.</p>
         {mode === "telegram" ? (
