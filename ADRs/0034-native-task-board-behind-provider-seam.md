@@ -265,7 +265,7 @@ configuration data, not a code fork in the bridge.
 
 | Variable | Native | Linear (external) | Notes |
 |--|--|--|--|
-| `MAQUINISTA_TICKETS_PROVIDER` | `native` | `linear` | default stays `linear` through TB-09; native becomes the documented default only after the cutover gate |
+| `MAQUINISTA_TICKETS_PROVIDER` | `native` | `linear` | default stays `linear` through TB-09; TB-10 decides and documents the post-soak default only after the soak evidence |
 | `MAQUINISTA_TICKETS_TEAM_ID` | native project id | Linear team id | still the one required routing identity |
 | `MAQUINISTA_TICKETS_API_KEY` | not required | required | native must not inherit or require a Linear key |
 | `MAQUINISTA_TICKETS_PROJECT` | optional default project mapping for created tasks | existing task project fallback | unchanged where possible |
@@ -450,7 +450,7 @@ relations. No code belongs to this ADR.
 | TB-03 | Native optional capabilities: relations, comments, priority, board snapshots | TB-02 |
 | TB-04 | Provider factory + config/wiring for `provider=native` | TB-02, TB-03 |
 | TB-05 | Ownership guard, operator verbs and canonical projections | TB-01, TB-02 |
-| TB-06 | Native board gateway API + Tasks surface | TB-02, TB-03 |
+| TB-06 | Native board gateway API + Tasks surface | TB-03, TB-05 |
 | TB-07 | One-shot Linear importer | TB-01, TB-03 |
 | TB-08 | Zero-drift comparator + cutover gate | TB-04, TB-05, TB-07 |
 | TB-09 | Switchover/rollback runbook, rehearsal and export utility | TB-06, TB-08 |

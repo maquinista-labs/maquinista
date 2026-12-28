@@ -49,6 +49,8 @@ TB-04 + TB-06 + TB-09 ──> TB-10 (soak, arch docs, Linear demotion)
 | TB-06 | TB-09 |
 | TB-07 | TB-08 |
 | TB-08 | TB-09 |
+| TB-04 | TB-10 |
+| TB-06 | TB-10 |
 | TB-09 | TB-10 |
 
 No card depends on Linear remaining available. TB-07/TB-08/TB-09 are the
@@ -258,7 +260,8 @@ belongs there, `cmd/maquinista/cmd_start.go`, tests.
   - linear: key + team required as today;
   - unknown provider: startup error naming the supported providers.
 - Keep default `linear` through TB-09. `provider=native` is selectable and
-  documented; TB-09 flips the documented default only after the gate.
+  documented; TB-10 decides and documents the post-soak default only after
+  the soak evidence.
 - Wire the native provider into the existing `RunBridge`, `RunSync`,
   board reconciler, decision/comment loops, park fan-out and merge drain.
   No new goroutine family, no second bridge.
