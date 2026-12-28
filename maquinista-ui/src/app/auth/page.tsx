@@ -21,8 +21,21 @@ export default async function AuthPage({
         data-testid="auth-panel"
         className="w-full max-w-sm rounded-2xl border border-border/60 bg-card p-6 shadow-sm"
       >
-        <h1 className="mb-1 text-xl font-semibold">maquinista</h1>
-        <p className="mb-4 text-sm text-muted-foreground">Sign in to continue.</p>
+        {/* Lockup: mark + wordmark */}
+        <div className="mb-4 flex items-center gap-3">
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img
+            src="/icon-192.png"
+            alt="maquinista logo"
+            width={48}
+            height={48}
+            className="rounded-xl"
+          />
+          <div>
+            <h1 className="text-xl font-semibold leading-tight">maquinista</h1>
+            <p className="text-sm text-muted-foreground">Sign in to continue.</p>
+          </div>
+        </div>
         {mode === "telegram" ? (
           <div
             data-testid="auth-telegram-stub"
