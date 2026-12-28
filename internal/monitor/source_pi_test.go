@@ -810,6 +810,64 @@ func TestPiSource_StaleRepairLoserKeepsOwn(t *testing.T) {
 	}
 }
 
+// TestPiSource_ToolOnlyTurnsPersistThroughSink is the MAQ-503 regression
+// fixture: an implementor turn is [thinking, toolCall, toolCall] with no
+// assistant text, followed by toolResults. Before the parser emitted every
+// content block, these lines produced zero entries and the Chat tab stayed
+// empty; now each pair must reach the outbox formatter.
+func TestPiSource_ToolOnlyTurnsPersistThroughSink(t *testing.T) {
+	p := newFixtureSource(t)
+	p.sessionRoot = t.TempDir()
+	id := "01a0c503-0001-77af-b6a8-c874297e3cbd"
+	writePiSession(t, p.sessionRoot, id, []string{
+		piHeaderLine(id),
+		`{"type":"message","id":"m1","parentId":null,"timestamp":"t","message":{"role":"assistant","content":[{"type":"thinking","thinking":"checking"},{"type":"toolCall","id":"call_1","name":"bash","arguments":{"cmd":"ls"}},{"type":"toolCall","id":"call_2","name":"read","arguments":{"path":"a.go"}}],"stopReason":"toolUse"}}` + "\n",
+		`{"type":"message","id":"m2","parentId":"m1","timestamp":"t","message":{"role":"toolResult","toolCallId":"call_1","toolName":"bash","content":[{"type":"text","text":"ok"}],"isError":false}}` + "\n",
+		// No toolName: pairing by toolCallId must fill it from the call.
+		`{"type":"message","id":"m3","parentId":"m1","timestamp":"t","message":{"role":"toolResult","toolCallId":"call_2","content":[{"type":"text","text":"file"}],"isError":false}}` + "\n",
+	}, true)
+
+	p.lastSessionMap["maq:w1"] = state.SessionMapEntry{SessionID: id, CWD: "/tmp/proj"}
+	sess := ActiveSession{Key: "maq:w1", WindowID: "w1"}
+	entries, offset, err := p.ReadNewEntries(sess, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	toolUses, outboxRows := 0, 0
+	for _, pe := range entries {
+		ev := buildAgentEvent("w1", "agent-1", 0, 0, 0, pe)
+		switch ev.Kind {
+		case AgentEventToolUse:
+			toolUses++
+			if ev.ToolName == "" || ev.ToolUseID == "" {
+				t.Errorf("tool_use missing identity: %+v", ev)
+			}
+		case AgentEventToolPaired:
+			if text := outboxTextForEvent(ev); text == "" {
+				t.Errorf("paired tool %q produced no outbox text", ev.ToolName)
+			} else {
+				outboxRows++
+			}
+		}
+	}
+	if toolUses != 2 {
+		t.Errorf("tool_use entries = %d, want 2", toolUses)
+	}
+	if outboxRows != 2 {
+		t.Errorf("outbox rows = %d, want 2 (one per tool pair)", outboxRows)
+	}
+
+	// Re-reading from the committed offset must not duplicate rows.
+	second, _, err := p.ReadNewEntries(sess, offset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(second) != 0 {
+		t.Errorf("re-read emitted %d entries, want 0", len(second))
+	}
+}
+
 // --- Misc ---
 
 func TestPiSource_DiscoverSessions_NilPool(t *testing.T) {
