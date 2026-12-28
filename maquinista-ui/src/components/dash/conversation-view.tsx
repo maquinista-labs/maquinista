@@ -128,7 +128,7 @@ function BubbleBody({ text }: { text: string }) {
             data-testid="conv-thinking"
             className="rounded border border-border/50 bg-muted/30 px-2 py-1 text-xs"
           >
-            <summary className="cursor-pointer select-none text-[11px] font-medium text-muted-foreground">
+            <summary className="flex min-h-11 cursor-pointer select-none items-center text-[11px] font-medium text-muted-foreground sm:min-h-0">
               💭 Thinking
             </summary>
             <pre className="mt-1 whitespace-pre-wrap break-words font-sans text-xs opacity-80">
