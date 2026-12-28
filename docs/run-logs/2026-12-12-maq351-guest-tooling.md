@@ -1,5 +1,11 @@
 # Guest tooling: jq + ripgrep baked, Go validation stays host-side (MAQ-351)
 
+> **Superseded by MAQ-492 (2026-12-28).** The no-Go-toolchain decision below
+> was reversed after MAQ-483: legs burned their time hunting for
+> `go`/`make`/`python3`/`psql` and substituted improvised checks. The rootfs
+> now bakes the proof toolchain; host gates still execute on the pushed tree.
+> See `docs/run-logs/2026-12-28-maq492-guest-proof-toolchain.md`.
+
 - **Date:** 12/12/2026
 - **Host:** barceloneta; guest image inspected read-only via `debugfs` on
   `~/sandbox-assets/rootfs.img` (1536 MiB pipeline-capable image, deepseek

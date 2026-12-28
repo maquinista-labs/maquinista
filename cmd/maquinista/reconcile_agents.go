@@ -381,6 +381,13 @@ func respawnAgent(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, b
 				return err
 			}
 		}
+		// MAQ-492: a respawn bypasses spawnFreshVM, so re-seed the Go
+		// module-proxy rules here too. Existing agents spawned before this
+		// deploy get them on their first respawn; without them the baked
+		// toolchain cannot fetch a single dependency.
+		if err := agentspawn.SeedGuestToolchainRules(ctx, pool, agentID); err != nil {
+			return fmt.Errorf("reconcile: %s toolchain egress seed: %w", agentID, err)
+		}
 	}
 	inst, err := agentspawn.SpawnSized(ctx, pool, prov, cfg.TmuxSessionName, agentID, cwd, runnerCmd, env)
 	if err != nil {

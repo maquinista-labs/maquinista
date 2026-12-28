@@ -1,5 +1,12 @@
 # MAQ-295 — rootfs size policy: 512M base evaluation and shared-ext4 decision record
 
+> **Later change (MAQ-492, 2026-12-28).** The proof toolchain
+> (`go`/`make`/`python3`/`psql`) is now baked, adding a measured ~381 MiB
+> installed. The ~399 MiB base below becomes ~780 MiB, which reinforces both
+> conclusions: the ≥1536M floor stays, and the disk-cost lever is content
+> pruning / overlay COW, not a smaller apparent `SIZE`. See
+> `docs/run-logs/2026-12-28-maq492-guest-proof-toolchain.md`.
+
 - **Date:** 2026-12-14
 - **Host:** implementor sandbox (no `/dev/kvm`, no Firecracker assets,
   `mke2fs`/Alpine rootfs assets not present) — no new VM boot was possible

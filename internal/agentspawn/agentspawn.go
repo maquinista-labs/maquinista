@@ -105,12 +105,11 @@ type FreshParams struct {
 //     guarded transition (db.MarkDone) stays host-side; `--pr-create`
 //     queues the durable guest_open_pr intent the drainer executes with
 //     the host-held gh token.
-//  3. Proof wall       → resolved by design (MAQ-303's shim comment): the
-//     guest signals done with its claimed result and the PROOF stays
-//     host-side — the reviewer round plus the merge queue's quality gate
-//     (build + test on origin/<branch>) execute the repo gates on the
-//     pushed tree. No Go toolchain in the rootfs, by choice; MAQ-351 bakes
-//     jq + ripgrep for guest probes, not a compiler.
+//  3. Proof wall       → MAQ-492 bakes the proof toolchain (go/make/
+//     python3/psql): the guest runs the repo's named proofs itself instead
+//     of substituting structural checks. The host still re-runs the gates
+//     on the pushed tree (reviewer round + merge queue quality gate), so
+//     the proof seam did not weaken. MAQ-351's jq/ripgrep probes stay.
 //  4. Staging+write-back → stage-in (MAQ-301) for the worktree plus the
 //     MAQ-304 write-back family: RW roles stage a REAL-SHA thin pack and
 //     push through the relay; the next leg stages the authoritative tip
@@ -227,6 +226,42 @@ func seedGuestModelRule(ctx context.Context, pool *pgxpool.Pool, agentID, modelO
 	return nil
 }
 
+// guestModuleProxyHosts are the anonymous hosts a guest needs to download
+// Go modules and toolchains. MAQ-492 bakes the compiler but deliberately
+// does not bake a module cache or vendor tree: every repo brings its own
+// dependencies, so the guest fetches them from the public Go proxy. These
+// rules are anonymous (no credential_ref) because the proxy is public and
+// the egress proxy only permits CONNECT tunnels to non-credentialed hosts.
+//
+// storage.googleapis.com is not a module proxy: proxy.golang.org redirects
+// module zips there on cache misses, and the Go client follows redirects
+// inside its TLS tunnel, so the redirect target must be allowlisted too.
+// Without this trio a guest's first `go build`/`go test` dies on a 403 while
+// the soul contract tells it to run the proof in-guest.
+var guestModuleProxyHosts = []string{
+	"proxy.golang.org",
+	"sum.golang.org",
+	"storage.googleapis.com",
+}
+
+// SeedGuestToolchainRules inserts the anonymous Go module-proxy egress rules
+// for a guest. It is exported because reconcile respawns bypass
+// spawnFreshVM — both paths must seed or a respawned leg can run `go` but
+// cannot fetch a single dependency. The agents row must exist (FK); both
+// callers run after registration. ON CONFLICT DO NOTHING keeps it
+// idempotent across re-spawns.
+func SeedGuestToolchainRules(ctx context.Context, pool *pgxpool.Pool, agentID string) error {
+	for _, host := range guestModuleProxyHosts {
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO sandbox_egress_rules (agent_id, host, scheme)
+			VALUES ($1, $2, 'https') ON CONFLICT DO NOTHING
+		`, agentID, host); err != nil {
+			return fmt.Errorf("toolchain egress rule insert (%s): %w", host, err)
+		}
+	}
+	return nil
+}
+
 // ArmGitRelay arms the credentialed git seam for a write-back guest agent
 // (MAQ-304): resolves the worktree's origin slug, inserts the idempotent
 // sandbox_egress_rules row (host=git.relay, credential_ref NULL — the
@@ -334,6 +369,12 @@ func spawnFreshVM(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config, p
 	// watchdog. Fatal: a spawn without its model rule is a dead session.
 	if err := seedGuestModelRule(ctx, pool, p.AgentID, p.ModelOverride); err != nil {
 		return "", fmt.Errorf("agentspawn: %s model egress seed: %w", p.AgentID, err)
+	}
+	// Go module-proxy egress (MAQ-492): the rootfs bakes Go but no module
+	// cache; without these allowlist rows the first proof dies fetching a
+	// dependency. Fatal for the same reason as the model rule.
+	if err := SeedGuestToolchainRules(ctx, pool, p.AgentID); err != nil {
+		return "", fmt.Errorf("agentspawn: %s toolchain egress seed: %w", p.AgentID, err)
 	}
 	// Pre-boot stage-in (ADR-0021 unblock 4, MAQ-301; write-back variant
 	// MAQ-304): a task-scoped guest-capable role enters the VM WITH its
@@ -627,6 +668,22 @@ func ResolveRunnerCmd(cfg *config.Config, agentID, cwd string, hasSoul bool, res
 	// built here.
 	if cfg.DatabaseURL != "" && backend != "firecracker" {
 		env["DATABASE_URL"] = cfg.DatabaseURL
+	}
+	// MAQ-492: a guest has the baked Go toolchain but no pre-seeded module
+	// cache. Point it at the public module proxy; spawn seeds the matching
+	// anonymous egress rules (proxy.golang.org/sum.golang.org/storage).
+	// GOTOOLCHAIN=auto lets a repo whose go directive is newer than the
+	// rootfs compiler (Alpine 3.21 ships Go 1.23; this repo requires 1.25)
+	// fetch the matching toolchain through the same proxy instead of failing
+	// before the first package loads.
+	if backend == "firecracker" {
+		env["GOPROXY"] = "https://proxy.golang.org"
+		env["GOSUMDB"] = "sum.golang.org"
+		env["GOTOOLCHAIN"] = "auto"
+		// Pin the cache under the guest's real home instead of inheriting a
+		// busybox-init HOME=/; the per-VM disk is writable and the cache is
+		// intentionally not shared between VMs.
+		env["GOMODCACHE"] = "/root/go/pkg/mod"
 	}
 	// MAQ-94: the completion verbs (scripts/maquinista-done, maquinista-observe,
 	// maquinista-handoff, …) are real scripts in a repo checkout's scripts/ dir.
