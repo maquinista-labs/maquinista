@@ -8,7 +8,8 @@ import (
 )
 
 // UsageData holds token counts extracted from an assistant message.
-// Populated for claude / openclaude runner JSONL entries only.
+// Populated for claude / openclaude runner JSONL entries and for pi
+// message entries that carry a usage block.
 type UsageData struct {
 	Model        string
 	InputTokens  int
@@ -16,6 +17,21 @@ type UsageData struct {
 	CacheRead    int
 	CacheWrite   int
 	Timestamp    time.Time
+	// Cost is the runner-reported price for this turn when the runner
+	// prices its own tokens (pi). Nil means "use model_rates"; a non-nil
+	// value is authoritative even when all its fields are zero.
+	Cost *UsageCost
+}
+
+// UsageCost is a runner-reported per-turn cost in US dollars. pi emits
+// this per message entry; the monitor converts it to the cents stored in
+// agent_turn_costs instead of re-pricing the tokens from model_rates.
+type UsageCost struct {
+	InputUSD      float64
+	OutputUSD     float64
+	CacheReadUSD  float64
+	CacheWriteUSD float64
+	TotalUSD      float64
 }
 
 // Entry represents a parsed JSONL transcript entry.

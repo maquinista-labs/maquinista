@@ -6,10 +6,9 @@
 // per turn). The helper computes usd_cents AT INSERT TIME from
 // model_rates so historical rows survive pricing changes.
 //
-// Wire-up into the live monitor loop is deliberately narrow: a
-// future commit passes CaptureTurn into internal/monitor/source_claude.go's
-// usage-parsing path. For now the function is fully tested and
-// callable by both that path and the Go-side integration tests.
+// The live monitor loop consumes synthetic "usage" entries through
+// captureAndStripUsage: pi is wired via internal/monitor/source_pi.go;
+// claude remains pending explicit wiring in source_claude.go's usage path.
 
 package monitor
 
@@ -17,6 +16,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -36,6 +36,11 @@ type TurnCost struct {
 	CacheWrite   int
 	StartedAt    time.Time
 	FinishedAt   time.Time
+	// InputUSDCents / OutputUSDCents override model_rates when the runner
+	// reports its own price (pi's usage.cost block). Both must be set to
+	// take effect; nil means compute from model_rates at insert time.
+	InputUSDCents  *int
+	OutputUSDCents *int
 }
 
 // CaptureTurn inserts a row into agent_turn_costs using rates from
@@ -60,11 +65,18 @@ func CaptureTurn(ctx context.Context, pool *pgxpool.Pool, t TurnCost) (int64, er
 		t.StartedAt = t.FinishedAt
 	}
 
-	inCents, outCents, err := computeCosts(ctx, pool, t)
-	if err != nil {
-		// Non-fatal: log via error, still insert with zero cost.
-		// The row has the raw tokens so a later backfill can fix it.
-		inCents, outCents = 0, 0
+	var inCents, outCents int
+	var err error
+	if t.InputUSDCents != nil && t.OutputUSDCents != nil {
+		// Runner-reported cost (pi) wins over our model_rates table.
+		inCents, outCents = *t.InputUSDCents, *t.OutputUSDCents
+	} else {
+		inCents, outCents, err = computeCosts(ctx, pool, t)
+		if err != nil {
+			// Non-fatal: log via error, still insert with zero cost.
+			// The row has the raw tokens so a later backfill can fix it.
+			inCents, outCents = 0, 0
+		}
 	}
 
 	var id int64
@@ -82,6 +94,46 @@ func CaptureTurn(ctx context.Context, pool *pgxpool.Pool, t TurnCost) (int64, er
 		return 0, fmt.Errorf("monitor: insert agent_turn_costs: %w", err)
 	}
 	return id, nil
+}
+
+// turnCostFromUsage builds the CaptureTurn input from a usage event. When
+// the runner priced the turn itself (pi's usage.cost) its cents are carried
+// as overrides; otherwise CaptureTurn prices the tokens from model_rates.
+func turnCostFromUsage(agentID string, u *UsageData) TurnCost {
+	model := u.Model
+	if model == "<synthetic>" {
+		model = "orchestration"
+	}
+	if model == "" {
+		// A usage-bearing turn must still land; visibility beats a missing
+		// model name. pi always fills model, but older transcripts may not.
+		model = "unknown"
+	}
+	tc := TurnCost{
+		AgentID:      agentID,
+		Model:        model,
+		InputTokens:  u.InputTokens,
+		OutputTokens: u.OutputTokens,
+		CacheRead:    u.CacheRead,
+		CacheWrite:   u.CacheWrite,
+		FinishedAt:   u.Timestamp,
+	}
+	if c := u.Cost; c != nil {
+		// pi splits cache reads with input and cache writes with output;
+		// keep that shape so stored cents match the token columns.
+		inUSD := c.InputUSD + c.CacheReadUSD
+		outUSD := c.OutputUSD + c.CacheWriteUSD
+		inCents := int(math.Round(inUSD * 100))
+		outCents := int(math.Round(outUSD * 100))
+		if inCents == 0 && outCents == 0 && c.TotalUSD != 0 {
+			// Only a total was reported (no per-part split): keep the sum
+			// intact rather than dropping the cost.
+			outCents = int(math.Round(c.TotalUSD * 100))
+		}
+		tc.InputUSDCents = &inCents
+		tc.OutputUSDCents = &outCents
+	}
+	return tc
 }
 
 // computeCosts fetches the latest model_rates row at or before

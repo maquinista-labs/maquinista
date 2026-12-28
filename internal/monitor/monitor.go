@@ -417,20 +417,7 @@ func (m *Monitor) captureAndStripUsage(entries []ParsedEntry, agentID, windowID 
 		if pe.Usage == nil {
 			continue
 		}
-		u := pe.Usage
-		model := u.Model
-		if model == "<synthetic>" {
-			model = "orchestration"
-		}
-		tc := TurnCost{
-			AgentID:      agentID,
-			Model:        model,
-			InputTokens:  u.InputTokens,
-			OutputTokens: u.OutputTokens,
-			CacheRead:    u.CacheRead,
-			CacheWrite:   u.CacheWrite,
-			FinishedAt:   u.Timestamp,
-		}
+		tc := turnCostFromUsage(agentID, pe.Usage)
 		if hasStart {
 			tc.StartedAt = startedAt
 		}
