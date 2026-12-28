@@ -43,6 +43,7 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/db"
 	gitrepo "github.com/maquinista-labs/maquinista/internal/git"
 	"github.com/maquinista-labs/maquinista/internal/mailbox"
+	"github.com/maquinista-labs/maquinista/internal/proofcontract"
 )
 
 // Verdict vocabulary — frozen contract (role-souls AC 8, arch/pipeline.md).
@@ -1051,6 +1052,13 @@ func reviewerStallReuseRound(ctx context.Context, pool *pgxpool.Pool, taskID str
 	}
 	return round, true, nil
 }
+
+// reviewerProofGateText is appended only when buildReviewPrompt actually
+// supplied a builder/fixer completion summary. Showing it on result-less
+// review paths would instruct the reviewer to reject for a PROOF line that
+// cannot exist (and that the merge-boundary gate deliberately does not
+// require).
+const reviewerProofGateText = "Reviewer gate: validate the `PROOF:` line in the supplied Worker completion summary. Reject the round (request_changes) when that proof line is missing, does not match one of these protocols, or uses a forbidden improvised-evidence class; the merge-boundary gate also enforces this deterministically. Judge implementation claims from the diff and spec artifacts, never from the summary prose."
 
 // reviewPromptBody is the per-round task briefing. The reviewer soul carries
 // the full method + verdict contract; this carries the round specifics. PR
@@ -2232,9 +2240,9 @@ func fixerPromptBody(taskID string, round int, findings, doneVerb string) string
 		"Fix round for task %s (review round %d failed). The findings to resolve follow. "+
 			"Your cwd is the task worktree — same branch, same PR as the rounds before. "+
 			"Resolve every finding, re-run the affected proofs, and push. "+
-			"Finish with: %s %s \"<summary naming the findings resolved>\".\n\n"+
-			"Findings:\n%s",
-		taskID, round, doneVerb, taskID, findings)
+			"Finish with: %s %s \"<summary naming the findings resolved and carrying the PROOF line>\".\n\n"+
+			"%s\n\nFindings:\n%s",
+		taskID, round, doneVerb, taskID, proofcontract.ContractText, findings)
 }
 
 func enqueueFixPrompt(ctx context.Context, tx pgx.Tx, agentID, taskID string, round int, reviewerAgent string) error {

@@ -236,6 +236,10 @@ func TestPipelineReviewerContract(t *testing.T) {
 	if !strings.Contains(tpl.Boundaries, "builder summary") {
 		t.Error("reviewer boundaries missing builder-summary prohibition")
 	}
+	if !strings.Contains(tpl.CoreTruths, "PROOF-contract input") ||
+		!strings.Contains(tpl.Boundaries, "supplied PROOF line") {
+		t.Error("reviewer soul missing the actionable proof-contract gate (MAQ-494 / migration 078)")
+	}
 
 	// AC 8: verdict vocabulary.
 	for _, want := range []string{

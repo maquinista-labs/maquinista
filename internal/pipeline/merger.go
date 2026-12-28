@@ -50,6 +50,7 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/db"
 	"github.com/maquinista-labs/maquinista/internal/git"
 	"github.com/maquinista-labs/maquinista/internal/mailbox"
+	"github.com/maquinista-labs/maquinista/internal/proofcontract"
 )
 
 // MergerSoulTemplate and mergerRole are declared in dispatch.go (shared with
@@ -487,14 +488,15 @@ func mergePromptBody(marker mergeConflictMarker, taskID string) string {
 			"Then PUBLISH the resolution: `git push --force-with-lease origin %s`. This step is NOT optional — "+
 			"the merge queue reads the PUSHED branch; a resolution that was never pushed does not exist for it, "+
 			"and answering VERDICT: merged without a successful push is a contract violation (the episode re-arms and burns attempts). "+
-			"Prove the resolution: `go build ./...` plus `go test` on the touched packages where a Go toolchain exists; "+
-			"inside a sandbox VM (no toolchain) the queue's quality gate verifies the pushed resolution — say so in your proof. "+
+			"Prove the resolution with the named protocol: where a Go toolchain exists use `PROOF: go-test packages=<touched packages>`; "+
+			"inside a sandbox VM (no toolchain) use `PROOF: host-gate branch=%s sha=<pushed-resolution-commit>` — the queue's quality gate verifies the pushed tree. "+
+			"A docs/config-only resolution may use `PROOF: docs-check checks=<enumerated checks>`. "+
 			"If the proof fails, fix only what the resolution broke. "+
 			"A semantic conflict you cannot resolve mechanically (both sides changed the same logic incompatibly) is a stop: "+
 			"run `git rebase --abort`, leave the worktree clean, and end with VERDICT: needs_human. "+
 			"End your reply with exactly one line: VERDICT: merged | VERDICT: needs_human.\n\n"+
-			"Conflicting files:\n%s",
-		marker.Attempt, taskID, marker.Branch, marker.Base, marker.Branch, strings.Join(marker.Files, "\n"))
+			"%s\n\nConflicting files:\n%s",
+		marker.Attempt, taskID, marker.Branch, marker.Base, marker.Branch, marker.Branch, proofcontract.ContractText, strings.Join(marker.Files, "\n"))
 }
 
 func enqueueMergerPrompt(ctx context.Context, pool *pgxpool.Pool, agentID, taskID string, marker mergeConflictMarker) error {
@@ -531,7 +533,7 @@ func enqueueMergerPrompt(ctx context.Context, pool *pgxpool.Pool, agentID, taskI
 // liveMergersSQL drives the merger verdict pass: live merger agents on
 // tasks still in ready_to_merge, with their episode marker.
 const liveMergersSQL = `
-SELECT a.id, a.tmux_session, a.tmux_window, t.id, t.title, m.content
+SELECT a.id, a.tmux_session, a.tmux_window, t.id, t.title, COALESCE(a.runner_type, ''), m.content
 FROM agents a
 JOIN tasks t ON t.id = a.task_id
 JOIN LATERAL (
@@ -545,6 +547,7 @@ WHERE a.role = '` + mergerRole + `'
 
 type liveMerger struct {
 	agentID, session, window, taskID, title string
+	runnerType                              string
 	marker                                  mergeConflictMarker
 }
 
@@ -554,7 +557,7 @@ func mergerVerdictPass(ctx context.Context, pool *pgxpool.Pool, sessionName stri
 		return err
 	}
 	for _, m := range mergers {
-		verdict, found, malformed := latestMergeVerdict(ctx, pool, m.agentID)
+		verdict, verdictText, found, malformed := latestMergeVerdict(ctx, pool, m.agentID)
 		if malformed {
 			log.Printf("pipeline: merger: %s emitted a malformed VERDICT line (contract violation) — waiting for a well-formed one", m.agentID)
 		}
@@ -563,6 +566,32 @@ func mergerVerdictPass(ctx context.Context, pool *pgxpool.Pool, sessionName stri
 		}
 		switch verdict {
 		case VerdictMerged:
+			// MAQ-494: a sandbox merger's verdict carries the named proof
+			// protocol (host-gate/go-test/docs-check). An improvised proof is
+			// gate-red: the episode parks needs-human instead of handing an
+			// untrustworthy resolution to the merge queue.
+			if m.runnerType == "vm" {
+				if _, perr := proofcontract.Validate(verdictText, mergerRole); perr != nil {
+					note := fmt.Sprintf("merger: proof contract gate red — %v", perr)
+					applied, err := parkMergerConflict(ctx, pool, m.agentID, m.taskID, m.marker, note)
+					if err != nil {
+						log.Printf("pipeline: merger: proof-contract park %s: %v", m.taskID, err)
+						continue
+					}
+					if applied {
+						label := m.title
+						if label == "" {
+							label = TaskTitle(ctx, pool, m.taskID)
+						}
+						notifyTaskf(ctx, pool, m.taskID, "🆘 Proof contract — %s: the merge agent resolved the conflict but its proof did not match a named protocol. Conflicting files:\n%s\nParked for you — the resolution needs a named probe or a human.\nViolation: %v",
+							label, strings.Join(m.marker.Files, "\n"), perr)
+						fan.notify(ctx, pool, m.taskID, fmt.Sprintf("The merge agent's resolution proof did not match a named protocol: %v", perr))
+						log.Printf("pipeline: merger: proof contract rejected %s (%s): %v — parked", m.taskID, m.agentID, perr)
+					}
+					killReviewerPane(sessionName, m.session, m.window, killWindow)
+					continue
+				}
+			}
 			applied, err := applyMergerMerged(ctx, pool, m.agentID, m.taskID, m.marker)
 			if err != nil {
 				log.Printf("pipeline: merger: apply merged verdict %s: %v", m.taskID, err)
@@ -610,7 +639,7 @@ func scanLiveMergers(ctx context.Context, pool *pgxpool.Pool, sql string, args [
 	for rows.Next() {
 		var m liveMerger
 		var raw string
-		if err := rows.Scan(&m.agentID, &m.session, &m.window, &m.taskID, &m.title, &raw); err != nil {
+		if err := rows.Scan(&m.agentID, &m.session, &m.window, &m.taskID, &m.title, &m.runnerType, &raw); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal([]byte(raw), &m.marker); err != nil {
@@ -623,29 +652,29 @@ func scanLiveMergers(ctx context.Context, pool *pgxpool.Pool, sql string, args [
 
 // latestMergeVerdict scans the merger's newest assistant outbox rows,
 // newest first; the first well-formed verdict wins.
-func latestMergeVerdict(ctx context.Context, pool *pgxpool.Pool, agentID string) (verdict string, found, malformed bool) {
+func latestMergeVerdict(ctx context.Context, pool *pgxpool.Pool, agentID string) (verdict, text string, found, malformed bool) {
 	rows, err := pool.Query(ctx, `
 		SELECT content->>'text' FROM agent_outbox
 		WHERE agent_id = $1 AND content ? 'text'
 		ORDER BY created_at DESC LIMIT 10
 	`, agentID)
 	if err != nil {
-		return "", false, false
+		return "", "", false, false
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var text string
-		if err := rows.Scan(&text); err != nil {
-			return "", false, false
+		var body string
+		if err := rows.Scan(&body); err != nil {
+			return "", "", false, false
 		}
-		if v, ok := ParseMergeVerdict(text); ok {
-			return v, true, malformed
+		if v, ok := ParseMergeVerdict(body); ok {
+			return v, body, true, malformed
 		}
-		if HasMalformedVerdictLine(text) {
+		if HasMalformedVerdictLine(body) {
 			malformed = true
 		}
 	}
-	return "", false, malformed
+	return "", "", false, malformed
 }
 
 // applyMergerMerged consumes the episode (verdict row + retire) after a

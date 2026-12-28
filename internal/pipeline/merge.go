@@ -891,6 +891,25 @@ func finishMergeGH(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfig, fan
 	// merge on the quality gate alone; `make e2e-visual*` stay usable as
 	// manual tooling. Re-introduction of the gate (hardened) is part of VE-04.
 
+	// 3.46 Named proof contract (MAQ-494): a sandbox worker round must close
+	// with exactly one named PROOF line (go-test / host-gate / docs-check).
+	// Improvised evidence (ad-hoc balance scripts, workflow-file pushes,
+	// "looks right" claims) is gate-red — it routes through the same fixer
+	// transition as a red build/test leg. Host legs are proven by the quality
+	// gate below; only sandbox legs have a text-only proof story.
+	if ok, proofCmd, proofOut, perr := runProofContractGate(ctx, pool, taskID); perr != nil {
+		return failMerge(ctx, pool, fan, entry.ID, taskID, fmt.Sprintf("proof-contract gate could not run: %v", perr))
+	} else if !ok {
+		recordGateEvent(ctx, pool, taskID, "merger", telemetry.Event{
+			Gate: proofContractGateStep, Outcome: telemetry.OutcomeReject, SHA: gatedSHA,
+		})
+		return parkGateFailure(ctx, pool, fan, taskID, entry, proofContractGateStep, proofCmd, proofOut)
+	} else {
+		recordGateEvent(ctx, pool, taskID, "merger", telemetry.Event{
+			Gate: proofContractGateStep, Outcome: telemetry.OutcomePass, SHA: gatedSHA,
+		})
+	}
+
 	// 3.5 Quality gate (MAQ-20 build + MAQ-21 tests): compile the branch,
 	// then run the test suite on the packages it touches, before the squash.
 	// CI does not run on PRs, so this is the only point between the

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/maquinista-labs/maquinista/internal/proofcontract"
 )
 
 func commentTime(s string) time.Time {
@@ -576,6 +577,69 @@ func TestDispatch_PromptCarriesReviewCriteria(t *testing.T) {
 	prompts = inboxPrompts(t, pool, "reviewer-tqn")
 	if len(prompts) != 1 || strings.Contains(prompts[0], "Repository review criteria") {
 		t.Fatalf("worktree without MAQUINISTA.md must ship the plain prompt: %q", prompts)
+	}
+}
+
+// TestReviewPrompt_CarriesWorkerProofSummary (MAQ-494): the reviewer-side
+// proof contract can only be enforced if the prompt actually ships the newest
+// worker result/PROOF line, framed as contract input only (never as authority
+// for implementation claims).
+func TestReviewPrompt_CarriesWorkerProofSummary(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	seedReviewTask(t, pool, "tpw", "uuid-tpw", t.TempDir())
+	execOK(t, pool, `
+		INSERT INTO agents (id, tmux_session, tmux_window, role, task_id, status, runner_type, started_at, last_seen)
+		VALUES ('impl-tpw', 'sess', 'w', 'implementor', 'tpw', 'dead', 'vm', NOW(), NOW())
+	`)
+	proof := "implemented the change\nPROOF: host-gate branch=maq494 sha=3573ab2"
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, agent_id, kind, content)
+		VALUES ('tpw', 'impl-tpw', 'result', $1)
+	`, proof)
+
+	prompt := buildReviewPrompt(ctx, pool, nil, "tpw", 1, "reviewer-tpw")
+	for _, want := range []string{
+		"Worker completion summary",
+		"role=implementor",
+		"runner_type=vm",
+		proof,
+		"PROOF-contract input ONLY",
+		"validate the `PROOF:` line in the supplied Worker completion summary",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("review prompt missing %q:\n%s", want, prompt)
+		}
+	}
+
+	// No result row: no worker-summary section (the merge gate remains the
+	// deterministic enforcement point). The reviewer gate must be absent too:
+	// there is no PROOF line to judge, so telling the reviewer to reject for
+	// a missing one would burn rounds on result-less review paths.
+	seedReviewTask(t, pool, "tpw0", "uuid-tpw0", t.TempDir())
+	bare := buildReviewPrompt(ctx, pool, nil, "tpw0", 1, "reviewer-tpw0")
+	if strings.Contains(bare, "Worker completion summary") {
+		t.Errorf("prompt shipped a worker summary without a result row:\n%s", bare)
+	}
+	if strings.Contains(bare, "Reviewer gate") || strings.Contains(bare, proofcontract.ContractText) {
+		t.Errorf("result-less prompt shipped the proof gate:\n%s", bare)
+	}
+
+	// Non-builder roles (healer) carry a separate contract and were never
+	// prompted for a builder PROOF line: their result must not ship the
+	// section or the gate either.
+	seedReviewTask(t, pool, "tpwh", "uuid-tpwh", t.TempDir())
+	execOK(t, pool, `
+		INSERT INTO agents (id, tmux_session, tmux_window, role, task_id, status, runner_type, started_at, last_seen)
+		VALUES ('healer-tpwh', 'sess', 'w', 'healer', 'tpwh', 'dead', 'vm', NOW(), NOW())
+	`)
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, agent_id, kind, content)
+		VALUES ('tpwh', 'healer-tpwh', 'result', 'health remediation, no builder proof')
+	`)
+	healer := buildReviewPrompt(ctx, pool, nil, "tpwh", 1, "reviewer-tpwh")
+	if strings.Contains(healer, "Worker completion summary") || strings.Contains(healer, "Reviewer gate") || strings.Contains(healer, proofcontract.ContractText) {
+		t.Errorf("healer round must not carry the builder proof gate:\n%s", healer)
 	}
 }
 
