@@ -185,6 +185,59 @@ type guestModelRule struct {
 	credRef string
 }
 
+// guestEgressRule is one role-profile allowlist row: host plus the host-side
+// credential ref (empty = anonymous host, CONNECT tunnel allowed). Seeded as
+// a per-agent row in sandbox_egress_rules with ON CONFLICT DO NOTHING, the
+// same default-deny shape as the model rules.
+type guestEgressRule struct {
+	host    string
+	credRef string
+}
+
+// guestUniversalEgressRules are seeded for EVERY guest spawn, before any
+// role logic runs. pi.dev is the pi runtime's own boot/update host: the
+// merger episode audit (26/12) showed blocked CONNECTs to pi.dev even with a
+// model rule present, so every guest needs it regardless of role. Anonymous
+// (no credential_ref) — the proxy only permits CONNECT tunnels to
+// non-credentialed hosts.
+var guestUniversalEgressRules = []guestEgressRule{
+	{host: "pi.dev"},
+}
+
+// goProxyProfileRules builds the anonymous Go toolchain egress rules for the
+// roles that run in-guest proofs (implementor/fixer/merger).
+func goProxyProfileRules(extra ...guestEgressRule) []guestEgressRule {
+	rules := make([]guestEgressRule, 0, len(guestModuleProxyHosts)+len(extra))
+	for _, host := range guestModuleProxyHosts {
+		rules = append(rules, guestEgressRule{host: host})
+	}
+	return append(rules, extra...)
+}
+
+// guestEgressProfile maps each guest-capable role to its role-specific
+// egress rules (MAQ-501, Otavio 28/12 — role profile option B with option A
+// folded in). Universal pi.dev is seeded separately for every guest; the
+// model host is seeded from guestModelRules for every guest; git.relay is
+// armed per spawn for task-scoped roles. The profile only carries the
+// role-specific extras:
+//
+//   - implementor/fixer: the Go module-proxy trio (MAQ-492 in-guest proofs).
+//   - merger: Go module-proxy trio plus credentialed GitHub REST
+//     (api.github.com, ref "github" -> MAQUINISTA_EGRESS_CRED_GITHUB, the
+//     same host-side credential convention as the model creds). A merger leg
+//     legitimately needs PR/CI reads; the 26/12 merger episode parked on
+//     403 not_allowlisted for exactly this host.
+//   - reviewer: no role extras — the model host (+ universal pi.dev) only.
+//
+// Default-deny stays intact: unknown roles get no extras and an unknown
+// model provider still refuses the spawn loudly in seedGuestModelRule.
+var guestEgressProfile = map[string][]guestEgressRule{
+	"implementor": goProxyProfileRules(),
+	"fixer":       goProxyProfileRules(),
+	"merger":      goProxyProfileRules(guestEgressRule{host: "api.github.com", credRef: "github"}),
+	"reviewer":    nil,
+}
+
 // modelProvider extracts the provider prefix of a pi model reference
 // ("zai/glm-5.3-flash" → "zai"); empty override = the baked default
 // (openrouter/deepseek-v4.1-flash — see guestModelRules).
@@ -244,18 +297,62 @@ var guestModuleProxyHosts = []string{
 	"storage.googleapis.com",
 }
 
-// SeedGuestToolchainRules inserts the anonymous Go module-proxy egress rules
-// for a guest. It is exported because reconcile respawns bypass
-// spawnFreshVM — both paths must seed or a respawned leg can run `go` but
-// cannot fetch a single dependency. The agents row must exist (FK); both
-// callers run after registration. ON CONFLICT DO NOTHING keeps it
-// idempotent across re-spawns.
-func SeedGuestToolchainRules(ctx context.Context, pool *pgxpool.Pool, agentID string) error {
-	for _, host := range guestModuleProxyHosts {
+// insertGuestEgressRule inserts one idempotent per-agent allowlist row.
+// Anonymous hosts (empty credRef) write NULL; credentialed hosts write the
+// host-side ref only — the secret never enters the DB or the guest.
+func insertGuestEgressRule(ctx context.Context, pool *pgxpool.Pool, agentID string, rule guestEgressRule) error {
+	if rule.credRef == "" {
 		if _, err := pool.Exec(ctx, `
 			INSERT INTO sandbox_egress_rules (agent_id, host, scheme)
 			VALUES ($1, $2, 'https') ON CONFLICT DO NOTHING
-		`, agentID, host); err != nil {
+		`, agentID, rule.host); err != nil {
+			return err
+		}
+		return nil
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO sandbox_egress_rules (agent_id, host, scheme, credential_ref)
+		VALUES ($1, $2, 'https', $3) ON CONFLICT DO NOTHING
+	`, agentID, rule.host, rule.credRef); err != nil {
+		return err
+	}
+	return nil
+}
+
+// SeedGuestEgressProfile seeds the complete guest egress allowlist for a
+// spawn: the universal pi.dev rule FIRST (every guest, before role logic),
+// then the model-provider rules (guestModelRules; unknown provider refuses
+// loudly), then the role-specific profile extras (guestEgressProfile). The
+// agents row must exist (FK) — SpawnFresh pre-registers before the provider
+// branch runs. Exported because reconcile respawns bypass spawnFreshVM and
+// must re-seed the same profile (existing rows are preserved across respawns;
+// ON CONFLICT DO NOTHING keeps the whole seeding idempotent).
+func SeedGuestEgressProfile(ctx context.Context, pool *pgxpool.Pool, agentID, role, modelOverride string) error {
+	for _, rule := range guestUniversalEgressRules {
+		if err := insertGuestEgressRule(ctx, pool, agentID, rule); err != nil {
+			return fmt.Errorf("universal egress rule insert (%s): %w", rule.host, err)
+		}
+	}
+	if err := seedGuestModelRule(ctx, pool, agentID, modelOverride); err != nil {
+		return err
+	}
+	for _, rule := range guestEgressProfile[role] {
+		if err := insertGuestEgressRule(ctx, pool, agentID, rule); err != nil {
+			return fmt.Errorf("role %q egress rule insert (%s): %w", role, rule.host, err)
+		}
+	}
+	return nil
+}
+
+// SeedGuestToolchainRules inserts the anonymous Go module-proxy egress rules
+// for a guest. It predates the role profile (MAQ-501) and stays exported for
+// callers that only need the toolchain trio; spawn and reconcile now use
+// SeedGuestEgressProfile so the role profile is seeded in one place. The
+// agents row must exist (FK). ON CONFLICT DO NOTHING keeps it idempotent
+// across re-spawns.
+func SeedGuestToolchainRules(ctx context.Context, pool *pgxpool.Pool, agentID string) error {
+	for _, host := range guestModuleProxyHosts {
+		if err := insertGuestEgressRule(ctx, pool, agentID, guestEgressRule{host: host}); err != nil {
 			return fmt.Errorf("toolchain egress rule insert (%s): %w", host, err)
 		}
 	}
@@ -364,17 +461,14 @@ func spawnFreshVM(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config, p
 	if err := prov.EnsureSession(cfg.TmuxSessionName); err != nil {
 		return "", fmt.Errorf("ensure sandbox session: %w", err)
 	}
-	// Model-provider egress rule (p5gate follow-up): without it the guest
-	// boots but never reaches its model — the leg starves into the freeze
-	// watchdog. Fatal: a spawn without its model rule is a dead session.
-	if err := seedGuestModelRule(ctx, pool, p.AgentID, p.ModelOverride); err != nil {
-		return "", fmt.Errorf("agentspawn: %s model egress seed: %w", p.AgentID, err)
-	}
-	// Go module-proxy egress (MAQ-492): the rootfs bakes Go but no module
-	// cache; without these allowlist rows the first proof dies fetching a
-	// dependency. Fatal for the same reason as the model rule.
-	if err := SeedGuestToolchainRules(ctx, pool, p.AgentID); err != nil {
-		return "", fmt.Errorf("agentspawn: %s toolchain egress seed: %w", p.AgentID, err)
+	// Egress profile (MAQ-501): universal pi.dev first, then model-provider
+	// rules (p5gate follow-up — without them the guest boots but never
+	// reaches its model and starves into the freeze watchdog), then the
+	// role-specific extras (merger: credentialed api.github.com; implementor/
+	// fixer/merger: Go module proxy; reviewer: none). Fatal: a spawn without
+	// its profile is a dead or half-capable session.
+	if err := SeedGuestEgressProfile(ctx, pool, p.AgentID, role, p.ModelOverride); err != nil {
+		return "", fmt.Errorf("agentspawn: %s egress profile seed: %w", p.AgentID, err)
 	}
 	// Pre-boot stage-in (ADR-0021 unblock 4, MAQ-301; write-back variant
 	// MAQ-304): a task-scoped guest-capable role enters the VM WITH its

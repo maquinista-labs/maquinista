@@ -381,12 +381,14 @@ func respawnAgent(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, b
 				return err
 			}
 		}
-		// MAQ-492: a respawn bypasses spawnFreshVM, so re-seed the Go
-		// module-proxy rules here too. Existing agents spawned before this
-		// deploy get them on their first respawn; without them the baked
-		// toolchain cannot fetch a single dependency.
-		if err := agentspawn.SeedGuestToolchainRules(ctx, pool, agentID); err != nil {
-			return fmt.Errorf("reconcile: %s toolchain egress seed: %w", agentID, err)
+		// MAQ-501/MAQ-492: a respawn bypasses spawnFreshVM, so re-seed the
+		// full guest egress profile here too — universal pi.dev plus the
+		// role-specific extras (merger api.github.com, Go module proxy for
+		// implementor/fixer/merger) and the baked model rule. Existing
+		// agents spawned before this deploy get them on their first respawn;
+		// ON CONFLICT DO NOTHING preserves rows already present.
+		if err := agentspawn.SeedGuestEgressProfile(ctx, pool, agentID, role, ""); err != nil {
+			return fmt.Errorf("reconcile: %s egress profile seed: %w", agentID, err)
 		}
 	}
 	inst, err := agentspawn.SpawnSized(ctx, pool, prov, cfg.TmuxSessionName, agentID, cwd, runnerCmd, env)
