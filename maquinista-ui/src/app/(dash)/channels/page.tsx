@@ -3,6 +3,7 @@
 
 import { ChannelsClient } from "@/components/dash/channels-client";
 import { ChatDirectory } from "@/components/dash/chat-directory";
+import { FetchErrorNotice } from "@/components/dash/server-offline";
 import { serverGetJSON } from "@/lib/server-api";
 import type { AgentListItem, Channel } from "@/lib/types";
 
@@ -27,12 +28,7 @@ export default async function ChannelsPage() {
   return (
     <section className="mx-auto max-w-screen-md px-4 py-6">
       {error ? (
-        <p
-          data-testid="channels-error"
-          className="rounded border border-destructive/60 bg-destructive/10 p-3 text-sm text-destructive"
-        >
-          {error}
-        </p>
+        <FetchErrorNotice testId="channels-error" detail={error} />
       ) : (
         <div className="grid gap-4 md:grid-cols-[210px_1fr]">
           <ChatDirectory channels={channels} agents={agents} />

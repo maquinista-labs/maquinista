@@ -1,6 +1,7 @@
 // Jobs page — scheduled_jobs + webhook_handlers, read through the router.
 
 import { JobsPageClient } from "@/components/dash/jobs-page-client";
+import { FetchErrorNotice } from "@/components/dash/server-offline";
 import { serverGetJSON } from "@/lib/server-api";
 import type { JobsList } from "@/lib/types";
 
@@ -20,14 +21,7 @@ export default async function JobsPage() {
     <section className="mx-auto max-w-screen-sm px-4 py-6">
       <h2 className="mb-3 text-xl font-semibold">Jobs</h2>
 
-      {error && (
-        <p
-          data-testid="jobs-error"
-          className="rounded border border-destructive/60 bg-destructive/10 p-3 text-sm text-destructive"
-        >
-          {error}
-        </p>
-      )}
+      {error && <FetchErrorNotice testId="jobs-error" detail={error} />}
 
       {!error && <JobsPageClient initial={jobs} />}
     </section>

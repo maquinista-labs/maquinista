@@ -5,6 +5,7 @@ import { notFound } from "next/navigation";
 
 import { ChatDirectory } from "@/components/dash/chat-directory";
 import { DmChat } from "@/components/dash/dm-chat";
+import { FetchErrorNotice } from "@/components/dash/server-offline";
 import { serverFetch, serverGetJSON } from "@/lib/server-api";
 import type { AgentListItem, Channel } from "@/lib/types";
 
@@ -53,12 +54,10 @@ export default async function DmPage(props: {
   if (!agent) {
     return (
       <section className="mx-auto max-w-screen-md px-4 py-6">
-        <p
-          data-testid="dm-error"
-          className="rounded border border-destructive/60 bg-destructive/10 p-3 text-sm text-destructive"
-        >
-          {error ?? "Agent not found"}
-        </p>
+        <FetchErrorNotice
+          testId="dm-error"
+          detail={error ?? "Agent not found"}
+        />
       </section>
     );
   }
