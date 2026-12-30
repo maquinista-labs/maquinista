@@ -27,16 +27,16 @@ func TestDashboardAgentSpawnGoal(t *testing.T) {
 			t.Fatalf("spawn with goal = %d (%v); want 201", resp.StatusCode, body)
 		}
 
-		var fromKind, originChannel, status, text string
+		var fromKind, originChannel, originUser, status, text string
 		err := pool.QueryRow(context.Background(), `
-			SELECT from_kind, origin_channel, status, content->>'text'
+			SELECT from_kind, origin_channel, COALESCE(origin_user_id, ''), status, content->>'text'
 			FROM agent_inbox WHERE agent_id = 'goal-coder'
-		`).Scan(&fromKind, &originChannel, &status, &text)
+		`).Scan(&fromKind, &originChannel, &originUser, &status, &text)
 		if err != nil {
 			t.Fatalf("goal inbox row: %v", err)
 		}
-		if fromKind != "user" || originChannel != "dashboard" || status != "pending" {
-			t.Fatalf("goal inbox row = %s/%s/%s; want user/dashboard/pending", fromKind, originChannel, status)
+		if fromKind != "user" || originChannel != "dashboard" || originUser != "hermes" || status != "pending" {
+			t.Fatalf("goal inbox row = %s/%s/%s/%s; want user/dashboard/hermes/pending", fromKind, originChannel, originUser, status)
 		}
 		if text != "Ship the spawn goal binding" {
 			t.Fatalf("goal text = %q; want trimmed goal", text)

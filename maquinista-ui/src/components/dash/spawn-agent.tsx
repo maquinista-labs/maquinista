@@ -203,7 +203,11 @@ export function SpawnAgent() {
           New agent
         </Button>
       </SheetTrigger>
-      <SheetContent side="bottom" data-testid="spawn-agent-sheet">
+      <SheetContent
+        side="bottom"
+        data-testid="spawn-agent-sheet"
+        className="max-h-[90vh] overflow-y-auto"
+      >
         <SheetHeader>
           <SheetTitle>New agent</SheetTitle>
           <SheetDescription>
