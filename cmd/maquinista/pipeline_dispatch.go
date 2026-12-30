@@ -41,15 +41,14 @@ type pipelineReviewerSpawner struct {
 // review prompt) — the task stays in 'review' and retries next tick.
 var errNoSidecars = errors.New("sidecar manager unavailable, reviewer spawn skipped")
 
-// killLegFunc builds the retire arms' pane-kill seam (MAQ-335): tmux
-// handles ("@N") keep dying the tmux way; a firecracker leg's window id
-// is the VM instance id, and a tmux kill-window against it is a silent
-// no-op ("can't find window" reads as already-gone) — the microVM then
-// booted forever while every respawn added another leg. VM ids die
-// through the provider's Destroyer capability instead: process-group
-// stop + runDir artifact collection, logged so the journal proves
-// teardown, not just retirement.
-func killLegFunc(prov sandbox.Provider) func(session, windowID string) error {
+// killLegFunc builds the retire arms' leg-kill seam (MAQ-335, refs MAQ-521):
+// the callback now receives the canonical agents.instance_ref
+// ("<backend>:<id>"), not a raw tmux_window. tmux refs die the tmux way;
+// every non-tmux ref goes through the provider's Destroyer capability (for
+// Firecracker: process-group stop + runDir artifact collection), logged so
+// the journal proves teardown, not just retirement. A bare legacy handle or
+// old raw string keeps the historical shape fallback.
+func killLegFunc(prov sandbox.Provider) func(session, instanceRef string) error {
 	return killLegFuncWithCapture(prov, nil)
 }
 
@@ -58,70 +57,90 @@ func killLegFunc(prov sandbox.Provider) func(session, windowID string) error {
 // (reviewer verdict, merger park/merge, freeze, egress) cannot destroy the
 // mirror before the monitor sweep reads it. capture may be nil (tests /
 // flag-off deployments).
-func killLegFuncWithCapture(prov sandbox.Provider, capture func(session, windowID string)) func(session, windowID string) error {
-	return func(session, windowID string) error {
-		if windowID == "" {
+func killLegFuncWithCapture(prov sandbox.Provider, capture func(session, instanceRef string)) func(session, instanceRef string) error {
+	return func(session, instanceRef string) error {
+		if instanceRef == "" {
 			return nil
 		}
 		if capture != nil {
-			capture(session, windowID)
+			capture(session, instanceRef)
 		}
-		if sandbox.IsTmuxHandle(windowID) {
-			return tmux.KillWindow(session, windowID)
+		backend, instanceID, ok := sandbox.SplitInstanceRef(instanceRef)
+		if !ok {
+			if sandbox.IsTmuxHandle(instanceRef) {
+				backend, instanceID = "tmux", instanceRef
+			} else {
+				backend, instanceID = "firecracker", instanceRef
+			}
+		}
+		if backend == "tmux" {
+			return tmux.KillWindow(session, instanceID)
 		}
 		if prov == nil {
-			return fmt.Errorf("no sandbox provider — VM leg %s cannot be torn down", windowID)
+			return fmt.Errorf("no sandbox provider — VM leg %s cannot be torn down", instanceID)
 		}
 		d, ok := prov.(sandbox.Destroyer)
 		if !ok {
-			return fmt.Errorf("sandbox backend %s lacks Destroyer — VM leg %s cannot be torn down", prov.Backend(), windowID)
+			return fmt.Errorf("sandbox backend %s lacks Destroyer — VM leg %s cannot be torn down", prov.Backend(), instanceID)
 		}
-		return d.Destroy(windowID)
+		return d.Destroy(instanceID)
 	}
 }
 
-// transcriptCaptureForLeg maps a retire seam's (session, windowID) to the
-// agent whose transcript must be persisted. Firecracker window ids ARE the
-// agent id; tmux handles resolve through the agents row. The capture is
-// best-effort and flag-gated inside transcriptcapture.CaptureAgent.
-func transcriptCaptureForLeg(pool *pgxpool.Pool, cfg *config.Config) func(session, windowID string) {
-	return func(session, windowID string) {
-		if pool == nil || windowID == "" || !transcriptcapture.Enabled(cfg) {
+// transcriptCaptureForLeg maps a retire seam's (session, instanceRef) to the
+// agent whose transcript must be persisted. Firecracker instance ids ARE the
+// agent id; tmux refs resolve through the agents row's tmux-specific pane
+// binding. The capture is best-effort and flag-gated inside
+// transcriptcapture.CaptureAgent.
+func transcriptCaptureForLeg(pool *pgxpool.Pool, cfg *config.Config) func(session, instanceRef string) {
+	return func(session, instanceRef string) {
+		if pool == nil || instanceRef == "" || !transcriptcapture.Enabled(cfg) {
 			return
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		agentID := windowID
-		if sandbox.IsTmuxHandle(windowID) {
+		backend, instanceID, ok := sandbox.SplitInstanceRef(instanceRef)
+		if !ok {
+			if sandbox.IsTmuxHandle(instanceRef) {
+				backend, instanceID = "tmux", instanceRef
+			} else {
+				backend, instanceID = "firecracker", instanceRef
+			}
+		}
+		agentID := instanceID
+		if backend == "tmux" {
 			if err := pool.QueryRow(ctx, `
 				SELECT id FROM agents
 				WHERE tmux_session = $1 AND tmux_window = $2
 				ORDER BY started_at DESC NULLS LAST
 				LIMIT 1
-			`, session, windowID).Scan(&agentID); err != nil {
+			`, session, instanceID).Scan(&agentID); err != nil {
 				return
 			}
 		}
 		if err := transcriptcapture.CaptureAgent(ctx, cfg, pool, agentID, "leg-end"); err != nil {
-			log.Printf("transcript capture leg=%s window=%s: %v", agentID, windowID, err)
+			log.Printf("transcript capture leg=%s ref=%s: %v", agentID, instanceRef, err)
 		}
 	}
 }
 
 // teardownAgentLeg force-kills the substrate instance behind an agent row
-// before an explicit resume clears its handle (MAQ-463). tmux handles keep
-// the tmux path; Firecracker instance ids are the agent id on every backend,
-// so a row whose tmux_window was already cleared can still own a live VM.
-// Destroy by id is a no-op when nothing is booted, making the handle-empty
+// before an explicit resume clears its handle (MAQ-463, refs MAQ-521). tmux
+// refs keep the tmux path; every non-tmux ref is destroyed by its instance
+// id. Firecracker instance ids are the agent id on every backend, so a row
+// whose ref was already cleared can still own a live VM: the fallback
+// Destroy(agentID) is a no-op when nothing is booted, making the empty-ref
 // case safe for tmux-native rows under a firecracker fleet too. Without this
 // teardown reconcile's Spawn hits "instance already running" and feeds the
 // respawn breaker instead of resuming the agent.
-func teardownAgentLeg(prov sandbox.Provider, session, agentID, windowID string) error {
-	if windowID != "" {
-		if err := killLegFunc(prov)(session, windowID); err != nil {
+func teardownAgentLeg(prov sandbox.Provider, session, agentID, instanceRef string) error {
+	if instanceRef != "" {
+		if err := killLegFunc(prov)(session, instanceRef); err != nil {
 			// A stale tmux handle is already gone; the VM leg (if any) is
 			// still reaped below by agent id.
-			if !sandbox.IsTmuxHandle(windowID) || !tmux.IsWindowDead(err) {
+			backend, _, ok := sandbox.SplitInstanceRef(instanceRef)
+			isTmux := ok && backend == "tmux" || !ok && sandbox.IsTmuxHandle(instanceRef)
+			if !isTmux || !tmux.IsWindowDead(err) {
 				return err
 			}
 		}

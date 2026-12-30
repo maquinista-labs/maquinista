@@ -123,7 +123,7 @@ func TestForceApprove_GateFailureReDerivesFixer(t *testing.T) {
 		VALUES ($1, 'fixer-'||$1, 'fix', 'round 2')
 	`, taskID)
 	seedFixer(t, pool, fixerID, taskID)
-	execOK(t, pool, `UPDATE agents SET tmux_window = 'win-old' WHERE id = $1`, fixerID)
+	execOK(t, pool, `UPDATE agents SET tmux_window = 'win-old', instance_ref = 'tmux:win-old' WHERE id = $1`, fixerID)
 	execOK(t, pool, `
 		INSERT INTO agent_inbox (agent_id, from_kind, origin_channel, external_msg_id, content)
 		VALUES ($1, 'system', 'task', 'fix:'||$2||':2', '{}'::jsonb)
@@ -165,8 +165,8 @@ func TestForceApprove_GateFailureReDerivesFixer(t *testing.T) {
 	if n := count(t, pool, `SELECT count(*) FROM agent_inbox WHERE agent_id='`+fixerID+`'`); n != 0 {
 		t.Fatalf("retired fixer inbox rows = %d, want 0", n)
 	}
-	if len(killed) != 1 || killed[0] != "sess:win-old" {
-		t.Fatalf("killed panes = %v, want [sess:win-old]", killed)
+	if len(killed) != 1 || killed[0] != "sess:tmux:win-old" {
+		t.Fatalf("killed panes = %v, want [sess:tmux:win-old]", killed)
 	}
 
 	// The forced merge hits a red gate: the task re-opens to

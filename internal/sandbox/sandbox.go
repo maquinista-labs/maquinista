@@ -80,6 +80,41 @@ func IsTmuxHandle(handle string) bool {
 	return true
 }
 
+// InstanceRefSeparator separates the backend discriminator from the
+// backend's instance id in agents.instance_ref.
+const InstanceRefSeparator = ":"
+
+// FormatInstanceRef renders the backend-agnostic agents.instance_ref value:
+// "<backend>:<id>" (for example "tmux:@216" or "firecracker:reviewer-t1-r3").
+// An empty id means "no live instance" and yields the empty string, never a
+// dangling "backend:" prefix.
+func FormatInstanceRef(backend, id string) string {
+	backend = strings.TrimSpace(backend)
+	id = strings.TrimSpace(id)
+	if backend == "" || id == "" {
+		return ""
+	}
+	return backend + InstanceRefSeparator + id
+}
+
+// SplitInstanceRef resolves an agents.instance_ref into its backend
+// discriminator and instance id. The boolean is false for a legacy/bare
+// handle that carries no discriminator; callers may then fall back to
+// IsTmuxHandle to infer the old tmux shape. A malformed "backend:" with no
+// id is also reported as unrecognized so callers fail loud instead of
+// attaching to an empty id.
+func SplitInstanceRef(ref string) (backend, id string, recognized bool) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return "", "", false
+	}
+	backend, id, found := strings.Cut(ref, InstanceRefSeparator)
+	if !found || backend == "" || id == "" {
+		return "", ref, false
+	}
+	return backend, id, true
+}
+
 // Provider abstracts the execution substrate for agent sessions.
 //
 // Implementations must be safe for concurrent use. Spawn and Attach return

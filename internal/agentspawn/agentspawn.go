@@ -562,10 +562,10 @@ func spawnFreshVM(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config, p
 	// 'vm' as "use the daemon default" by design.
 	if _, err := pool.Exec(ctx, `
 		UPDATE agents
-		SET tmux_window=$2, cwd=$3, status='running', runner_type='vm', last_seen=NOW(),
+		SET tmux_window='', instance_ref=$2, cwd=$3, status='running', runner_type='vm', last_seen=NOW(),
 		    respawn_failures = 0, respawn_failed_at = NULL
 		WHERE id=$1
-	`, p.AgentID, windowID, sandbox.GuestWorkDir); err != nil {
+	`, p.AgentID, sandbox.FormatInstanceRef(prov.Backend(), windowID), sandbox.GuestWorkDir); err != nil {
 		return "", fmt.Errorf("finalize agent row: %w", err)
 	}
 	return windowID, nil
@@ -715,10 +715,10 @@ func SpawnFresh(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config, p F
 	// 8. Flip to running.
 	if _, err := pool.Exec(ctx, `
 		UPDATE agents
-		SET tmux_window=$2, status='running', last_seen=NOW(),
+		SET tmux_window=$2, instance_ref=$3, status='running', last_seen=NOW(),
 		    respawn_failures = 0, respawn_failed_at = NULL
 		WHERE id=$1
-	`, p.AgentID, windowID); err != nil {
+	`, p.AgentID, windowID, sandbox.FormatInstanceRef("tmux", windowID)); err != nil {
 		return "", fmt.Errorf("finalize agent row: %w", err)
 	}
 

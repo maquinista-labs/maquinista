@@ -229,10 +229,10 @@ func releaseOldMergerRow(ctx context.Context, pool *pgxpool.Pool, agentID string
 // replacement leg starts only after the old merge loop is gone.
 func sweepMergerSessions(ctx context.Context, pool *pgxpool.Pool, taskID, sessionName string, killWindow func(session, windowID string) error) error {
 	rows, err := pool.Query(ctx, `
-		SELECT id, COALESCE(tmux_session, ''), COALESCE(tmux_window, '')
+		SELECT id, COALESCE(tmux_session, ''), COALESCE(instance_ref, '')
 		FROM agents
 		WHERE task_id = $1 AND role = '`+mergerRole+`'
-		  AND tmux_window IS NOT NULL AND tmux_window <> ''
+		  AND instance_ref IS NOT NULL AND instance_ref <> ''
 	`, taskID)
 	if err != nil {
 		return fmt.Errorf("pipeline: merger sweep %s: %w", taskID, err)
@@ -270,7 +270,7 @@ func mergerStaleLockSweepPass(ctx context.Context, pool *pgxpool.Pool, sessionNa
 	}
 	rows, err := pool.Query(ctx, `
 		SELECT l.task_id, l.agent_id,
-		       COALESCE(a.tmux_session, ''), COALESCE(a.tmux_window, '')
+		       COALESCE(a.tmux_session, ''), COALESCE(a.instance_ref, '')
 		FROM merger_locks l
 		LEFT JOIN agents a ON a.id = l.agent_id
 		WHERE l.heartbeat_at < NOW() - make_interval(secs => $1)

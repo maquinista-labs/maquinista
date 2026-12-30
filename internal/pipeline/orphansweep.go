@@ -198,7 +198,7 @@ func retireCompletedOrphan(ctx context.Context, pool *pgxpool.Pool, o orphanAgen
 	// Exactly-once gate for the re-arm + alert below: only the single
 	// winner of this retire proceeds.
 	tag, err := pool.Exec(ctx, `
-		UPDATE agents SET task_id = $2, status = 'dead', last_seen = NOW(), tmux_window = ''
+		UPDATE agents SET task_id = $2, status = 'dead', last_seen = NOW(), tmux_window = '', instance_ref = ''
 		WHERE id = $1 AND status IN ('idle', 'stopped') AND task_id IS NULL
 	`, o.id, taskID)
 	if err != nil {
@@ -260,7 +260,7 @@ func retireCompletedOrphan(ctx context.Context, pool *pgxpool.Pool, o orphanAgen
 // contract.
 func retireUnrecoverableOrphan(ctx context.Context, pool *pgxpool.Pool, o orphanAgent) {
 	tag, err := pool.Exec(ctx, `
-		UPDATE agents SET status = 'dead', last_seen = NOW(), tmux_window = ''
+		UPDATE agents SET status = 'dead', last_seen = NOW(), tmux_window = '', instance_ref = ''
 		WHERE id = $1 AND status <> 'dead' AND task_id IS NULL
 	`, o.id)
 	if err != nil {
@@ -289,7 +289,7 @@ func retireOrphanPrompts(ctx context.Context, pool *pgxpool.Pool, agentID string
 // retireOrphanRow is the minimal guarded retire used when no alert is due.
 func retireOrphanRow(ctx context.Context, pool *pgxpool.Pool, agentID string) {
 	if _, err := pool.Exec(ctx, `
-		UPDATE agents SET status = 'dead', last_seen = NOW(), tmux_window = ''
+		UPDATE agents SET status = 'dead', last_seen = NOW(), tmux_window = '', instance_ref = ''
 		WHERE id = $1 AND status <> 'dead'
 	`, agentID); err != nil {
 		log.Printf("pipeline: orphan sweep: retire %s: %v", agentID, err)

@@ -65,7 +65,7 @@ management stays on `maquinista gateway token`.
 | GET | `/api/agents/:id/transcripts/:tid` | One captured runner session JSONL + metadata |
 | POST | `/api/agents/:id/interrupt` | Send interrupt control message |
 | POST | `/api/agents/:id/kill` | Set `stop_requested=TRUE` |
-| POST | `/api/agents/:id/respawn` | Clear `tmux_window`, trigger reconcile |
+| POST | `/api/agents/:id/respawn` | Tear down the ref's instance via `KillLeg`, clear `instance_ref`, trigger reconcile |
 | POST | `/api/agents/:id/rename` | Set `agents.handle` |
 | POST | `/api/agents/:id/archive` | Set `status='archived'` |
 | DELETE | `/api/agents/:id/delete` | Hard delete agent row |
@@ -228,7 +228,7 @@ The dashboard treats VM agents as first-class citizens **read-only**:
   VM alive but the agents row still parked; `hibernated` = FC snapshot
   artifacts without a live process; `stopped` = run dir without a process;
   `absent` = nothing on disk.
-- **VM panel** (agent detail): instance id (`tmux_window` for VM rows), state,
+- **VM panel** (agent detail): instance id (resolved from `instance_ref` for VM rows), state,
   boot age, overlay image, egress allowlist, and the tail of
   `sandbox_egress_audit`. Fail-closed rows (`allowed=false`, the isolation
   proof) are highlighted and never filtered.

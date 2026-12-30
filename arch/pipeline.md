@@ -521,7 +521,7 @@ same tickets-enabled block as review dispatch. Wake triggers: LISTEN
 block a claim (MAQ-18): SpawnFresh pre-registers rows as `stopped`, the
 sidecar marks vanished windows `stopped`, and `maquinista stop` parks rows
 that way; a task wedged behind such a row would be silently unclaimable.
-The dashboard "stopped + empty tmux_window = needs provisioning" state is
+The dashboard "stopped + empty instance_ref = needs provisioning" state is
 role=`user`/task_id NULL only, so it never collides with this.
 `DispatchOne` claims one `ready` task with no live agent (`FOR UPDATE SKIP
 LOCKED`, `uq_agents_task_live` keeps replicas honest), releases stale
@@ -1392,8 +1392,9 @@ false needs-human park):
   cause column carry NULL and stop counting against budgets: a
   deploy-time reset per task+round, bounded and harmless.
 
-**Retire hygiene (MAQ-38).** Every guarded retire (all roles) also clears
-the row's `agents.tmux_window` binding: tmux window ids (@N) restart with
+**Retire hygiene (MAQ-38/MAQ-521).** Every guarded retire (all roles) also
+clears the row's canonical `agents.instance_ref` and its tmux-specific
+`agents.tmux_window` binding: tmux window ids (@N) restart with
 the tmux server, so a corpse holding @N is a collision timebomb — the
 next pane to draw that id would share it with a dead row, and every
 window-scoped consumer (monitor outbox attribution, transcript-liveness

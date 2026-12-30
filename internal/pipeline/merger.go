@@ -535,7 +535,7 @@ func enqueueMergerPrompt(ctx context.Context, pool *pgxpool.Pool, agentID, taskI
 // liveMergersSQL drives the merger verdict pass: live merger agents on
 // tasks still in ready_to_merge, with their episode marker.
 const liveMergersSQL = `
-SELECT a.id, a.tmux_session, a.tmux_window, t.id, t.title, COALESCE(a.runner_type, ''), m.content
+SELECT a.id, a.tmux_session, a.instance_ref, t.id, t.title, COALESCE(a.runner_type, ''), m.content
 FROM agents a
 JOIN tasks t ON t.id = a.task_id
 JOIN LATERAL (
@@ -642,7 +642,7 @@ func mergerVerdictPass(ctx context.Context, pool *pgxpool.Pool, sessionName stri
 // merge_conflict JSON, task is pending_approval), so the conflict verdict
 // pass would never see it.
 const resolveMergersSQL = `
-SELECT a.id, a.tmux_session, a.tmux_window, t.id, t.title, m.content
+SELECT a.id, a.tmux_session, a.instance_ref, t.id, t.title, m.content
 FROM agents a
 JOIN tasks t ON t.id = a.task_id
 JOIN LATERAL (
@@ -664,7 +664,7 @@ type liveResolveSession struct {
 // channels past the freeze bounds. The task is already at the human gate, so
 // the arm retires the leg and releases its lock instead of parking again.
 const frozenResolveSessionsSQL = `
-SELECT a.id, a.tmux_session, a.tmux_window, t.id, t.title
+SELECT a.id, a.tmux_session, a.instance_ref, t.id, t.title
 FROM agents a
 JOIN tasks t ON t.id = a.task_id
 JOIN LATERAL (

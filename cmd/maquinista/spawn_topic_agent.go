@@ -17,6 +17,7 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/config"
 	"github.com/maquinista-labs/maquinista/internal/memory"
 	"github.com/maquinista-labs/maquinista/internal/routing"
+	"github.com/maquinista-labs/maquinista/internal/sandbox"
 	"github.com/maquinista-labs/maquinista/internal/soul"
 	"github.com/maquinista-labs/maquinista/internal/state"
 	"github.com/maquinista-labs/maquinista/internal/tmux"
@@ -79,10 +80,14 @@ func newTopicAgentSpawner(cfg *config.Config, pool *pgxpool.Pool, botState *stat
 
 		// If the row exists and its tmux window is live, reuse it — same
 		// topic, same agent. Matches "resume on re-send" semantics.
-		var status, existingWindow string
+		var status, existingRef string
 		err := pool.QueryRow(ctx, `
-			SELECT status, COALESCE(tmux_window,'') FROM agents WHERE id=$1
-		`, agentID).Scan(&status, &existingWindow)
+			SELECT status, COALESCE(instance_ref,'') FROM agents WHERE id=$1
+		`, agentID).Scan(&status, &existingRef)
+		existingWindow := existingRef
+		if _, resolvedID, ok := sandbox.SplitInstanceRef(existingRef); ok {
+			existingWindow = resolvedID
+		}
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return "", fmt.Errorf("checking existing agent: %w", err)
 		}
@@ -248,13 +253,14 @@ func newTopicAgentSpawner(cfg *config.Config, pool *pgxpool.Pool, botState *stat
 				agentID, err)
 		}
 
-		// Flip the agents row to running and publish the real tmux_window.
+		// Flip the agents row to running and publish the canonical ref (the
+		// tmux-specific binding stays for tmux consumers).
 		if _, err := pool.Exec(ctx, `
 			UPDATE agents
-			SET tmux_window = $2, status = 'running', last_seen = NOW(),
+			SET tmux_window = $2, instance_ref = $3, status = 'running', last_seen = NOW(),
 			    respawn_failures = 0, respawn_failed_at = NULL
 			WHERE id = $1
-		`, agentID, windowID); err != nil {
+		`, agentID, windowID, sandbox.FormatInstanceRef("tmux", windowID)); err != nil {
 			return "", fmt.Errorf("finalizing topic agent row: %w", err)
 		}
 

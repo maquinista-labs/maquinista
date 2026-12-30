@@ -221,7 +221,7 @@ func TestDashboardFleetPulse(t *testing.T) {
 	// no FC process, so it must not count as running (ADR-0029 D1).
 	mustExec(t, pool, `UPDATE agents SET status = 'stopped'`)
 	mustExec(t, pool, `UPDATE agents SET status = 'running' WHERE id = 'atlas'`)
-	mustExec(t, pool, `UPDATE agents SET status = 'running', runner_type = 'vm', tmux_window = 'beta' WHERE id = 'beta'`)
+	mustExec(t, pool, `UPDATE agents SET status = 'running', runner_type = 'vm', tmux_window = '', instance_ref = 'firecracker:beta' WHERE id = 'beta'`)
 	runDir := t.TempDir()
 	t.Setenv("MAQUINISTA_SANDBOX_RUN_DIR", runDir)
 	if err := os.MkdirAll(filepath.Join(runDir, "beta"), 0o755); err != nil {

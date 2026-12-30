@@ -182,10 +182,10 @@ export function deriveVmState(
 }
 
 // vmInfoFor derives the full VM panel payload for one agent. instanceId
-// is the provider instance id (agents.tmux_window carries it for VM
-// rows — reconcile_agents.go). overlayKey is the disk-store key; VM
-// spawns use the agent id for both, but they are separate concepts so
-// both are passed.
+// is the provider instance id resolved from agents.instance_ref
+// ("<backend>:<id>", written by the spawn/reconcile seams). overlayKey is
+// the disk-store key; VM spawns use the agent id for both, but they are
+// separate concepts so both are passed.
 export async function vmInfoFor(opts: {
   runDir: string;
   sandboxDir: string;
@@ -328,8 +328,16 @@ type AgentLike = {
   id: string;
   runner: string;
   status: string;
-  tmux_window: string | null;
+  instance_ref?: string | null;
 };
+
+// instanceRefId extracts the instance id from "<backend>:<id>". A missing
+// ref falls back to the agent id (VM instance ids ARE agent ids).
+function instanceRefId(ref: string | null | undefined, agentId: string): string {
+  if (!ref) return agentId;
+  const sep = ref.indexOf(":");
+  return sep >= 0 ? ref.slice(sep + 1) || agentId : ref;
+}
 
 // withVmState attaches the `vm` field to every VM-backed agent row
 // (runner_type='vm' — the monitor's window-ownership marker,
@@ -350,7 +358,7 @@ export async function withVmState<T extends AgentLike>(
   return Promise.all(
     agents.map(async (a) => {
       if (a.runner !== "vm") return { ...a, vm: null };
-      const instanceId = a.tmux_window || a.id;
+      const instanceId = instanceRefId(a.instance_ref, a.id);
       return {
         ...a,
         vm: await vmInfoFor({

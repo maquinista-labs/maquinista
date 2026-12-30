@@ -63,7 +63,7 @@ type egressVictim struct {
 // not a previous pane on the same task; the cause column carries which
 // monitor contract fired so the retire names it honestly.
 const egressVictimsSQL = `
-SELECT a.id, a.tmux_session, a.tmux_window, a.role,
+SELECT a.id, a.tmux_session, a.instance_ref, a.role,
        t.id, t.title, t.status, t.review_rounds,
        (SELECT sig.cause FROM task_context sig
         WHERE sig.task_id = t.id

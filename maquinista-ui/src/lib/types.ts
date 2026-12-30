@@ -45,6 +45,8 @@ export type AgentListItem = {
   status: AgentStatus;
   stop_requested: boolean;
   tmux_window: string | null;
+  /** Canonical provider handle: "<backend>:<instance id>". */
+  instance_ref?: string | null;
   /** ISO 8601 timestamp from agents.started_at. */
   started_at: string;
   /** ISO 8601 timestamp from agents.last_seen, or null. */
@@ -105,7 +107,7 @@ export type OverlayFile = {
 };
 
 export type VmInfo = {
-  /** Provider instance id — agents.tmux_window carries it for VM rows. */
+  /** Provider instance id resolved from agents.instance_ref. */
   instance_id: string;
   state: VmInstanceState;
   /** mtime of the run dir's config.json (launch time), or null. */

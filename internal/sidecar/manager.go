@@ -103,7 +103,7 @@ func (m *Manager) Sync(ctx context.Context) (int, error) {
 	rows, err := m.pool.Query(ctx, `
 		SELECT id FROM agents
 		WHERE status IN ('running','idle','working')
-		  AND tmux_window <> ''
+		  AND instance_ref <> ''
 		  AND stop_requested = FALSE
 	`)
 	if err != nil {
@@ -228,14 +228,14 @@ type ptyDriver struct {
 
 // Drive implements PtyDriver.
 func (d ptyDriver) Drive(ctx context.Context, text string) error {
-	handle, err := d.m.agentHandle(ctx, d.agentID)
+	backend, instanceID, err := d.m.agentHandle(ctx, d.agentID)
 	if err != nil {
 		return err
 	}
-	if d.m.prov.Backend() == "firecracker" && !sandbox.IsTmuxHandle(handle) {
-		return d.m.driveVM(ctx, d.agentID, handle, text)
+	if backend != "tmux" {
+		return d.m.driveVM(ctx, d.agentID, instanceID, text)
 	}
-	return d.m.driveTmux(ctx, d.agentID, handle, text)
+	return d.m.driveTmux(ctx, d.agentID, instanceID, text)
 }
 
 // Interrupt implements Interrupter: one ESC byte into the pane — pi and the
@@ -243,14 +243,14 @@ func (d ptyDriver) Drive(ctx context.Context, text string) error {
 // byte rides the same Instance seam as Drive (tmux `send-keys -l` passes the
 // control character through; the firecracker guest PTY writer emits it raw).
 func (d ptyDriver) Interrupt(ctx context.Context) error {
-	handle, err := d.m.agentHandle(ctx, d.agentID)
+	backend, instanceID, err := d.m.agentHandle(ctx, d.agentID)
 	if err != nil {
 		return err
 	}
-	if d.m.prov.Backend() == "firecracker" && !sandbox.IsTmuxHandle(handle) {
-		inst, aerr := d.m.prov.Attach(d.m.session, handle)
+	if backend != "tmux" {
+		inst, aerr := d.m.prov.Attach(d.m.session, instanceID)
 		if aerr != nil {
-			return fmt.Errorf("sidecar %s: attach vm %s: %w", d.agentID, handle, aerr)
+			return fmt.Errorf("sidecar %s: attach vm %s: %w", d.agentID, instanceID, aerr)
 		}
 		return inst.SendKeys(escKey)
 	}
@@ -258,9 +258,9 @@ func (d ptyDriver) Interrupt(ctx context.Context) error {
 	if prov == nil { // zero-value Managers (direct struct tests) still drive
 		prov = sandboxtmux.Provider{}
 	}
-	inst, aerr := prov.Attach(d.m.session, handle)
+	inst, aerr := prov.Attach(d.m.session, instanceID)
 	if aerr != nil {
-		return fmt.Errorf("sidecar %s: attach %s: %w", d.agentID, handle, aerr)
+		return fmt.Errorf("sidecar %s: attach %s: %w", d.agentID, instanceID, aerr)
 	}
 	return inst.SendKeys(escKey)
 }
@@ -268,20 +268,33 @@ func (d ptyDriver) Interrupt(ctx context.Context) error {
 // compile-time: the production driver carries the interrupt capability.
 var _ Interrupter = ptyDriver{}
 
-// agentHandle reads the agent's current substrate handle. The tmux_window
-// column carries the instance id for both backends — the reconcile writes
-// inst.ID() there — so one column stays the per-agent ground truth.
-func (m *Manager) agentHandle(ctx context.Context, agentID string) (string, error) {
-	var handle string
+// agentHandle reads the agent's canonical instance_ref and resolves the
+// backend discriminator from it. The spawn seams write "<backend>:<id>"; a
+// legacy bare handle keeps the historical shape inference so pre-migration
+// rows stay drivable. The fleet backend is not consulted: mixed fleets are a
+// supported steady state (MAQ-288), and the ref is the per-agent truth
+// (MAQ-521).
+func (m *Manager) agentHandle(ctx context.Context, agentID string) (backend, instanceID string, err error) {
+	var ref string
 	if err := m.pool.QueryRow(ctx,
-		`SELECT tmux_window FROM agents WHERE id=$1`, agentID,
-	).Scan(&handle); err != nil {
-		return "", fmt.Errorf("sidecar %s: lookup instance handle: %w", agentID, err)
+		`SELECT COALESCE(instance_ref,'') FROM agents WHERE id=$1`, agentID,
+	).Scan(&ref); err != nil {
+		return "", "", fmt.Errorf("sidecar %s: lookup instance ref: %w", agentID, err)
 	}
-	if handle == "" {
-		return "", fmt.Errorf("sidecar %s: no instance handle set", agentID)
+	if ref == "" {
+		return "", "", fmt.Errorf("sidecar %s: no instance ref set", agentID)
 	}
-	return handle, nil
+	backend, instanceID, ok := sandbox.SplitInstanceRef(ref)
+	if !ok {
+		if sandbox.IsTmuxHandle(ref) {
+			return "tmux", ref, nil
+		}
+		return "firecracker", ref, nil
+	}
+	if instanceID == "" {
+		return "", "", fmt.Errorf("sidecar %s: malformed instance ref %q", agentID, ref)
+	}
+	return backend, instanceID, nil
 }
 
 // driveVM forwards inbox text into a Firecracker VM agent's PTY via the
