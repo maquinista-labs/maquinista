@@ -18,12 +18,13 @@ import (
 )
 
 const (
-	defaultListen           = ":8080"
-	defaultAuthMode         = "password"
-	defaultSessionTTL       = 12 * time.Hour
-	defaultAPILimitPerMin   = 600
-	defaultLoginLimitPerMin = 60
-	defaultPBKDF2Iter       = 600_000
+	defaultListen              = ":8080"
+	defaultAuthMode            = "password"
+	defaultSessionTTL          = 12 * time.Hour
+	defaultAPILimitPerMin      = 600
+	defaultMutationLimitPerMin = 120
+	defaultLoginLimitPerMin    = 60
+	defaultPBKDF2Iter          = 600_000
 )
 
 // Operator is one password credential. Hash/salt/iter use the exact layout of
@@ -43,20 +44,21 @@ type Operator struct {
 }
 
 type Config struct {
-	Listen              string
-	Upstream            *url.URL
-	UpstreamToken       string
-	AuthMode            string
-	Operators           map[string]Operator
-	SessionSecret       string
-	SessionTTL          time.Duration
-	CookieSecure        bool
+	Listen                 string
+	Upstream               *url.URL
+	UpstreamToken          string
+	AuthMode               string
+	Operators              map[string]Operator
+	SessionSecret          string
+	SessionTTL             time.Duration
+	CookieSecure           bool
 	// IdentitySecret is shared with the gateway and HMAC-signs the verified
 	// operator identity forwarded upstream. Without it the router forwards no
 	// identity header at all.
-	IdentitySecret      string
-	APILimitPerMinute   int
-	LoginLimitPerMinute int
+	IdentitySecret         string
+	APILimitPerMinute      int
+	MutationLimitPerMinute int
+	LoginLimitPerMinute    int
 	// TrustedProxies are the ingress/load-balancer networks whose
 	// X-Forwarded-For chain the router may believe. Empty means trust the
 	// direct peer only (never a client-supplied forwarding header).
@@ -75,8 +77,9 @@ func LoadConfig() (*Config, error) {
 		IdentitySecret:      strings.TrimSpace(os.Getenv("ROUTER_IDENTITY_SECRET")),
 		SessionTTL:          defaultSessionTTL,
 		CookieSecure:        envBool("ROUTER_COOKIE_SECURE", true),
-		APILimitPerMinute:   envInt("ROUTER_RATE_LIMIT_PER_MIN", defaultAPILimitPerMin),
-		LoginLimitPerMinute: envInt("ROUTER_LOGIN_RATE_LIMIT_PER_MIN", defaultLoginLimitPerMin),
+		APILimitPerMinute:      envInt("ROUTER_RATE_LIMIT_PER_MIN", defaultAPILimitPerMin),
+		MutationLimitPerMinute: envInt("ROUTER_MUTATION_RATE_LIMIT_PER_MIN", defaultMutationLimitPerMin),
+		LoginLimitPerMinute:    envInt("ROUTER_LOGIN_RATE_LIMIT_PER_MIN", defaultLoginLimitPerMin),
 	}
 
 	if cfg.AuthMode == "" {

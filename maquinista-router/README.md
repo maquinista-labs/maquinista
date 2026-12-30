@@ -56,7 +56,8 @@ endpoint on the router and no WriteTimeout on its HTTP server.
 | `ROUTER_SESSION_SECRET` | random per process | HMAC key for session cookies; set for a stable key across restarts |
 | `ROUTER_IDENTITY_SECRET` | — | Shared HMAC key for signing `X-Maquinista-Identity`; must match the gateway's `MAQUINISTA_GATEWAY_IDENTITY_SECRET`; required in `identity` mode |
 | `ROUTER_COOKIE_SECURE` | `true` | Secure cookie flag |
-| `ROUTER_RATE_LIMIT_PER_MIN` | `600` | general requests per IP |
+| `ROUTER_RATE_LIMIT_PER_MIN` | `600` | read/polling requests per authenticated operator (IP for unauthenticated/hosted traffic) |
+| `ROUTER_MUTATION_RATE_LIMIT_PER_MIN` | `120` | mutating requests (non-GET/HEAD/OPTIONS) per authenticated operator, separate from polling so a GET storm cannot starve the composer |
 | `ROUTER_LOGIN_RATE_LIMIT_PER_MIN` | `60` | login attempts per IP |
 | `ROUTER_TRUSTED_PROXIES` | none | comma-separated ingress CIDRs/IPs allowed to set `X-Forwarded-For`; empty trusts the direct peer only |
 

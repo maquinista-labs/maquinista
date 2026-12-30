@@ -62,6 +62,10 @@ export ROUTER_SESSION_SECRET="$(openssl rand -hex 32)"
 # Traefik's pod source range (k3s default pod CIDR); adjust to the cluster's
 # actual pod network so X-Forwarded-For is trusted hop by hop, not blindly.
 export ROUTER_TRUSTED_PROXIES='10.42.0.0/16'
+# Optional budgets (defaults: 600 reads / 120 mutations / 60 login attempts).
+# export ROUTER_RATE_LIMIT_PER_MIN='600'
+# export ROUTER_MUTATION_RATE_LIMIT_PER_MIN='120'
+# export ROUTER_LOGIN_RATE_LIMIT_PER_MIN='60'
 export ROUTER_OPERATORS='[{"username":"...","salt":"...","hash":"...","iter":600000}]'
 
 kubectl create secret generic maquinista-router \

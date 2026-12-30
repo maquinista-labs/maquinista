@@ -2,8 +2,10 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -575,5 +577,159 @@ func TestIdentityModeForwardsVerifiedIdentity(t *testing.T) {
 	}
 	if gotIdentity != "" || gotSignature != "" {
 		t.Errorf("unsigned identity = %q/%q; want none", gotIdentity, gotSignature)
+	}
+}
+
+func testSessionCookie(t *testing.T, srv *Server, username string) string {
+	t.Helper()
+	token, err := srv.sessions.Mint(username)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return token
+}
+
+func proxyRequest(srv *Server, method, path, cookie string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, path, nil)
+	// Every operator shares the same pod IP: the key must not depend on it.
+	req.RemoteAddr = "10.42.1.68:4321"
+	if cookie != "" {
+		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: cookie})
+	}
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestRateLimitsSeparateOperatorsAndRequestClasses(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	cfg := testConfig(upstream.URL)
+	cfg.AuthMode = "password"
+	cfg.Operators = map[string]Operator{
+		"alice": {Username: "alice", Password: "pw"},
+		"bob":   {Username: "bob", Password: "pw"},
+	}
+	cfg.APILimitPerMinute = 2
+	cfg.MutationLimitPerMinute = 2
+	srv := newServer(cfg)
+	alice := testSessionCookie(t, srv, "alice")
+	bob := testSessionCookie(t, srv, "bob")
+
+	// Alice's polling storm exhausts only Alice's read budget.
+	for i := 0; i < 2; i++ {
+		if rec := proxyRequest(srv, http.MethodGet, "/api/inbox", alice); rec.Code != http.StatusOK {
+			t.Fatalf("alice read %d = %d; want 200", i, rec.Code)
+		}
+	}
+	if rec := proxyRequest(srv, http.MethodGet, "/api/inbox", alice); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("alice over-budget read = %d; want 429", rec.Code)
+	}
+
+	// Bob shares Alice's source IP but has an independent budget.
+	if rec := proxyRequest(srv, http.MethodGet, "/api/inbox", bob); rec.Code != http.StatusOK {
+		t.Fatalf("bob read from same IP = %d; want 200", rec.Code)
+	}
+
+	// Alice's exhausted polling budget does not touch her mutation budget.
+	for i := 0; i < 2; i++ {
+		if rec := proxyRequest(srv, http.MethodPost, "/api/conversations", alice); rec.Code != http.StatusOK {
+			t.Fatalf("alice mutation %d = %d; want 200", i, rec.Code)
+		}
+	}
+	if rec := proxyRequest(srv, http.MethodPost, "/api/conversations", alice); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("alice over-budget mutation = %d; want 429", rec.Code)
+	}
+
+	// Bob's composer POST is independent of Alice's exhausted mutation budget.
+	if rec := proxyRequest(srv, http.MethodPost, "/api/conversations", bob); rec.Code != http.StatusOK {
+		t.Fatalf("bob mutation after alice storm = %d; want 200", rec.Code)
+	}
+}
+
+func TestReadStormDoesNotExhaustMutationBudget(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	cfg := testConfig(upstream.URL)
+	cfg.AuthMode = "password"
+	cfg.Operators = map[string]Operator{
+		"operator": {Username: "operator", Password: "pw"},
+	}
+	cfg.APILimitPerMinute = 1
+	cfg.MutationLimitPerMinute = 5
+	srv := newServer(cfg)
+	cookie := testSessionCookie(t, srv, "operator")
+
+	if rec := proxyRequest(srv, http.MethodGet, "/api/inbox", cookie); rec.Code != http.StatusOK {
+		t.Fatalf("first read = %d; want 200", rec.Code)
+	}
+	for i := 0; i < 20; i++ {
+		if rec := proxyRequest(srv, http.MethodGet, "/api/inbox", cookie); rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("storm read %d = %d; want 429", i, rec.Code)
+		}
+	}
+	if rec := proxyRequest(srv, http.MethodPost, "/api/conversations", cookie); rec.Code != http.StatusOK {
+		t.Fatalf("composer POST after read storm = %d; want 200", rec.Code)
+	}
+}
+
+func TestRateLimitRejectionLogsKeyAndCounter(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	cfg := testConfig(upstream.URL)
+	cfg.AuthMode = "password"
+	cfg.Operators = map[string]Operator{
+		"operator": {Username: "operator", Password: "pw"},
+	}
+	cfg.APILimitPerMinute = 1
+	srv := newServer(cfg)
+	cookie := testSessionCookie(t, srv, "operator")
+
+	var buf bytes.Buffer
+	oldWriter := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(oldWriter)
+
+	if rec := proxyRequest(srv, http.MethodGet, "/api/inbox", cookie); rec.Code != http.StatusOK {
+		t.Fatalf("first read = %d; want 200", rec.Code)
+	}
+	if rec := proxyRequest(srv, http.MethodGet, "/api/inbox", cookie); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("rejected read = %d; want 429", rec.Code)
+	}
+
+	var rejectionLines []string
+	for _, line := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+		if strings.Contains(line, "rate limit rejected") {
+			rejectionLines = append(rejectionLines, line)
+		}
+	}
+	if len(rejectionLines) != 1 {
+		t.Fatalf("rejection log lines = %d; want exactly 1 (%q)", len(rejectionLines), buf.String())
+	}
+	line := rejectionLines[0]
+	if !strings.Contains(line, `key="read:operator:operator"`) {
+		t.Errorf("rejection line missing rate key: %q", line)
+	}
+	if !strings.Contains(line, "rejections=1") {
+		t.Errorf("rejection line missing counter: %q", line)
+	}
+
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	var body map[string]string
+	if err := json.NewDecoder(rec.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	if body["read_rate_limit_rejections"] != "1" {
+		t.Errorf("readyz read rejection counter = %q; want 1", body["read_rate_limit_rejections"])
 	}
 }

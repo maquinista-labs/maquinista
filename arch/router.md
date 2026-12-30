@@ -48,9 +48,21 @@ browser --HTTPS--> brisakube ingress (traefik) --> maquinista-router
   `dashboard:read` / `dashboard:act` scopes. Both edges log, never message
   bodies. The access log records method, path and operator; `ModifyResponse`
   logs the upstream status separately after the response.
+- **Operator-keyed budgets.** Authenticated `/api/*` requests are limited by
+  the verified session username, not by the resolved client IP: every pod in
+  the house topology shares a few pod IPs, so an IP key made all operators
+  share one bucket. Reads (GET/HEAD/OPTIONS) and mutations (everything else)
+  have separate sliding windows per operator; polling can exhaust only its
+  own budget. Unauthenticated `/api` traffic and `/hosted/*` fall back to the
+  resolved client IP, and login keeps its own per-IP budget. Every rejection
+  logs exactly one line with the rate key, limit/window and cumulative
+  rejection count; `/readyz` exposes the same counters.
 - **Trusted forwarding chain.** Forwarding headers are believed only when the
   direct peer is in `ROUTER_TRUSTED_PROXIES`; the client address is the
-  rightmost untrusted hop in `X-Forwarded-For`, never its leftmost value.
+  rightmost untrusted hop in `X-Forwarded-For`, never its leftmost value. The
+  UI relay preserves the inbound `X-Forwarded-For`, and the UI pod must be in
+  the trusted CIDR, so auth/audit lines resolve the real client rather than a
+  pod IP.
 
 ## Surface
 
@@ -59,9 +71,11 @@ browser --HTTPS--> brisakube ingress (traefik) --> maquinista-router
 everything else proxied to the gateway (`/api/*` prefix stripped). The session
 response carries the signed-in `username` and the cookie's `expires_at`, which
 the dashboard's `/settings` page reports without decoding the cookie. Login is
-rate-limited per IP; proxied requests have a wider per-IP sliding window.
-Probes are unauthenticated. Gateway `GET /stream` is the SSE transport route
-used by the gate and the UI's live-update path.
+rate-limited per IP; proxied requests have separate per-operator read and
+mutation sliding windows. Probes are unauthenticated. Gateway `GET /stream` is
+the SSE transport route used by the gate and the UI's live-update path;
+conversation views treat SSE as primary and poll only while the stream is
+down.
 
 ## Config and deployment
 
@@ -71,8 +85,11 @@ the router unchanged. Other values: `ROUTER_UPSTREAM_TOKEN`,
 `ROUTER_SESSION_SECRET`, `ROUTER_IDENTITY_SECRET` (shared HMAC key for the
 verified identity header; required by `ROUTER_AUTH_MODE=identity`),
 `ROUTER_OPERATORS` (JSON, mountable file), `ROUTER_TRUSTED_PROXIES`,
-`ROUTER_AUTH_MODE`, rate-limit knobs. Deployment manifests and the public
-gate live in [`maquinista-router/deploy/`](../maquinista-router/deploy/):
+`ROUTER_AUTH_MODE`, `ROUTER_RATE_LIMIT_PER_MIN` (read/poll budget per operator,
+default 600), `ROUTER_MUTATION_RATE_LIMIT_PER_MIN` (mutating-request budget per
+operator, default 120), `ROUTER_LOGIN_RATE_LIMIT_PER_MIN` (per-IP login budget,
+default 60). Deployment manifests and the public gate live in
+[`maquinista-router/deploy/`](../maquinista-router/deploy/):
 Deployment + Service + traefik Ingress on the interim sslip.io hostname.
 
 The k8s ingress gives the router `/api`, `/healthz`, `/readyz` on the public

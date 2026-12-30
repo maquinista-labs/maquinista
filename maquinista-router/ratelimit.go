@@ -19,6 +19,7 @@ type RateLimiter struct {
 	window    time.Duration
 	buckets   map[string][]time.Time
 	lastSweep time.Time
+	rejected  uint64
 	now       func() time.Time
 }
 
@@ -56,6 +57,7 @@ func (l *RateLimiter) Allow(key string) bool {
 	}
 	if len(fresh) >= l.limit {
 		l.buckets[key] = fresh
+		l.rejected++
 		return false
 	}
 	if _, exists := l.buckets[key]; !exists && len(l.buckets) >= maxRateLimitKeys {
@@ -105,10 +107,24 @@ func (l *RateLimiter) evictOldestLocked() {
 	}
 }
 
+// Limit and Window describe the budget for a rejection log line.
+func (l *RateLimiter) Limit() int { return l.limit }
+
+func (l *RateLimiter) Window() time.Duration { return l.window }
+
+// Rejections is the process-lifetime count for this budget. It is exposed on
+// /readyz and carried in every rejection log line so a silent 429 is visible.
+func (l *RateLimiter) Rejections() uint64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.rejected
+}
+
 // Reset is for tests and explicit operator resets only.
 func (l *RateLimiter) Reset() {
 	l.mu.Lock()
 	l.buckets = make(map[string][]time.Time)
 	l.lastSweep = time.Time{}
+	l.rejected = 0
 	l.mu.Unlock()
 }

@@ -287,7 +287,11 @@ gateway re-serves Postgres `NOTIFY` frames over SSE. Two patterns are
 preserved:
 
 - **Persistent (outbox-backed):** `agent_outbox_new` wakes React Query, which
-  refetches the durable row through the gateway.
+  refetches the durable row through the gateway. The conversation view treats
+  these SSE invalidations as its primary update path and polls only while the
+  shared stream status is not `open` (initial connect/reconnect fallback), so
+  background reads cannot drive a 3 s storm against the router's composer
+  budget (MAQ-520).
 - **Ephemeral:** `tool_event` / `agent_status` stay direct NOTIFY frames and
   are re-dispatched as DOM `CustomEvent`s; nothing is read back on the receive
   side.

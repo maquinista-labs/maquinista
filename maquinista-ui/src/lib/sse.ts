@@ -43,6 +43,28 @@ export type ToolEventPayload = {
 
 export type SSEStatus = "connecting" | "open" | "closed";
 
+// Shared connection state lets polling views observe the single EventSource
+// opened by their shell without opening another /api/stream connection.
+let sharedStreamStatus: SSEStatus = "connecting";
+const streamStatusSubscribers = new Set<(status: SSEStatus) => void>();
+
+function publishStreamStatus(status: SSEStatus) {
+  sharedStreamStatus = status;
+  for (const notify of streamStatusSubscribers) notify(status);
+}
+
+export function useDashStreamStatus(): SSEStatus {
+  const [status, setStatus] = useState<SSEStatus>(sharedStreamStatus);
+  useEffect(() => {
+    setStatus(sharedStreamStatus);
+    streamStatusSubscribers.add(setStatus);
+    return () => {
+      streamStatusSubscribers.delete(setStatus);
+    };
+  }, []);
+  return status;
+}
+
 // useDashStream opens a single EventSource to /api/stream and
 // invalidates the relevant TanStack Query caches on each event.
 // Exports connection status for a "live" indicator in the UI.
@@ -55,16 +77,21 @@ export function useDashStream() {
     // Disable in SSR; the hook is client-only but guard anyway.
     if (typeof window === "undefined") return;
 
+    const updateStatus = (next: SSEStatus) => {
+      setStatus(next);
+      publishStreamStatus(next);
+    };
+
     let cancelled = false;
     let source: EventSource | null = null;
 
     const connect = () => {
       if (cancelled) return;
       source = new EventSource("/api/stream");
-      setStatus("connecting");
+      updateStatus("connecting");
 
       source.addEventListener("open", () => {
-        setStatus("open");
+        updateStatus("open");
         retryRef.current = 0;
       });
 
@@ -120,7 +147,7 @@ export function useDashStream() {
       source.addEventListener(
         "ready",
         () => {
-          setStatus("open");
+          updateStatus("open");
           retryRef.current = 0;
         },
       );
@@ -169,7 +196,7 @@ export function useDashStream() {
       });
 
       source.addEventListener("error", () => {
-        setStatus("closed");
+        updateStatus("closed");
         source?.close();
         if (cancelled) return;
         const delay = Math.min(30_000, 500 * 2 ** retryRef.current);
