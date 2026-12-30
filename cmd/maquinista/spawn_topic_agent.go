@@ -84,12 +84,12 @@ func newTopicAgentSpawner(cfg *config.Config, pool *pgxpool.Pool, botState *stat
 		err := pool.QueryRow(ctx, `
 			SELECT status, COALESCE(instance_ref,'') FROM agents WHERE id=$1
 		`, agentID).Scan(&status, &existingRef)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return "", fmt.Errorf("checking existing agent: %w", err)
+		}
 		existingWindow := existingRef
 		if _, resolvedID, ok := sandbox.SplitInstanceRef(existingRef); ok {
 			existingWindow = resolvedID
-		}
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			return "", fmt.Errorf("checking existing agent: %w", err)
 		}
 		existingRoot := ""
 		if err == nil {
