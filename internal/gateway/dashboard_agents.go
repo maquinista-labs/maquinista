@@ -1132,6 +1132,9 @@ func (s *Server) handleDashAgentSpawn(w http.ResponseWriter, r *http.Request, _ 
 		Runner       string  `json:"runner"`
 		Model        *string `json:"model"`
 		SoulTemplate string  `json:"soul_template"`
+		// Goal is optional: when set, spawn binds it as the agent's first
+		// dashboard inbox message so the agent boots straight into work.
+		Goal string `json:"goal"`
 	}
 	if err := json.Unmarshal(body, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json")
@@ -1231,6 +1234,23 @@ func (s *Server) handleDashAgentSpawn(w http.ResponseWriter, r *http.Request, _ 
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return err
 	}
+
+	// Optional goal binding: one pending operator inbox row, inserted in the
+	// same transaction as the agent so the booted sidecar sees work waiting.
+	// Empty/whitespace goal preserves the existing idle-spawn behavior.
+	goal := strings.TrimSpace(req.Goal)
+	if goal != "" {
+		_, err = tx.Exec(ctx, `
+			INSERT INTO agent_inbox
+				(agent_id, from_kind, origin_channel, content, status)
+			VALUES ($1, 'user', 'dashboard', $2, 'pending')`,
+			req.Handle, jsonParam(map[string]string{"text": goal}))
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return err
+		}
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return err

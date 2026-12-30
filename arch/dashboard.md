@@ -55,7 +55,7 @@ management stays on `maquinista gateway token`.
 | GET | `/api/health` | Process + pool health, plus the freeze-watchdog bounds in force (`idle_ms` / `spawn_ms` / `respawn_cap`) shown on the agents page (MAQ-343) |
 | GET | `/api/agents` | List agents, server-paged by `(last_seen, id)`; `limit` (default 30, max 100), `cursor`/`before`, `state=`, `role=`, `q=`, `task_status=` filters, `seen_since=` active window (`7d`/`24h`/RFC3339); returns `agents`, `next_cursor`, filtered `total` (ADR-0029 / MAQ-457, UI window MAQ-459, task-centric tiles MAQ-458) |
 | GET | `/api/fleet` | Fleet Pulse work-state counts (running, needs human, in review, merge queue, failed 24h) plus `agent_mail_count` (pending+processing agent_inbox backlog across all agents); no cost aggregates (ADR-0029 D1 / MAQ-458, MAQ-474) |
-| POST | `/api/agents` | Spawn new agent |
+| POST | `/api/agents` | Spawn new agent. Optional `goal` is bound as the agent's first pending `agent_inbox` message (operator, `origin_channel=dashboard`), visible on the timeline after boot; omitted/empty goal keeps the idle spawn unchanged (MAQ-498). |
 | GET | `/api/agents/:id` | Single agent detail |
 | POST | `/api/agents/:id/inbox` | Send message to agent |
 | GET | `/api/agents/:id/inbox` | List inbox rows (paginated) |
