@@ -52,6 +52,12 @@ export async function proxyToRouter(
   headers.delete("content-length");
   headers.delete("accept-encoding");
 
+  // Preserve the inbound forwarding chain. The UI pod is inside the router's
+  // ROUTER_TRUSTED_PROXIES, so without this the router would key the request
+  // on this pod's IP instead of the real browser/operator client.
+  const forwardedFor = req.headers.get("x-forwarded-for");
+  if (forwardedFor) headers.set("x-forwarded-for", forwardedFor);
+
   const init: RequestInit = {
     method: req.method,
     headers,

@@ -17,6 +17,7 @@ func clearRouterEnv(t *testing.T) {
 		"ROUTER_IDENTITY_SECRET",
 		"ROUTER_COOKIE_SECURE", "ROUTER_TRUSTED_PROXIES",
 		"ROUTER_RATE_LIMIT_PER_MIN", "ROUTER_LOGIN_RATE_LIMIT_PER_MIN",
+		"ROUTER_MUTATION_RATE_LIMIT_PER_MIN",
 		"ROUTER_OPERATORS", "ROUTER_OPERATORS_FILE",
 		"ROUTER_OPERATOR_USERNAME", "ROUTER_OPERATOR_SALT",
 		"ROUTER_OPERATOR_PASSWORD_HASH", "ROUTER_OPERATOR_ITER",
@@ -46,6 +47,32 @@ func TestLoadConfigRejectsInvalidUpstream(t *testing.T) {
 				t.Fatalf("error = %v; want invalid upstream", err)
 			}
 		})
+	}
+}
+
+func TestLoadConfigRateLimitBudgets(t *testing.T) {
+	clearRouterEnv(t)
+	t.Setenv("ROUTER_UPSTREAM_URL", "https://gateway.example")
+	t.Setenv("ROUTER_AUTH_MODE", "none")
+
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if cfg.APILimitPerMinute != defaultAPILimitPerMin || cfg.MutationLimitPerMinute != defaultMutationLimitPerMin {
+		t.Fatalf("defaults = read %d mutation %d; want %d/%d",
+			cfg.APILimitPerMinute, cfg.MutationLimitPerMinute, defaultAPILimitPerMin, defaultMutationLimitPerMin)
+	}
+
+	t.Setenv("ROUTER_RATE_LIMIT_PER_MIN", "900")
+	t.Setenv("ROUTER_MUTATION_RATE_LIMIT_PER_MIN", "45")
+	cfg, err = LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig overrides: %v", err)
+	}
+	if cfg.APILimitPerMinute != 900 || cfg.MutationLimitPerMinute != 45 {
+		t.Fatalf("overrides = read %d mutation %d; want 900/45",
+			cfg.APILimitPerMinute, cfg.MutationLimitPerMinute)
 	}
 }
 

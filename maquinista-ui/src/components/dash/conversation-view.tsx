@@ -8,6 +8,7 @@ import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 
 import { cn } from "@/lib/utils";
 import { useAgentLive, useAgentStatus, formatElapsed } from "@/lib/use-agent-live";
+import { useDashStreamStatus } from "@/lib/sse";
 import type { LiveToolCall } from "@/lib/use-agent-live";
 import type { ConversationItem } from "@/lib/types";
 import type { SystemPromptEnvelope } from "@/lib/system-prompt";
@@ -282,6 +283,7 @@ export function ConversationView(props: Props) {
     "conversationId" in props ? props.conversationId : undefined;
   const channelId = "channelId" in props ? props.channelId : undefined;
   const liveAgentId = props.liveAgentId ?? agentId;
+  const streamStatus = useDashStreamStatus();
 
   const queryKey = channelId
     ? (["conversation", "channel", channelId] as const)
@@ -301,7 +303,10 @@ export function ConversationView(props: Props) {
       if (!res.ok) throw new Error(`GET ${queryPath} ${res.status}`);
       return res.json() as Promise<{ items: ConversationItem[] }>;
     },
-    refetchInterval: 3000,
+    // SSE invalidation is the primary update path. Only poll while the
+    // stream is not open (initial connect or reconnect) so a 3 s read storm
+    // cannot starve the composer's mutation budget.
+    refetchInterval: streamStatus === "open" ? false : 15_000,
   });
 
   // Live tool events from SSE — appended inline below historical items.
