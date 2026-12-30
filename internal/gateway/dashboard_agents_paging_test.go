@@ -108,6 +108,110 @@ func TestDashboardAgentsPagedFilteredSearch(t *testing.T) {
 	}
 }
 
+// TestDashboardAgentsSearchByIdentifier broadens ADR-0029 D2's handle search
+// to the identifiers an operator actually sees on a card: the stable agent id,
+// the task id, and the ticket key (e.g. MAQ-499). The task legs must compose
+// with the other filters without duplicating a row in the page or the count.
+func TestDashboardAgentsSearchByIdentifier(t *testing.T) {
+	pool := setup(t)
+	defer pool.Close()
+
+	mustExec(t, pool, `
+		INSERT INTO tasks (id, title, status, metadata) VALUES
+			('zz-search-task', 'identifier search task', 'review', '{"issue_key":"MAQ-777"}'::jsonb)
+	`)
+	mustExec(t, pool, `
+		INSERT INTO agents
+			(id, tmux_session, tmux_window, task_id, handle, role, status, last_seen)
+		VALUES
+			('zz-id-only',      's', 'w', NULL,             'worker-one',   'implementer', 'running', NOW()),
+			('plain-handle',    's', 'w', NULL,             'zz-handle',    'implementer', 'running', NOW() - INTERVAL '1 minute'),
+			('zz-task-leg',     's', 'w', 'zz-search-task', 'worker-two',   'reviewer',    'running', NOW() - INTERVAL '2 minutes')
+	`)
+
+	token, _, srv := harness(t, pool, []string{ScopeDashboardRead})
+
+	cases := []struct {
+		query string
+		id    string
+	}{
+		{"q=zz-id-only", "zz-id-only"},
+		{"q=zz-id-only&state=running", "zz-id-only"},
+		{"q=zz-handle", "plain-handle"},
+		{"q=zz-search-task", "zz-task-leg"},
+		{"q=MAQ-777", "zz-task-leg"},
+	}
+	for _, tc := range cases {
+		resp, body := doJSON(t, http.MethodGet, srv.URL+"/api/agents?"+tc.query, token, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: %d %v", tc.query, resp.StatusCode, body)
+		}
+		if total, _ := body["total"].(float64); total != 1 {
+			t.Fatalf("%s: total = %v; want 1", tc.query, body["total"])
+		}
+		agents := body["agents"].([]any)
+		if len(agents) != 1 || agents[0].(map[string]any)["id"] != tc.id {
+			t.Fatalf("%s: agents = %v; want %s", tc.query, body["agents"], tc.id)
+		}
+	}
+}
+
+// TestDashboardAgentsPaginationBoundaries pins bounded page size and the
+// keyset tail (including NULL last_seen, which sorts last): a max-clamped
+// limit still walks every row exactly once and stops without a cursor.
+func TestDashboardAgentsPaginationBoundaries(t *testing.T) {
+	pool := setup(t)
+	defer pool.Close()
+
+	mustExec(t, pool, `
+		INSERT INTO agents (id, tmux_session, tmux_window, handle, role, status, last_seen)
+		SELECT 'pp-' || g, 's', 'w', 'pp-' || g, 'implementer', 'running',
+		       CASE WHEN g <= 2 THEN NULL ELSE NOW() - (g || ' seconds')::interval END
+		FROM generate_series(1, 103) g
+	`)
+
+	token, _, srv := harness(t, pool, []string{ScopeDashboardRead})
+
+	seen := map[string]bool{}
+	cursor := ""
+	pages := 0
+	for {
+		u := srv.URL + "/api/agents?q=pp&limit=999"
+		if cursor != "" {
+			u += "&cursor=" + url.QueryEscape(cursor)
+		}
+		resp, body := doJSON(t, http.MethodGet, u, token, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("page %d: %d %v", pages+1, resp.StatusCode, body)
+		}
+		pages++
+		if total, _ := body["total"].(float64); total != 103 {
+			t.Fatalf("page %d total = %v; want 103", pages, body["total"])
+		}
+		agents := body["agents"].([]any)
+		if len(agents) > 100 {
+			t.Fatalf("page %d returned %d agents; limit must clamp to 100", pages, len(agents))
+		}
+		for _, raw := range agents {
+			id := raw.(map[string]any)["id"].(string)
+			if seen[id] {
+				t.Fatalf("duplicate agent %s across pages", id)
+			}
+			seen[id] = true
+		}
+		cursor, _ = body["next_cursor"].(string)
+		if cursor == "" {
+			break
+		}
+		if pages > 5 {
+			t.Fatal("pagination does not terminate")
+		}
+	}
+	if len(seen) != 103 || pages != 2 {
+		t.Fatalf("paged %d agents in %d pages; want 103 in 2", len(seen), pages)
+	}
+}
+
 // TestDashboardAgentsSeenSince keeps the OS-4 default view bounded: the UI
 // sends seen_since=7d so week-old terminated sessions do not sit on page 1,
 // while a search/filter can still reach them without a time window.

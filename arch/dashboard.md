@@ -53,7 +53,7 @@ management stays on `maquinista gateway token`.
 | Method | Route | What it does |
 |--------|-------|--------------|
 | GET | `/api/health` | Process + pool health, plus the freeze-watchdog bounds in force (`idle_ms` / `spawn_ms` / `respawn_cap`) shown on the agents page (MAQ-343) |
-| GET | `/api/agents` | List agents, server-paged by `(last_seen, id)`; `limit` (default 30, max 100), `cursor`/`before`, `state=`, `role=`, `q=`, `task_status=` filters, `seen_since=` active window (`7d`/`24h`/RFC3339); returns `agents`, `next_cursor`, filtered `total` (ADR-0029 / MAQ-457, UI window MAQ-459, task-centric tiles MAQ-458) |
+| GET | `/api/agents` | List agents, server-paged by `(last_seen, id)`; `limit` (default 30, max 100), `cursor`/`before`, `state=`, `role=`, `q=`, `task_status=` filters, `seen_since=` active window (`7d`/`24h`/RFC3339); `q` matches handle, agent id, task id, or ticket key; returns `agents`, `next_cursor`, filtered `total` (ADR-0029 / MAQ-457, UI window MAQ-459, task-centric tiles MAQ-458, identifier search MAQ-499) |
 | GET | `/api/fleet` | Fleet Pulse work-state counts (running, needs human, in review, merge queue, failed 24h) plus `agent_mail_count` (pending+processing agent_inbox backlog across all agents); no cost aggregates (ADR-0029 D1 / MAQ-458, MAQ-474) |
 | POST | `/api/agents` | Spawn new agent |
 | GET | `/api/agents/:id` | Single agent detail |
