@@ -62,6 +62,11 @@ shape without another column or another branch.
   ref at spawn; generic action code does not grow branches.
 - `tmux_window`/`session_id` still exist for tmux-specific consumers and
   runner resume state. Dropping them is a separate migration card.
+- The compatibility trigger is INSERT-only, matching the bridge's purpose.
+  In-tree writers that UPDATE `tmux_window` either clear it or also write
+  `instance_ref` explicitly (the provider spawn seams); an out-of-tree
+  UPDATE-only writer of a non-empty `tmux_window` would not be derived and
+  is explicitly out of scope for this migration.
 
 ## References
 
