@@ -329,6 +329,23 @@ func (Runner) PRState(ctx context.Context, pr int) (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
+// PRMergeCommitSHA returns the commit a merged PR landed (mergeCommit.oid).
+// Used by the already-merged short-circuit so an externally merged PR still
+// carries a real SHA into the run log and the ADR-0024 deploy trigger. An
+// unmerged PR has no merge commit and yields an empty SHA.
+func (Runner) PRMergeCommitSHA(ctx context.Context, pr int) (string, error) {
+	out, err := exec.CommandContext(ctx, "gh", "pr", "view", fmt.Sprint(pr),
+		"--json", "mergeCommit", "--jq", ".mergeCommit.oid").Output()
+	if err != nil {
+		return "", fmt.Errorf("gh pr view %d mergeCommit: %w", pr, err)
+	}
+	sha := strings.TrimSpace(string(out))
+	if sha == "null" {
+		return "", nil
+	}
+	return sha, nil
+}
+
 // IsCollaborator reports whether login is a repo collaborator — the default
 // allowlist when PIPELINE_GH_ALLOWED_LOGINS is unset. gh api exits non-zero
 // on the 404 (not a collaborator); any other failure is an error so the
