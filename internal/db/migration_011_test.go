@@ -2,8 +2,12 @@ package db
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/maquinista-labs/maquinista/internal/dbtest"
 )
 
 func TestMigration011_AppliesAndPreservesRows(t *testing.T) {
@@ -48,28 +52,40 @@ func TestMigration011_UniqueLiveAgent(t *testing.T) {
 }
 
 func TestMigration011_PrUrlIndexUsable(t *testing.T) {
-	pool := migratedPool(t)
-	ctx := context.Background()
+	// This body writes 500 rows, so it can straddle a mid-test postmaster
+	// exit. RunWithInit retries the whole body once when a query returns a
+	// container-gone error ("unexpected EOF") instead of reding the package
+	// on an infra hiccup.
+	dbtest.RunWithInit(t, func(pool *pgxpool.Pool) error {
+		_, err := RunMigrations(pool)
+		return err
+	}, func(pool *pgxpool.Pool) error {
+		ctx := context.Background()
 
-	// Populate enough rows and ANALYZE so the planner prefers the index.
-	for i := 0; i < 500; i++ {
-		mustExec(t, pool, `INSERT INTO tasks (id, title, pr_url) VALUES ($1,'x',$2)`,
-			"t-"+itoa(i), "https://example/"+itoa(i))
-	}
-	mustExec(t, pool, `ANALYZE tasks`)
-
-	var plan string
-	err := pool.QueryRow(ctx, `EXPLAIN (FORMAT TEXT) SELECT id FROM tasks WHERE pr_url = $1`,
-		"https://example/42").Scan(&plan)
-	if err != nil {
-		t.Fatalf("explain: %v", err)
-	}
-	if !strings.Contains(plan, "idx_tasks_pr_url") {
-		// Accept any Index Scan on tasks (planner may pick a generic index).
-		if !strings.Contains(plan, "Index") {
-			t.Errorf("plan missing index usage:\n%s", plan)
+		// Populate enough rows and ANALYZE so the planner prefers the index.
+		for i := 0; i < 500; i++ {
+			if _, err := pool.Exec(ctx, `INSERT INTO tasks (id, title, pr_url) VALUES ($1,'x',$2)`,
+				"t-"+itoa(i), "https://example/"+itoa(i)); err != nil {
+				return fmt.Errorf("insert task %d: %w", i, err)
+			}
 		}
-	}
+		if _, err := pool.Exec(ctx, `ANALYZE tasks`); err != nil {
+			return fmt.Errorf("analyze tasks: %w", err)
+		}
+
+		var plan string
+		if err := pool.QueryRow(ctx, `EXPLAIN (FORMAT TEXT) SELECT id FROM tasks WHERE pr_url = $1`,
+			"https://example/42").Scan(&plan); err != nil {
+			return fmt.Errorf("explain: %w", err)
+		}
+		if !strings.Contains(plan, "idx_tasks_pr_url") {
+			// Accept any Index Scan on tasks (planner may pick a generic index).
+			if !strings.Contains(plan, "Index") {
+				return fmt.Errorf("plan missing index usage:\n%s", plan)
+			}
+		}
+		return nil
+	})
 }
 
 func itoa(n int) string {
