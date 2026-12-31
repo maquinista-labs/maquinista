@@ -383,7 +383,10 @@ func respawnAgent(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, b
 				}
 				remote = r
 			}
-			if err := agentspawn.StageWorktreeInto(stager, agentID, wt, role, remote); err != nil {
+			var taskID string
+			_ = pool.QueryRow(ctx, `SELECT COALESCE(task_id,'') FROM agents WHERE id=$1`, agentID).Scan(&taskID)
+			manifest := agentspawn.GuestEnvironmentManifest(ctx, pool, cfg.SandboxAssetsDir, agentID, taskID, role)
+			if err := agentspawn.StageWorktreeIntoWithManifest(stager, agentID, wt, role, remote, manifest); err != nil {
 				return err
 			}
 		}

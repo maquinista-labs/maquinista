@@ -989,3 +989,30 @@ func (f *fakeAgentSpawner) Spawn(agentID string) {
 	}
 	f.spawned[agentID] = true
 }
+
+// TestStageWorktreeIntoWithManifest pins the MAQ-493 stage half: the generated
+// environment manifest rides the same flat /stage seam as the worktree
+// artifacts (rc.sandbox installs it as .pi/APPEND_SYSTEM.md).
+func TestStageWorktreeIntoWithManifest(t *testing.T) {
+	wt := stageFixture(t)
+	rec := &recordingStager{}
+	manifest := []byte("## Environment manifest\n\ngenerated facts\n")
+	if err := StageWorktreeIntoWithManifest(rec, "impl-agent-1", wt, "implementor", "", manifest); err != nil {
+		t.Fatalf("StageWorktreeIntoWithManifest: %v", err)
+	}
+	got, ok := rec.files["guest_manifest.md"]
+	if !ok {
+		t.Fatal("guest_manifest.md not staged with the worktree")
+	}
+	if string(got) != string(manifest) {
+		t.Errorf("manifest staged as %q", got)
+	}
+	// The old entry point stays manifest-free (host-bound/test callers).
+	rec = &recordingStager{}
+	if err := StageWorktreeInto(rec, "reviewer-agent-2", wt, "reviewer", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := rec.files["guest_manifest.md"]; ok {
+		t.Error("StageWorktreeInto unexpectedly staged a manifest")
+	}
+}
