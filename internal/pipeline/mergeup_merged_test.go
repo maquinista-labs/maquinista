@@ -34,6 +34,11 @@ func TestProcessMergeGH_AlreadyMergedDeletedBranch(t *testing.T) {
 	entry := seedReadyTask(t, pool, worktree)
 	taskID := entry.TaskID
 
+	// MAQ-496's exact stratum: the engine already stamped done_at while the
+	// task row was still ready_to_merge (card frozen). The short-circuit must
+	// finish that transition, not just handle a pristine ready row.
+	execOK(t, pool, `UPDATE tasks SET done_at = NOW() WHERE id = $1`, taskID)
+
 	// Simulate post-merge hygiene: the branch is gone from origin and the
 	// stale remote-tracking ref is pruned.
 	gitRun(t, admin, "push", "origin", "--delete", entry.Branch)
