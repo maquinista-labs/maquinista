@@ -1235,6 +1235,17 @@ func parkGateFailure(ctx context.Context, pool *pgxpool.Pool, fan parkFanout, ta
 		`, taskID, fmt.Sprintf("round %d", round)); err != nil {
 			return fmt.Errorf("pipeline: releasing fix episode for %s after %s gate: %w", taskID, step, err)
 		}
+		// The baseline belongs to the episode being released (same release
+		// as the force path in approve.go). Leaving it behind would let the
+		// fresh fixer inherit the consumed episode's pre-push tip: a no-op
+		// leg would then look "advanced" and bounce straight back to review.
+		// The fresh episode records its own baseline at spawn.
+		if _, err := tx.Exec(ctx, `
+			DELETE FROM task_context
+			WHERE task_id = $1 AND kind = $2 AND content LIKE $3
+		`, taskID, fixBaseKind, fmt.Sprintf("round %d %%", round)); err != nil {
+			return fmt.Errorf("pipeline: releasing fix baseline for %s after %s gate: %w", taskID, step, err)
+		}
 		// The re-open IS a request_changes verdict — record it as one (the
 		// exact selector shape fixerCandidatesSQL / fixerPromptHealSQL /
 		// the freeze re-arm key on). Authored by the merger: no reviewer
