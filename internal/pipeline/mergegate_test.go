@@ -1579,7 +1579,12 @@ func TestProofGateReject_ParksTaskStillReadyToMergeLimbo(t *testing.T) {
 	execOK(t, pool, `
 		CREATE OR REPLACE FUNCTION test_limbo_race() RETURNS trigger AS $$
 		BEGIN
-		  IF NEW.kind = 'observation' AND NEW.agent_id = 'merger' THEN
+		  -- One-shot race: only fire while the task is still in the seeded
+		  -- review state. The gate observation inside the tx flips it to
+		  -- ready_to_merge; the limbo guard's own observation then sees a
+		  -- pending_approval task and must not re-arm the race.
+		  IF NEW.kind = 'observation' AND NEW.agent_id = 'merger'
+		     AND EXISTS (SELECT 1 FROM tasks WHERE id = NEW.task_id AND status = 'review') THEN
 		    UPDATE tasks SET status = 'ready_to_merge' WHERE id = NEW.task_id;
 		  END IF;
 		  RETURN NEW;
