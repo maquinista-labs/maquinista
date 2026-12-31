@@ -301,6 +301,17 @@ func (m *Monitor) tailIsTerminalError(src TranscriptSource, sess ActiveSession) 
 // cause/note; any other error is CauseLLMError. Both are state-machine
 // hand-offs consumed by the pipeline's infra-error pass.
 func (m *Monitor) reportLLMErrorRun(sess ActiveSession, count int, lastID string, at time.Time, message string, allConnection bool) {
+	// MAQ-517: every live terminal-error tail surfaces a dashboard-only
+	// system bubble immediately — before the N-consecutive pipeline hand-off
+	// below, which intentionally tolerates a short connection-error run. A
+	// non-error tail clears the bubble dedup so a later error is a fresh
+	// artifact. This never writes agent_outbox.
+	if count == 0 {
+		m.turnErrorSurfaces.Delete(sess.WindowID)
+	} else {
+		m.surfaceTurnErrorBubble(sess, lastID, at, message, allConnection)
+	}
+
 	// Connection errors are retried every ~10s, so three consecutive entries
 	// separate a sustained outage from one blip. A non-connection terminal
 	// error (429/provider/model failure) is not a retry cadence: the runner
@@ -395,6 +406,65 @@ func (m *Monitor) reportLLMErrorRun(sess ActiveSession, count int, lastID string
 			"⚠️ LLM error — %s: %s stopped on %d consecutive assistant errors with zero tokens (%s). %s",
 			pipeline.TaskTitle(ctx, m.pool, taskID), role, count, message, redrive)
 	}
+}
+
+// surfaceTurnErrorBubble emits the MAQ-517 dashboard-only "turn ended with
+// error" artifact. It runs on every transcript growth that finds a terminal
+// error at the tail and dedups per window on the error entry id, so a retry
+// loop cannot spam the dashboard. Freshness matches the error-run detector:
+// stale backlog replays stay silent. The sink receives an AgentEventTurnError;
+// OutboxSink deliberately formats it as empty, keeping agent_outbox (and thus
+// watchdog liveness) untouched.
+func (m *Monitor) surfaceTurnErrorBubble(sess ActiveSession, lastID string, at time.Time, message string, allConnection bool) {
+	if m.sink == nil || lastID == "" {
+		return
+	}
+	if v, ok := m.turnErrorSurfaces.Load(sess.WindowID); ok && v == lastID {
+		return // same error entry already surfaced
+	}
+	fresh := 3 * m.pollInterval
+	if fresh < connectionErrorFresh {
+		fresh = connectionErrorFresh
+	}
+	if !at.IsZero() && time.Since(at) > fresh {
+		return // backlog replay, not a live terminal error
+	}
+	if m.pool == nil {
+		return // cannot attribute the bubble to an agent
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	agentID, err := resolveAgentFromWindow(ctx, m.pool, sess.WindowID)
+	if err != nil || agentID == "" {
+		return
+	}
+	// Re-check after the DB round-trip: a concurrent poll may have surfaced
+	// the same entry while this one was resolving the agent.
+	if v, ok := m.turnErrorSurfaces.Load(sess.WindowID); ok && v == lastID {
+		return
+	}
+	m.turnErrorSurfaces.Store(sess.WindowID, lastID)
+
+	if strings.TrimSpace(message) == "" {
+		if allConnection {
+			message = "Connection error"
+		} else {
+			message = "terminal error (transcript carried no errorMessage)"
+		}
+	}
+	m.sink.Emit(AgentEvent{
+		WindowID:  sess.WindowID,
+		AgentID:   agentID,
+		Kind:      AgentEventTurnError,
+		Role:      "assistant",
+		MessageID: lastID,
+		Text:      message,
+		IsError:   true,
+		ChatID:    0, // DB-only pass contract, though OutboxSink ignores this kind
+	})
+	log.Printf("monitor: turn-error bubble window=%s agent=%s entry=%s message=%q",
+		sess.WindowID, agentID, lastID, message)
 }
 
 // itoa is a tiny dependency-free int formatter: the note is assembled before

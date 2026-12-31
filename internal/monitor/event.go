@@ -16,6 +16,11 @@ const (
 	AgentEventToolUse    AgentEventKind = "tool_use"
 	AgentEventToolResult AgentEventKind = "tool_result"
 	AgentEventToolPaired AgentEventKind = "tool_paired"
+	// AgentEventTurnError is a dashboard-only system bubble for a terminal
+	// runner error turn end (MAQ-517). It is emitted directly by the error
+	// detector from the transcript tail, never derived from a parsed entry and
+	// never written to agent_outbox — the watchdog contract stays unchanged.
+	AgentEventTurnError AgentEventKind = "turn_error"
 )
 
 type AgentEvent struct {

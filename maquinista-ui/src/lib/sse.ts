@@ -33,12 +33,15 @@ export type AgentStatusPayload = {
 // ToolEventPayload is the parsed JSON from a "tool_event" pg_notify payload.
 export type ToolEventPayload = {
   agent_id: string;
-  type: "tool_use" | "tool_result";
-  tool_name: string;
-  tool_use_id: string;
+  type: "tool_use" | "tool_result" | "turn_error";
+  tool_name?: string;
+  tool_use_id?: string;
   tool_input?: string;  // present on tool_use; also on tool_result for paired events
   text?: string;        // present on tool_result (truncated result content)
-  is_error: boolean;
+  /** MAQ-517 dashboard-only terminal-error bubble fields. */
+  entry_id?: string;
+  message?: string;
+  is_error?: boolean;
 };
 
 export type SSEStatus = "connecting" | "open" | "closed";

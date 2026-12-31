@@ -62,6 +62,11 @@ type Monitor struct {
 	// fresh; the agent_outbox/freeze path stays untouched.
 	connErrorRuns sync.Map // windowID → true (run already reported)
 
+	// MAQ-517: turnErrorSurfaces dedups dashboard-only error bubbles per
+	// window on the error entry id. The bubble is emitted even for a single
+	// terminal error, unlike the N-consecutive pipeline hand-off above.
+	turnErrorSurfaces sync.Map // windowID → last surfaced error entry id
+
 	// MAQ-443: the startup VM reconciliation runs once, whether the monitor
 	// is driven by Run or a test calls poll directly.
 	reconcileOnce sync.Once

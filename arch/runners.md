@@ -92,6 +92,13 @@ That filter means `agent_outbox` is an **emission log**, not a transcript:
 tool calls, tool results, and non-assistant turns never reach it, and the
 session JSONL lives only on the (bounded-lifetime) VM/box disk (ADR-0022).
 
+Terminal runner errors are the other deliberate exception: the transcript
+tail detector sees `stopReason=error` entries (which the parser drops) and
+emits a dashboard-only `turn_error` bubble naming the error. It fires on the
+first terminal error, before the N-consecutive pipeline hand-off, and never
+writes `agent_outbox` — the watchdog must still see the leg as stalled
+(MAQ-517, extending MAQ-357/447).
+
 **ADR-0032 transcript persistence (implemented).** The monitor also sweeps
 terminal agents (`stopped`, `archived`, `dead`, `failed`, `frozen`, plus
 rows released to `idle` by the done verb — `last_task_id` preserves the
