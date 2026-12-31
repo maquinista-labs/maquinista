@@ -297,7 +297,7 @@ func (p *NativeProvider) BlockedBy(ctx context.Context, issueIDs []string) (map[
 	// A missing requested card is an unreadable graph, not an unblocked one.
 	var missing string
 	if err := p.pool.QueryRow(ctx, `
-		SELECT i.id
+		SELECT r.id
 		FROM   unnest($1::text[]) AS r(id)
 		LEFT JOIN issues i ON i.id = r.id
 		WHERE  i.id IS NULL
