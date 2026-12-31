@@ -15,6 +15,7 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/config"
 	"github.com/maquinista-labs/maquinista/internal/daemonize"
 	"github.com/maquinista-labs/maquinista/internal/db"
+	"github.com/maquinista-labs/maquinista/internal/pipeline"
 	"github.com/maquinista-labs/maquinista/internal/runner"
 	"github.com/maquinista-labs/maquinista/internal/tmux"
 	"github.com/spf13/cobra"
@@ -160,6 +161,13 @@ func init() {
 // the detach branch re-execs the binary with --foreground appended
 // so the child lands in the same command path.
 func runOrchestratorStart(parentCtx context.Context) error {
+	// Preflight the ticket-provider contract before detaching: an unknown
+	// provider or a native provider with no project id must fail the start
+	// command synchronously, not leave a detached child that exits after the
+	// parent already returned success (ADR-0034 D5).
+	if err := pipeline.FromEnv().Validate(); err != nil {
+		return err
+	}
 	return daemonize.Run(parentCtx, orchestratorSpec(), func(ctx context.Context) error {
 		return runOrchestratorSupervised(ctx)
 	})

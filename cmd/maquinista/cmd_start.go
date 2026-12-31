@@ -591,10 +591,11 @@ func runOrchestratorSupervised(ctx context.Context) error {
 		}
 	}
 
-	// Ticket bridge (ADR-0005/0006): ticket-system issues labeled "pipeline"
-	// become task rows the task-scheduler claims; sync mirrors task state
-	// back to the board. Provider-neutral — no-op unless
-	// MAQUINISTA_TICKETS_API_KEY + MAQUINISTA_TICKETS_TEAM_ID.
+	// Ticket bridge (ADR-0005/0006, ADR-0034 D5): ticket-system issues
+	// labeled "pipeline" become task rows the task-scheduler claims; sync
+	// mirrors task state back to the board. Provider-neutral — the same
+	// goroutines run for linear and native. Native needs only the project id
+	// (MAQUINISTA_TICKETS_TEAM_ID); linear keeps its key + team contract.
 	//
 	// The pipeline goroutines need a pool even when the orchestrator engine
 	// is off — deployments run without --orchestrate, and the pool creation
@@ -609,6 +610,36 @@ func runOrchestratorSupervised(ctx context.Context) error {
 			pool = p
 		}
 	}
+
+	// One ticket provider instance for the whole daemon: bridge/sync/
+	// reconciler, decision/comment loops, park fan-out, merge drain and the
+	// Telegram approve verbs all share it (ADR-0006: one factory decision).
+	tCfg := pipeline.FromEnv()
+	if err := tCfg.Validate(); err != nil {
+		return err
+	}
+	credential := "no"
+	if tCfg.ExternalCredential() {
+		credential = "yes"
+	}
+	log.Printf("pipeline: ticket provider=%s team/project=%q project=%q external-credential=%s enabled=%t",
+		tCfg.ProviderName(), tCfg.TeamID, tCfg.Project, credential, tCfg.Enabled())
+	var ticketProv pipeline.TicketProvider
+	if tCfg.Enabled() {
+		if pool == nil {
+			if tCfg.ProviderName() == "native" {
+				return fmt.Errorf("pipeline: ticket provider %q requires DATABASE_URL (the native board lives in the engine's Postgres)", tCfg.ProviderName())
+			}
+			log.Printf("pipeline: ticket provider %s enabled but no database pool — board sync disabled", tCfg.ProviderName())
+		} else {
+			p, perr := pipeline.NewProvider(tCfg.Provider, tCfg.APIKey, pool)
+			if perr != nil {
+				log.Printf("pipeline: %v", perr)
+			} else {
+				ticketProv = p
+			}
+		}
+	}
 	// MAQ-333: the Approvals-topic card poster — the park fan-out's third
 	// leg. One handler serves every park site (dispatch loop, merge arms,
 	// scheduler parks); posting is best-effort inside.
@@ -618,11 +649,6 @@ func runOrchestratorSupervised(ctx context.Context) error {
 		// `approve <ref>` route into the shared pipeline.ApproveRef arm
 		// (gh-mode merge on ready_to_merge; no-op otherwise). The provider
 		// is optional — a failed NewProvider only degrades board sync.
-		aCfg := pipeline.FromEnv()
-		aProv, aErr := pipeline.NewProvider(aCfg.Provider, aCfg.APIKey)
-		if aErr != nil {
-			aProv = nil
-		}
 		approveFn := func(ctx context.Context, taskRef, actor, decision string) (bool, string, error) {
 			mCfg := pipeline.MergeConfigFromEnv()
 			mCfg.Gh = gh.New()
@@ -631,7 +657,7 @@ func runOrchestratorSupervised(ctx context.Context) error {
 			if decision == "reround" {
 				action = pipeline.ApproveAnotherRound
 			}
-			out, err := pipeline.ApproveRefWithOptions(ctx, pool, mCfg, aProv, aCfg.TeamID, taskRef,
+			out, err := pipeline.ApproveRefWithOptions(ctx, pool, mCfg, ticketProv, tCfg.TeamID, taskRef,
 				fmt.Sprintf("approved via Telegram by %s", actor), pipeline.ApproveOptions{
 					Action: action,
 					Actor:  actor,
@@ -672,7 +698,6 @@ func runOrchestratorSupervised(ctx context.Context) error {
 	// reminder only needs the pool, and gh merge mode also parks tasks in
 	// pending_approval. Register it outside the bridge block; the ticket
 	// provider is optional (nil skips the comment leg).
-	tCfg := pipeline.FromEnv()
 	// ADR-0023: capacity is the motor's own live-leg enumeration, the same
 	// source vm_hibernate enforces against. A backend without Destroyer
 	// (tmux) leaves this nil and the promotion pass falls back to the
@@ -683,18 +708,13 @@ func runOrchestratorSupervised(ctx context.Context) error {
 	// ADR-0032: every pipeline retire that tears down a pane/VM captures the
 	// host-side transcript first (the monitor sweep remains the backstop).
 	captureLeg := transcriptCaptureForLeg(pool, cfg)
-	var decisionProv pipeline.TicketProvider
+	decisionProv := ticketProv
 	if tCfg.Enabled() && pool != nil {
 		// Ticket provider (ADR-0006): board sync, comment approvals and the
-		// MAQ-34 park fan-out share one instance (client construction only —
-		// no I/O here). A failed NewProvider degrades those surfaces, never
-		// the pipeline itself.
-		prov, perr := pipeline.NewProvider(tCfg.Provider, tCfg.APIKey)
-		if perr != nil {
-			log.Printf("pipeline: %v", perr)
-			prov = nil
-		}
-		decisionProv = prov
+		// MAQ-34 park fan-out share the daemon's single instance created
+		// above (client construction only — no I/O here). A failed
+		// NewProvider degrades those surfaces, never the pipeline itself.
+		prov := ticketProv
 		// Review dispatch (EX-03): spawn zero-author reviewers for pipeline
 		// tasks in 'review', parse verdicts, transition tasks. Needs no
 		// provider — runs even if NewProvider failed above (the MAQ-34

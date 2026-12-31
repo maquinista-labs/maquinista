@@ -88,7 +88,7 @@ func processMerge(entry *db.MergeQueueEntry) error {
 	cfg := pipeline.MergeConfigFromEnv()
 	if cfg.Mode == pipeline.MergeModeGH {
 		tCfg := pipeline.FromEnv()
-		prov, perr := pipeline.NewProvider(tCfg.Provider, tCfg.APIKey)
+		prov, perr := pipeline.NewProvider(tCfg.Provider, tCfg.APIKey, pool)
 		if perr != nil {
 			fmt.Printf("  warning: board sync disabled: %v\n", perr)
 			prov = nil

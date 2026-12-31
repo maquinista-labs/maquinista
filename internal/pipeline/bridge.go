@@ -23,7 +23,9 @@ import (
 	"github.com/maquinista-labs/maquinista/internal/git"
 )
 
-// TicketsConfig is the operator env contract for the bridge (ADR-0006).
+// TicketsConfig is the operator env contract for the bridge (ADR-0006,
+// ADR-0034 D5). Provider is configuration data: the same bridge/sync/
+// reconciler/decision loops run behind every provider.
 type TicketsConfig struct {
 	Provider string
 	APIKey   string
@@ -67,16 +69,66 @@ const (
 	DefaultOperatorAnomalyGrace = 24 * time.Hour
 )
 
-// Enabled reports whether the bridge should run: both the credential and the
-// team are required. Anything else is a logged no-op at startup.
-func (c TicketsConfig) Enabled() bool { return c.APIKey != "" && c.TeamID != "" }
+// ProviderName returns the configured provider, defaulting to linear. It is
+// the one spelling the factory, Enabled and startup logging agree on.
+func (c TicketsConfig) ProviderName() string {
+	name := strings.TrimSpace(c.Provider)
+	if name == "" {
+		return "linear"
+	}
+	return name
+}
+
+// Enabled reports whether the bridge should run. The contract is
+// provider-aware (ADR-0034 D5): native needs only the project/team id (the
+// native board is in the engine's own Postgres, so no external credential),
+// while linear keeps requiring both key and team. Unknown providers are not
+// enabled; Validate turns that into an actionable startup error.
+func (c TicketsConfig) Enabled() bool {
+	switch c.ProviderName() {
+	case "native":
+		return strings.TrimSpace(c.TeamID) != ""
+	case "linear":
+		return c.APIKey != "" && c.TeamID != ""
+	default:
+		return false
+	}
+}
+
+// ExternalCredential reports whether the active provider talks to a
+// third-party service with a credential. It is used for the startup log line
+// (never for the key itself): native is engine-local and must not inherit or
+// require a Linear key.
+func (c TicketsConfig) ExternalCredential() bool {
+	return c.ProviderName() == "linear" && c.APIKey != ""
+}
+
+// Validate enforces the D5 startup contract: an unknown provider is refused
+// with the supported set, and native with no project/team id is a startup
+// error instead of a silently disabled bridge. Linear keeps its historical
+// logged no-op when the key or team is absent (Enabled=false).
+func (c TicketsConfig) Validate() error {
+	switch c.ProviderName() {
+	case "native":
+		if strings.TrimSpace(c.TeamID) == "" {
+			return fmt.Errorf("pipeline: ticket provider %q requires MAQUINISTA_TICKETS_TEAM_ID (the native project id); refusing to start with a silently disabled bridge", c.ProviderName())
+		}
+	case "linear":
+		// Missing key/team remains the historical logged no-op.
+	default:
+		return fmt.Errorf("pipeline: unknown ticket provider %q (supported: native, linear)", c.ProviderName())
+	}
+	return nil
+}
 
 // FromEnv reads the env contract. The MAQUINISTA_TICKETS_* namespace is
 // provider-neutral; the provider itself resolves its own credential
 // fallbacks (the Linear provider additionally honors the legacy Linear env key).
+// D5: MAQUINISTA_TICKETS_PROVIDER=native uses MAQUINISTA_TICKETS_TEAM_ID as
+// the native project id and ignores MAQUINISTA_TICKETS_API_KEY.
 func FromEnv() TicketsConfig {
 	cfg := TicketsConfig{
-		Provider: os.Getenv("MAQUINISTA_TICKETS_PROVIDER"),
+		Provider: strings.TrimSpace(os.Getenv("MAQUINISTA_TICKETS_PROVIDER")),
 		APIKey:   os.Getenv("MAQUINISTA_TICKETS_API_KEY"),
 		TeamID:   os.Getenv("MAQUINISTA_TICKETS_TEAM_ID"),
 		Project:  os.Getenv("MAQUINISTA_TICKETS_PROJECT"),

@@ -45,7 +45,7 @@ func (s *Server) SetDecisionFunc(fn DecisionFunc) { s.decide = fn }
 func defaultDecision(pool *pgxpool.Pool) DecisionFunc {
 	return func(ctx context.Context, taskRef string, opts pipeline.DecisionOptions) (*pipeline.DecisionOutcome, error) {
 		tCfg := pipeline.FromEnv()
-		prov, err := pipeline.NewProvider(tCfg.Provider, tCfg.APIKey)
+		prov, err := pipeline.NewProvider(tCfg.Provider, tCfg.APIKey, pool)
 		if err != nil {
 			prov = nil
 		}

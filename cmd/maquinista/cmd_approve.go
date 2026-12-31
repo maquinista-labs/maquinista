@@ -53,7 +53,7 @@ var approveCmd = &cobra.Command{
 		// accept-head decision by default, or the another-round decision with
 		// --reround. No status falls into an implicit transition.
 		tCfg := pipeline.FromEnv()
-		prov, perr := pipeline.NewProvider(tCfg.Provider, tCfg.APIKey)
+		prov, perr := pipeline.NewProvider(tCfg.Provider, tCfg.APIKey, pool)
 		if perr != nil {
 			prov = nil
 		}

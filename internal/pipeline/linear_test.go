@@ -288,7 +288,7 @@ func TestLinearProvider_EntityNotFoundClassification(t *testing.T) {
 func TestLinearProvider_KeyFallback(t *testing.T) {
 	t.Setenv("LINEAR_API_KEY", "legacy-key")
 
-	p, err := NewProvider("linear", "") // empty: fallback must kick in
+	p, err := NewProvider("linear", "", nil) // empty: fallback must kick in
 	if err != nil {
 		t.Fatalf("NewProvider linear empty key: %v", err)
 	}
@@ -300,7 +300,7 @@ func TestLinearProvider_KeyFallback(t *testing.T) {
 		t.Errorf("APIKey = %q, want legacy LINEAR_API_KEY fallback", lp.client.APIKey)
 	}
 
-	p2, _ := NewProvider("linear", "explicit-key")
+	p2, _ := NewProvider("linear", "explicit-key", nil)
 	if p2.(*linearProvider).client.APIKey != "explicit-key" {
 		t.Errorf("explicit key overridden, want MAQUINISTA_TICKETS_API_KEY to win")
 	}

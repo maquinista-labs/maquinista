@@ -176,7 +176,7 @@ func joinComma(list []string) string { return strings.Join(list, ",") }
 // merge actually reaches the merge queue instead of failing with a nil runner.
 func operatorActionDeps(pool *pgxpool.Pool, surface string, card pipeline.ApprovalCardPoster, sessionName string, killWindow func(string, string) error) pipeline.OperatorActionDeps {
 	tCfg := pipeline.FromEnv()
-	prov, err := pipeline.NewProvider(tCfg.Provider, tCfg.APIKey)
+	prov, err := pipeline.NewProvider(tCfg.Provider, tCfg.APIKey, pool)
 	if err != nil {
 		log.Printf("pipeline: %v", err)
 		prov = nil

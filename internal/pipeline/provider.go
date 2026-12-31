@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // Column is a canonical pipeline column (ADR-0006): the provider-free name
@@ -362,14 +364,24 @@ type CommentFetcher interface {
 }
 
 // NewProvider resolves a provider by name (MAQUINISTA_TICKETS_PROVIDER).
-func NewProvider(name, apiKey string) (TicketProvider, error) {
+// It is the single factory/registry decision from ADR-0006: the native board
+// needs the engine's Postgres pool, while the external Linear provider keeps
+// its API-key path. A nil pool is refused for native rather than degrading to
+// a provider that would panic on its first query.
+func NewProvider(name, apiKey string, pool *pgxpool.Pool) (TicketProvider, error) {
+	name = strings.TrimSpace(name)
 	if name == "" {
 		name = "linear"
 	}
 	switch name {
 	case "linear":
 		return newLinearProvider(apiKey), nil
+	case "native":
+		if pool == nil {
+			return nil, fmt.Errorf("pipeline: ticket provider %q requires a database pool", name)
+		}
+		return newNativeProvider(pool), nil
 	default:
-		return nil, fmt.Errorf("pipeline: unknown ticket provider %q (supported: linear)", name)
+		return nil, fmt.Errorf("pipeline: unknown ticket provider %q (supported: native, linear)", name)
 	}
 }
