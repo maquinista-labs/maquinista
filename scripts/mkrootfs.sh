@@ -517,13 +517,17 @@ mkdir -p "$STAGE/etc/maquinista"
   printf 'rg %s\n' "$(version_of ripgrep)"
   printf 'ip %s\n' "$(version_of iproute2)"
   printf 'pi %s\n' "${PI_VERSION:-baked}"
+  printf 'go %s\n' "$(version_of go)"
+  printf 'make %s\n' "$(version_of make)"
+  printf 'python3 %s\n' "$(version_of python3)"
+  printf 'psql %s\n' "$(version_of postgresql17-client)"
 } > "$manifest_tmp"
 mv "$manifest_tmp" "$STAGE/etc/maquinista/tools.manifest"
 # Host copy next to the sealed image: the daemon has no mounted guest fs at
 # spawn time, so this is the source envmanifest.LoadRootfsTools reads.
 cp "$STAGE/etc/maquinista/tools.manifest" "$OUT.manifest"
 echo "== tool manifest: $OUT.manifest"
-for bin in node npm git curl jq rg ip pi; do
+for bin in node npm git curl jq rg ip pi go make python3 psql; do
   if ! awk -v b="$bin" '$1 == b && $2 != "" { found = 1 } END { exit !found }' "$OUT.manifest"; then
     echo "mkrootfs: tool manifest missing or versionless ${bin} — refusing to bake a drifting manifest" >&2
     exit 1

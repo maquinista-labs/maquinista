@@ -23,7 +23,7 @@ func TestRenderCarriesTheKnownFacts(t *testing.T) {
 		"git.relay is the dedicated repository fetch/push host, not a general-purpose web host",
 		"Credentials are host-side",
 		"Never grep /proc/*/environ",
-		"host CI and the merge quality gate",
+		"host CI/merge gate",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("manifest missing %q:\n%s", want, out)
@@ -41,6 +41,7 @@ func TestRenderProofPointerIsRoleSpecific(t *testing.T) {
 	reviewer := Render(Options{Role: "reviewer"})
 	if !strings.Contains(reviewer, "VERDICT: approve") ||
 		!strings.Contains(reviewer, "VERDICT: needs_human") ||
+		!strings.Contains(reviewer, "go test") ||
 		strings.Contains(reviewer, "--force-with-lease") {
 		t.Errorf("reviewer proof pointer wrong:\n%s", reviewer)
 	}
@@ -48,8 +49,31 @@ func TestRenderProofPointerIsRoleSpecific(t *testing.T) {
 	if !strings.Contains(merger, "VERDICT: merged") || !strings.Contains(merger, "git push --force-with-lease") {
 		t.Errorf("merger proof pointer wrong:\n%s", merger)
 	}
+	if !strings.Contains(merger, "PROOF: go-test packages=") {
+		t.Errorf("merger should run the baked in-guest toolchain proof:\n%s", merger)
+	}
 	if !strings.Contains(merger, "internal/a.go") || !strings.Contains(merger, "web/b.ts") {
 		t.Errorf("parked conflict list missing:\n%s", merger)
+	}
+	implementor := Render(Options{Role: "implementor"})
+	if !strings.Contains(implementor, "PROOF: go-test packages=") {
+		t.Errorf("implementor with the baked toolchain should name go-test:\n%s", implementor)
+	}
+}
+
+// TestRenderProofPointerFallsBackWithoutToolchain pins the MAQ-492 boundary:
+// an image that predates the baked toolchain must delegate to host-gate
+// instead of telling the guest to run a binary it does not have.
+func TestRenderProofPointerFallsBackWithoutToolchain(t *testing.T) {
+	old := Render(Options{Role: "implementor", Tools: []Tool{{Name: "git", Version: "2.47.1"}}})
+	if !strings.Contains(old, "PROOF: host-gate branch=<branch> sha=<pushed-commit>") {
+		t.Errorf("toolchain-less image should name host-gate:\n%s", old)
+	}
+	if strings.Contains(old, "PROOF: go-test") {
+		t.Errorf("toolchain-less image must not name go-test:\n%s", old)
+	}
+	if !strings.Contains(old, "predates the MAQ-492 proof toolchain") {
+		t.Errorf("toolchain-less image should explain the fallback:\n%s", old)
 	}
 }
 
@@ -89,6 +113,9 @@ func TestRenderOnlyClaimsAbsentTools(t *testing.T) {
 	}
 	if !strings.Contains(present, "Not installed: package managers with network access.") {
 		t.Errorf("networked package managers are always policy-blocked:\n%s", present)
+	}
+	if !strings.Contains(present, "proof toolchain (go/make/python3/psql) is installed") {
+		t.Errorf("baked toolchain must be stated as present in-guest:\n%s", present)
 	}
 }
 
@@ -136,5 +163,8 @@ func TestLoadRootfsToolsPrefersGeneratedManifestAndFallsBack(t *testing.T) {
 	fallback := LoadRootfsTools(t.TempDir())
 	if len(fallback) == 0 {
 		t.Fatal("missing manifest should fall back to DefaultTools")
+	}
+	if !hasTool(fallback, "go") || !hasTool(fallback, "make") || !hasTool(fallback, "python3") || !hasTool(fallback, "psql") {
+		t.Fatalf("DefaultTools fallback must include the MAQ-492 proof toolchain: %#v", fallback)
 	}
 }

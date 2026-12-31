@@ -77,6 +77,13 @@ func DefaultTools() []Tool {
 		{Name: "node", Version: "Alpine package (baked)"},
 		{Name: "npm", Version: "Alpine package (baked)"},
 		{Name: "pi", Version: "npm @mariozechner/pi-coding-agent (baked)"},
+		// MAQ-492 proof toolchain. Kept in the fallback too: a rootfs built
+		// after MAQ-492 but missing its sidecar manifest must not make the
+		// guest hunt for binaries it already has.
+		{Name: "go", Version: "Alpine package (baked)"},
+		{Name: "make", Version: "Alpine package (baked)"},
+		{Name: "python3", Version: "Alpine package (baked)"},
+		{Name: "psql", Version: "Alpine package (baked)"},
 	}
 }
 
@@ -205,7 +212,7 @@ func Render(opts Options) string {
 	var b strings.Builder
 	b.WriteString(Header)
 	b.WriteString("\n\n")
-	b.WriteString("This manifest was generated at session start. Treat these as known facts; do not spend turns re-discovering them.\n\n")
+	b.WriteString("This manifest was generated at session start. Treat these as known facts; do not spend turns re-discovering them with `which`, `command -v`, `--version` or connectivity probes.\n\n")
 
 	b.WriteString("### Installed tools\n\n")
 	if len(opts.Tools) == 0 {
@@ -214,8 +221,13 @@ func Render(opts Options) string {
 	for _, t := range opts.Tools {
 		fmt.Fprintf(&b, "- %s — %s\n", t.Name, t.Version)
 	}
-	fmt.Fprintf(&b, "- Not installed: %s. The host CI/merge gate executes repo proofs.\n\n",
-		strings.Join(missingCommonTools(opts.Tools), ", "))
+	fmt.Fprintf(&b, "- Not installed: %s.\n", strings.Join(missingCommonTools(opts.Tools), ", "))
+	hasGo := hasTool(opts.Tools, "go")
+	if hasGo {
+		b.WriteString("- The proof toolchain (go/make/python3/psql) is installed: run the named proof in-guest. The host CI/merge gate still re-runs it on the pushed tree.\n\n")
+	} else {
+		b.WriteString("- This image predates the MAQ-492 proof toolchain: do not hunt for or install it; the push is the hand-off and the host CI/merge gate executes the proof on the pushed tree.\n\n")
+	}
 
 	b.WriteString("### Egress rules\n\n")
 	b.WriteString("- Outbound HTTP goes through the host egress proxy at 127.0.0.1:3128; there is no direct NIC route.\n")
@@ -228,12 +240,12 @@ func Render(opts Options) string {
 	b.WriteString("- Any host not listed above is blocked by policy; a refusal is policy, not a transient network failure.\n\n")
 
 	b.WriteString("### Credential policy\n\n")
-	b.WriteString("- Credentials are host-side in the egress layer. No token, PAT, API key or DB credential exists inside this VM.\n")
+	b.WriteString("- Credentials are host-side in the egress layer. Any provider key visible in this VM is a non-secret egress placeholder; no real token, PAT, API key or DB credential exists inside the VM.\n")
 	b.WriteString("- Never grep /proc/*/environ, never dump process environments, and never sweep the filesystem for token patterns: those searches are futile and a security smell.\n")
 	b.WriteString("- GitHub pushes go through git.relay; the host injects the credential. Use MAQUINISTA_GIT_REMOTE / MAQUINISTA_GIT_BRANCH for the task branch.\n\n")
 
 	b.WriteString("### Proof protocol\n\n")
-	b.WriteString(ProofProtocol(opts.Role, opts.Proof))
+	b.WriteString(ProofProtocol(opts.Role, opts.Proof, hasGo))
 	b.WriteString("\n")
 
 	if len(opts.ConflictFiles) > 0 {
@@ -247,6 +259,17 @@ func Render(opts Options) string {
 		b.WriteString("\n")
 	}
 	return strings.TrimRight(b.String(), "\n") + "\n"
+}
+
+// hasTool reports whether the generated tool list contains name (case
+// insensitive, matching missingCommonTools).
+func hasTool(tools []Tool, name string) bool {
+	for _, t := range tools {
+		if strings.EqualFold(strings.TrimSpace(t.Name), name) {
+			return true
+		}
+	}
+	return false
 }
 
 // missingCommonTools derives the negative facts from the generated list instead
@@ -290,27 +313,49 @@ func normalizeHosts(hosts []string) []string {
 }
 
 // ProofProtocol answers the per-role "where do the proofs live?" question.
-// The guest has no Go toolchain by design (ADR-0021/MAQ-351), so the push is
-// the proof hand-off and the host gates execute on the pushed tree.
-func ProofProtocol(role, override string) string {
+// hasGo is derived from the generated tool manifest (MAQ-492 baked the
+// toolchain; an older image may still lack it), so the pointer can never
+// drift from the image the guest actually booted. Both branches name the
+// MAQ-494 protocols exactly; the host gates remain authoritative. The
+// optional argument keeps the old two-arg call shape compiling for callers
+// that predate the generated tool manifest (it defaults to toolchain
+// present).
+func ProofProtocol(role, override string, hasGo ...bool) string {
 	if strings.TrimSpace(override) != "" {
 		return strings.TrimSpace(override) + "\n"
 	}
+	toolchain := true
+	if len(hasGo) > 0 {
+		toolchain = hasGo[0]
+	}
+	goProof := "`PROOF: go-test packages=<touched-packages>` after `go build ./...`, `go vet` and `go test` on those packages pass in-guest"
+	hostProof := "`PROOF: host-gate branch=<branch> sha=<pushed-commit>` (the push is the hand-off; the host pre-review/merge gate runs build+vet+test on origin/<branch>)"
+	proof := goProof
+	if !toolchain {
+		proof = hostProof
+	}
 	switch role {
 	case "reviewer":
-		return "- Read checks.md and verify every proof claim against the diff in /work. " +
-			"End with exactly one VERDICT line: VERDICT: approve, VERDICT: request_changes, or VERDICT: needs_human.\n" +
-			"- The branch is already staged read-only; no push and no local toolchain proof is expected.\n"
+		rerun := "Re-run the named proof in-guest when the change touches Go: `go build ./...`, `go vet` and `go test` on the touched packages."
+		if !toolchain {
+			rerun = "This image predates MAQ-492, so there is no Go toolchain; verify the proof claim against the diff and the host gate output instead of hunting for binaries."
+		}
+		return "- Read checks.md and verify every proof claim against the diff in /work. " + rerun + "\n" +
+			"- The branch is already staged read-only; no push is expected.\n" +
+			"- End with exactly one VERDICT line: VERDICT: approve, VERDICT: request_changes, or VERDICT: needs_human.\n"
 	case "merger":
 		return "- Resolve the rebase conflict, preserve both sides' semantics, and push the resolved branch with `git push --force-with-lease origin <branch>` BEFORE the verdict.\n" +
-			"- The merge queue's quality gate (go build + go test on origin/<branch>) carries the executable proof; say so in your proof argument. The queue owns the squash merge.\n" +
+			"- The resolution carries exactly one named proof line: " + proof + ". The merge queue's quality gate (go build + go test on origin/<branch>) still re-runs the proof; the queue owns the squash merge.\n" +
 			"- End with exactly one VERDICT line: VERDICT: merged or VERDICT: needs_human.\n"
 	case "implementor", "fixer":
 		return "- Follow .specs/features/<slug>/plan.md and checks.md; commit and push the task branch through MAQUINISTA_GIT_REMOTE before signaling completion.\n" +
-			"- Do not look for or install a Go toolchain: the push IS the proof hand-off; host CI and the merge quality gate run build/test on the pushed tree.\n" +
+			"- Completion carries exactly one named proof line: " + proof + ".\n" +
 			"- Finish with maquinista-done <task-id> \"<summary>\"; use --pr-create when a PR is requested from the guest.\n"
 	default:
-		return "- Repo proofs execute host-side on the pushed tree; there is no Go toolchain in this VM. State which proof the host gate carries.\n"
+		if toolchain {
+			return "- Repo proofs run in-guest with the baked toolchain; state which named MAQ-494 proof line you ran.\n"
+		}
+		return "- Repo proofs execute host-side on the pushed tree (this image predates MAQ-492); state which proof the host gate carries.\n"
 	}
 }
 
