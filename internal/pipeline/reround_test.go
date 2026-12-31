@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/maquinista-labs/maquinista/internal/proofcontract"
 )
 
 // seedReroundTask inserts a pipeline task with a PR (pull/77) for the
@@ -88,6 +89,16 @@ func TestCommentRound_FixerOnParkedTask(t *testing.T) {
 	}
 	if !strings.Contains(prompt, "please also add X") || !strings.Contains(prompt, "@alice") {
 		t.Errorf("prompt does not carry the comment as the work order:\n%s", prompt)
+	}
+	// MAQ-494: a comment-triggered fixer is still a builder round, so its
+	// prompt must carry the named PROOF contract and the completion verb must
+	// ask for the PROOF line. Without this the fixer closes the round with a
+	// prose summary and the merge-boundary proof gate rejects the branch.
+	if !strings.Contains(prompt, proofcontract.ContractText) {
+		t.Errorf("prompt missing the named PROOF contract:\n%s", prompt)
+	}
+	if !strings.Contains(prompt, "carrying the PROOF line") {
+		t.Errorf("prompt completion verb does not ask for the PROOF line:\n%s", prompt)
 	}
 	// The one-liner fired exactly once (deduped by the fix row).
 	if n := count(t, pool, `SELECT count(*) FROM agent_outbox

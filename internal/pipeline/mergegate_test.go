@@ -1431,6 +1431,198 @@ func TestParkGateFailure_ReopenSpawnsFixer(t *testing.T) {
 	t.Log("PASS TestParkGateFailure_ReopenSpawnsFixer")
 }
 
+// TestProofGateReject_NeverLeavesReadyToMergeLimbo pins MAQ-532: a sandbox
+// worker round closing without a named PROOF line must end in a state the
+// pipeline can act on — never the silent limbo of a failed merge entry on a
+// task still sitting ready_to_merge. Even when the current review round
+// already carries a consumed fix episode marker (which used to block
+// fixerCandidatesSQL), the reject releases it and the fixer pass mints a
+// round deterministically, with the card derived out of Ready to Merge and
+// an operator-visible notification.
+func TestProofGateReject_NeverLeavesReadyToMergeLimbo(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	const taskID = "gfp1"
+	// The MAQ-515 shape: ready_to_merge with done_at already stamped by the
+	// worker completion.
+	execOK(t, pool, `
+		INSERT INTO tasks (id, title, status, worktree_path, metadata, review_rounds, done_at)
+		VALUES ($1, 'proof gate limbo', 'ready_to_merge', '/tmp/wt-gfp1',
+		        '{"ticket_issue_id":"uuid-gfp1"}'::jsonb, 2, NOW())
+	`, taskID)
+	execOK(t, pool, `
+		INSERT INTO agents (id, tmux_session, tmux_window, role, task_id, status, runner_type, started_at, last_seen)
+		VALUES ('worker-gfp1', 'sess', 'w', 'implementor', $1, 'dead', 'vm', NOW(), NOW())
+	`, taskID)
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, agent_id, kind, content)
+		VALUES ($1, 'worker-gfp1', 'result', 'implemented feature without a proof line')
+	`, taskID)
+	// A consumed fix marker for the CURRENT round (the force-approve shape):
+	// the re-open must release it or fixerCandidatesSQL skips the task forever.
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, agent_id, kind, content)
+		VALUES ($1, 'fixer-gfp1', 'fix', 'round 2')
+	`, taskID)
+	// The consumed episode's baseline must go with the marker: otherwise a
+	// re-armed fixer keeps the old pre-push tip and looks advanced without
+	// pushing anything.
+	execOK(t, pool, `
+		INSERT INTO task_context (task_id, agent_id, kind, content)
+		VALUES ($1, 'pipeline', 'fix_base', 'round 2 deadbeef deadbeef')
+	`, taskID)
+	// The completed fixer's prompt row survives its episode (processed inbox
+	// rows are not deleted). Its round-scoped key would swallow the fresh
+	// fixer's prompt unless the spawn path repoints it.
+	execOK(t, pool, `
+		INSERT INTO agent_inbox (agent_id, from_kind, from_id, origin_channel, external_msg_id, content, status, processed_at)
+		VALUES ('worker-gfp1', 'system', 'pipeline', 'task', 'fix:gfp1:2',
+		        '{"type":"fix","prompt":"stale consumed prompt"}'::jsonb, 'processed', NOW())
+	`)
+	execOK(t, pool, `
+		INSERT INTO merge_queue (task_id, agent_id, branch, worktree_dir, base_branch, commit_sha)
+		VALUES ($1, 'merger', 'gfp1-branch', '/tmp/wt-gfp1', 'main', '')
+	`, taskID)
+	entry, err := db.GetPendingMergeEntryByTask(pool, taskID)
+	if err != nil || entry == nil {
+		t.Fatalf("seeding pending entry: %v (entry %v)", err, entry)
+	}
+
+	out := "proof contract: implementor round carries no named PROOF line (one of: go-test, host-gate, docs-check)"
+	if err := parkGateFailure(ctx, pool, parkFanout{}, taskID, entry, proofContractGateStep,
+		proofContractGateCmd, out); err != nil {
+		t.Fatalf("parkGateFailure: %v", err)
+	}
+
+	// Deterministic post-state: entry terminal, task moved out of
+	// ready_to_merge, and the derived card lane no longer says Ready to Merge.
+	if got := entryStatus(t, pool, entry.ID); got != "failed" {
+		t.Errorf("entry = %q, want failed", got)
+	}
+	status := taskCol(t, pool, taskID, "status")
+	if status != "changes_requested" {
+		t.Fatalf("task = %q, want changes_requested (fixer round), never ready_to_merge limbo", status)
+	}
+	if col, ok := DerivedStateFor(status, true, ""); !ok || col != ColChangesRequested {
+		t.Errorf("derived card = %v (ok=%v), want Changes Requested", col, ok)
+	}
+	if n := count(t, pool, `SELECT count(*) FROM task_context
+		WHERE task_id = $1 AND kind = 'fix' AND content = 'round 2'`, taskID); n != 0 {
+		t.Errorf("consumed fix marker still present (%d) — fixerCandidatesSQL would skip the round", n)
+	}
+	if n := count(t, pool, `SELECT count(*) FROM task_context
+		WHERE task_id = $1 AND kind = 'fix_base' AND content LIKE 'round 2 %'`, taskID); n != 0 {
+		t.Errorf("consumed fix baseline still present (%d) — the fresh episode would inherit the old tip", n)
+	}
+	if n := count(t, pool, `SELECT count(*) FROM task_context
+		WHERE task_id = $1 AND kind = 'verdict' AND content LIKE 'VERDICT: request_changes%'`, taskID); n != 1 {
+		t.Errorf("gate request_changes verdict rows = %d, want 1", n)
+	}
+	texts := pipelineNotifyTextsPool(t, pool)
+	if len(texts) == 0 || !strings.Contains(texts[len(texts)-1], "proof-contract gate failed") ||
+		!strings.Contains(texts[len(texts)-1], "Sending it back to the fixer") {
+		t.Fatalf("notifications = %q, want operator-visible proof-gate reject routing to fixer", texts)
+	}
+
+	// The pipeline can act: the fixer pass claims the re-opened round and
+	// carries the gate output as its work order.
+	sp := &fakeSpawner{t: t, pool: pool, insertRow: true}
+	if err := fixerPass(ctx, pool, nil, sp, DefaultImplementorIdleAfter); err != nil {
+		t.Fatalf("fixerPass: %v", err)
+	}
+	if len(sp.spawns) != 1 || sp.spawns[0].Role != "fixer" || sp.spawns[0].TaskID != taskID {
+		t.Fatalf("fixer spawns = %+v, want exactly one fixer for %s", sp.spawns, taskID)
+	}
+	var prompt string
+	var promptAgent, promptStatus string
+	if err := pool.QueryRow(ctx, `
+		SELECT content->>'prompt', agent_id, status FROM agent_inbox
+		WHERE external_msg_id = 'fix:gfp1:2'
+	`).Scan(&prompt, &promptAgent, &promptStatus); err != nil {
+		t.Fatalf("fix prompt row: %v", err)
+	}
+	if promptAgent != sp.spawns[0].AgentID || promptStatus != "pending" {
+		t.Errorf("fix prompt row = agent %s status %s, want new fixer %s pending (stale key must be repointed)",
+			promptAgent, promptStatus, sp.spawns[0].AgentID)
+	}
+	if !strings.Contains(prompt, "Proof contract gate failed on branch gfp1-branch") ||
+		!strings.Contains(prompt, "no named PROOF line") {
+		t.Errorf("fix prompt missing proof-gate work order: %q", prompt)
+	}
+}
+
+// TestProofGateReject_ParksTaskStillReadyToMergeLimbo pins the explicit-park
+// half of MAQ-532: when the guarded routing UPDATE misses (a race moved the
+// task off ready_to_merge) but the task is STILL ready_to_merge by the time
+// the merge entry is terminal, the post-state guard parks it needs-human
+// instead of leaving the card silently sitting in Ready to Merge.
+func TestProofGateReject_ParksTaskStillReadyToMergeLimbo(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	const taskID = "gfp2"
+	// Started outside ready_to_merge so the routing UPDATE misses. A trigger
+	// on the gate observation reproduces the race: the task lands back in
+	// ready_to_merge before the transaction commits.
+	execOK(t, pool, `
+		INSERT INTO tasks (id, title, status, worktree_path, metadata, review_rounds)
+		VALUES ($1, 'proof gate limbo race', 'review', '/tmp/wt-gfp2',
+		        '{"ticket_issue_id":"uuid-gfp2"}'::jsonb, 2)
+	`, taskID)
+	execOK(t, pool, `
+		INSERT INTO merge_queue (task_id, agent_id, branch, worktree_dir, base_branch, commit_sha)
+		VALUES ($1, 'merger', 'gfp2-branch', '/tmp/wt-gfp2', 'main', '')
+	`, taskID)
+	entry, err := db.GetPendingMergeEntryByTask(pool, taskID)
+	if err != nil || entry == nil {
+		t.Fatalf("seeding pending entry: %v (entry %v)", err, entry)
+	}
+	execOK(t, pool, `
+		CREATE OR REPLACE FUNCTION test_limbo_race() RETURNS trigger AS $$
+		BEGIN
+		  -- One-shot race: only fire while the task is still in the seeded
+		  -- review state. The gate observation inside the tx flips it to
+		  -- ready_to_merge; the limbo guard's own observation then sees a
+		  -- pending_approval task and must not re-arm the race.
+		  IF NEW.kind = 'observation' AND NEW.agent_id = 'merger'
+		     AND EXISTS (SELECT 1 FROM tasks WHERE id = NEW.task_id AND status = 'review') THEN
+		    UPDATE tasks SET status = 'ready_to_merge' WHERE id = NEW.task_id;
+		  END IF;
+		  RETURN NEW;
+		END;
+		$$ LANGUAGE plpgsql
+	`)
+	execOK(t, pool, `DROP TRIGGER IF EXISTS test_limbo_race ON task_context`)
+	execOK(t, pool, `
+		CREATE TRIGGER test_limbo_race AFTER INSERT ON task_context
+		FOR EACH ROW EXECUTE FUNCTION test_limbo_race()
+	`)
+	defer func() {
+		execOK(t, pool, `DROP TRIGGER IF EXISTS test_limbo_race ON task_context`)
+		execOK(t, pool, `DROP FUNCTION IF EXISTS test_limbo_race()`)
+	}()
+
+	out := "proof contract: implementor round carries no named PROOF line (one of: go-test, host-gate, docs-check)"
+	if err := parkGateFailure(ctx, pool, parkFanout{}, taskID, entry, proofContractGateStep,
+		proofContractGateCmd, out); err != nil {
+		t.Fatalf("parkGateFailure: %v", err)
+	}
+
+	if got := entryStatus(t, pool, entry.ID); got != "failed" {
+		t.Errorf("entry = %q, want failed", got)
+	}
+	if got := taskCol(t, pool, taskID, "status"); got != "pending_approval" {
+		t.Fatalf("task = %q, want pending_approval (explicit park, never ready_to_merge limbo)", got)
+	}
+	if col, ok := DerivedStateFor("pending_approval", true, ""); !ok || col != ColNeedsHuman {
+		t.Errorf("derived card = %v (ok=%v), want Needs Human", col, ok)
+	}
+	texts := pipelineNotifyTextsPool(t, pool)
+	if len(texts) == 0 || !strings.Contains(texts[len(texts)-1], "proof-contract gate failed") ||
+		!strings.Contains(texts[len(texts)-1], "Parked for you after") {
+		t.Fatalf("notifications = %q, want operator-visible explicit park", texts)
+	}
+}
+
 // TestParkGateFailure_BudgetIsPerCommit (MAQ-353): the gate round cap is spent
 // against the commit the entry was pinned to, so a fix pushed after a failed
 // gate is judged on its own record. Counting the task's whole history parked
