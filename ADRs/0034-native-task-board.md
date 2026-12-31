@@ -179,7 +179,7 @@ the never-delete law applies to providers too).
 
    - Routes: `(dash)/tasks/page.tsx` (board) and
      `(dash)/tasks/[key]/page.tsx` (detail). Nav: new **Tasks** tab in
-     `bottom-nav.tsx` (4→5 targets, ≥44px, ≤12-char label, e.g.
+     `bottom-nav.tsx` (5→6 targets, ≥44px, ≤12-char label, e.g.
      `SquareKanban` icon) plus the desktop header nav; route group matches
      the existing `(dash)` pages.
    - Board: kanban columns by state; cards show key, title, priority chip,
@@ -314,7 +314,7 @@ All read 2026-12-28 against `origin/main` @ `6eb368b` (worktree
   verbs).
 - `arch/dashboard.md:46-55` (route law: router mirrors, zero SQL in UI);
   `arch/pipeline.md` (queue-class labels).
-- `maquinista-ui/src/components/dash/bottom-nav.tsx:19-28` (nav targets,
+- `maquinista-ui/src/components/dash/bottom-nav.tsx:22-38` (nav targets,
   44px/12-char laws), `maquinista-ui/package.json` (stack: Next 16, React 19,
   shadcn/radix, tailwind 4, react-query, react-markdown).
 - `internal/pipeline/notify.go:137,179` (Linear URL carried in operator
