@@ -227,8 +227,13 @@ cat > "$STAGE/etc/maquinista/environment.md" <<'EOF'
   such a push before it reaches GitHub: workflow files are host/CI-managed and
   the relay token has no GitHub workflow scope. Push code only; ask the
   operator for a workflow change.
-- No DATABASE_URL, no gh CLI, no Go toolchain. Completion is the
-  maquinista-done vsock verb; host gates execute build/tests on the pushed tree.
+- Proof toolchain is baked: go, make, python3, psql, plus Go module-proxy
+  egress. Run the named proofs in-guest (go build/vet/test) at HEAD; never
+  substitute an improvised structural check. If go is absent (an image that
+  predates MAQ-492), delegate to the host gate and say so. The host gates
+  still re-run build/tests on the pushed tree.
+- No DATABASE_URL and no gh CLI in the guest. Completion is the
+  maquinista-done vsock verb.
 EOF
 # Runner workspace: P4 spawns agent sessions with cwd=/work.
 mkdir -p "$STAGE/work"
