@@ -34,14 +34,16 @@ type Availability =
   | { state: "invalid" };
 
 // SpawnAgent — "New agent" button on /agents opens a Sheet with
-// four fields (handle, runtime, model, soul). Submit creates the
-// agent via POST /api/agents and navigates to the detail page.
+// five fields (handle, runtime, model, soul, optional goal). Submit
+// creates the agent via POST /api/agents and navigates to the detail
+// page; a non-empty goal also becomes the agent's first inbox message.
 export function SpawnAgent() {
   const [open, setOpen] = useState(false);
   const [handle, setHandle] = useState("");
   const [runner, setRunner] = useState("");
   const [model, setModel] = useState("");
   const [soul, setSoul] = useState("");
+  const [goal, setGoal] = useState("");
   const [busy, setBusy] = useState(false);
   const [availability, setAvailability] = useState<Availability>({
     state: "idle",
@@ -62,7 +64,10 @@ export function SpawnAgent() {
 
   // Seed a fun suggested handle each time the sheet opens.
   useEffect(() => {
-    if (open) setHandle(generateAgentName());
+    if (open) {
+      setHandle(generateAgentName());
+      setGoal("");
+    }
   }, [open]);
 
   // Default picklist seeds once the catalog lands.
@@ -149,6 +154,7 @@ export function SpawnAgent() {
           runner,
           model,
           soul_template: soul,
+          goal: goal.trim(),
         }),
       });
       if (res.status === 409) {
@@ -197,7 +203,11 @@ export function SpawnAgent() {
           New agent
         </Button>
       </SheetTrigger>
-      <SheetContent side="bottom" data-testid="spawn-agent-sheet">
+      <SheetContent
+        side="bottom"
+        data-testid="spawn-agent-sheet"
+        className="max-h-[90vh] overflow-y-auto"
+      >
         <SheetHeader>
           <SheetTitle>New agent</SheetTitle>
           <SheetDescription>
@@ -317,6 +327,17 @@ export function SpawnAgent() {
                 </option>
               ))}
             </select>
+          </label>
+          <label className="text-sm text-muted-foreground">
+            Goal / first task (optional)
+            <textarea
+              data-testid="spawn-agent-goal"
+              value={goal}
+              onChange={(e) => setGoal(e.target.value)}
+              placeholder="e.g. Review the open PRs and flag anything risky"
+              rows={3}
+              className="mt-1 w-full rounded-md border border-border bg-background px-2 py-1 text-base sm:text-sm"
+            />
           </label>
           <CreateTemplate
             onCreated={(templateId) => setSoul(templateId)}

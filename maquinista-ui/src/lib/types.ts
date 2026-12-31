@@ -16,9 +16,11 @@ export type AgentStatus =
   | "archived";
 
 // Filters accepted by GET /api/agents (ADR-0029 D2 / MAQ-457).
-// state is a comma-separated gateway state vocabulary; q searches handles;
-// task_status joins through agents.task_id so the Fleet Pulse's In review /
-// Merge queue tiles deep-link to the agents attached to those tasks.
+// state is a comma-separated gateway state vocabulary; q searches the agent
+// name (handle), identifier (agent id), and the task identity shown on
+// pipeline cards (task id / ticket key); task_status joins through
+// agents.task_id so the Fleet Pulse's In review / Merge queue tiles deep-link
+// to the agents attached to those tasks.
 export type AgentListFilters = {
   state?: string;
   role?: string;

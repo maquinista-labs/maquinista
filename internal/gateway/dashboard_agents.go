@@ -122,7 +122,8 @@ type dashAgentCursor struct {
 // dashAgentQuery is the filtered, keyset-paged read behind GET /agents.
 // statuses/roles are already normalized to the SQL vocabulary (state labels
 // map to one or more agents.status values); taskStatuses filter through the
-// agent's task; q is a raw ILIKE term.
+// agent's task; q is a raw ILIKE term over handle, agent id, task id, or
+// ticket key.
 type dashAgentQuery struct {
 	id           string
 	statuses     []string
@@ -302,7 +303,23 @@ func dashAgentWhere(q dashAgentQuery) (string, []any) {
 	}
 	if q.q != "" {
 		args = append(args, "%"+q.q+"%")
-		conds = append(conds, fmt.Sprintf("COALESCE(a.handle, '') ILIKE $%d", len(args)))
+		term := len(args)
+		// Search the operator-facing name (handle), the stable identifier
+		// (agent id), and the task identity shown on pipeline cards (task id
+		// and ticket key). The task legs use EXISTS so the predicate is still
+		// one row per agent for both the page and the filtered count.
+		conds = append(conds, fmt.Sprintf(`(
+			COALESCE(a.handle, '') ILIKE $%d
+			OR a.id ILIKE $%d
+			OR COALESCE(a.task_id::text, '') ILIKE $%d
+			OR EXISTS (
+				SELECT 1 FROM tasks qt
+				LEFT JOIN ticket_issue_map qm ON qm.task_id = qt.id
+				WHERE qt.id = a.task_id
+				  AND (COALESCE(qm.issue_key, '') ILIKE $%d
+				       OR COALESCE(qt.metadata->>'issue_key', '') ILIKE $%d)
+			)
+		)`, term, term, term, term, term))
 	}
 	if q.since != nil {
 		args = append(args, *q.since)
@@ -1122,7 +1139,7 @@ func (s *Server) handleDashNewCatalog(w http.ResponseWriter, r *http.Request, _ 
 	return rows.Err()
 }
 
-func (s *Server) handleDashAgentSpawn(w http.ResponseWriter, r *http.Request, _ *Client) error {
+func (s *Server) handleDashAgentSpawn(w http.ResponseWriter, r *http.Request, client *Client) error {
 	body, ok := s.readBody(w, r)
 	if !ok {
 		return nil
@@ -1132,6 +1149,9 @@ func (s *Server) handleDashAgentSpawn(w http.ResponseWriter, r *http.Request, _ 
 		Runner       string  `json:"runner"`
 		Model        *string `json:"model"`
 		SoulTemplate string  `json:"soul_template"`
+		// Goal is optional: when set, spawn binds it as the agent's first
+		// dashboard inbox message so the agent boots straight into work.
+		Goal string `json:"goal"`
 	}
 	if err := json.Unmarshal(body, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json")
@@ -1231,6 +1251,23 @@ func (s *Server) handleDashAgentSpawn(w http.ResponseWriter, r *http.Request, _ 
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return err
 	}
+
+	// Optional goal binding: one pending operator inbox row, inserted in the
+	// same transaction as the agent so the booted sidecar sees work waiting.
+	// Empty/whitespace goal preserves the existing idle-spawn behavior.
+	goal := strings.TrimSpace(req.Goal)
+	if goal != "" {
+		_, err = tx.Exec(ctx, `
+			INSERT INTO agent_inbox
+				(agent_id, from_kind, origin_channel, origin_user_id, content, status)
+			VALUES ($1, 'user', 'dashboard', $2, $3, 'pending')`,
+			req.Handle, client.Name, jsonParam(map[string]string{"text": goal}))
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return err
+		}
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return err
