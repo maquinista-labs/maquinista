@@ -463,3 +463,441 @@ func TestNativeProviderHasNoVendorSymbols(t *testing.T) {
 		}
 	}
 }
+
+func nativeAddRelation(t *testing.T, pool *pgxpool.Pool, blockerID, blockedID string) {
+	t.Helper()
+	ctx := context.Background()
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin relation %s -> %s: %v", blockerID, blockedID, err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err := db.AddIssueRelation(ctx, tx, blockerID, blockedID, "engine"); err != nil {
+		t.Fatalf("add relation %s -> %s: %v", blockerID, blockedID, err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit relation %s -> %s: %v", blockerID, blockedID, err)
+	}
+}
+
+func TestNativeRelations(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	prov := NewNativeProvider(pool)
+
+	open := nativeCreateIssue(t, pool, db.CreateIssueParams{
+		ProjectID: "maq", Title: "Open blocker", State: "In Progress",
+	})
+	done := nativeCreateIssue(t, pool, db.CreateIssueParams{
+		ProjectID: "maq", Title: "Done blocker", State: "Done",
+	})
+	canceled := nativeCreateIssue(t, pool, db.CreateIssueParams{
+		ProjectID: "maq", Title: "Canceled blocker", State: "Canceled",
+	})
+	blocked := nativeCreateIssue(t, pool, db.CreateIssueParams{
+		ProjectID: "maq", Title: "Blocked card", State: "Todo",
+	})
+	nativeAddRelation(t, pool, open.ID, blocked.ID)
+	nativeAddRelation(t, pool, done.ID, blocked.ID)
+	nativeAddRelation(t, pool, canceled.ID, blocked.ID)
+	// A duplicate edge is idempotent: one predecessor, not two.
+	nativeAddRelation(t, pool, open.ID, blocked.ID)
+
+	unrelated := nativeCreateIssue(t, pool, db.CreateIssueParams{
+		ProjectID: "maq", Title: "No predecessors", State: "Todo",
+	})
+	cycleA := nativeCreateIssue(t, pool, db.CreateIssueParams{
+		ProjectID: "maq", Title: "Cycle A", State: "Todo",
+	})
+	cycleB := nativeCreateIssue(t, pool, db.CreateIssueParams{
+		ProjectID: "maq", Title: "Cycle B", State: "Todo",
+	})
+	nativeAddRelation(t, pool, cycleB.ID, cycleA.ID)
+	nativeAddRelation(t, pool, cycleA.ID, cycleB.ID)
+
+	graph, err := prov.BlockedBy(ctx, []string{blocked.ID, unrelated.ID, cycleA.ID, cycleB.ID})
+	if err != nil {
+		t.Fatalf("BlockedBy: %v", err)
+	}
+	if len(graph) != 4 {
+		t.Fatalf("BlockedBy returned %d entries, want 4: %+v", len(graph), graph)
+	}
+	for _, id := range []string{blocked.ID, unrelated.ID, cycleA.ID, cycleB.ID} {
+		if _, ok := graph[id]; !ok {
+			t.Fatalf("BlockedBy omitted requested issue %s", id)
+		}
+	}
+	if graph[unrelated.ID] == nil || len(graph[unrelated.ID]) != 0 {
+		t.Fatalf("unrelated blockers = %#v, want a non-nil empty slice", graph[unrelated.ID])
+	}
+	blockers := graph[blocked.ID]
+	if len(blockers) != 3 {
+		t.Fatalf("blocked card has %d blockers, want 3 (duplicate edge collapses): %+v", len(blockers), blockers)
+	}
+	byID := map[string]IssueBlocker{}
+	for _, b := range blockers {
+		byID[b.ID] = b
+	}
+	if b := byID[open.ID]; b.Key != open.Key || b.State != "In Progress" || b.Done {
+		t.Errorf("open blocker = %+v, want key/state and Done=false", b)
+	}
+	if b := byID[done.ID]; !b.Done || b.State != "Done" {
+		t.Errorf("done blocker = %+v, want Done=true state=Done", b)
+	}
+	if b := byID[canceled.ID]; b.Done || b.State != "Canceled" {
+		t.Errorf("canceled blocker = %+v, want state=Canceled Done=false", b)
+	}
+	if b := graph[cycleA.ID]; len(b) != 1 || b[0].ID != cycleB.ID {
+		t.Errorf("cycle A blockers = %+v, want cycle B returned faithfully", b)
+	}
+	if b := graph[cycleB.ID]; len(b) != 1 || b[0].ID != cycleA.ID {
+		t.Errorf("cycle B blockers = %+v, want cycle A returned faithfully", b)
+	}
+
+	// Local truth wins: a blocker whose mapped task already reached done is
+	// satisfied even when the board card has not mirrored Done yet.
+	localBlocker := nativeCreateIssue(t, pool, db.CreateIssueParams{
+		ProjectID: "maq", Title: "Locally done", State: "In Progress",
+	})
+	localBlocked := nativeCreateIssue(t, pool, db.CreateIssueParams{
+		ProjectID: "maq", Title: "Locally unblocked", State: "Todo",
+	})
+	nativeAddRelation(t, pool, localBlocker.ID, localBlocked.ID)
+	execOK(t, pool, `INSERT INTO tasks (id, title, status) VALUES ('tsk-local-done', 'local done', 'done')`)
+	execOK(t, pool, `
+		INSERT INTO ticket_issue_map (issue_id, issue_key, team_id, task_id)
+		VALUES ($1, $2, 'maq', 'tsk-local-done')`, localBlocker.ID, localBlocker.Key)
+	verdicts, _, err := blockedVerdicts(ctx, pool, prov, []Issue{{ID: localBlocked.ID, Key: localBlocked.Key}})
+	if err != nil {
+		t.Fatalf("blockedVerdicts with native relations: %v", err)
+	}
+	if reason, held := verdicts[localBlocked.ID]; held {
+		t.Fatalf("locally done blocker still held the card: %s", reason)
+	}
+
+	// A missing requested issue is an unreadable graph, not "no blockers".
+	if _, err := prov.BlockedBy(ctx, []string{"does-not-exist"}); !errors.Is(err, ErrIssueGone) {
+		t.Fatalf("missing-issue BlockedBy error = %v, want ErrIssueGone", err)
+	}
+}
+
+func TestNativeComments(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	prov := NewNativeProvider(pool)
+
+	one := nativeCreateIssue(t, pool, db.CreateIssueParams{
+		ProjectID: "maq", Title: "Comment target one", State: "In Progress",
+	})
+	two := nativeCreateIssue(t, pool, db.CreateIssueParams{
+		ProjectID: "maq", Title: "Comment target two", State: "In Progress",
+	})
+	for i, body := range []string{"first", "second"} {
+		if err := prov.CommentOnIssue(ctx, one.ID, body); err != nil {
+			t.Fatalf("CommentOnIssue #%d: %v", i, err)
+		}
+	}
+	if err := prov.CommentOnIssue(ctx, two.ID, "third"); err != nil {
+		t.Fatalf("CommentOnIssue second issue: %v", err)
+	}
+	if err := prov.CommentOnIssue(ctx, "does-not-exist", "body"); !errors.Is(err, ErrIssueGone) {
+		t.Fatalf("missing-issue CommentOnIssue error = %v, want ErrIssueGone", err)
+	}
+
+	all, err := prov.RecentComments(ctx, []string{one.ID, two.ID}, time.Time{})
+	if err != nil {
+		t.Fatalf("RecentComments all: %v", err)
+	}
+	if len(all) != 3 {
+		t.Fatalf("RecentComments returned %d comments, want 3: %+v", len(all), all)
+	}
+	bodies := map[string]string{}
+	for _, c := range all {
+		if c.ID == "" || c.IssueID == "" || c.CreatedAt.IsZero() {
+			t.Errorf("comment projection missing identity/timestamp: %+v", c)
+		}
+		if c.Author != "engine" {
+			t.Errorf("comment author = %q, want engine", c.Author)
+		}
+		bodies[c.Body] = c.IssueID
+	}
+	if bodies["first"] != one.ID || bodies["second"] != one.ID || bodies["third"] != two.ID {
+		t.Fatalf("comment issue projection = %#v", bodies)
+	}
+
+	// Pin distinct timestamps so the `since` window is deterministic.
+	base := time.Date(2026, 12, 31, 10, 0, 0, 0, time.UTC)
+	firstID := ""
+	for _, c := range all {
+		switch c.Body {
+		case "first":
+			firstID = c.ID
+			execOK(t, pool, `UPDATE issue_comments SET created_at = $2 WHERE id = $1`, c.ID, base)
+		case "second":
+			execOK(t, pool, `UPDATE issue_comments SET created_at = $2 WHERE id = $1`, c.ID, base.Add(time.Hour))
+		case "third":
+			execOK(t, pool, `UPDATE issue_comments SET created_at = $2 WHERE id = $1`, c.ID, base.Add(2*time.Hour))
+		}
+	}
+	windowed, err := prov.RecentComments(ctx, []string{one.ID, two.ID}, base)
+	if err != nil {
+		t.Fatalf("RecentComments since: %v", err)
+	}
+	if len(windowed) != 2 || windowed[0].Body != "second" || windowed[1].Body != "third" {
+		t.Fatalf("RecentComments since = %+v, want second then third", windowed)
+	}
+	scoped, err := prov.RecentComments(ctx, []string{one.ID}, time.Time{})
+	if err != nil {
+		t.Fatalf("RecentComments scoped: %v", err)
+	}
+	if len(scoped) != 2 {
+		t.Fatalf("RecentComments for one issue = %d, want 2", len(scoped))
+	}
+
+	// An explicit imported id that already exists conflicts; the original
+	// comment (and its provenance) is preserved rather than overwritten.
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin duplicate comment: %v", err)
+	}
+	if err := db.AddIssueComment(ctx, tx, firstID, one.ID, "importer", "duplicate", "importer"); err == nil {
+		tx.Rollback(ctx)
+		t.Fatal("duplicate comment id was accepted, want a conflict")
+	}
+	tx.Rollback(ctx)
+	var author, body string
+	if err := pool.QueryRow(ctx, `SELECT author, body FROM issue_comments WHERE id = $1`, firstID).Scan(&author, &body); err != nil {
+		t.Fatalf("read original comment: %v", err)
+	}
+	if author != "engine" || body != "first" {
+		t.Fatalf("collision changed provenance: author=%q body=%q", author, body)
+	}
+}
+
+func TestNativePriority(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	prov := NewNativeProvider(pool)
+
+	iss := nativeCreateIssue(t, pool, db.CreateIssueParams{
+		ProjectID: "maq", Title: "Priority card", State: "In Progress", Priority: 2,
+		Labels: []string{PipelineLabelName},
+	})
+	got, err := prov.IssuePriority(ctx, iss.ID)
+	if err != nil || got != 2 {
+		t.Fatalf("IssuePriority = (%d, %v), want (2, nil)", got, err)
+	}
+	for _, p := range []int{0, 4, 1, 3, 2} {
+		if err := prov.SetIssuePriority(ctx, iss.ID, p); err != nil {
+			t.Fatalf("SetIssuePriority(%d): %v", p, err)
+		}
+		if got, err := prov.IssuePriority(ctx, iss.ID); err != nil || got != p {
+			t.Fatalf("IssuePriority after set %d = (%d, %v)", p, got, err)
+		}
+	}
+	if got := nativeEventCount(t, pool, iss.ID, "priority"); got != 5 {
+		t.Fatalf("priority events = %d, want 5", got)
+	}
+	var actor string
+	if err := pool.QueryRow(ctx, `
+		SELECT actor FROM issue_events
+		WHERE issue_id = $1 AND kind = 'priority' ORDER BY id DESC LIMIT 1
+	`, iss.ID).Scan(&actor); err != nil {
+		t.Fatalf("priority event actor: %v", err)
+	}
+	if actor != "engine" {
+		t.Fatalf("priority event actor = %q, want engine", actor)
+	}
+	before := nativeEventCount(t, pool, iss.ID, "priority")
+	for _, bad := range []int{-1, 5, 99} {
+		if err := prov.SetIssuePriority(ctx, iss.ID, bad); err == nil {
+			t.Fatalf("SetIssuePriority(%d) succeeded, want refusal", bad)
+		}
+	}
+	if got := nativeEventCount(t, pool, iss.ID, "priority"); got != before {
+		t.Fatalf("rejected priorities wrote events: %d -> %d", before, got)
+	}
+	if _, err := prov.IssuePriority(ctx, "does-not-exist"); !errors.Is(err, ErrIssueGone) {
+		t.Fatalf("missing IssuePriority error = %v, want ErrIssueGone", err)
+	}
+	if err := prov.SetIssuePriority(ctx, "does-not-exist", 2); !errors.Is(err, ErrIssueGone) {
+		t.Fatalf("missing SetIssuePriority error = %v, want ErrIssueGone", err)
+	}
+
+	// The sync loop's terminal-infra repair works against the native
+	// provider: read the live priority, floor pushed work at p2, then move
+	// the card to Backlog.
+	repair := nativeCreateIssue(t, pool, db.CreateIssueParams{
+		ProjectID: "maq", Title: "Infra requeue", State: "In Progress", Priority: 4,
+		Labels: []string{PipelineLabelName},
+	})
+	seedMappedTask(t, pool, "tsk-native-infra", "failed", repair.ID, "", ColInProgress.String(), 0, -5)
+	execOK(t, pool, `
+		UPDATE tasks
+		SET metadata = '{"stop_reason":"infra","infra_cause":"egress_loss","board_priority":4}'::jsonb,
+		    pr_url = 'https://github.com/example/repo/pull/9'
+		WHERE id = 'tsk-native-infra'`)
+	n, err := ReconcileOnce(ctx, pool, prov, "maq")
+	if err != nil || n != 1 {
+		t.Fatalf("native ReconcileOnce = (%d, %v), want (1, nil)", n, err)
+	}
+	if got := nativeIssueState(t, pool, repair.ID); got != BacklogStateName {
+		t.Fatalf("native requeue state = %q, want Backlog", got)
+	}
+	if got, err := prov.IssuePriority(ctx, repair.ID); err != nil || got != InfraRequeueArtifactPriority {
+		t.Fatalf("native requeued priority = (%d, %v), want (%d, nil)", got, err, InfraRequeueArtifactPriority)
+	}
+}
+
+func TestNativeBoardSnapshots(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	prov := NewNativeProvider(pool)
+
+	openStates := []string{
+		BacklogStateName, TodoStateName, "In Progress", "In Review",
+		"Changes Requested", "Needs Human", "Ready to Merge",
+	}
+	open := map[string]db.Issue{}
+	for _, state := range openStates {
+		labels := []string{PipelineLabelName}
+		if state == "In Review" {
+			labels = []string{HealLabelName}
+		}
+		iss := nativeCreateIssue(t, pool, db.CreateIssueParams{
+			ProjectID: "maq", Title: "Machine " + state, State: state,
+			Priority: 2, Labels: labels,
+		})
+		open[iss.ID] = iss
+	}
+
+	// Board exclusions: closed lanes, untyped cards, operator-only cards and
+	// archived machine cards.
+	closedDone := nativeCreateIssue(t, pool, db.CreateIssueParams{
+		ProjectID: "maq", Title: "Done machine", State: "Done", Labels: []string{PipelineLabelName},
+	})
+	closedCanceled := nativeCreateIssue(t, pool, db.CreateIssueParams{
+		ProjectID: "maq", Title: "Canceled machine", State: "Canceled", Labels: []string{PipelineLabelName},
+	})
+	untyped := nativeCreateIssue(t, pool, db.CreateIssueParams{
+		ProjectID: "maq", Title: "Untyped open", State: "In Progress",
+	})
+	operatorOnly := nativeCreateIssue(t, pool, db.CreateIssueParams{
+		ProjectID: "maq", Title: "Operator open", State: "In Progress", Labels: []string{OperatorLabelName},
+	})
+	archived := nativeCreateIssue(t, pool, db.CreateIssueParams{
+		ProjectID: "maq", Title: "Archived machine", State: "In Progress", Labels: []string{PipelineLabelName},
+	})
+	execOK(t, pool, `UPDATE issues SET archived_at = NOW() WHERE id = $1`, archived.ID)
+
+	board, err := prov.BoardIssues(ctx, "maq")
+	if err != nil {
+		t.Fatalf("BoardIssues: %v", err)
+	}
+	byID := map[string]OperatorIssue{}
+	for _, card := range board {
+		byID[card.ID] = card
+	}
+	if len(byID) != len(open) {
+		t.Fatalf("BoardIssues returned %d cards, want %d: %+v", len(byID), len(open), board)
+	}
+	for id, iss := range open {
+		card, ok := byID[id]
+		if !ok {
+			t.Fatalf("BoardIssues omitted open machine card %s (%s)", iss.Key, iss.State)
+		}
+		if card.State != iss.State || card.Key != iss.Key || card.Priority != 2 || card.CreatedAt.IsZero() || card.UpdatedAt.IsZero() {
+			t.Errorf("board projection for %s = %+v", iss.Key, card)
+		}
+	}
+	for _, id := range []string{closedDone.ID, closedCanceled.ID, untyped.ID, operatorOnly.ID, archived.ID} {
+		if _, ok := byID[id]; ok {
+			t.Errorf("BoardIssues included excluded card %s", id)
+		}
+	}
+
+	// Operator-queue snapshot: all Todo (including untyped) plus every
+	// operator card in any state, closed lanes included for the ledger.
+	todoUntyped := nativeCreateIssue(t, pool, db.CreateIssueParams{
+		ProjectID: "maq", Title: "Todo untyped", State: "Todo",
+	})
+	todoOperator := nativeCreateIssue(t, pool, db.CreateIssueParams{
+		ProjectID: "maq", Title: "Todo operator", State: "Todo", Labels: []string{OperatorLabelName},
+	})
+	operatorDone := nativeCreateIssue(t, pool, db.CreateIssueParams{
+		ProjectID: "maq", Title: "Operator done", State: "Done", Labels: []string{OperatorLabelName},
+	})
+	operatorCanceled := nativeCreateIssue(t, pool, db.CreateIssueParams{
+		ProjectID: "maq", Title: "Operator canceled", State: "Canceled", Labels: []string{OperatorLabelName},
+	})
+	doneUntyped := nativeCreateIssue(t, pool, db.CreateIssueParams{
+		ProjectID: "maq", Title: "Done untyped", State: "Done",
+	})
+
+	queue, err := prov.OperatorQueueIssues(ctx, "maq")
+	if err != nil {
+		t.Fatalf("OperatorQueueIssues: %v", err)
+	}
+	queueByID := map[string]OperatorIssue{}
+	for _, card := range queue {
+		if _, dup := queueByID[card.ID]; dup {
+			t.Fatalf("OperatorQueueIssues duplicated card %s", card.ID)
+		}
+		queueByID[card.ID] = card
+	}
+	wantQueue := map[string]string{
+		todoUntyped.ID:      "Todo",
+		todoOperator.ID:     "Todo",
+		operatorDone.ID:     "Done",
+		operatorCanceled.ID: "Canceled",
+	}
+	// Every Todo card seeded above is in the snapshot, including the machine
+	// Todo card from the board set and the operator/untyped anomalies.
+	for _, iss := range open {
+		if iss.State == TodoStateName {
+			wantQueue[iss.ID] = TodoStateName
+		}
+	}
+	for id, state := range wantQueue {
+		card, ok := queueByID[id]
+		if !ok {
+			t.Fatalf("OperatorQueueIssues omitted %s (%s)", id, state)
+		}
+		if card.State != state {
+			t.Errorf("operator queue state for %s = %q, want %q", id, card.State, state)
+		}
+	}
+	for _, id := range []string{doneUntyped.ID, closedDone.ID, closedCanceled.ID} {
+		if _, ok := queueByID[id]; ok {
+			t.Errorf("OperatorQueueIssues included non-Todo non-operator card %s", id)
+		}
+	}
+}
+
+func TestNativeBoardArchiveProbe(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	prov := NewNativeProvider(pool)
+
+	live := nativeCreateIssue(t, pool, db.CreateIssueParams{
+		ProjectID: "maq", Title: "Live card", State: "Todo",
+	})
+	archived := nativeCreateIssue(t, pool, db.CreateIssueParams{
+		ProjectID: "maq", Title: "Archived card", State: "Todo",
+	})
+	deleted := nativeCreateIssue(t, pool, db.CreateIssueParams{
+		ProjectID: "maq", Title: "Deleted card", State: "Todo",
+	})
+	execOK(t, pool, `UPDATE issues SET archived_at = NOW() WHERE id = $1`, archived.ID)
+	execOK(t, pool, `DELETE FROM issues WHERE id = $1`, deleted.ID)
+
+	if got, err := prov.IssueArchived(ctx, live.ID); err != nil || got {
+		t.Fatalf("live IssueArchived = (%v, %v), want (false, nil)", got, err)
+	}
+	if got, err := prov.IssueArchived(ctx, archived.ID); err != nil || !got {
+		t.Fatalf("archived IssueArchived = (%v, %v), want (true, nil)", got, err)
+	}
+	if got, err := prov.IssueArchived(ctx, deleted.ID); !errors.Is(err, ErrIssueGone) {
+		t.Fatalf("deleted IssueArchived = (%v, %v), want ErrIssueGone", got, err)
+	}
+}
