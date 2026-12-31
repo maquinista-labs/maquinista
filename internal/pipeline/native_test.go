@@ -452,11 +452,13 @@ func TestNativeProviderHasNoVendorSymbols(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read native.go: %v", err)
 	}
-	text := strings.ToLower(string(src))
+	if len(src) == 0 {
+		t.Fatal("native.go is empty")
+	}
 	for _, banned := range []string{
 		"linear", "linearclient", "graphql", "api.linear", "https://",
 	} {
-		if strings.Contains(text, banned) {
+		if strings.Contains(strings.ToLower(string(src)), banned) {
 			t.Fatalf("native provider file contains forbidden vendor symbol %q", banned)
 		}
 	}
