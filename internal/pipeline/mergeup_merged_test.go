@@ -6,12 +6,14 @@ package pipeline
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/maquinista-labs/maquinista/internal/db"
 )
 
 func countFailedMergeEntries(t *testing.T, pool *pgxpool.Pool, taskID string) int {
@@ -243,5 +245,71 @@ func TestMergeBranchState_RemoteAuthority(t *testing.T) {
 	gitRun(t, admin, "update-ref", "-d", "refs/remotes/origin/"+branch)
 	if exists, neverPushed, err := mergeBranchState(worktree, branch); err != nil || exists || !neverPushed {
 		t.Fatalf("local-only branch: state = (%v,%v,%v), want (false,true,nil)", exists, neverPushed, err)
+	}
+}
+
+func TestRunMergeUp_NoNewCommitsIsUpToDate(t *testing.T) {
+	_, worktree := initRemoteTrio(t, "uptodate533")
+	branch := gitRun(t, worktree, "rev-parse", "--abbrev-ref", "HEAD")
+	entry := &db.MergeQueueEntry{TaskID: "t-uptodate", Branch: branch, WorktreeDir: worktree, BaseBranch: "main"}
+	gh := &fakeGh{updateErr: ErrMergeUpUpToDate}
+
+	method, err := runMergeUp(context.Background(), MergeConfig{Mode: MergeModeGH, Gh: gh}, worktree, entry, 99, "main")
+	if err != nil {
+		t.Fatalf("runMergeUp: %v", err)
+	}
+	if !strings.Contains(method, "already up to date") {
+		t.Errorf("method = %q, want the benign up-to-date result", method)
+	}
+}
+
+func TestRunMergeUp_AlreadyMergedPRNeverCallsUpdate(t *testing.T) {
+	_, worktree := initRemoteTrio(t, "merged533")
+	branch := gitRun(t, worktree, "rev-parse", "--abbrev-ref", "HEAD")
+	entry := &db.MergeQueueEntry{TaskID: "t-merged", Branch: branch, WorktreeDir: worktree, BaseBranch: "main"}
+	gh := &fakeGh{prState: "MERGED", updateErr: ErrMergeUpConflict}
+
+	_, err := runMergeUp(context.Background(), MergeConfig{Mode: MergeModeGH, Gh: gh}, worktree, entry, 99, "main")
+	if !errors.Is(err, ErrMergeUpAlreadyMerged) {
+		t.Fatalf("err = %v, want ErrMergeUpAlreadyMerged", err)
+	}
+	if gh.updateCalls != 0 {
+		t.Errorf("update-branch calls = %d, want 0 (state is classified before the API)", gh.updateCalls)
+	}
+}
+
+// TestResolveTask_AlreadyMergedParkedCompletes is the MAQ-533 acceptance
+// path: the task is parked pending_approval, its PR is already squash-merged,
+// and the old approve-head rematerialization called update-branch and read
+// the resulting 422 as a content conflict. `resolve` must accept the head and
+// let the merge path's already-merged short-circuit reach done — with zero
+// update-branch calls and no hand SQL.
+func TestResolveTask_AlreadyMergedParkedCompletes(t *testing.T) {
+	pool := testPool(t)
+	_, worktree := initRemoteTrio(t, "resolve533")
+	entry := seedReadyTask(t, pool, worktree)
+	taskID := entry.TaskID
+	execOK(t, pool, `UPDATE tasks SET status = 'pending_approval' WHERE id = $1`, taskID)
+	execOK(t, pool, `UPDATE merge_queue SET status = 'pending', started_at = NULL WHERE id = $1`, entry.ID)
+
+	gh := &fakeGh{checks: ChecksGreen, prState: "MERGED", mergeCommitSHA: strings.Repeat("b", 40)}
+	cfg := MergeConfig{Mode: MergeModeGH, Gh: gh}
+
+	out, err := ResolveTask(context.Background(), pool, cfg, &fakeProvider{}, "team-1", taskID, "cli")
+	if err != nil {
+		t.Fatalf("ResolveTask: %v", err)
+	}
+	if !out.Merged || out.Status != "done" {
+		t.Fatalf("outcome = %+v, want merged/done", out)
+	}
+	status, prState := taskRow(t, pool, taskID)
+	if status != "done" || prState != "merged" {
+		t.Fatalf("task = %s/%s, want done/merged", status, prState)
+	}
+	if gh.updateCalls != 0 {
+		t.Errorf("update-branch calls = %d, want 0 on a merged PR", gh.updateCalls)
+	}
+	if got := entryStatus(t, pool, entry.ID); got != "merged" {
+		t.Errorf("entry = %q, want merged", got)
 	}
 }

@@ -1919,6 +1919,19 @@ statuses (`pending → merging → merged|conflict|failed`) as the local flow:
   still spawns a merger session). Below the cap the entry is released for
   a later pass. The MAQ-15 merger-agent leg, when armed, takes precedence
   and is unchanged.
+- **Already-merged PRs never enter merge-up; benign 422s (MAQ-533)** — the
+  merge path reads `PRState` before any update-branch call. A MERGED PR
+  skips merge-up/gates entirely and completes the guarded done flip from
+  the PR's merge commit, whether the pass is the picked-up queue entry or
+  the approve-head rematerialization. This closes the MAQ-496 dead end:
+  GitHub answers update-branch with 422 for a merged PR even when the
+  branch is an ancestor of main, and the old classifier read every 422 as
+  a deterministic conflict. A 422 whose stderr says "no new commits on the
+  base branch" is classified as the benign up-to-date result, not a
+  conflict. The CLI `maquinista resolve <task-id>` ships the transition the
+  park messages already promised: a parked task with a merged PR reaches
+  done, otherwise it re-arms pending_approval→ready (same transition as the
+  operator Resolve action) or reopens failed→ready.
 - **Parked branches freeze; rematerialize once at approve-head (MAQ-364)**
   — the MAQ-42 dispatch-tick heal is retired: a task parked
   `pending_approval` is waiting for a human, so its branch is frozen and

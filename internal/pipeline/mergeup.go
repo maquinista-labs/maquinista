@@ -106,6 +106,13 @@ func mergeUpAfterConflict(ctx context.Context, pool *pgxpool.Pool, cfg MergeConf
 		}
 	}
 
+	// MAQ-533: a PR merged underneath the gate has no branch left to update.
+	// Complete the post-merge flip instead of counting a synthetic conflict.
+	if errors.Is(upErr, ErrMergeUpAlreadyMerged) {
+		log.Printf("pipeline: merge %s: PR #%d is already MERGED — completing the done flip instead of merge-up", taskID, pr)
+		return completeAlreadyMergedMergeGH(ctx, pool, cfg, fan, prov, teamID, entry, info, wt, base, pr)
+	}
+
 	// A deleted origin branch is a permanent state fact, not infrastructure.
 	// Decide from the PR: merged means the done flip is all that is left; open
 	// means the branch must be restored (or the PR reopened) before any retry
@@ -203,6 +210,13 @@ func handleMergeUpBranchDeleted(ctx context.Context, pool *pgxpool.Pool, cfg Mer
 // ErrMergeUpRace means the branch moved underneath; anything else is
 // infrastructure.
 func runMergeUp(ctx context.Context, cfg MergeConfig, wt string, entry *db.MergeQueueEntry, pr int, base string) (method string, err error) {
+	// A merged PR cannot be updated: GitHub answers 422 even when the branch
+	// is a strict ancestor of the base. Check the lifecycle state first so a
+	// merged PR short-circuits to the done flip instead of being classified
+	// as a content conflict (MAQ-533).
+	if prAlreadyMerged(ctx, cfg.Gh, pr) {
+		return "", fmt.Errorf("%w: PR #%d", ErrMergeUpAlreadyMerged, pr)
+	}
 	// A missing origin/<branch> is its own case, not infrastructure: normal
 	// post-merge cleanup deletes the branch, and a re-approve of an open PR
 	// cannot heal a ref that is simply gone. Ask the remote rather than the
@@ -233,6 +247,11 @@ func runMergeUp(ctx context.Context, cfg MergeConfig, wt string, entry *db.Merge
 	switch {
 	case apiErr == nil:
 		return "github update-branch", nil
+	case errors.Is(apiErr, ErrMergeUpUpToDate):
+		// GitHub's 422 "no new commits on the base branch" means the branch
+		// already contains the base. Treat it as a successful no-op so the
+		// caller re-checks mergeability instead of parking a conflict.
+		return "github update-branch (already up to date)", nil
 	case errors.Is(apiErr, ErrMergeUpConflict):
 		// GitHub's own three-way merge says conflict — the local fallback
 		// would deterministically conflict on the same inputs. Skip it.
@@ -403,6 +422,17 @@ func RematerializeParkedBranch(ctx context.Context, pool *pgxpool.Pool, cfg Merg
 		pr, err = prFromPullURL(prURL)
 		if err != nil {
 			return false, fmt.Errorf("pipeline: parked rematerialize %s: %w", taskID, err)
+		}
+		// MAQ-533: a merged PR needs no branch work. Calling update-branch
+		// here returned 422 for every parked task whose PR had already been
+		// squash-merged, which the old classifier reported as a conflict and
+		// left the task parked forever. Let the caller accept the head; the
+		// merge path then finishes the done flip from the PR state.
+		if prAlreadyMerged(ctx, g, pr) {
+			db.AddObservation(pool, taskID, "merger",
+				fmt.Sprintf("Approve-head rematerialization skipped: PR #%d is already merged; no branch update is needed.", pr))
+			log.Printf("pipeline: parked rematerialize %s: PR #%d is already MERGED — skipping merge-up", taskID, pr)
+			return false, nil
 		}
 	}
 	// A `resolve` merger session owns the branch while its episode is in

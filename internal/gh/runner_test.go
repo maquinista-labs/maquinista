@@ -300,6 +300,16 @@ func TestParseUpdateBranchErr(t *testing.T) {
 	if err := parseUpdateBranchErr("gh: Merge conflict (HTTP 422)"); !errors.Is(err, pipeline.ErrMergeUpConflict) {
 		t.Errorf("422 stderr → %v, want ErrMergeUpConflict", err)
 	}
+	// 422 "no new commits": the branch already contains the base — benign
+	// up-to-date, never a content conflict (MAQ-533).
+	for _, stderr := range []string{
+		`gh: There are no new commits on the base branch (HTTP 422)`,
+		`gh: no commits between base and head (HTTP 422)`,
+	} {
+		if err := parseUpdateBranchErr(stderr); !errors.Is(err, pipeline.ErrMergeUpUpToDate) {
+			t.Errorf("up-to-date 422 stderr %q → %v, want ErrMergeUpUpToDate", stderr, err)
+		}
+	}
 	// 409: the branch moved under expected_head_sha.
 	if err := parseUpdateBranchErr("gh: Expected head sha to be abc (HTTP 409)"); !errors.Is(err, pipeline.ErrMergeUpRace) {
 		t.Errorf("409 stderr → %v, want ErrMergeUpRace", err)

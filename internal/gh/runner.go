@@ -303,11 +303,16 @@ func (Runner) PRUpdateBranch(ctx context.Context, pr int, expectedHeadSHA string
 }
 
 // parseUpdateBranchErr classifies an update-branch failure from gh's stderr:
-// 422 = base cannot merge into the branch cleanly; 409 = the head branch
-// moved since expected_head_sha. nil = everything else (infrastructure —
-// the caller decides).
+// 422 "no new commits" = the branch already contains the base (benign
+// up-to-date); any other 422 = base cannot merge into the branch cleanly;
+// 409 = the head branch moved since expected_head_sha. nil = everything else
+// (infrastructure — the caller decides).
 func parseUpdateBranchErr(stderr string) error {
+	lower := strings.ToLower(stderr)
 	switch {
+	case strings.Contains(stderr, "(HTTP 422") &&
+		(strings.Contains(lower, "no new commits") || strings.Contains(lower, "no commits between")):
+		return pipeline.ErrMergeUpUpToDate
 	case strings.Contains(stderr, "(HTTP 422"):
 		return pipeline.ErrMergeUpConflict
 	case strings.Contains(stderr, "(HTTP 409"):

@@ -59,6 +59,17 @@ var ErrMergeUpRace = errors.New("merge-up race: branch moved")
 // retry loop against a ref that will not come back by itself.
 var ErrMergeUpBranchDeleted = errors.New("merge-up: origin branch deleted")
 
+// ErrMergeUpAlreadyMerged: the PR is already MERGED, so update-branch has no
+// branch left to move and GitHub rejects it with a 422 regardless of the
+// content (MAQ-533). The caller completes the post-merge flip instead of
+// treating the 422 as a deterministic conflict.
+var ErrMergeUpAlreadyMerged = errors.New("merge-up: PR already merged")
+
+// ErrMergeUpUpToDate: update-branch rejected with 422 "no new commits on the
+// base branch" — the branch already contains the base, so the merge-up is a
+// benign no-op, not a content conflict (MAQ-533).
+var ErrMergeUpUpToDate = errors.New("merge-up: already up to date")
+
 // prStateRunner is the optional GhRunner surface that reports the PR's
 // lifecycle state ("OPEN", "CLOSED", "MERGED"). Production implements it;
 // test doubles that predate it keep the normal merge path.
@@ -87,6 +98,20 @@ func prStateOf(ctx context.Context, gh GhRunner, pr int) (string, error) {
 // deleted.
 func prIsMerged(state string) bool {
 	return strings.EqualFold(strings.TrimSpace(state), "MERGED")
+}
+
+// prAlreadyMerged reports whether PR pr is MERGED. A runner without the
+// optional PRState surface (or a failed lookup) reports false so callers keep
+// the normal merge path; the state check is an optimisation, never a reason
+// to block a real merge. Used before update-branch so an already-merged PR
+// can never reach the endpoint whose 422 used to be misread as a conflict.
+func prAlreadyMerged(ctx context.Context, gh GhRunner, pr int) bool {
+	state, err := prStateOf(ctx, gh, pr)
+	if err != nil {
+		log.Printf("pipeline: PR #%d state check before merge-up failed (continuing): %v", pr, err)
+		return false
+	}
+	return prIsMerged(state)
 }
 
 // prMergeCommitRunner is the optional GhRunner surface that reports the
