@@ -135,7 +135,7 @@ export function ChatDirectory({
                     data-testid={`directory-agent-${agent.id}`}
                     data-status={agent.status}
                     aria-current={active ? "page" : undefined}
-                    title={`${label} (${agent.status})`}
+                    title={`${displayName(agent)} (${agent.status})`}
                     className={cn(
                       "flex min-w-0 items-center gap-1.5 rounded px-1.5 py-1 text-[13px] leading-5 hover:bg-accent/60",
                       active && "bg-accent text-foreground",
@@ -150,6 +150,7 @@ export function ChatDirectory({
                       )}
                     />
                     <span className="min-w-0 flex-1 truncate">{label}</span>
+                    <span className="sr-only">{agent.status}</span>
                     <Badge
                       variant="outline"
                       className="ml-auto h-4 shrink-0 px-1 text-[9px] uppercase"

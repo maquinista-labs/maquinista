@@ -93,6 +93,23 @@ describe("ChannelsClient", () => {
     expect(push).not.toHaveBeenCalled();
   });
 
+  it("names gateway drift when POST /channels is missing", async () => {
+    mockCreate(response(404, { error: "not found" }));
+    renderWithQuery(<ChannelsClient initialChannels={[]} agents={[]} />);
+
+    fireEvent.click(screen.getByTestId("channel-create-trigger"));
+    fireEvent.change(screen.getByTestId("channel-name-input"), {
+      target: { value: "Launch Room" },
+    });
+    fireEvent.click(screen.getByTestId("channel-create-submit"));
+
+    const alert = await screen.findByTestId("channel-create-error");
+    expect(alert).toHaveTextContent(
+      "HTTP 404: not found (gateway does not expose POST /channels; redeploy the gateway)",
+    );
+    expect(push).not.toHaveBeenCalled();
+  });
+
   it("creates a channel and redirects to its slug", async () => {
     mockCreate(response(201, { channel: channel() }));
     renderWithQuery(<ChannelsClient initialChannels={[]} agents={[]} />);

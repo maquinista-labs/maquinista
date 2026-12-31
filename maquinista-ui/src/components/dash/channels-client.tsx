@@ -142,7 +142,7 @@ export function ChannelsClient({
               <p
                 role="alert"
                 data-testid="channel-create-error"
-                className="rounded-md border border-status-danger/40 bg-status-danger/10 px-3 py-2 text-sm text-status-danger"
+                className="min-w-0 break-words rounded-md border border-status-danger/40 bg-status-danger/10 px-3 py-2 text-sm text-status-danger"
               >
                 Create failed: {createError}
               </p>
@@ -151,7 +151,7 @@ export function ChannelsClient({
               <span className="font-medium">Name</span>
               <input
                 data-testid="channel-name-input"
-                className="rounded-md border border-input bg-background px-3 py-2 outline-none focus:ring-2 focus:ring-ring"
+                className="w-full min-w-0 rounded-md border border-input bg-background px-3 py-2 outline-none focus:ring-2 focus:ring-ring"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 placeholder="e.g. general"
@@ -162,13 +162,13 @@ export function ChannelsClient({
               <span className="font-medium">Description</span>
               <input
                 data-testid="channel-description-input"
-                className="rounded-md border border-input bg-background px-3 py-2 outline-none focus:ring-2 focus:ring-ring"
+                className="w-full min-w-0 rounded-md border border-input bg-background px-3 py-2 outline-none focus:ring-2 focus:ring-ring"
                 value={description}
                 onChange={(e) => setDescription(e.target.value)}
                 placeholder="What this channel is for"
               />
             </label>
-            <fieldset className="flex flex-col gap-1 text-sm">
+            <fieldset className="flex min-w-0 flex-col gap-1 text-sm">
               <legend className="mb-1 font-medium">Agent members</legend>
               {agents.length === 0 && (
                 <p className="text-xs text-muted-foreground">
@@ -236,7 +236,7 @@ export function ChannelsClient({
                     </span>
                   </div>
                   {ch.description && (
-                    <p className="mt-1 line-clamp-2 text-sm text-muted-foreground">
+                    <p className="mt-1 line-clamp-2 break-words text-sm text-muted-foreground">
                       {ch.description}
                     </p>
                   )}
