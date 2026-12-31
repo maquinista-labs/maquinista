@@ -106,6 +106,14 @@ func mergeUpAfterConflict(ctx context.Context, pool *pgxpool.Pool, cfg MergeConf
 		}
 	}
 
+	// A deleted origin branch is a permanent state fact, not infrastructure.
+	// Decide from the PR: merged means the done flip is all that is left; open
+	// means the branch must be restored (or the PR reopened) before any retry
+	// can work, so fail once and park instead of looping on every drain pass.
+	if errors.Is(upErr, ErrMergeUpBranchDeleted) {
+		return handleMergeUpBranchDeleted(ctx, pool, cfg, prov, teamID, entry, info, wt, base, pr)
+	}
+
 	// A race (branch moved underneath the merge-up) changed the state the
 	// conflict was diagnosed in — release for a fresh pass without
 	// consuming budget; the next pass re-fetches and re-decides.
@@ -148,12 +156,64 @@ func mergeUpAfterConflict(ctx context.Context, pool *pgxpool.Pool, cfg MergeConf
 	return nil
 }
 
+// handleMergeUpBranchDeleted resolves the MAQ-531 deleted-branch case that
+// surfaced inside the merge-up leg. A merged PR is the success path: finish
+// the post-merge flip without touching the missing ref. An open PR is handed
+// to a human exactly once — failMerge records the terminal entry, then the
+// task is parked out of ready_to_merge so the enqueue door cannot recreate the
+// same doomed entry on the next tick.
+func handleMergeUpBranchDeleted(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfig, prov TicketProvider, teamID string, entry *db.MergeQueueEntry, info *taskMergeInfo, wt, base string, pr int) error {
+	taskID := entry.TaskID
+	fan := parkFanout{gh: ghPoster(cfg.Gh), prov: prov, card: cfg.Card}
+	state, stateErr := prStateOf(ctx, cfg.Gh, pr)
+	if stateErr != nil {
+		log.Printf("pipeline: merge %s: deleted branch %s; PR #%d state check failed: %v", taskID, entry.Branch, pr, stateErr)
+	}
+	if prIsMerged(state) {
+		log.Printf("pipeline: merge %s: origin/%s is gone but PR #%d is MERGED — completing the done flip", taskID, entry.Branch, pr)
+		return completeAlreadyMergedMergeGH(ctx, pool, fan, prov, teamID, entry, info, wt, base, pr)
+	}
+
+	label := strings.ToLower(strings.TrimSpace(state))
+	if label == "" {
+		label = "still open or unknown"
+	}
+	msg := fmt.Sprintf("auto merge-up failed: origin/%s was deleted while PR #%d is %s — restore the branch or reopen the PR, then re-approve to re-enqueue",
+		entry.Branch, pr, label)
+	if err := failMerge(ctx, pool, fan, entry.ID, taskID, msg); err != nil {
+		return err
+	}
+	// Park out of ready_to_merge: the missing ref will not heal by retrying,
+	// and leaving the task queued re-creates this failure after the cooldown.
+	if _, err := pool.Exec(ctx, `
+		UPDATE tasks
+		SET    status = 'pending_approval'
+		WHERE  id = $1 AND status = 'ready_to_merge'
+	`, taskID); err != nil {
+		return fmt.Errorf("pipeline: parking %s after deleted branch %s: %w", taskID, entry.Branch, err)
+	}
+	log.Printf("pipeline: merge %s failed once and parked — origin/%s was deleted (PR #%d state %q)",
+		taskID, entry.Branch, pr, state)
+	return nil
+}
+
 // runMergeUp folds origin/<base> into the remote branch ref. Returns the
 // method name on success. A *git.ConflictError return means the merge-up is
 // deterministically impossible (base cannot merge into the branch cleanly);
 // ErrMergeUpRace means the branch moved underneath; anything else is
 // infrastructure.
 func runMergeUp(ctx context.Context, cfg MergeConfig, wt string, entry *db.MergeQueueEntry, pr int, base string) (method string, err error) {
+	// A missing origin/<branch> is its own case, not infrastructure: normal
+	// post-merge cleanup deletes the branch, and a re-approve of an open PR
+	// cannot heal a ref that is simply gone. Classify before RevParse (whose
+	// output does not carry git's "unknown revision" stderr).
+	exists, refErr := git.RefExists(wt, "origin/"+entry.Branch)
+	if refErr != nil {
+		return "", fmt.Errorf("reading origin/%s: %w", entry.Branch, refErr)
+	}
+	if !exists {
+		return "", fmt.Errorf("%w: origin/%s", ErrMergeUpBranchDeleted, entry.Branch)
+	}
 	// The tip the caller's fetch observed — GitHub rejects the update if the
 	// branch has moved since (HTTP 409 → ErrMergeUpRace), so a fixer's
 	// mid-flight push can never be silently built over.

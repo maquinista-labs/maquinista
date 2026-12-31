@@ -55,6 +55,13 @@ type fakeGh struct {
 	postedBodies []string // bodies passed to PRPostComment, in order
 	postErr      error
 
+	// MAQ-531: PR lifecycle state at pickup. Empty means "unknown" and keeps
+	// the pre-existing path, so tests that do not exercise the short-circuit
+	// need no fixture.
+	prState      string
+	prStateErr   error
+	prStateCalls int
+
 	// MAQ-320: PR lifecycle fakes for the work-plane outbox drainer.
 	prURL         string // canned PRExistsForHead result (existing PR URL; "" = none)
 	prCreateURL   string // canned PRCreate result (newly created PR URL)
@@ -100,6 +107,10 @@ func (f *fakeGh) PRHeadSHA(ctx context.Context, pr int) (string, error) {
 		return "", f.headSHAErr
 	}
 	return f.headSHA, nil
+}
+func (f *fakeGh) PRState(ctx context.Context, pr int) (string, error) {
+	f.prStateCalls++
+	return f.prState, f.prStateErr
 }
 func (f *fakeGh) PRComments(ctx context.Context, pr int, _ time.Time) ([]PRComment, error) {
 	return f.comments, f.commentsErr
