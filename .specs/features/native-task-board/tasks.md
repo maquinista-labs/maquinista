@@ -73,6 +73,28 @@ mirror body may expand its scope/acceptance from this file, but the TB
 identifier, dependency set and acceptance floor must not change without
 updating this ledger and its ADR.
 
+### Minting manifest (apply after ADR approval)
+
+The sandbox has no Linear credential, so this table is the exact mint source
+for the ten sub-issues of MAQ-504. The title, blocked-by set and ledger
+anchor are the immutable part; the body is the matching TB section below.
+
+| TB | Sub-issue title | Blocked by |
+|--|--|--|
+| TB-01 | `[MAQ-504] TB-01 — Native board schema, migration and invariants` | — |
+| TB-02 | `[MAQ-504] TB-02 — Native TicketProvider core` | TB-01 |
+| TB-03 | `[MAQ-504] TB-03 — Native optional capabilities: relations, comments, priority, board snapshots` | TB-02 |
+| TB-04 | `[MAQ-504] TB-04 — Provider factory, config and daemon wiring for provider=native` | TB-02, TB-03 |
+| TB-05 | `[MAQ-504] TB-05 — Ownership guard, operator verbs and canonical projections` | TB-01, TB-02 |
+| TB-06 | `[MAQ-504] TB-06 — Native board gateway API and Tasks surface` | TB-03, TB-05 |
+| TB-07 | `[MAQ-504] TB-07 — One-shot Linear importer` | TB-01, TB-03 |
+| TB-08 | `[MAQ-504] TB-08 — Zero-drift comparator and cutover gate` | TB-04, TB-05, TB-07 |
+| TB-09 | `[MAQ-504] TB-09 — Switchover/rollback runbook, rehearsal and export utility` | TB-06, TB-08 |
+| TB-10 | `[MAQ-504] TB-10 — Operations/soak, arch docs, Linear demotion and acceptance evidence` | TB-04, TB-06, TB-09 |
+
+Mint order: TB-01 first, then the graph above; create each `blocks` edge
+from the blocker row to the blocked row before starting the blocked card.
+
 ---
 
 ## TB-01 — Native board schema, migration and invariants
