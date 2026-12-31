@@ -466,7 +466,8 @@ remains the source of truth.
   announcement ledgers (`entry_announced_at`, `last_ping_at`,
   `anomaly_announced_at`, `closed_at`). This is also the local mirror the
   dashboard Operator view reads; the view never calls Linear.
-- **Dashboard view (OC-3)** — `/operator` in `maquinista-ui` answers "what do
+- **Dashboard view (OC-3)** — the unified `/inbox` Actions filter in
+  `maquinista-ui` (with `/operator` redirecting there, MAQ-529) answers "what do
   I owe the machine": active `operator` rows from `operator_queue_state`,
   sorted oldest first, with ID, title, Linear link, age, and last watcher
   event. Empty state is the explicit **"no human action pending"**. The

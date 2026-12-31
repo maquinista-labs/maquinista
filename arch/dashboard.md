@@ -81,7 +81,7 @@ management stays on `maquinista gateway token`.
 | GET | `/api/artifacts/:id` | Artifact metadata + URL stub/hosting state |
 | GET | `/api/artifacts/:id/html` | Inline HTML bundle, served with the sandbox CSP for the iframe viewer |
 | GET | `/api/inbox` | External signal feed (scheduled + webhook `agent_inbox` rows, default statuses pending/processing/failed/dead; `?status=` can request history incl. processed) |
-| GET | `/api/inbox/count` | Bottom-nav Inbox badge — same external-signal predicate as `/api/inbox` (MAQ-474) |
+| GET | `/api/inbox/count` | External-signal half of the bottom-nav Inbox badge — same predicate as `/api/inbox` (MAQ-474); `useInboxCount` adds the `/api/operator` card count (MAQ-529) |
 | GET/POST | `/api/channels` | List / create web channels |
 | GET | `/api/channels/:ref` | Channel detail by slug or id (members, joined state) |
 | GET | `/api/channels/:ref/timeline` | Channel chat timeline (latest N per direction, rendered oldest-first) |
@@ -94,15 +94,19 @@ management stays on `maquinista gateway token`.
 Two different `agent_inbox` questions used to share the "Inbox" nav label
 and disagree:
 
-- **Inbox badge + `/inbox` page — external signals.** Both read the same
-  dataset: `agent_inbox` rows with `from_kind` in `scheduled`/`webhook`
+- **Inbox badge + `/inbox` page — unified needs-you surface.** The page
+  combines external signals with operator action cards under URL-driven
+  `?filter=all|signals|actions`; `/operator` redirects to
+  `/inbox?filter=actions`. The signal half reads the dataset: `agent_inbox` rows
+  with `from_kind` in `scheduled`/`webhook`
   (i.e. `NOT IN ('user','agent','system')`) and status in
   `pending`/`processing`/`failed`/`dead`. `GET /inbox` and
   `GET /inbox/count` share the predicate, so a hidden badge means the page
   is empty, and 0 means no external trigger needs attention. `processed`
   history is excluded by default and only returned with an explicit
   `?status=processed` (the job-runs / trigger flow contract is unchanged).
-  The badge is SSR-hydrated from `/api/inbox/count` in the dash layout,
+  The badge is SSR-hydrated from `/api/inbox/count` in the dash layout and
+  `useInboxCount` adds the `/api/operator` action-card count before rendering,
   cached under `["inbox","count"]`, invalidated by the
   `agent_inbox_new` SSE event, and polls every 5 s as a fallback for
   missed or throttled notifications (the trigger also fires on status
@@ -184,7 +188,9 @@ gateway when fanning a message out to member agents.
 
 ## Operator view — "what do I owe the machine" (ADR-0017 OC-3)
 
-`/operator` is a read-only mirror page. The OC-2 watcher syncs Linear's
+The operator actions live in the unified `/inbox` page under the Actions
+filter (`/inbox?filter=actions`); `/operator` redirects to that view. The
+cards are a read-only mirror: the OC-2 watcher syncs Linear's
 `operator`-labelled cards into `operator_queue_state`; the page reads that
 table through the gateway and never calls the Linear API.
 

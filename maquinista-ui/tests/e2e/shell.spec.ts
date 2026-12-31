@@ -22,10 +22,12 @@ test.describe("dashboard shell", () => {
     const nav = page.getByTestId("bottom-nav");
     await expect(nav).toBeVisible();
 
+    await expect(page.getByTestId("nav-channels")).toBeVisible();
     await expect(page.getByTestId("nav-agents")).toBeVisible();
     await expect(page.getByTestId("nav-inbox")).toBeVisible();
     await expect(page.getByTestId("nav-jobs")).toBeVisible();
-    await expect(page.getByTestId("nav-operator")).toBeVisible();
+    await expect(page.getByTestId("nav-operator")).toHaveCount(0);
+    await expect(nav.locator("a")).toHaveCount(4);
 
     // The agents tab is marked current.
     await expect(page.getByTestId("nav-agents")).toHaveAttribute(
@@ -55,13 +57,27 @@ test.describe("dashboard shell", () => {
       ["/agents", "Agents"],
       ["/inbox", "Inbox"],
       ["/jobs", "Jobs"],
-      ["/operator", "Operator"],
+      ["/channels", "Channels"],
     ] as const) {
       await page.goto(href);
       await expect(
         page.getByRole("heading", { name: title }),
       ).toBeVisible();
     }
+  });
+
+  test("/operator redirects to the unified Inbox Actions filter", async ({
+    page,
+  }) => {
+    await page.goto("/operator");
+    await expect(page).toHaveURL(/\/inbox\?filter=actions$/);
+    await expect(
+      page.getByRole("heading", { name: "Inbox" }),
+    ).toBeVisible();
+    await expect(page.getByTestId("inbox-filter-actions")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
   });
 
   test("theme toggle cycles dark → system → light", async ({ page }) => {

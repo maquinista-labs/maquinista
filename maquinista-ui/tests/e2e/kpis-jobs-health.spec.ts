@@ -122,7 +122,7 @@ test.describe("Fleet Pulse on /agents", () => {
 
     await page.goto("/agents");
     await page.getByTestId("fleet-needs-human").click();
-    await expect(page).toHaveURL(/\/operator$/);
+    await expect(page).toHaveURL(/\/inbox\?filter=actions$/);
 
     await page.goto("/agents");
     await page.getByTestId("fleet-in-review").click();

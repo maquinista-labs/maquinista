@@ -1,7 +1,7 @@
 "use client";
 
 import { useQuery } from "@tanstack/react-query";
-import { ExternalLinkIcon } from "lucide-react";
+import { ExternalLinkIcon, ListTodo } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
@@ -74,6 +74,7 @@ export function OperatorPageClient({
             <li
               key={card.issue_id}
               data-testid={`operator-card-${card.issue_key}`}
+              data-source-type="operator-action"
             >
               <OperatorCardView card={card} />
             </li>
@@ -84,7 +85,7 @@ export function OperatorPageClient({
   );
 }
 
-function OperatorCardView({ card }: { card: OperatorCard }) {
+export function OperatorCardView({ card }: { card: OperatorCard }) {
   const title = card.title.trim() || card.issue_key;
   const href = card.url || undefined;
 
@@ -106,6 +107,15 @@ function OperatorCardView({ card }: { card: OperatorCard }) {
 
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap gap-1">
+            <Badge
+              variant="outline"
+              data-testid={`operator-source-${card.issue_key}`}
+              data-source-type="operator-action"
+              className="gap-1 border-primary/40 bg-primary/10 text-[10px] uppercase tracking-wide text-primary"
+            >
+              <ListTodo className="h-3 w-3" aria-hidden />
+              Action
+            </Badge>
             {card.labels.map((label) => (
               <Badge
                 key={label}

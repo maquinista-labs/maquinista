@@ -109,7 +109,7 @@ test.describe("operator page", () => {
     const pill = page.getByTestId("fleet-needs-human");
     await expect(pill).toContainText("2");
     await pill.click();
-    await expect(page).toHaveURL(/\/operator$/);
+    await expect(page).toHaveURL(/\/inbox\?filter=actions$/);
 
     const rows = page.locator('[data-testid^="operator-card-"]');
     await expect(rows).toHaveCount(2);

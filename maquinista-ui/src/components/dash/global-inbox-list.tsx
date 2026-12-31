@@ -3,17 +3,36 @@
 import { useState } from "react";
 import Link from "next/link";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Clock, Zap } from "lucide-react";
 import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import type { GlobalInboxRow } from "@/lib/types";
+import { cn } from "@/lib/utils";
+
+// signalSourceBadge maps an external signal kind to its source icon and
+// semantic token tint. Webhook = informational (info), scheduled = caution
+// (warning); the icon carries the same distinction without relying on colour.
+function signalSourceBadge(kind: GlobalInboxRow["from_kind"]) {
+  if (kind === "scheduled") {
+    return {
+      Icon: Clock,
+      className:
+        "border-status-warning/40 bg-status-warning/10 text-status-warning",
+    };
+  }
+  return {
+    Icon: Zap,
+    className: "border-status-info/40 bg-status-info/10 text-status-info",
+  };
+}
 
 // InboxRowItem handles one global inbox row with optional inline
 // quick-compose. Click the Reply button to expand a textarea without
 // navigating away; Esc or Cancel collapses it.
-function InboxRowItem({ r }: { r: GlobalInboxRow }) {
+export function InboxRowItem({ r }: { r: GlobalInboxRow }) {
   const [composing, setComposing] = useState(false);
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
@@ -21,6 +40,8 @@ function InboxRowItem({ r }: { r: GlobalInboxRow }) {
 
   const label = r.agent_handle ?? r.agent_id;
   const href = `/agents/${encodeURIComponent(r.agent_id)}?tab=inbox`;
+  const source = signalSourceBadge(r.from_kind);
+  const SourceIcon = source.Icon;
 
   async function send() {
     if (!text.trim() || busy) return;
@@ -57,6 +78,7 @@ function InboxRowItem({ r }: { r: GlobalInboxRow }) {
         data-testid={`inbox-row-${r.id}`}
         data-agent-id={r.agent_id}
         data-status={r.status}
+        data-source-type={r.from_kind}
         className="flex flex-col gap-1 p-3 transition-colors hover:bg-accent/40"
       >
         {/* Header row — link only when not composing */}
@@ -71,7 +93,16 @@ function InboxRowItem({ r }: { r: GlobalInboxRow }) {
               {label}
             </Link>
           )}
-          <Badge variant="secondary" className="uppercase text-xs">
+          <Badge
+            variant="outline"
+            data-testid={`signal-source-${r.id}`}
+            data-source-type={r.from_kind}
+            className={cn(
+              "gap-1 text-[10px] uppercase tracking-wide",
+              source.className,
+            )}
+          >
+            <SourceIcon className="h-3 w-3" aria-hidden />
             {r.from_kind}
           </Badge>
           <Badge variant="outline" className="text-xs">

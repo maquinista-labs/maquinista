@@ -53,10 +53,13 @@ echo "== dashboard pages render from the public URL"
 # `/` is not a page body: it redirects to /agents via Next `redirect()`, so it
 # answers 307 (the same method-preserving status the auth gate emits).
 test "$(code -b "$jar" "$UI_URL/")" = 307
-for path in /agents /inbox /jobs /operator; do
+for path in /agents /inbox /jobs; do
   test "$(code -b "$jar" "$UI_URL$path")" = 200
 done
-echo "   pages 200 (root 307 -> /agents)"
+# /operator is a legacy deep-link: it redirects (307) to the unified Inbox
+# Actions filter instead of rendering its own page.
+test "$(code -b "$jar" "$UI_URL/operator")" = 307
+echo "   pages 200 (root 307 -> /agents, /operator 307 -> /inbox?filter=actions)"
 
 echo "== data path is router -> gateway (no local process)"
 for path in /api/agents /api/fleet /api/jobs /api/inbox /api/operator; do

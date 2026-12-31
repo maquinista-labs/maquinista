@@ -56,11 +56,12 @@ describe("stateless deployment manifests", () => {
     }
     // /api/healthz is the UI pod's own probe, checked outside the data loop.
     expect(gate).toContain('"$UI_URL/api/healthz"');
-    // Pages, including /operator, are rendered from the public host. `/` is a
-    // redirect (307 -> /agents), asserted separately, so the loop holds only
-    // real page bodies.
+    // Pages are rendered from the public host. `/` and `/operator` are
+    // redirects (307), asserted separately, so the loop holds only real page
+    // bodies.
     expect(gate).toContain('test "$(code -b "$jar" "$UI_URL/")" = 307');
-    expect(gate).toContain("for path in /agents /inbox /jobs /operator; do");
+    expect(gate).toContain('test "$(code -b "$jar" "$UI_URL/operator")" = 307');
+    expect(gate).toContain("for path in /agents /inbox /jobs; do");
     expect(gate).toContain("$UI_URL$path");
     expect(gate).toContain("$UI_URL/api/stream");
     expect(gate).toMatch(/DATABASE_URL\|PG\(USER\|PASSWORD\|HOST\|DATABASE\)/);
@@ -72,10 +73,14 @@ describe("stateless deployment manifests", () => {
     expect(card).not.toContain('"/api/health"');
   });
 
-  it("loads the Operator page through the router, never Postgres", () => {
+  it("loads the unified Inbox through the router, never Postgres, and keeps /operator as a redirect", () => {
+    const inbox = read("src/app/(dash)/inbox/page.tsx");
+    expect(inbox).toContain('serverGetJSON<{ items?: GlobalInboxRow[] }>("/api/inbox")');
+    expect(inbox).toContain('serverGetJSON<{ cards?: OperatorCard[] }>("/api/operator")');
+    expect(inbox).not.toMatch(/@\/lib\/db|getPool|listOperatorCards/);
+
     const page = read("src/app/(dash)/operator/page.tsx");
-    expect(page).toContain('serverGetJSON<{ cards?: OperatorCard[] }>');
-    expect(page).toContain('"/api/operator"');
+    expect(page).toContain('redirect("/inbox?filter=actions")');
     expect(page).not.toMatch(/@\/lib\/db|getPool|listOperatorCards/);
   });
 });
