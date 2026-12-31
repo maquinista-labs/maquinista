@@ -77,6 +77,22 @@ the SSE transport route used by the gate and the UI's live-update path;
 conversation views treat SSE as primary and poll only while the stream is
 down.
 
+## Engine-path watchdog (MAQ-524)
+
+The router also owns the engine-reachability alarm because it is the one
+always-on component outside the engine. With a Telegram target configured it
+probes `ROUTER_UPSTREAM_URL` + `/healthz` through the tunnel every
+`ROUTER_ENGINE_WATCH_INTERVAL` (default 60 s). Two consecutive failures send
+exactly one Pipeline-topic note (`Engine unreachable since HH:MM`); the first
+successful probe sends exactly one recovery note and closes the episode.
+Continuing failures stay silent, a later outage after recovery alerts again,
+and a failed Telegram send is retried on the next tick. The watchdog is
+disabled unless both `ROUTER_ENGINE_WATCH_TELEGRAM_TOKEN` and
+`ROUTER_ENGINE_WATCH_TELEGRAM_CHAT_ID` are set; `..._THREAD_ID` targets the
+Pipeline topic. The engine process itself is additionally supervised by the
+barceloneta drop-in [`scripts/systemd/maquinista-restart.conf`](../scripts/systemd/maquinista-restart.conf)
+(`Restart=always`, `RestartSec=5s`).
+
 ## Config and deployment
 
 `ROUTER_UPSTREAM_URL` is the gateway's **public tunnel hostname**, not an

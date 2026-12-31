@@ -145,6 +145,23 @@ Then delete the Hermes cron entry whose command is `maq_deploy_sync.sh`
 the external job is the operator cutover step. Rollback is disabling the
 path unit + timer — the manual verb and playa trampoline still work.
 
+### Engine self-restart (MAQ-524)
+
+The engine daemon must recover from its own crash, not wait for an operator:
+
+```bash
+sudo install -D -m 0644 scripts/systemd/maquinista-restart.conf \
+  /etc/systemd/system/maquinista.service.d/restart.conf
+sudo systemctl daemon-reload
+sudo systemctl restart maquinista
+```
+
+The drop-in sets `Restart=always` + `RestartSec=5s`. `systemctl stop` (used by
+deploy) resets the restart counter, so a deliberate stop still stays stopped.
+The router-side [engine-path watchdog](router.md#engine-path-watchdog-maq-524)
+covers the failure modes a process supervisor cannot: a wedged daemon, a broken
+tunnel, or a host outage.
+
 
 ## Invariants
 

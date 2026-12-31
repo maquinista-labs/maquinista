@@ -43,6 +43,24 @@ gateway audits a real (non-forgeable) identity rather than a client claim.
 `FlushInterval=-1` gives SSE immediate passthrough; there is no separate SSE
 endpoint on the router and no WriteTimeout on its HTTP server.
 
+## Engine-path watchdog (MAQ-524)
+
+The router is the one always-on component outside the engine, so it also owns
+the engine-reachability alarm. When a Telegram target is configured it probes
+the gateway's public `ROUTER_UPSTREAM_URL` + `/healthz` (through the tunnel) at
+`ROUTER_ENGINE_WATCH_INTERVAL` (default 60 s). Two consecutive failures open
+one outage episode and send one Pipeline-topic note (`Engine unreachable since
+HH:MM`); the first successful probe sends one recovery note and closes the
+episode. Further failures in the same episode stay silent, and a later outage
+after recovery alerts again. A failed Telegram send is retried on the next
+tick, so the alarm is not swallowed.
+
+The engine process itself must also self-heal: barceloneta installs
+[`scripts/systemd/maquinista-restart.conf`](../scripts/systemd/maquinista-restart.conf)
+as a drop-in so a crash restarts the daemon (`Restart=always`). The watchdog
+covers the remaining cases the process supervisor cannot: a wedged engine,
+a broken tunnel, or a host outage.
+
 ## Configuration
 
 | Env | Default | Meaning |
@@ -60,6 +78,12 @@ endpoint on the router and no WriteTimeout on its HTTP server.
 | `ROUTER_MUTATION_RATE_LIMIT_PER_MIN` | `120` | mutating requests (non-GET/HEAD/OPTIONS) per authenticated operator, separate from polling so a GET storm cannot starve the composer |
 | `ROUTER_LOGIN_RATE_LIMIT_PER_MIN` | `60` | login attempts per IP |
 | `ROUTER_TRUSTED_PROXIES` | none | comma-separated ingress CIDRs/IPs allowed to set `X-Forwarded-For`; empty trusts the direct peer only |
+| `ROUTER_ENGINE_WATCH_URL` | `ROUTER_UPSTREAM_URL` + `/healthz` | engine health probe target; override only for a different end-to-end probe |
+| `ROUTER_ENGINE_WATCH_INTERVAL` | `60s` | probe cadence (duration or seconds) |
+| `ROUTER_ENGINE_WATCH_FAILURES` | `2` | consecutive failures before the one outage alert |
+| `ROUTER_ENGINE_WATCH_TELEGRAM_TOKEN` | — | bot token for the Pipeline-topic alert (with the chat id; absent = watchdog disabled) |
+| `ROUTER_ENGINE_WATCH_TELEGRAM_CHAT_ID` | — | Telegram chat id that owns the Pipeline topic |
+| `ROUTER_ENGINE_WATCH_TELEGRAM_THREAD_ID` | — | Pipeline topic's `message_thread_id` |
 
 Generate `ROUTER_OPERATORS` from the existing table:
 
