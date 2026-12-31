@@ -12,6 +12,7 @@ import {
   buildAgentsPath,
   normalizeAgentFilters,
 } from "@/lib/agents-query";
+import { FetchErrorNotice } from "@/components/dash/server-offline";
 import { serverGetJSON } from "@/lib/server-api";
 import type {
   AgentListFilters,
@@ -72,14 +73,7 @@ export default async function AgentsPage({
         </div>
       </header>
 
-      {error && (
-        <p
-          data-testid="agents-error"
-          className="rounded border border-destructive/60 bg-destructive/10 p-3 text-sm text-destructive"
-        >
-          {error}
-        </p>
-      )}
+      {error && <FetchErrorNotice testId="agents-error" detail={error} />}
 
       {!error && (
         <>

@@ -3,6 +3,7 @@
 // a database: this slice holds no DSN, exactly like every other dashboard read.
 
 import { OperatorPageClient } from "@/components/dash/operator-page-client";
+import { FetchErrorNotice } from "@/components/dash/server-offline";
 import { serverGetJSON } from "@/lib/server-api";
 import type { OperatorCard } from "@/lib/types";
 
@@ -28,14 +29,7 @@ export default async function OperatorPage() {
         What do I owe the machine?
       </p>
 
-      {error && (
-        <p
-          data-testid="operator-error"
-          className="rounded border border-destructive/60 bg-destructive/10 p-3 text-sm text-destructive"
-        >
-          {error}
-        </p>
-      )}
+      {error && <FetchErrorNotice testId="operator-error" detail={error} />}
 
       {!error && <OperatorPageClient initial={cards} />}
     </section>

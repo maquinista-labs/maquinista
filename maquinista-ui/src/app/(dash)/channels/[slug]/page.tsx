@@ -5,6 +5,7 @@ import { notFound } from "next/navigation";
 
 import { ChannelChat } from "@/components/dash/channel-chat";
 import { ChatDirectory } from "@/components/dash/chat-directory";
+import { FetchErrorNotice } from "@/components/dash/server-offline";
 import { serverFetch, serverGetJSON } from "@/lib/server-api";
 import type { AgentListItem, Channel } from "@/lib/types";
 
@@ -56,12 +57,10 @@ export default async function ChannelPage(props: {
   if (!channel) {
     return (
       <section className="mx-auto max-w-screen-md px-4 py-6">
-        <p
-          data-testid="channel-error"
-          className="rounded border border-destructive/60 bg-destructive/10 p-3 text-sm text-destructive"
-        >
-          {error ?? "Channel not found"}
-        </p>
+        <FetchErrorNotice
+          testId="channel-error"
+          detail={error ?? "Channel not found"}
+        />
       </section>
     );
   }

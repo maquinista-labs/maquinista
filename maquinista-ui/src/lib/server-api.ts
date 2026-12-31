@@ -8,6 +8,16 @@ import { cookies } from "next/headers";
 
 import { routerBaseUrl } from "@/lib/router-proxy";
 
+/** Router cannot reach the engine (502/503/504) or the fetch itself failed. */
+export {
+  UpstreamUnavailableError,
+  isUpstreamUnavailableMessage,
+} from "@/lib/upstream-error";
+
+import {
+  UpstreamUnavailableError as UpstreamUnavailableErrorClass,
+} from "@/lib/upstream-error";
+
 export async function serverFetch(
   path: string,
   init: RequestInit = {},
@@ -20,20 +30,29 @@ export async function serverFetch(
     .map((c) => `${c.name}=${c.value}`)
     .join("; ");
   if (cookie && !headers.has("cookie")) headers.set("cookie", cookie);
-  return fetch(url, {
-    ...init,
-    headers,
-    cache: "no-store",
-  });
+  try {
+    return await fetch(url, {
+      ...init,
+      headers,
+      cache: "no-store",
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new UpstreamUnavailableErrorClass(
+      `GET ${path} upstream unavailable: ${msg}`,
+    );
+  }
 }
 
 export async function serverGetJSON<T>(path: string): Promise<T> {
   const res = await serverFetch(path);
   if (!res.ok) {
     const body = await res.text().catch(() => "");
-    throw new Error(
-      `GET ${path} ${res.status}${body ? `: ${body.slice(0, 200)}` : ""}`,
-    );
+    const message = `GET ${path} ${res.status}${body ? `: ${body.slice(0, 200)}` : ""}`;
+    if (res.status === 502 || res.status === 503 || res.status === 504) {
+      throw new UpstreamUnavailableErrorClass(message);
+    }
+    throw new Error(message);
   }
   return (await res.json()) as T;
 }

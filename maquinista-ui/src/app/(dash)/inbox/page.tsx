@@ -3,6 +3,7 @@
 // in the UI slice).
 
 import { GlobalInboxList } from "@/components/dash/global-inbox-list";
+import { FetchErrorNotice } from "@/components/dash/server-offline";
 import { serverGetJSON } from "@/lib/server-api";
 import type { GlobalInboxRow } from "@/lib/types";
 
@@ -30,12 +31,7 @@ export default async function InboxPage() {
         Agents page.
       </p>
       {error ? (
-        <p
-          data-testid="inbox-error"
-          className="rounded border border-destructive/60 bg-destructive/10 p-3 text-sm text-destructive"
-        >
-          {error}
-        </p>
+        <FetchErrorNotice testId="inbox-error" detail={error} />
       ) : (
         <GlobalInboxList initial={rows} />
       )}
