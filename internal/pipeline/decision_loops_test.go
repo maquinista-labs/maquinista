@@ -18,6 +18,8 @@ func TestParseDecisionComment(t *testing.T) {
 		{"approve", "approve", "", true},
 		{"Approve.", "approve", "", true},
 		{"maquinista approve", "approve", "", true},
+		{"maquina approve", "approve", "", true},
+		{"maquina reject needs a different approach", "reject", "needs a different approach", true},
 		{"approve head", "approve", "", true},
 		{"approve reround", "reround", "", true},
 		{"reject", "reject", "", true},

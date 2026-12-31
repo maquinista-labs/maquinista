@@ -30,6 +30,8 @@ func TestIsApproveComment(t *testing.T) {
 		{"approve.", true},
 		{"approve!", true},
 		{"maquinista approve", true},
+		{"maquina approve", true},
+		{"maquina approve.", true},
 		{"Maquinista Approve", true},
 		{"/maquinista approve", true},
 		{"maquinista   approve", true},

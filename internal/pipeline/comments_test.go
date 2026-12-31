@@ -87,6 +87,8 @@ func TestParseCommentCommand(t *testing.T) {
 		ok   bool
 	}{
 		{"plain", "maquinista approve", "approve", nil, true},
+		{"short binary alias", "maquina approve", "approve", nil, true},
+		{"short binary alias slash", "/maquina approve", "approve", nil, true},
 		{"slash", "/maquinista approve", "approve", nil, true},
 		{"leading ws", "   \tmaquinista approve", "approve", nil, true},
 		{"case-insensitive", "Maquinista APPROVE", "approve", nil, true},

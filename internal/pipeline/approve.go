@@ -437,12 +437,12 @@ func shortTaskID(id string) string {
 	return id
 }
 
-// approveCommentRe matches the comment verb: exactly `approve` or
-// `maquinista approve`, optional leading slash, optional trailing
-// punctuation, case-insensitive. Anything else is prose — a comment that
-// merely mentions the word must never merge, so the whole body has to be
-// the verb.
-var approveCommentRe = regexp.MustCompile(`^(?:/?maquinista\s+approve|/?approve)[.!]?$`)
+// approveCommentRe matches the comment verb: exactly `approve`,
+// `maquinista approve`, or the `maquina approve` abbreviation, optional
+// leading slash, optional trailing punctuation, case-insensitive. Anything
+// else is prose — a comment that merely mentions the word must never merge,
+// so the whole body has to be the verb.
+var approveCommentRe = regexp.MustCompile(`^(?:/?maquin(?:ista|a)\s+approve|/?approve)[.!]?$`)
 
 // IsApproveComment reports whether a comment body is exactly the approve
 // verb (line-anchored, whitespace/punctuation-tolerant).
@@ -474,16 +474,16 @@ type DecisionComment struct {
 }
 
 var (
-	approveDecisionRe  = regexp.MustCompile(`(?i)^(?:(?:/?maquinista\s+)?approve)(?:\s+(head|reround))?[.!]?$`)
-	explicitRejectRe   = regexp.MustCompile(`(?i)^(?:/?maquinista\s+)?reject\s*[:\-]\s*(.+?)[.!]?$`)
-	maquinistaRejectRe = regexp.MustCompile(`(?i)^/?maquinista\s+reject(?:\s+(.+))?$`)
+	approveDecisionRe  = regexp.MustCompile(`(?i)^(?:(?:/?maquin(?:ista|a)\s+)?approve)(?:\s+(head|reround))?[.!]?$`)
+	explicitRejectRe   = regexp.MustCompile(`(?i)^(?:/?maquin(?:ista|a)\s+)?reject\s*[:\-]\s*(.+?)[.!]?$`)
+	maquinistaRejectRe = regexp.MustCompile(`(?i)^/?maquin(?:ista|a)\s+reject(?:\s+(.+))?$`)
 )
 
 // ParseDecisionComment parses the human-decision comment vocabulary from a
 // ticket/PR comment body. It is intentionally anchored to the WHOLE body (or
-// the explicit maquinista verb) so prose mentioning approve/reject never
-// applies a decision. approve/head is Action "approve"; approve/reround is
-// Action "reround"; reject carries the optional reason text.
+// the explicit maquinista/maquina verb) so prose mentioning approve/reject
+// never applies a decision. approve/head is Action "approve"; approve/reround
+// is Action "reround"; reject carries the optional reason text.
 func ParseDecisionComment(body string) (DecisionComment, bool) {
 	s := strings.TrimSpace(body)
 	if s == "" {

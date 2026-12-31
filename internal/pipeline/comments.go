@@ -137,10 +137,10 @@ func GhCommandsConfigFromEnv() GhCommandsConfig {
 // ---- parser ----
 
 // commentCmdRe matches the FIRST non-empty line of a command comment:
-// optional leading `/`, the literal "maquinista" (case-insensitive), one or
-// more spaces, the verb, optional args. Anything else before the word makes
-// it prose, not a command.
-var commentCmdRe = regexp.MustCompile(`(?i)^[ \t]*/?[ \t]*maquinista[ \t]+(\S+)(?:[ \t]+(.+))?$`)
+// optional leading `/`, the literal "maquinista" (or the common "maquina"
+// abbreviation; case-insensitive), one or more spaces, the verb, optional
+// args. Anything else before the word makes it prose, not a command.
+var commentCmdRe = regexp.MustCompile(`(?i)^[ \t]*/?[ \t]*maquin(?:ista|a)[ \t]+(\S+)(?:[ \t]+(.+))?$`)
 
 // bareApproveRe matches a first line that is EXACTLY the approve verb —
 // optional leading `/`, optional trailing punctuation, nothing else
@@ -158,9 +158,10 @@ var bareApproveRe = regexp.MustCompile(`(?i)^/?approve[.!]?$`)
 // <reason>` carries an optional rejection reason (MAQ-432).
 var bareRejectRe = regexp.MustCompile(`(?i)^/?reject[.!]?$`)
 
-// ParseCommentCommand parses `maquinista <verb> [args...]` out of a comment
-// body — case-insensitive, tolerant of leading `/` and whitespace, first
-// non-empty line only. A first line that is exactly `approve` also parses
+// ParseCommentCommand parses `maquinista <verb> [args...]` (or the
+// `maquina <verb>` abbreviation) out of a comment body — case-insensitive,
+// tolerant of leading `/` and whitespace, first non-empty line only. A first
+// line that is exactly `approve` also parses
 // (bareApproveRe, MAQ-333). ok=false for every non-command comment (which
 // the dispatcher then ignores entirely).
 func ParseCommentCommand(body string) (verb string, args []string, ok bool) {

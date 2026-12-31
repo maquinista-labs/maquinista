@@ -2270,7 +2270,10 @@ a new harness is an extras edit, not a soul rewrite.
 
 The human release authority is a comment from an allowed approver on a
 surface he already has open — the Telegram Pipeline topic or the ticket
-issue. Both surfaces route into ONE verb arm, `pipeline.ApproveRef`
+issue. The command prefix accepts both the canonical `maquinista` and the
+common `maquina` abbreviation (`maquina approve`), in the PR-comment parser
+and the ticket/decision parser alike. Both surfaces route into ONE verb arm,
+`pipeline.ApproveRef`
 (`approve.go`): resolve the task reference (full uuid or unambiguous
 prefix), no-op unless the task is `ready_to_merge` (plain approve never
 forces a transition), then `RunMergeOnApprove` — the same queue flow the CLI
