@@ -56,7 +56,7 @@ export default async function ChannelPage(props: {
 
   if (!channel) {
     return (
-      <section className="mx-auto w-full max-w-screen-md px-4 py-4 sm:py-6 lg:max-w-5xl">
+      <section className="mx-auto w-full min-w-0 max-w-screen-md overflow-x-clip px-4 py-4 sm:py-6 lg:max-w-5xl">
         <FetchErrorNotice
           testId="channel-error"
           detail={error ?? "Channel not found"}
@@ -66,10 +66,12 @@ export default async function ChannelPage(props: {
   }
 
   return (
-    <section className="mx-auto w-full max-w-screen-md px-4 py-4 sm:py-6 lg:max-w-5xl">
-      <div className="grid gap-4 md:grid-cols-[210px_1fr]">
+    <section className="mx-auto w-full min-w-0 max-w-screen-md overflow-x-clip px-4 py-4 sm:py-6 lg:max-w-5xl">
+      <div className="grid min-w-0 gap-4 md:grid-cols-[210px_minmax(0,1fr)]">
         <ChatDirectory channels={channels} agents={agents} />
-        <ChannelChat initialChannel={channel} agents={agents} />
+        <div className="min-w-0">
+          <ChannelChat initialChannel={channel} agents={agents} />
+        </div>
       </div>
     </section>
   );
