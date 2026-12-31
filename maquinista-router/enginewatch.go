@@ -147,7 +147,7 @@ func (w *engineWatchdog) check(ctx context.Context) {
 		}
 		log.Printf("maquinista-router: engine watchdog: recovery sent (unreachable since %s)", w.firstFailure.Format("15:04"))
 	} else if w.consecutive > 0 {
-		log.Printf("maquinista-router: engine watchdog: probe recovered before the alert threshold")
+		log.Printf("maquinista-router: engine watchdog: probe recovered before the alert was delivered (threshold not reached or last alert send failed)")
 	}
 	w.alerted = false
 	w.consecutive = 0
@@ -204,12 +204,29 @@ func (a *telegramAlerter) send(ctx context.Context, text string) error {
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := a.client.Do(req)
 	if err != nil {
-		return err
+		// The token lives in the request URL, and net/http's *url.Error carries
+		// the full URL. Never let it reach the watchdog logs.
+		msg := err.Error()
+		if a.token != "" {
+			msg = strings.ReplaceAll(msg, a.token, "<redacted>")
+			msg = strings.ReplaceAll(msg, url.PathEscape(a.token), "<redacted>")
+		}
+		return fmt.Errorf("telegram sendMessage request failed: %s", msg)
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("telegram sendMessage returned HTTP %d", resp.StatusCode)
+	}
+	var result struct {
+		OK          bool   `json:"ok"`
+		Description string `json:"description"`
+	}
+	if err := json.Unmarshal(body, &result); err != nil {
+		return fmt.Errorf("telegram sendMessage returned an unreadable response: %v", err)
+	}
+	if !result.OK {
+		return fmt.Errorf("telegram sendMessage was rejected: %s", result.Description)
 	}
 	return nil
 }

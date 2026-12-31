@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -196,7 +197,8 @@ func TestTelegramAlerterPayload(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
 			t.Errorf("decode body: %v", err)
 		}
-		w.WriteHeader(http.StatusOK)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":1}}`))
 	}))
 	defer srv.Close()
 
@@ -221,6 +223,53 @@ func TestTelegramAlerterPayload(t *testing.T) {
 	}
 	if got["text"] != "engine unreachable since 14:06" {
 		t.Errorf("text = %v", got["text"])
+	}
+}
+
+func TestTelegramAlerterRejectsOKFalse(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":false,"description":"chat not found"}`))
+	}))
+	defer srv.Close()
+
+	a := &telegramAlerter{
+		token:  "test-token",
+		chatID: -100123,
+		client: srv.Client(),
+		api:    srv.URL,
+	}
+	err := a.send(context.Background(), "engine unreachable")
+	if err == nil {
+		t.Fatal("send returned nil for an ok:false response; want an error")
+	}
+	if !strings.Contains(err.Error(), "chat not found") {
+		t.Fatalf("send error = %v; want the Telegram description", err)
+	}
+}
+
+type tokenLeakingTransport struct{}
+
+func (tokenLeakingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return nil, &url.Error{Op: req.Method, URL: req.URL.String(), Err: errors.New("dial tcp: connection refused")}
+}
+
+func TestTelegramAlerterTransportErrorRedactsToken(t *testing.T) {
+	const token = "123456:secret-token"
+	a := &telegramAlerter{
+		token:  token,
+		chatID: -100123,
+		client: &http.Client{Transport: tokenLeakingTransport{}},
+	}
+	err := a.send(context.Background(), "engine unreachable")
+	if err == nil {
+		t.Fatal("send returned nil for a transport error; want an error")
+	}
+	if strings.Contains(err.Error(), token) {
+		t.Fatalf("transport error leaked the bot token: %v", err)
+	}
+	if !strings.Contains(err.Error(), "connection refused") {
+		t.Fatalf("transport error = %v; want the underlying cause preserved", err)
 	}
 }
 
