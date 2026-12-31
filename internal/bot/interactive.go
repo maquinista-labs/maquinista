@@ -34,6 +34,24 @@ var interactive = &interactiveState{
 	modes:    make(map[interactiveKey]string),
 }
 
+// windowSource resolves the transcript source registered for a window's
+// runner. VM windows carry runner "vm" in state.json; cmd_start registers
+// that alias so status and interactive lookups share the VM source's
+// mirror-format sniffing instead of falling back to claude.
+func (b *Bot) windowSource(windowID string) (monitor.TranscriptSource, bool) {
+	src, err := monitor.GetSource(b.state.GetWindowRunner(windowID))
+	return src, err == nil
+}
+
+// windowProfile resolves the TUI profile for a window's source, defaulting
+// to claude only when no source is registered for its runner.
+func (b *Bot) windowProfile(windowID string) monitor.MonitorProfile {
+	if src, ok := b.windowSource(windowID); ok {
+		return monitor.ProfileForWindow(src, windowID)
+	}
+	return monitor.ClaudeProfile()
+}
+
 // handleInteractiveUI captures pane, detects interactive content, and sends/updates keyboard.
 func (b *Bot) handleInteractiveUI(chatID int64, threadID int, userID int64, windowID string) {
 	paneText, err := tmux.CapturePane(b.config.TmuxSessionName, windowID, false)
@@ -45,7 +63,11 @@ func (b *Bot) handleInteractiveUI(chatID int64, threadID int, userID int64, wind
 		return
 	}
 
-	ui, ok := monitor.ExtractInteractiveContent(paneText)
+	// Pick the pane profile from the window's source (VM sources sniff the
+	// agent's mirror format); otherwise a pi approval dialog detected by
+	// IsInteractiveUI would fail to extract here and no card would post.
+	profile := b.windowProfile(windowID)
+	ui, ok := monitor.ExtractInteractiveContentFor(paneText, profile)
 	if !ok {
 		return
 	}

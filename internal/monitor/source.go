@@ -38,6 +38,59 @@ var (
 	sources  = make(map[string]TranscriptSource)
 )
 
+// ProfiledSource is implemented by sources whose runner has a known TUI
+// profile (e.g. pi). Sources without it fall back to ClaudeProfile, the
+// historical default.
+type ProfiledSource interface {
+	MonitorProfile() MonitorProfile
+}
+
+// WindowProfiledSource picks a profile per window. VM sources need this:
+// one VMSource serves every guest runner, so the pane's profile must come
+// from that agent's mirror format, not from a source-wide default.
+type WindowProfiledSource interface {
+	MonitorProfileForWindow(windowID string) MonitorProfile
+}
+
+// ProfileForWindow resolves the TUI profile for a source/window pair.
+// Window-specific selection wins, then a source-wide profile, then the
+// Claude default kept for pre-profile sources/tests.
+func ProfileForWindow(src TranscriptSource, windowID string) MonitorProfile {
+	if ws, ok := src.(WindowProfiledSource); ok {
+		return ws.MonitorProfileForWindow(windowID)
+	}
+	if ps, ok := src.(ProfiledSource); ok {
+		return ps.MonitorProfile()
+	}
+	return ClaudeProfile()
+}
+
+// IsInteractiveUIForWindow and ExtractStatusLineForWindow keep source-specific
+// pane heuristics (OpenCode's Build bar, bridge's empty profile) while giving
+// window-profiled sources (the VM source) the right per-window profile.
+// Sources that only implement ProfiledSource keep their own methods: PiSource
+// already routes through PiProfile.
+func IsInteractiveUIForWindow(src TranscriptSource, windowID, paneText string) bool {
+	if ws, ok := src.(WindowProfiledSource); ok {
+		return IsInteractiveUIFor(paneText, ws.MonitorProfileForWindow(windowID))
+	}
+	return src.IsInteractiveUI(paneText)
+}
+
+func ExtractStatusLineForWindow(src TranscriptSource, windowID, paneText string) (string, bool) {
+	if ws, ok := src.(WindowProfiledSource); ok {
+		return ExtractStatusLineFor(paneText, ws.MonitorProfileForWindow(windowID))
+	}
+	return src.ExtractStatusLine(paneText)
+}
+
+// ExtractInteractiveContentForWindow picks the extraction profile for a
+// source/window pair. Interactive UI extraction has no source-specific
+// methods today, so ProfileForWindow covers both VM mirrors and pi.
+func ExtractInteractiveContentForWindow(src TranscriptSource, windowID, paneText string) (UIContent, bool) {
+	return ExtractInteractiveContentFor(paneText, ProfileForWindow(src, windowID))
+}
+
 // RegisterSource adds a TranscriptSource to the global registry.
 func RegisterSource(name string, src TranscriptSource) {
 	sourceMu.Lock()

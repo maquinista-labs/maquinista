@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"sync"
 
 	"github.com/maquinista-labs/maquinista/internal/state"
 )
@@ -38,8 +39,10 @@ type VMSource struct {
 	root         string // firecracker RunDir (parent of per-agent dirs)
 	monitorState *state.MonitorState
 	pendingTools map[string]PendingTool
-	piFormat     map[string]bool // mirror path → pi-format (sniffed once per file)
 	pending      map[string]vmPendingRead
+
+	mu       sync.Mutex
+	piFormat map[string]bool // mirror path → pi-format (cached only once the header is readable)
 }
 
 // vmPendingRead carries the file/offset a ReadNewEntries returned but the
@@ -157,7 +160,13 @@ func (v *VMSource) readMirror(session ActiveSession, path string, offset int64, 
 		}
 	}
 
-	pi := v.mirrorIsPI(path)
+	pi, formatKnown := v.mirrorFormat(path)
+	if !formatKnown {
+		// The header has not been written yet (empty or partial first line).
+		// Do not guess claude: leave the watermark untouched and retry once the
+		// runner has flushed its session header.
+		return nil, offset, nil
+	}
 
 	var claudeEntries []*Entry
 	var entries []ParsedEntry
@@ -252,27 +261,40 @@ func (v *VMSource) CommitOffset(session ActiveSession, offset int64) {
 	delete(v.pending, session.Key)
 }
 
-// mirrorIsPI reports whether the mirror holds a pi session transcript:
+// mirrorFormat reports whether the mirror holds a pi session transcript:
 // sniffed from the file's first line (pi writes a {"type":"session",...}
-// header; claude-format transcripts never carry it). The result is cached
-// per path — a mirror's format never changes mid-file.
-func (v *VMSource) mirrorIsPI(path string) bool {
+// header; claude-format transcripts never carry it). ok is false while the
+// first line is empty, partial or unreadable; that result is deliberately
+// not cached, so a mirror polled before its header lands is sniffed again
+// on the next call instead of being pinned to claude forever. A readable
+// first line is cached per path — a mirror's format never changes mid-file.
+func (v *VMSource) mirrorFormat(path string) (pi bool, ok bool) {
+	v.mu.Lock()
 	if pi, ok := v.piFormat[path]; ok {
-		return pi
+		v.mu.Unlock()
+		return pi, true
 	}
-	pi := false
-	if f, err := os.Open(path); err == nil {
-		sc := bufio.NewScanner(f)
-		if sc.Scan() {
-			var h piSessionHeader
-			if json.Unmarshal(sc.Bytes(), &h) == nil && h.Type == "session" {
-				pi = true
-			}
-		}
-		f.Close()
+	v.mu.Unlock()
+
+	f, err := os.Open(path)
+	if err != nil {
+		return false, false
 	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 1024*1024), 1024*1024)
+	if !sc.Scan() {
+		return false, false
+	}
+	var h piSessionHeader
+	if err := json.Unmarshal(sc.Bytes(), &h); err != nil {
+		return false, false
+	}
+	pi = h.Type == "session"
+	v.mu.Lock()
 	v.piFormat[path] = pi
-	return pi
+	v.mu.Unlock()
+	return pi, true
 }
 
 // newestMirror returns the freshest mirror file for an agent — the live one
@@ -293,13 +315,95 @@ func (v *VMSource) newestMirror(agentID string) (string, bool) {
 	return matches[0], true
 }
 
-// ExtractStatusLine and IsInteractiveUI reuse the claude TUI heuristics: VM
-// agents drive the same runners over a PTY, so the pane text has the same
-// chrome.
+// MonitorProfile returns the VM source's fallback profile. A VM runs any
+// profiled runner, so per-window callers should use MonitorProfileForWindow;
+// this fallback prefers the sniffed mirror format and otherwise the P4-7
+// default sandbox runner (pi).
+func (v *VMSource) MonitorProfile() MonitorProfile {
+	return v.fallbackProfile()
+}
+
+// MonitorProfileForWindow picks the pane profile from the agent's mirror
+// format (pi session header vs claude JSONL), which is the same signal the
+// transcript reader uses. This is the fix for MAQ-515: a pi mirror must not
+// be interpreted with claude's interactive-UI patterns (and vice versa).
+func (v *VMSource) MonitorProfileForWindow(windowID string) MonitorProfile {
+	if pi, ok := v.formatForWindow(windowID); ok {
+		return vmProfileFor(pi)
+	}
+	return v.fallbackProfile()
+}
+
+func vmProfileFor(pi bool) MonitorProfile {
+	if pi {
+		return PiProfile()
+	}
+	return ClaudeProfile()
+}
+
+// fallbackProfile: use the sniffed format when unambiguous, otherwise the
+// default VM runner (pi — P4-7), never claude-by-accident.
+func (v *VMSource) fallbackProfile() MonitorProfile {
+	if pi, ok := v.sniffedFormat(); ok {
+		return vmProfileFor(pi)
+	}
+	return PiProfile()
+}
+
+// formatForWindow sniffs the newest mirror for a single VM window. WindowID
+// == agentID for VMs (DiscoverSessions), so this needs no session plumbing.
+func (v *VMSource) formatForWindow(windowID string) (bool, bool) {
+	newest, ok := v.newestMirror(windowID)
+	if !ok {
+		return false, false
+	}
+	return v.mirrorFormat(newest)
+}
+
+// sniffedFormat reports a single unambiguous format across all current
+// mirrors. Mixed roots (claude + pi VMs) are ambiguous and return ok=false;
+// per-window callers must use MonitorProfileForWindow. Mirrors whose header
+// has not landed yet are skipped rather than counted as claude.
+func (v *VMSource) sniffedFormat() (bool, bool) {
+	matches, err := filepath.Glob(filepath.Join(v.root, "*", "transcript", "*.jsonl"))
+	if err != nil || len(matches) == 0 {
+		return false, false
+	}
+	seenPI, seenClaude := false, false
+	for _, m := range matches {
+		pi, ok := v.mirrorFormat(m)
+		if !ok {
+			continue
+		}
+		if pi {
+			seenPI = true
+		} else {
+			seenClaude = true
+		}
+	}
+	if seenPI && !seenClaude {
+		return true, true
+	}
+	if seenClaude && !seenPI {
+		return false, true
+	}
+	return false, false
+}
+
+// ExtractStatusLine and IsInteractiveUI choose the pane profile from the
+// sniffed mirror format. When no mirror has been read yet (boot race), the
+// UI check consults both profiles so a pi approval prompt is never missed;
+// status extraction uses the fallback profile.
 func (v *VMSource) ExtractStatusLine(paneText string) (string, bool) {
-	return ExtractStatusLine(paneText)
+	return ExtractStatusLineFor(paneText, v.fallbackProfile())
 }
 
 func (v *VMSource) IsInteractiveUI(paneText string) bool {
-	return IsInteractiveUI(paneText)
+	if pi, ok := v.sniffedFormat(); ok {
+		return IsInteractiveUIFor(paneText, vmProfileFor(pi))
+	}
+	// Unknown format: do not fall back to claude-only heuristics. An
+	// approval wait is the failure we must never miss, so check both.
+	return IsInteractiveUIFor(paneText, ClaudeProfile()) ||
+		IsInteractiveUIFor(paneText, PiProfile())
 }

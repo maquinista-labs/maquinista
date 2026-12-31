@@ -402,6 +402,11 @@ cat > "$STAGE/root/.pi/agent/models.json" <<'EOF'
   }
 }
 EOF
+# MAQ-515 approval policy: the guest pi profile (internal/sandbox/runner)
+# launches with --no-extensions, so extension approval dialogs (the only
+# approval source in pi 0.73.1) can never wedge a leg. read-discipline is
+# loaded explicitly with --extension; no settings key is needed. Keep this
+# file free of package/extensions entries that would re-enable approval UIs.
 cat > "$STAGE/root/.pi/agent/settings.json" <<'EOF'
 {
   "lastChangelogVersion": "0.73.1",

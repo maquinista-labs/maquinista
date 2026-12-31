@@ -142,3 +142,115 @@ func TestVMSource_PIMidAppendHoldback(t *testing.T) {
 		t.Errorf("entry text = %+v", entries2[0])
 	}
 }
+
+// TestVMSource_PIApprovalProfile: a pi-format mirror selects PiProfile for
+// pane parsing, so an extension approval prompt is detected even though it
+// matches none of claude's patterns (MAQ-515).
+func TestVMSource_PIApprovalProfile(t *testing.T) {
+	dir := t.TempDir()
+	header := `{"type":"session","version":3,"id":"s1","timestamp":"t","cwd":"/work"}`
+	writeMirror(t, dir, "g-pi", []string{header}, true)
+
+	pane, err := os.ReadFile(filepath.Join("testdata", "pi", "pane_approval.txt"))
+	if err != nil {
+		t.Fatalf("approval fixture: %v", err)
+	}
+	if !strings.Contains(string(pane), "Allow?") {
+		t.Fatalf("approval fixture missing prompt: %q", string(pane))
+	}
+	vms := NewVMSource(dir, state.NewMonitorState())
+
+	if IsInteractiveUIFor(string(pane), ClaudeProfile()) {
+		t.Fatal("fixture unexpectedly matches ClaudeProfile; profile-selection test is not meaningful")
+	}
+	if !vms.IsInteractiveUI(string(pane)) {
+		t.Fatal("VMSource.IsInteractiveUI missed pi approval after sniffing a pi mirror")
+	}
+	prof := vms.MonitorProfileForWindow("g-pi")
+	if !IsInteractiveUIFor(string(pane), prof) {
+		t.Fatal("MonitorProfileForWindow(pi) did not use PiProfile")
+	}
+	ui, ok := ExtractInteractiveContentFor(string(pane), prof)
+	if !ok || ui.Name != "PiApproval" {
+		t.Fatalf("extracted = %+v, %v; want PiApproval", ui, ok)
+	}
+}
+
+// TestVMSource_ClaudeMirrorKeepsClaudeProfile: a claude-format mirror must
+// not inherit pi's approval patterns just because the VM source handles pi
+// too.
+func TestVMSource_ClaudeMirrorKeepsClaudeProfile(t *testing.T) {
+	dir := t.TempDir()
+	writeMirror(t, dir, "g-claude", []string{
+		`{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}`,
+	}, true)
+
+	pane, err := os.ReadFile(filepath.Join("testdata", "pi", "pane_approval.txt"))
+	if err != nil {
+		t.Fatalf("approval fixture: %v", err)
+	}
+	if !strings.Contains(string(pane), "Allow?") {
+		t.Fatalf("approval fixture missing prompt: %q", string(pane))
+	}
+	vms := NewVMSource(dir, state.NewMonitorState())
+	if vms.IsInteractiveUI(string(pane)) {
+		t.Fatal("VMSource applied pi approval patterns to a claude mirror")
+	}
+	if prof := vms.MonitorProfileForWindow("g-claude"); len(prof.UIPatterns) != len(ClaudeProfile().UIPatterns) {
+		t.Fatalf("claude window got non-claude profile: %+v", prof)
+	}
+}
+
+// TestVMSource_MixedMirrorsAreAmbiguous: sniffedFormat must report "no
+// single format" when claude and pi mirrors coexist, regardless of which
+// mirror was read last. Previously the last read pinned the answer.
+func TestVMSource_MixedMirrorsAreAmbiguous(t *testing.T) {
+	dir := t.TempDir()
+	writeMirror(t, dir, "g-pi", []string{
+		`{"type":"session","version":3,"id":"s1","timestamp":"t","cwd":"/work"}`,
+	}, true)
+	writeMirror(t, dir, "g-claude", []string{
+		`{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}`,
+	}, true)
+
+	vms := NewVMSource(dir, state.NewMonitorState())
+	for _, sess := range []ActiveSession{
+		{Key: "vm:g-pi", WindowID: "g-pi"},
+		{Key: "vm:g-claude", WindowID: "g-claude"},
+	} {
+		if _, _, err := vms.ReadNewEntries(sess, 0); err != nil {
+			t.Fatalf("ReadNewEntries(%s): %v", sess.WindowID, err)
+		}
+	}
+	if pi, ok := vms.sniffedFormat(); ok {
+		t.Fatalf("mixed mirrors claimed unambiguous format pi=%v", pi)
+	}
+}
+
+// TestVMSource_MirrorFormatWaitsForHeader: an empty or partially written
+// first line must not be cached as claude. The status path calls
+// formatForWindow before the monitor reads, so early polls must re-sniff
+// once the pi session header lands.
+func TestVMSource_MirrorFormatWaitsForHeader(t *testing.T) {
+	dir := t.TempDir()
+	p := writeMirror(t, dir, "g-race", nil, false)
+	vms := NewVMSource(dir, state.NewMonitorState())
+
+	if pi, ok := vms.formatForWindow("g-race"); ok {
+		t.Fatalf("empty mirror resolved to format pi=%v", pi)
+	}
+	if err := os.WriteFile(p, []byte(`{"type":"sess`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if pi, ok := vms.formatForWindow("g-race"); ok {
+		t.Fatalf("partial header resolved to format pi=%v", pi)
+	}
+	header := `{"type":"session","version":3,"id":"s1","timestamp":"t","cwd":"/work"}` + "\n"
+	if err := os.WriteFile(p, []byte(header), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pi, ok := vms.formatForWindow("g-race")
+	if !ok || !pi {
+		t.Fatalf("completed pi header resolved pi=%v ok=%v, want pi=true ok=true", pi, ok)
+	}
+}

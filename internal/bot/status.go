@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -140,24 +141,28 @@ func (sp *StatusPoller) poll() {
 			continue
 		}
 
-		// Look up TranscriptSource for this window's runner
-		runnerName := sp.bot.state.GetWindowRunner(windowID)
-		src, srcErr := monitor.GetSource(runnerName)
+		// Look up TranscriptSource for this window's runner. The per-window
+		// helpers keep source-specific heuristics but give VM panes the
+		// profile sniffed from their mirror format, so a pi leg is never
+		// parsed with claude's heuristics.
+		src, srcOK := sp.bot.windowSource(windowID)
 
 		// Check interactive UI once per pane
 		var isInteractive bool
-		if srcErr == nil {
-			isInteractive = src.IsInteractiveUI(paneText)
+		if srcOK {
+			isInteractive = monitor.IsInteractiveUIForWindow(src, windowID, paneText)
 		} else {
 			isInteractive = monitor.IsInteractiveUI(paneText)
 		}
 
-		// Extract status line (only if not interactive)
+		// Extract status line (only if not interactive). An interactive wait
+		// is itself a status: surface "pi is waiting…" so /status and the
+		// dashboard show why the leg stopped instead of going silent.
 		var statusText string
 		var hasStatus bool
 		if !isInteractive {
-			if srcErr == nil {
-				statusText, hasStatus = src.ExtractStatusLine(paneText)
+			if srcOK {
+				statusText, hasStatus = monitor.ExtractStatusLineForWindow(src, windowID, paneText)
 			} else {
 				statusText, hasStatus = monitor.ExtractStatusLine(paneText)
 			}
@@ -171,8 +176,16 @@ func (sp *StatusPoller) poll() {
 				sp.missCount[windowID]++
 				sp.mu.Unlock()
 			}
-		} else {
+		} else if srcOK {
+			if ui, ok := monitor.ExtractInteractiveContentForWindow(src, windowID, paneText); ok {
+				statusText, hasStatus = interactiveWaitStatus(ui.Name)
 			}
+			if hasStatus {
+				sp.mu.Lock()
+				sp.missCount[windowID] = 0
+				sp.mu.Unlock()
+			}
+		}
 
 		// Forward status to dashboard via pg_notify (deduped per window).
 		sp.notifyDashboardStatus(windowID, statusText, hasStatus)
@@ -297,6 +310,20 @@ func (sp *StatusPoller) notifyDashboardStatus(windowID, statusText string, hasSt
 	sp.mu.Lock()
 	sp.lastNotifiedStatus[windowID] = effective
 	sp.mu.Unlock()
+}
+
+// interactiveWaitStatus turns a detected interactive prompt into a status
+// line. Kept pi-specific on purpose: pi approval waits are the invisible
+// failure this covers (MAQ-515); claude's interactive path keeps its own
+// existing behavior.
+func interactiveWaitStatus(uiName string) (string, bool) {
+	if !strings.HasPrefix(uiName, "Pi") {
+		return "", false
+	}
+	if strings.Contains(uiName, "Approval") {
+		return "pi is waiting for approval", true
+	}
+	return "pi is waiting for input", true
 }
 
 // formatDuration formats a duration as "Brewed for Xm Ys" or "Brewed for Ys".

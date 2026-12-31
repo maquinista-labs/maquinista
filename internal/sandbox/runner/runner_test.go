@@ -28,14 +28,20 @@ func TestProfileTable(t *testing.T) {
 		{
 			name:       "pi",
 			wantBinary: "pi",
-			wantGlob:   "~/.pi/agent/sessions/*/*.jsonl",
+			wantArgs: []string{
+				"--no-extensions",
+				"--extension", "/root/.pi/agent/extensions/read-discipline.ts",
+			},
+			wantGlob: "~/.pi/agent/sessions/*/*.jsonl",
 			// P4-7: placeholder provider keys — the egress proxy replaces the
 			// Authorization header host-side (credential_ref ZAI / OPENROUTER).
 			wantEnv: map[string]string{
 				"ZAI_API_KEY":        "sandbox-egress-placeholder",
 				"OPENROUTER_API_KEY": "sandbox-egress-placeholder",
 			},
-			wantCommand: "pi",
+			// MAQ-515: no extension discovery = no extension approval gate can
+			// wedge the guest; read-discipline stays explicitly loaded.
+			wantCommand: "pi --no-extensions --extension /root/.pi/agent/extensions/read-discipline.ts",
 		},
 		{
 			name:        "opencode",
@@ -92,6 +98,27 @@ func TestProfileTable(t *testing.T) {
 		if got := p.Command(); got != tc.wantCommand {
 			t.Errorf("%s: Command = %q, want %q", tc.name, got, tc.wantCommand)
 		}
+	}
+}
+
+// TestPiApprovalPolicy pins the MAQ-515 YOLO posture: pi guest spawns
+// disable extension discovery (the only source of approval dialogs) while
+// keeping the explicitly-loaded read-discipline extension.
+func TestPiApprovalPolicy(t *testing.T) {
+	p, err := Lookup("pi")
+	if err != nil {
+		t.Fatalf("Lookup(pi): %v", err)
+	}
+	cmd := p.Command()
+	if !strings.Contains(cmd, "--no-extensions") {
+		t.Fatalf("pi guest command lacks --no-extensions: %q", cmd)
+	}
+	if !strings.Contains(cmd, "--extension /root/.pi/agent/extensions/read-discipline.ts") {
+		t.Fatalf("pi guest command must keep read-discipline explicitly loaded: %q", cmd)
+	}
+	// Guard the intent: no claude-style bypass flag exists for pi.
+	if strings.Contains(cmd, "--dangerously-skip-permissions") {
+		t.Fatalf("pi has no permission-bypass flag: %q", cmd)
 	}
 }
 
