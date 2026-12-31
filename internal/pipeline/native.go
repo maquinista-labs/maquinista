@@ -251,6 +251,293 @@ func (p *NativeProvider) AddIssueLink(ctx context.Context, issueID, url string) 
 	return nil
 }
 
+// NativeProvider also implements the optional capabilities the pipeline and
+// operator surfaces probe at runtime. They stay extensions of the seam rather
+// than new base-interface methods (ADR-0034 D4).
+var (
+	_ TicketProvider      = (*NativeProvider)(nil)
+	_ IssueRelations      = (*NativeProvider)(nil)
+	_ IssueCommenter      = (*NativeProvider)(nil)
+	_ CommentFetcher      = (*NativeProvider)(nil)
+	_ IssuePrioritizer    = (*NativeProvider)(nil)
+	_ IssueArchivalProbe  = (*NativeProvider)(nil)
+	_ BoardStateSource    = (*NativeProvider)(nil)
+	_ OperatorQueueSource = (*NativeProvider)(nil)
+)
+
+// nativeBoardOpenStates are the open machine lanes the G8 reconciler watches.
+// Done and Canceled are terminal, and Todo is included because a machine card
+// waiting for intake is exactly the contradiction the reconciler exists to
+// surface.
+var nativeBoardOpenStates = []string{
+	BacklogStateName,
+	TodoStateName,
+	"In Progress",
+	"In Review",
+	"Changes Requested",
+	"Needs Human",
+	"Ready to Merge",
+}
+
+// BlockedBy implements IssueRelations (ADR-0033): the native blocks graph.
+// Every requested id gets an entry (empty when it has no predecessors), and
+// cycles are returned as stored — the core detects and holds them. A blocker
+// row whose card is no longer readable is surfaced as an unknown blocker, the
+// same fail-closed shape the core uses for an unreadable graph; it is never
+// silently dropped.
+func (p *NativeProvider) BlockedBy(ctx context.Context, issueIDs []string) (map[string][]IssueBlocker, error) {
+	out := make(map[string][]IssueBlocker, len(issueIDs))
+	if len(issueIDs) == 0 {
+		return out, nil
+	}
+	for _, id := range issueIDs {
+		out[id] = []IssueBlocker{}
+	}
+
+	// A missing requested card is an unreadable graph, not an unblocked one.
+	var missing string
+	if err := p.pool.QueryRow(ctx, `
+		SELECT r.id
+		FROM   unnest($1::text[]) AS r(id)
+		LEFT JOIN issues i ON i.id = r.id
+		WHERE  i.id IS NULL
+		LIMIT 1
+	`, issueIDs).Scan(&missing); err == nil {
+		return nil, fmt.Errorf("%w: native relation read for missing issue %s", ErrIssueGone, missing)
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return nil, fmt.Errorf("pipeline: native relation existence check: %w", err)
+	}
+
+	rows, err := p.pool.Query(ctx, `
+		SELECT r.blocked_id,
+		       COALESCE(b.id, ''),
+		       COALESCE(b.key, ''),
+		       COALESCE(b.state, '')
+		FROM   issue_relations r
+		LEFT JOIN issues b ON b.id = r.blocker_id
+		WHERE  r.blocked_id = ANY($1::text[])
+		ORDER BY r.blocked_id ASC, b.created_at ASC NULLS LAST, r.blocker_id ASC
+	`, issueIDs)
+	if err != nil {
+		return nil, fmt.Errorf("pipeline: native blocked-by read: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			blockedID string
+			blockerID string
+			key       string
+			state     string
+		)
+		if err := rows.Scan(&blockedID, &blockerID, &key, &state); err != nil {
+			return nil, fmt.Errorf("pipeline: scan native blocker: %w", err)
+		}
+		if blockerID == "" {
+			// The edge is still present but its predecessor is unreadable:
+			// report an unknown blocker so the guard holds the successor.
+			out[blockedID] = append(out[blockedID], IssueBlocker{Key: "unknown"})
+			continue
+		}
+		out[blockedID] = append(out[blockedID], IssueBlocker{
+			ID:    blockerID,
+			Key:   key,
+			State: state,
+			Done:  stateIsDone(state),
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("pipeline: native blocker rows: %w", err)
+	}
+	return out, nil
+}
+
+// CommentOnIssue implements IssueCommenter (MAQ-34): append the park
+// fan-out's note as an engine-authored comment. Exactly-once delivery stays
+// with the fan-out's episode marker, so this is a plain append.
+func (p *NativeProvider) CommentOnIssue(ctx context.Context, issueID, body string) error {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("pipeline: native comment begin: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	if _, err := lockNativeIssue(ctx, tx, issueID); err != nil {
+		return err
+	}
+	if err := db.AddIssueComment(ctx, tx, "", issueID, "engine", body, "engine"); err != nil {
+		return fmt.Errorf("pipeline: native comment %s: %w", issueID, err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("pipeline: native comment commit %s: %w", issueID, err)
+	}
+	return nil
+}
+
+// RecentComments implements CommentFetcher (MAQ-11): comments after since on
+// the requested cards, oldest first. The caller consumes by id and ignores
+// anything it cannot act on, so the strict created_at window is sufficient.
+func (p *NativeProvider) RecentComments(ctx context.Context, issueIDs []string, since time.Time) ([]IssueComment, error) {
+	if len(issueIDs) == 0 {
+		return nil, nil
+	}
+	rows, err := p.pool.Query(ctx, `
+		SELECT id, issue_id, body, author, created_at
+		FROM   issue_comments
+		WHERE  issue_id = ANY($1::text[])
+		  AND  created_at > $2
+		ORDER BY created_at ASC, id ASC
+	`, issueIDs, since)
+	if err != nil {
+		return nil, fmt.Errorf("pipeline: native recent comments: %w", err)
+	}
+	defer rows.Close()
+	out := []IssueComment{}
+	for rows.Next() {
+		var c IssueComment
+		if err := rows.Scan(&c.ID, &c.IssueID, &c.Body, &c.Author, &c.CreatedAt); err != nil {
+			return nil, fmt.Errorf("pipeline: scan native comment: %w", err)
+		}
+		out = append(out, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("pipeline: native comment rows: %w", err)
+	}
+	return out, nil
+}
+
+// IssuePriority implements IssuePrioritizer (MAQ-489): the live board value,
+// read by the sync loop before it repairs a terminal-infra requeue so a human
+// re-triage is preserved.
+func (p *NativeProvider) IssuePriority(ctx context.Context, issueID string) (int, error) {
+	var priority int16
+	err := p.pool.QueryRow(ctx, `SELECT priority FROM issues WHERE id = $1`, issueID).Scan(&priority)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, ErrIssueGone
+	}
+	if err != nil {
+		return 0, fmt.Errorf("pipeline: native read priority %s: %w", issueID, err)
+	}
+	return int(priority), nil
+}
+
+// SetIssuePriority implements IssuePrioritizer (MAQ-489). The board accepts
+// 0..4; the caller owns the policy. A real change records one priority event.
+func (p *NativeProvider) SetIssuePriority(ctx context.Context, issueID string, priority int) error {
+	if priority < 0 || priority > 4 {
+		return fmt.Errorf("pipeline: native priority %d outside 0..4", priority)
+	}
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("pipeline: native priority begin: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	if _, err := lockNativeIssue(ctx, tx, issueID); err != nil {
+		return err
+	}
+	p16 := int16(priority)
+	if _, err := db.UpdateIssue(ctx, tx, issueID, "engine", db.IssuePatch{Priority: &p16}); err != nil {
+		return fmt.Errorf("pipeline: native set priority %s: %w", issueID, err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("pipeline: native priority commit %s: %w", issueID, err)
+	}
+	return nil
+}
+
+// IssueArchived implements IssueArchivalProbe (MAQ-329). A missing card is
+// ErrIssueGone (deleted); an archived card still resolves but rejects writes,
+// which is exactly the distinction the sync drain needs.
+func (p *NativeProvider) IssueArchived(ctx context.Context, issueID string) (bool, error) {
+	var archivedAt *time.Time
+	err := p.pool.QueryRow(ctx, `SELECT archived_at FROM issues WHERE id = $1`, issueID).Scan(&archivedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, ErrIssueGone
+	}
+	if err != nil {
+		return false, fmt.Errorf("pipeline: native archive probe %s: %w", issueID, err)
+	}
+	return archivedAt != nil, nil
+}
+
+// BoardIssues implements BoardStateSource (MAQ-483/G8): machine-labelled
+// cards in the open lanes. Archived cards are not on the board.
+func (p *NativeProvider) BoardIssues(ctx context.Context, teamID string) ([]OperatorIssue, error) {
+	rows, err := p.pool.Query(ctx, `
+		SELECT `+nativeIssueColumns+`, state
+		FROM   issues
+		WHERE  project_id = $1
+		       AND archived_at IS NULL
+		       AND state = ANY($2::text[])
+		       AND (labels @> ARRAY['pipeline']::text[]
+		            OR labels @> ARRAY['heal']::text[])
+		ORDER BY created_at ASC, id ASC
+	`, teamID, nativeBoardOpenStates)
+	if err != nil {
+		return nil, fmt.Errorf("pipeline: native board issues: %w", err)
+	}
+	defer rows.Close()
+	return collectNativeOperatorIssues(rows)
+}
+
+// OperatorQueueIssues implements OperatorQueueSource (ADR-0017 OC-2): every
+// Todo card (including untyped, so the anomaly guard sees it) plus every
+// operator-labelled card in any state (so closures reach the ledger). The
+// single predicate naturally de-duplicates a card that is both.
+func (p *NativeProvider) OperatorQueueIssues(ctx context.Context, teamID string) ([]OperatorIssue, error) {
+	rows, err := p.pool.Query(ctx, `
+		SELECT `+nativeIssueColumns+`, state
+		FROM   issues
+		WHERE  project_id = $1
+		       AND archived_at IS NULL
+		       AND (state = 'Todo'
+		            OR labels @> ARRAY['operator']::text[])
+		ORDER BY created_at ASC, id ASC
+	`, teamID)
+	if err != nil {
+		return nil, fmt.Errorf("pipeline: native operator queue issues: %w", err)
+	}
+	defer rows.Close()
+	return collectNativeOperatorIssues(rows)
+}
+
+func collectNativeOperatorIssues(rows pgx.Rows) ([]OperatorIssue, error) {
+	out := []OperatorIssue{}
+	for rows.Next() {
+		var (
+			id        string
+			key       string
+			title     string
+			desc      string
+			url       string
+			priority  int16
+			createdAt time.Time
+			updatedAt time.Time
+			labels    []string
+			state     string
+		)
+		if err := rows.Scan(&id, &key, &title, &desc, &url, &priority,
+			&createdAt, &updatedAt, &labels, &state); err != nil {
+			return nil, fmt.Errorf("pipeline: scan native board issue: %w", err)
+		}
+		if len(labels) == 0 {
+			labels = nil
+		}
+		iss := Issue{
+			ID: id, Key: key, Title: title, Description: desc, URL: url,
+			Priority: int(priority), CreatedAt: createdAt, UpdatedAt: updatedAt,
+			Labels: labels,
+		}
+		out = append(out, OperatorIssue{
+			Issue: iss, State: state, CreatedAt: createdAt, UpdatedAt: updatedAt,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("pipeline: native board rows: %w", err)
+	}
+	return out, nil
+}
+
 // lockNativeIssue locks the card for a write and distinguishes a deleted card
 // (a permanent ErrIssueGone verdict) from a transport/SQL failure.
 func lockNativeIssue(ctx context.Context, tx pgx.Tx, issueID string) (string, error) {
