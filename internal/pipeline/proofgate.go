@@ -15,11 +15,9 @@ package pipeline
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/maquinista-labs/maquinista/internal/proofcontract"
 )
@@ -30,6 +28,13 @@ const (
 	// proofContractGateCmd is the rendered "command" for the payload: there is
 	// no subprocess, the protocol itself is the contract.
 	proofContractGateCmd = "named PROOF protocol"
+	// guestProofRecentResults is how many recent result rows the gate scans
+	// for a literal PROOF line. A round can close with self-referential prose
+	// ("the summary now carries a PROOF line") while an earlier result of the
+	// same task carried the literal line; reading only the newest row made
+	// that fixer loop forever (MAQ-534). The window is deliberately small so
+	// an unrelated ancient proof cannot satisfy a fresh round.
+	guestProofRecentResults = 20
 )
 
 // builderProofRole reports whether a role's completion summary carries the
@@ -42,27 +47,73 @@ func builderProofRole(role string) bool {
 	return role == WorkerRole || role == "worker" || role == fixerRole
 }
 
-// guestWorkerProof loads the newest worker result for a task and reports
-// whether it came from a sandbox leg. A missing result/agent row is not an
-// error: legacy/host tasks simply have no text proof to enforce.
+type guestProofRow struct {
+	content    string
+	role       string
+	runnerType string
+}
+
+// carriesLiteralProof reports whether text contains a literal `PROOF:` line.
+// A malformed line counts as literal too: the caller must validate it and
+// surface its precise error rather than silently looking further back for a
+// green substitute (which would mask a broken newest proof).
+func carriesLiteralProof(text string) bool {
+	stmts, err := proofcontract.ParseProofLines(text)
+	return err != nil || len(stmts) > 0
+}
+
+// guestWorkerProof loads recent worker results for a task and reports whether
+// the newest result came from a sandbox leg. When it did, it returns the
+// content of the newest result that actually carries a literal PROOF line
+// (ascending backwards through the recent window), falling back to the newest
+// result when no row does so the caller reports the deterministic missing-
+// proof rejection. A missing result/agent row is not an error: legacy/host
+// tasks simply have no text proof to enforce.
 func guestWorkerProof(ctx context.Context, pool *pgxpool.Pool, taskID string) (role, proof string, sandbox bool, err error) {
-	var runnerType string
-	err = pool.QueryRow(ctx, `
+	rows, err := pool.Query(ctx, `
 		SELECT tc.content, COALESCE(a.role, ''), COALESCE(a.runner_type, '')
 		FROM task_context tc
 		LEFT JOIN agents a ON a.id = tc.agent_id
 		WHERE tc.task_id = $1 AND tc.kind = 'result'
 		ORDER BY tc.created_at DESC, tc.id DESC
-		LIMIT 1
-	`, taskID).Scan(&proof, &role, &runnerType)
-	if errors.Is(err, pgx.ErrNoRows) {
+		LIMIT $2
+	`, taskID, guestProofRecentResults)
+	if err != nil {
+		return "", "", false, fmt.Errorf("proof contract: load recent worker results: %w", err)
+	}
+	defer rows.Close()
+
+	var results []guestProofRow
+	for rows.Next() {
+		var r guestProofRow
+		if err := rows.Scan(&r.content, &r.role, &r.runnerType); err != nil {
+			return "", "", false, fmt.Errorf("proof contract: scan recent worker result: %w", err)
+		}
+		results = append(results, r)
+	}
+	if err := rows.Err(); err != nil {
+		return "", "", false, fmt.Errorf("proof contract: load recent worker results: %w", err)
+	}
+	if len(results) == 0 {
 		return "", "", false, nil
 	}
-	if err != nil {
-		return "", "", false, fmt.Errorf("proof contract: load newest worker result: %w", err)
+
+	newest := results[0]
+	if newest.runnerType != "vm" || !builderProofRole(newest.role) {
+		return newest.role, newest.content, false, nil
 	}
-	sandbox = runnerType == "vm" && builderProofRole(role)
-	return role, proof, sandbox, nil
+	// Prefer a literal PROOF line from the recent window. If the newest row
+	// already has one, use it — an invalid fresh line must never be masked by
+	// an older green one. Otherwise an older row's literal line is the round's
+	// proof (MAQ-534: fixer prose that merely mentions the protocol).
+	for _, r := range results {
+		if carriesLiteralProof(r.content) {
+			return newest.role, r.content, true, nil
+		}
+	}
+	// No literal line anywhere in the window: validate the newest row so the
+	// rejection names the actual round and the fixer transition is deterministic.
+	return newest.role, newest.content, true, nil
 }
 
 // runProofContractGate validates the named proof of a sandbox worker round.

@@ -67,7 +67,7 @@ func (s Statement) Field(name string) string { return s.Fields[name] }
 
 // ContractText is the shared prose every role soul and round prompt carries.
 // Keep it in sync with the migration that updates the soul templates.
-const ContractText = "NAMED PROOF PROTOCOL (MAQ-494) — every builder/fixer completion summary and merger verdict carries exactly one line `PROOF: <protocol> ...`:\n" +
+const ContractText = "NAMED PROOF PROTOCOL (MAQ-494) — every builder/fixer completion summary and merger verdict carries exactly one literal line `PROOF: <protocol> ...`; prose that merely claims a PROOF line exists is not proof and MUST embed the line itself:\n" +
 	"- `PROOF: go-test packages=<comma-separated packages>` — run the proof where the change lives: `go build ./...`, `go vet` and `go test` on those packages passed at HEAD. The sandbox rootfs bakes go/make/python3/psql with module-proxy egress (MAQ-492), so a sandbox leg runs this in-guest.\n" +
 	"- `PROOF: host-gate branch=<branch> sha=<pushed-commit>` — explicit fallback ONLY for a substrate with no toolchain (an image that predates MAQ-492): the push is the hand-off and the host pre-review/merge gate runs build+vet+test on origin/<branch>. Never delegate when `go` is present.\n" +
 	"- `PROOF: docs-check checks=<comma-separated checks>` — docs/config-only change; checks come ONLY from the enumerated set: diff-check, diff-scope, no-workflow-edit, links, yaml-parse, file-exists:<path>.\n" +
