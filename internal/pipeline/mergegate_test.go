@@ -1478,7 +1478,7 @@ func TestProofGateReject_NeverLeavesReadyToMergeLimbo(t *testing.T) {
 		INSERT INTO agent_inbox (agent_id, from_kind, from_id, origin_channel, external_msg_id, content, status, processed_at)
 		VALUES ('worker-gfp1', 'system', 'pipeline', 'task', 'fix:gfp1:2',
 		        '{"type":"fix","prompt":"stale consumed prompt"}'::jsonb, 'processed', NOW())
-	`, taskID)
+	`)
 	execOK(t, pool, `
 		INSERT INTO merge_queue (task_id, agent_id, branch, worktree_dir, base_branch, commit_sha)
 		VALUES ($1, 'merger', 'gfp1-branch', '/tmp/wt-gfp1', 'main', '')
