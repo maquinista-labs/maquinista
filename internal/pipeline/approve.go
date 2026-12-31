@@ -305,7 +305,7 @@ func forceChangesRequestedToReady(ctx context.Context, pool *pgxpool.Pool, mCfg 
 	// failure re-derive a fixer for this same round.
 	type fixerLeg struct{ agentID, session, window string }
 	rows, err := tx.Query(ctx, `
-		SELECT id, COALESCE(tmux_session, ''), COALESCE(tmux_window, '')
+		SELECT id, COALESCE(tmux_session, ''), COALESCE(instance_ref, '')
 		FROM agents
 		WHERE task_id = $1 AND role = $2 AND status <> 'dead'
 		FOR UPDATE

@@ -69,9 +69,10 @@ export function AgentActions({ agentId }: { agentId: string }) {
         <SheetHeader>
           <SheetTitle>Agent actions — {agentId}</SheetTitle>
           <SheetDescription>
-            Interrupt sends Ctrl+C. Kill terminates the tmux pane and
-            removes the agent permanently. Respawn clears tmux_window
-            and session_id so the next reconcile starts a fresh pane.
+            Interrupt sends Ctrl+C. Kill terminates the agent&apos;s live
+            instance and removes the agent permanently. Respawn discards
+            the live instance and its runner session; reconcile starts a
+            fresh one on the same backend.
           </SheetDescription>
         </SheetHeader>
         <div className="flex flex-col gap-2 p-4">

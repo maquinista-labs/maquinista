@@ -132,7 +132,7 @@ test.describe("action surface — write endpoints", () => {
       .toBe(true);
   });
 
-  test("respawn clears tmux_window and stop_requested", async ({ page }) => {
+  test("respawn clears instance handles and stop_requested", async ({ page }) => {
     await insertAgent({
       id: "respawn-me",
       stopRequested: true,
@@ -149,13 +149,13 @@ test.describe("action surface — write endpoints", () => {
         async () =>
           withDb(async (c) => {
             const { rows } = await c.query(
-              `SELECT tmux_window, stop_requested FROM agents WHERE id='respawn-me'`,
+              `SELECT tmux_window, instance_ref, stop_requested FROM agents WHERE id='respawn-me'`,
             );
             return rows[0];
           }),
         { timeout: 5000 },
       )
-      .toEqual({ tmux_window: "", stop_requested: false });
+      .toEqual({ tmux_window: "", instance_ref: "", stop_requested: false });
   });
 
   test("composer rejects empty text", async ({ request }) => {

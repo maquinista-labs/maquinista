@@ -620,7 +620,7 @@ type TaskExecer interface {
 // Idempotent; returns the number of rows retired.
 func RetireTaskAgents(ctx context.Context, exec TaskExecer, taskID string) (int64, error) {
 	tag, err := exec.Exec(ctx, `
-		UPDATE agents SET status='dead', last_seen=NOW(), tmux_window=''
+		UPDATE agents SET status='dead', last_seen=NOW(), tmux_window='', instance_ref=''
 		WHERE task_id = $1 AND status <> 'dead'
 	`, taskID)
 	if err != nil {

@@ -40,8 +40,8 @@ func TestMergerStaleLock_TakeoverSpawnsAndKillsOld(t *testing.T) {
 	if got := mergerAgentStatus(t, pool, oldAgent); got != "dead" {
 		t.Errorf("old merger = %s, want dead (stale lock takeover)", got)
 	}
-	if len(killed) != 1 || killed[0] != oldAgent {
-		t.Errorf("killed windows = %v, want [%s]", killed, oldAgent)
+	if len(killed) != 1 || killed[0] != "tmux:"+oldAgent {
+		t.Errorf("killed windows = %v, want [tmux:%s]", killed, oldAgent)
 	}
 	if len(sp.spawns) != 1 || sp.spawns[0].TaskID != taskID {
 		t.Fatalf("spawns = %+v, want one replacement merger for %s", sp.spawns, taskID)
@@ -155,8 +155,8 @@ func TestResolveComment_SweepsLingeringMergerSessions(t *testing.T) {
 	if err != nil || disp != DispOK {
 		t.Fatalf("disp=%q err=%v", disp, err)
 	}
-	if len(killed) != 1 || killed[0] != oldAgent {
-		t.Errorf("killed windows = %v, want [%s]", killed, oldAgent)
+	if len(killed) != 1 || killed[0] != "tmux:"+oldAgent {
+		t.Errorf("killed windows = %v, want [tmux:%s]", killed, oldAgent)
 	}
 	if len(sp.calls) != 1 {
 		t.Fatalf("spawn calls = %d, want 1", len(sp.calls))

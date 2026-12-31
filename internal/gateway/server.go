@@ -45,11 +45,12 @@ type Config struct {
 	// falls back to the guarded DB defaults.
 	OperatorActions pipeline.OperatorActionDeps
 	// KillLeg force-kills the substrate instance behind an agent row before
-	// dashRespawn clears its handle (MAQ-463). The cmd layer wires it from
-	// the daemon sandbox provider so VM instance ids go through Destroyer
+	// dashRespawn clears its handle (MAQ-463). The argument is the canonical
+	// agents.instance_ref ("<backend>:<id>"); the cmd layer resolves it
+	// through the sandbox provider so VM instance ids go through Destroyer
 	// instead of a silent tmux kill-window. nil leaves the handle untouched
 	// (tests / no provider); the reconcile tick still owns recovery.
-	KillLeg func(agentID, windowID string) error
+	KillLeg func(agentID, instanceRef string) error
 	// TranscriptCapture is the ADR-0032 host-side capture hook. The cmd
 	// layer wires it to transcriptcapture.CaptureAgent; nil (tests / flag
 	// off) makes stop/archive transitions skip capture. The monitor sweep

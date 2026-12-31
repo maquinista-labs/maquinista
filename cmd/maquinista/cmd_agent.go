@@ -81,7 +81,7 @@ var agentEditCmd = &cobra.Command{
 
 var agentSpawnCmd = &cobra.Command{
 	Use:   "spawn <agent-id>",
-	Short: "Force-respawn an agent: tear down its substrate instance (tmux pane or VM), clear tmux_window, run reconcile on this row",
+	Short: "Force-respawn an agent: tear down its substrate instance (tmux pane or VM), clear instance_ref, run reconcile on this row",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		return runAgentSpawn(args[0])
@@ -160,10 +160,10 @@ func runAgentSpawn(id string) error {
 		return fmt.Errorf("load config: %w", err)
 	}
 
-	var existingWindow string
+	var existingRef string
 	if err := pool.QueryRow(ctx, `
-		SELECT COALESCE(tmux_window,'') FROM agents WHERE id=$1
-	`, id).Scan(&existingWindow); err != nil {
+		SELECT COALESCE(instance_ref,'') FROM agents WHERE id=$1
+	`, id).Scan(&existingRef); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return fmt.Errorf("no such agent: %s", id)
 		}
@@ -177,17 +177,17 @@ func runAgentSpawn(id string) error {
 	// ADR-0032: a respawn ends the old leg too — capture its host-side
 	// transcript before the substrate teardown.
 	captureAgentAtCLITransition(id, "leg-end")
-	if err := teardownAgentLeg(prov, cfg.TmuxSessionName, id, existingWindow); err != nil {
+	if err := teardownAgentLeg(prov, cfg.TmuxSessionName, id, existingRef); err != nil {
 		return fmt.Errorf("teardown agent instance: %w", err)
 	}
 
 	if _, err := pool.Exec(ctx, `
 		UPDATE agents
-		SET tmux_window = '', status = 'provisioning', last_seen = NOW(),
+		SET instance_ref = '', tmux_window = '', status = 'provisioning', last_seen = NOW(),
 		    stop_requested = FALSE, respawn_failures = 0, respawn_failed_at = NULL
 		WHERE id = $1
 	`, id); err != nil {
-		return fmt.Errorf("clear tmux_window: %w", err)
+		return fmt.Errorf("clear instance_ref: %w", err)
 	}
 	fmt.Printf("Respawn pending for %s — reconcile will re-create the instance and clear the breaker.\n", id)
 	return nil

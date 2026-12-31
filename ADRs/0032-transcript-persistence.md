@@ -84,6 +84,10 @@ the moment the VM disk is reclaimed.
 - Transcript persistence implementation (capture hook + `transcripts` table +
   gateway endpoints + UI transcript view) — filed as a Linear card gated on
   this ADR's PR merging, `MAQUINISTA_TRANSCRIPT_PERSIST` default off.
+- **Follow-up (MAQ-521):** the respawn/stop transition now resolves the
+  substrate through the canonical `agents.instance_ref` (ADR-0037) instead of
+  overloading `tmux_window`; capture ordering is unchanged (host-side capture
+  still runs before the leg is torn down).
 - **Deferred follow-up card:** capture OpenCode's SQLite session store. It is
   named in this ADR only as a future runner format; the current
   implementation captures claude/openclaude, pi, and brisar-bridge. Until

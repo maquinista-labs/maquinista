@@ -124,13 +124,15 @@ func registerAgentFromEnv(sessionName, windowID, sessionID, cwd, windowName stri
 
 	if _, err := conn.Exec(ctx, `
 		INSERT INTO agents
-			(id, tmux_session, tmux_window, role, status, runner_type,
+			(id, tmux_session, tmux_window, instance_ref, role, status, runner_type,
 			 session_id, cwd, window_name,
 			 started_at, last_seen, stop_requested)
-		VALUES ($1, $2, $3, 'user', 'running', $4, $5, $6, $7, NOW(), NOW(), FALSE)
+		VALUES ($1, $2, $3, CASE WHEN $3 = '' THEN '' ELSE 'tmux:' || $3 END,
+		        'user', 'running', $4, $5, $6, $7, NOW(), NOW(), FALSE)
 		ON CONFLICT (id) DO UPDATE SET
 			tmux_session  = EXCLUDED.tmux_session,
 			tmux_window   = EXCLUDED.tmux_window,
+			instance_ref  = EXCLUDED.instance_ref,
 			status        = 'running',
 			runner_type   = EXCLUDED.runner_type,
 			session_id    = EXCLUDED.session_id,

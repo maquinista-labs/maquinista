@@ -15,7 +15,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/maquinista-labs/maquinista/internal/render"
-	"github.com/maquinista-labs/maquinista/internal/tmux"
+	"github.com/maquinista-labs/maquinista/internal/sandbox"
 )
 
 // ── shared query helpers ─────────────────────────────────────────────
@@ -94,6 +94,7 @@ type dashAgent struct {
 	Status             string  `json:"status"`
 	StopRequested      bool    `json:"stop_requested"`
 	TmuxWindow         *string `json:"tmux_window"`
+	InstanceRef        *string `json:"instance_ref"`
 	StartedAt          string  `json:"started_at"`
 	LastSeen           *string `json:"last_seen"`
 	LastOutboxExcerpt  any     `json:"last_outbox_excerpt"`
@@ -367,7 +368,7 @@ func (s *Server) dashListAgents(ctx context.Context, q dashAgentQuery) ([]dashAg
 	rows, err := s.pool.Query(ctx, fmt.Sprintf(`
 		WITH page AS (
 			SELECT a.id, a.handle, a.owner_user_id, a.runner_type, a.model, a.role, a.status,
-			       a.stop_requested, a.tmux_window, a.started_at, a.last_seen,
+			       a.stop_requested, a.tmux_window, a.instance_ref, a.started_at, a.last_seen,
 			       a.task_id, a.spawned_round
 			FROM agents a
 			WHERE %s
@@ -375,7 +376,7 @@ func (s *Server) dashListAgents(ctx context.Context, q dashAgentQuery) ([]dashAg
 			LIMIT $%d
 		)
 		SELECT a.id, a.handle, a.owner_user_id, a.runner_type, a.model, a.role, a.status,
-		       a.stop_requested, a.tmux_window, a.started_at, a.last_seen,
+		       a.stop_requested, a.tmux_window, a.instance_ref, a.started_at, a.last_seen,
 		       a.task_id, a.spawned_round,
 		       COALESCE(m.issue_key, t.metadata->>'issue_key'),
 		       wd.cause, COALESCE(wd.retired, false),
@@ -414,7 +415,7 @@ func (s *Server) dashListAgents(ctx context.Context, q dashAgentQuery) ([]dashAg
 		var lastSeen, lastOutboxAt *time.Time
 		var content []byte
 		if err := rows.Scan(&a.ID, &a.Handle, &a.OwnerUserID, &a.Runner, &a.Model, &a.Role,
-			&a.Status, &a.StopRequested, &a.TmuxWindow, &started, &lastSeen,
+			&a.Status, &a.StopRequested, &a.TmuxWindow, &a.InstanceRef, &started, &lastSeen,
 			&a.TaskID, &a.SpawnedRound, &a.TaskRef,
 			&a.FreezeCause, &a.WatchdogRetired,
 			&content, &lastOutboxAt, &a.UnreadInboxCount, &a.Persona); err != nil {
@@ -875,15 +876,14 @@ func (s *Server) handleDashAgentKill(w http.ResponseWriter, r *http.Request, _ *
 
 func (s *Server) dashRespawn(ctx context.Context, id string) (bool, error) {
 	// Tear the old substrate instance down BEFORE clearing its handle:
-	// a Firecracker handle is a provider instance id, not a tmux window,
-	// and losing it lets reconcile's Spawn hit "instance already running"
-	// (which then feeds the MAQ-463 respawn breaker). A row already parked
-	// with an empty handle can still own a live VM; KillLeg receives the
+	// losing the canonical ref lets reconcile's Spawn hit "instance already
+	// running" (which then feeds the MAQ-463 respawn breaker). A row already
+	// parked with an empty ref can still own a live VM; KillLeg receives the
 	// agent id so it can Destroy by the substrate's id convention.
-	var windowID string
+	var instanceRef string
 	if err := s.pool.QueryRow(ctx, `
-		SELECT COALESCE(tmux_window,'') FROM agents WHERE id = $1
-	`, id).Scan(&windowID); err != nil {
+		SELECT COALESCE(instance_ref,'') FROM agents WHERE id = $1
+	`, id).Scan(&instanceRef); err != nil {
 		if err == pgx.ErrNoRows {
 			return false, nil
 		}
@@ -893,12 +893,12 @@ func (s *Server) dashRespawn(ctx context.Context, id string) (bool, error) {
 	// transcript before the substrate teardown, not after.
 	s.captureAgentTranscriptAtTransition(ctx, id, "leg-end")
 	if s.cfg.KillLeg != nil {
-		if err := s.cfg.KillLeg(id, windowID); err != nil {
+		if err := s.cfg.KillLeg(id, instanceRef); err != nil {
 			return false, fmt.Errorf("teardown agent instance: %w", err)
 		}
 	}
 	tag, err := s.pool.Exec(ctx, `UPDATE agents
-		SET tmux_window = '', stop_requested = FALSE, session_id = '',
+		SET instance_ref = '', tmux_window = '', stop_requested = FALSE, session_id = '',
 		    status = CASE WHEN status IN ('stopped','dead') THEN 'provisioning' ELSE status END,
 		    respawn_failures = 0, respawn_failed_at = NULL
 		WHERE id = $1`, id)
@@ -992,15 +992,15 @@ func (s *Server) handleDashAgentArchive(w http.ResponseWriter, r *http.Request, 
 }
 
 func (s *Server) handleDashAgentDelete(w http.ResponseWriter, r *http.Request, _ *Client, id string) error {
-	// Kill the tmux pane before dropping the row: reconcile only sees rows, so
-	// a deleted agent would otherwise leave its runner alive as an orphan.
-	// This mirrors the former Next.js handler (and the UI's "Kill" contract:
-	// terminate the pane, then remove the agent permanently).
-	var session, window string
+	// Kill the substrate instance before dropping the row: reconcile only sees
+	// rows, so a deleted agent would otherwise leave its runner alive as an
+	// orphan. The canonical instance_ref goes through the same KillLeg seam as
+	// respawn, so VM rows are destroyed instead of silently tmux-killed.
+	var instanceRef string
 	err := s.pool.QueryRow(r.Context(), `
-		SELECT tmux_session, COALESCE(tmux_window, '')
+		SELECT COALESCE(instance_ref, '')
 		FROM agents WHERE id = $1 AND role = 'user' AND task_id IS NULL`, id).
-		Scan(&session, &window)
+		Scan(&instanceRef)
 	if err == pgx.ErrNoRows {
 		writeJSONStatus(w, http.StatusNotFound, map[string]any{
 			"error": "agent not found or not a persistent user agent", "id": id,
@@ -1014,9 +1014,9 @@ func (s *Server) handleDashAgentDelete(w http.ResponseWriter, r *http.Request, _
 	// ADR-0032: capture before the hard delete so the post-mortem record
 	// outlives the agents row.
 	s.captureAgentTranscriptAtTransition(r.Context(), id, "archive")
-	if session != "" && window != "" {
-		if err := tmux.KillWindow(session, window); err != nil {
-			log.Printf("gateway: delete agent %s: kill tmux %s:%s: %v", id, session, window, err)
+	if instanceRef != "" && s.cfg.KillLeg != nil {
+		if err := s.cfg.KillLeg(id, instanceRef); err != nil {
+			log.Printf("gateway: delete agent %s: kill leg %s: %v", id, instanceRef, err)
 		}
 	}
 
@@ -1351,7 +1351,7 @@ const dashFleetPulseSQL = dashNeedsHumanSourceCTE + `
 // hibernated VM would inflate the fleet tile.
 func (s *Server) dashFleetRunning(ctx context.Context) (int64, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, runner_type, COALESCE(NULLIF(tmux_window, ''), id)
+		SELECT id, runner_type, COALESCE(instance_ref, '')
 		FROM agents
 		WHERE status IN ('running','idle','working','spawning')
 	`)
@@ -1362,9 +1362,13 @@ func (s *Server) dashFleetRunning(ctx context.Context) (int64, error) {
 	hibernated := dashHibernatedVMs(dashRunDir())
 	var running int64
 	for rows.Next() {
-		var id, runner, instanceID string
-		if err := rows.Scan(&id, &runner, &instanceID); err != nil {
+		var id, runner, ref string
+		if err := rows.Scan(&id, &runner, &ref); err != nil {
 			return 0, err
+		}
+		instanceID := id
+		if _, resolvedID, ok := sandbox.SplitInstanceRef(ref); ok {
+			instanceID = resolvedID
 		}
 		if runner == "vm" && hibernated[instanceID] {
 			continue

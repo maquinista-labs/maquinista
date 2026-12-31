@@ -319,7 +319,7 @@ func KillAll(pool *pgxpool.Pool, tmuxSession string) error {
 		if _, err := pool.Exec(context.Background(), `
 			UPDATE agents
 			SET status = 'provisioning',
-			    tmux_window = '',
+			    tmux_window = '', instance_ref = '',
 			    last_seen = NOW(),
 			    stop_requested = FALSE
 			WHERE id = $1

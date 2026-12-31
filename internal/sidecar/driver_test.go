@@ -69,11 +69,17 @@ func newDispatchManager(pool *pgxpool.Pool, prov, tmuxProv sandbox.Provider) *Ma
 	}
 }
 
-// setHandle rewrites the agent's instance handle (tmux_window column).
+// setHandle rewrites the agent's canonical instance_ref. The backend is
+// inferred from the handle shape for these fixtures (tmux pane "@N" vs VM
+// leg id); production writers get it from the provider seam.
 func setHandle(t *testing.T, pool *pgxpool.Pool, agentID, handle string) {
 	t.Helper()
+	ref := sandbox.FormatInstanceRef("tmux", handle)
+	if !sandbox.IsTmuxHandle(handle) {
+		ref = sandbox.FormatInstanceRef("firecracker", handle)
+	}
 	if _, err := pool.Exec(context.Background(),
-		`UPDATE agents SET tmux_window=$2 WHERE id=$1`, agentID, handle); err != nil {
+		`UPDATE agents SET instance_ref=$2 WHERE id=$1`, agentID, ref); err != nil {
 		t.Fatalf("set handle: %v", err)
 	}
 }

@@ -40,15 +40,16 @@ type TranscriptTailer interface {
 ```
 
 The production `PtyDriver` dispatches per agent at drive time (MAQ-288):
-the sidecar manager re-reads the agents row's instance handle
-(`tmux_window` column — carries the substrate id for both backends) and
-chooses by shape, not by the fleet-global backend. `sandbox.IsTmuxHandle`
-("@" + decimal index, tmux `#{window_id}` format) ⇒ tmux send-keys path;
-any other shape under a firecracker provider ⇒ VM PTY attach. This keeps
-mixed fleets — agentspawn mints tmux-native panes directly even when
-`MAQUINISTA_SANDBOX_BACKEND=firecracker` — drivable: the global backend
-only decides where NEW panes are minted (spawn-time concern); the drive
-path follows the handle the agent actually carries. The tmux branch
+the sidecar manager re-reads the agents row's canonical `instance_ref`
+("<backend>:<id>", MAQ-521) and picks the path from its backend
+discriminator, not from the fleet-global backend. A legacy bare handle
+keeps the `sandbox.IsTmuxHandle` shape fallback ("@" + decimal index,
+tmux `#{window_id}` format ⇒ tmux send-keys; any other bare shape ⇒ VM
+PTY attach). This keeps mixed fleets — agentspawn mints tmux-native panes
+directly even when `MAQUINISTA_SANDBOX_BACKEND=firecracker` — drivable:
+the global backend only decides where NEW panes are minted (spawn-time
+concern); the drive path follows the handle the agent actually carries.
+The tmux branch
 attaches through a dedicated tmux provider seam on the Manager
 (`sandboxtmux.Provider`), never the fleet provider — a firecracker
 Attach rejects `@N` ids (`vmIDRe` forbids `@`), so riding the fleet
