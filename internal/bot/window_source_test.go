@@ -3,6 +3,7 @@ package bot
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/maquinista-labs/maquinista/internal/monitor"
@@ -41,6 +42,9 @@ func TestWindowSourceResolvesVMRunner(t *testing.T) {
 	pane, err := os.ReadFile(filepath.Join("..", "monitor", "testdata", "pi", "pane_approval.txt"))
 	if err != nil {
 		t.Fatalf("approval fixture: %v", err)
+	}
+	if !strings.Contains(string(pane), "Dangerous command") {
+		t.Fatalf("approval fixture lacks the dangerous-command prompt: %q", string(pane))
 	}
 	prof := b.windowProfile("vm-agent")
 	if !monitor.IsInteractiveUIFor(string(pane), prof) {
