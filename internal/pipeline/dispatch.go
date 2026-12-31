@@ -2263,7 +2263,13 @@ func enqueueFixPrompt(ctx context.Context, tx pgx.Tx, agentID, taskID string, ro
 	if err != nil {
 		return err
 	}
-	_, _, err = mailbox.EnqueueInbox(ctx, tx, mailbox.InboxMessage{
+	// UPSERT, not enqueue: the dedup key is round-scoped and global. A
+	// consumed prompt row from an earlier leg of the SAME round (e.g. a
+	// gate re-open after a completed fixer) would otherwise swallow the
+	// fresh fixer's prompt and leave the task promptless. Repoint the row
+	// at the new agent and reset it for redelivery, exactly as the review
+	// spawn path does.
+	_, err = mailbox.UpsertInbox(ctx, tx, mailbox.InboxMessage{
 		AgentID:       agentID,
 		FromKind:      "system",
 		FromID:        "pipeline",

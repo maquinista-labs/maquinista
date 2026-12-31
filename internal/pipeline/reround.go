@@ -66,6 +66,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/maquinista-labs/maquinista/internal/mailbox"
+	"github.com/maquinista-labs/maquinista/internal/proofcontract"
 )
 
 // reroundVerb is the gh_comment_commands.verb audit value stamped on
@@ -460,9 +461,10 @@ func commentRoundFixPromptBody(taskID string, round int, author, comment, findin
 			"Your cwd is the task worktree — same branch, same PR as the rounds before. "+
 			"Address the human comment below (plus the reviewer findings, when present), "+
 			"re-run the affected proofs, and push. "+
-			"Finish with: %s %s \"<summary naming what the comment asked for>\".\n\n"+
+			"Finish with: %s %s \"<summary naming what the comment asked for and carrying the PROOF line>\".\n\n"+
+			"%s\n\n"+
 			"Human comment from @%s that triggered this round:\n%s",
-		taskID, round, doneVerb, taskID, author, comment)
+		taskID, round, doneVerb, taskID, proofcontract.ContractText, author, comment)
 	if strings.TrimSpace(findings) != "" {
 		b += "\n\nReviewer findings (latest round, may predate the comment):\n" + findings
 	}
