@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -104,10 +105,22 @@ func gitMissing(t *testing.T) {
 // with one file, the way an origin looks before any guest touches it.
 func seedRepo(t testing.TB, reposDir, slug, file, content string) {
 	t.Helper()
+	seedRepoFiles(t, reposDir, slug, map[string]string{file: content})
+}
+
+// seedRepoFiles seeds a bare origin with an arbitrary initial tree.
+func seedRepoFiles(t testing.TB, reposDir, slug string, files map[string]string) {
+	t.Helper()
 	seed := t.TempDir()
 	gitRun(t, seed, seed, "init", "-q", "-b", "main", ".")
-	if err := os.WriteFile(filepath.Join(seed, file), []byte(content), 0o644); err != nil {
-		t.Fatal(err)
+	for file, content := range files {
+		path := filepath.Join(seed, file)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 	gitRun(t, seed, seed, "add", ".")
 	gitRun(t, seed, seed, "commit", "-q", "-m", "seed")
@@ -497,7 +510,7 @@ func TestRelayPRCommentsAPI(t *testing.T) {
 
 	// (2) POST the merge proposal (git's optional .git suffix also parses).
 	payload := `{"body":"## Merge proposal\n\nGate green."}`
-	resp, err = http.Post(base + "/acme/widget.git/pulls/286/comments", "application/json", strings.NewReader(payload))
+	resp, err = http.Post(base+"/acme/widget.git/pulls/286/comments", "application/json", strings.NewReader(payload))
 	if err != nil {
 		t.Fatalf("POST PR comment: %v", err)
 	}
@@ -552,7 +565,7 @@ func TestRelayPRCommentsAPI(t *testing.T) {
 	}
 
 	// (5) Only GET/POST are part of the contract.
-	req, _ := http.NewRequest(http.MethodPut, base + "/acme/widget/pulls/286/comments", strings.NewReader(`{"body":"x"}`))
+	req, _ := http.NewRequest(http.MethodPut, base+"/acme/widget/pulls/286/comments", strings.NewReader(`{"body":"x"}`))
 	resp, err = http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("PUT: %v", err)
@@ -570,6 +583,70 @@ func TestRelayPRCommentsAPI(t *testing.T) {
 	}
 	api.mu.Unlock()
 	t.Log("PR comments ok: scoped GET + POST through git.relay, host token injected, API never named by the guest")
+}
+
+// pktLine encodes one git pkt-line (4 hex length bytes + payload).
+func pktLine(payload string) []byte {
+	return append([]byte(fmt.Sprintf("%04x", len(payload)+4)), payload...)
+}
+
+// TestParseReceivePackPackOffset pins the offset returned to
+// indexIncomingPack: after the command/push-option sections and the
+// bufio.Reader's read-ahead, the section reader must start exactly at PACK,
+// not at (delivered - buffered).
+func TestParseReceivePackPackOffset(t *testing.T) {
+	cmd := pktLine(strings.Repeat("0", 40) + " " + strings.Repeat("1", 40) + " refs/heads/scratch\x00 report-status\n")
+	cmdSection := append(append([]byte{}, cmd...), []byte("0000")...)
+	optionSection := append(pktLine("ci.skip\n"), []byte("0000")...)
+	pack := []byte("PACK\x00\x00\x00\x02" + strings.Repeat("pack-bytes-", 700))
+	body := append(append(append([]byte{}, cmdSection...), optionSection...), pack...)
+
+	f, err := os.CreateTemp(t.TempDir(), "receive-pack-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.Write(body); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+
+	cmds, _, _, offset, err := parseReceivePack(f)
+	if err != nil {
+		t.Fatalf("parseReceivePack: %v", err)
+	}
+	if len(cmds) != 1 || cmds[0].ref != "refs/heads/scratch" {
+		t.Fatalf("commands = %+v, want one refs/heads/scratch update", cmds)
+	}
+	want := int64(len(cmdSection) + len(optionSection))
+	if offset != want {
+		t.Fatalf("pack offset = %d, want %d (command section is %d, options %d, pack %d)", offset, want, len(cmdSection), len(optionSection), len(pack))
+	}
+	if _, err := f.Seek(offset, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	var sig [4]byte
+	if _, err := io.ReadFull(f, sig[:]); err != nil {
+		t.Fatal(err)
+	}
+	if string(sig[:]) != "PACK" {
+		t.Fatalf("bytes at pack offset = %q, want PACK", sig[:])
+	}
+}
+
+// TestGuardRefusesOversizedReceivePack: the spool cap is enforced from the
+// declared Content-Length before any bytes are copied to host temp space.
+func TestGuardRefusesOversizedReceivePack(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "http://git.relay/acme/widget.git/git-receive-pack", http.NoBody)
+	req.ContentLength = maxReceivePackSpoolBytes + 1
+	relay := MustNew(Config{Logger: log.New(io.Discard, "", 0)})
+	_, err := relay.guardReceivePack(req, "tok")
+	var ge *githubGuardError
+	if !errors.As(err, &ge) || ge.status != http.StatusRequestEntityTooLarge {
+		t.Fatalf("guardReceivePack oversized = %v, want githubGuardError status 413", err)
+	}
 }
 
 func TestSlugFromRemoteURL(t *testing.T) {
@@ -615,3 +692,190 @@ func TestOriginSlug(t *testing.T) {
 }
 
 // TestRemoteURLShape pins the guest-facing contract the spawn wiring exports.
+
+// TestRelayRejectsGithubWorkflowPush (MAQ-496): a receive-pack touching
+// .github/** is refused AT the relay with a message naming the workflow-scope
+// limit; the upstream never receives the push. Covers both an existing branch
+// (old tip diff) and a new branch (base located through the pushed pack).
+func TestRelayRejectsGithubWorkflowPush(t *testing.T) {
+	gitMissing(t)
+	reposDir := t.TempDir()
+	SetProjectRoot(reposDir)
+	home := t.TempDir()
+
+	seedRepo(t, reposDir, "acme/widget", "README.md", "seed content\n")
+	up := NewTestUpstream(t, reposDir, "workflow-token")
+
+	relay := MustNew(Config{
+		UpstreamBase: up.Base,
+		Creds:        &fakeCreds{m: map[string]string{"github": fakeBasic("x-access-token", "workflow-token")}},
+		AllowedRepos: map[string]bool{"acme/widget": true},
+		Logger:       log.New(io.Discard, "", 0),
+	})
+	remote := mountRelay(t, relay) + "/acme/widget.git"
+	dst := filepath.Join(t.TempDir(), "widget")
+	gitRun(t, filepath.Dir(dst), home, "clone", remote, dst)
+
+	if err := os.MkdirAll(filepath.Join(dst, ".github", "workflows"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dst, ".github", "workflows", "proof.yml"), []byte("on: push\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, dst, home, "add", ".")
+	gitRun(t, dst, home, "commit", "-q", "-m", "proof workflow")
+
+	for _, ref := range []string{"HEAD:refs/heads/proof-new", "HEAD:refs/heads/main"} {
+		out := gitRunExpectFail(t, dst, home, "push", "origin", ref)
+		if !strings.Contains(out, ".github") || !strings.Contains(strings.ToLower(out), "workflow") {
+			t.Fatalf("push %s refusal lost the .github/workflow-scope diagnostic:\n%s", ref, out)
+		}
+	}
+
+	bare := filepath.Join(reposDir, "acme", "widget.git")
+	if out, err := exec.Command("git", "--git-dir", bare, "rev-parse", "--verify", "refs/heads/proof-new").CombinedOutput(); err == nil {
+		t.Fatalf("rejected .github branch reached the upstream: %s", out)
+	}
+	mainTip, err := exec.Command("git", "--git-dir", bare, "rev-parse", "refs/heads/main").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantMain := strings.TrimSpace(gitRun(t, dst, home, "rev-parse", "HEAD^"))
+	if strings.TrimSpace(string(mainTip)) != wantMain {
+		t.Fatalf("rejected .github update moved upstream main: got %s want %s", mainTip, wantMain)
+	}
+	t.Log("github guard ok: .github workflow push refused at the relay; upstream refs untouched")
+}
+
+// TestRelayAllowsMixedPushWhenGithubUnchanged (MAQ-496 regression): a repo
+// that already carries .github must accept normal code pushes, including a
+// new branch, because the diff base is the remote tip, not the empty tree.
+func TestRelayAllowsMixedPushWhenGithubUnchanged(t *testing.T) {
+	gitMissing(t)
+	reposDir := t.TempDir()
+	SetProjectRoot(reposDir)
+	home := t.TempDir()
+
+	seedRepoFiles(t, reposDir, "acme/widget", map[string]string{
+		"README.md":                      "seed content\n",
+		".github/workflows/existing.yml": "on: pull_request\n",
+	})
+	up := NewTestUpstream(t, reposDir, "tok")
+
+	relay := MustNew(Config{
+		UpstreamBase: up.Base,
+		Creds:        &fakeCreds{m: map[string]string{"github": fakeBasic("x-access-token", "tok")}},
+		AllowedRepos: map[string]bool{"acme/widget": true},
+		Logger:       log.New(io.Discard, "", 0),
+	})
+	remote := mountRelay(t, relay) + "/acme/widget.git"
+	dst := filepath.Join(t.TempDir(), "widget")
+	gitRun(t, filepath.Dir(dst), home, "clone", remote, dst)
+
+	for _, f := range []string{"fix.txt", "docs/notes.md"} {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(dst, f)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dst, f), []byte(f+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gitRun(t, dst, home, "add", ".")
+	gitRun(t, dst, home, "commit", "-q", "-m", "mixed code change")
+
+	gitRun(t, dst, home, "push", "-q", "origin", "HEAD:refs/heads/scratch-mixed")
+	gitRun(t, dst, home, "push", "-q", "origin", "HEAD:main")
+
+	bare := filepath.Join(reposDir, "acme", "widget.git")
+	for _, ref := range []string{"refs/heads/scratch-mixed", "refs/heads/main"} {
+		if out, err := exec.Command("git", "--git-dir", bare, "rev-parse", "--verify", ref).CombinedOutput(); err != nil {
+			t.Fatalf("normal push missing %s after relay guard: %v\n%s", ref, err, out)
+		}
+	}
+	t.Log("github guard regression ok: unchanged .github tree does not block code pushes (new and existing branch)")
+}
+
+// TestRelayAllowsRebasedForcePushWithOlderDeltaBase (MAQ-496): a force push
+// whose new commit is rebased onto an older commit sends a thin pack that can
+// delta against a blob which is NOT in the old tip's depth-1 tree. The guard
+// must deepen the inspection fetch and index it, or a legitimate rebase would
+// fail closed with 502.
+func TestRelayAllowsRebasedForcePushWithOlderDeltaBase(t *testing.T) {
+	gitMissing(t)
+	reposDir := t.TempDir()
+	SetProjectRoot(reposDir)
+	home := t.TempDir()
+
+	// Build an origin whose main tip (B) has a big file completely different
+	// from the older commit A. The rebased commit C is based on A and touches
+	// that file, so git's thin pack prefers A's blob as the delta base.
+	work := t.TempDir()
+	gitRun(t, work, home, "init", "-q", "-b", "main", ".")
+	write := func(name string, data []byte) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(work, name)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(work, name), data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	repetitive := func(marker string) []byte {
+		return []byte(strings.Repeat(strings.Repeat("A", 80)+marker, 2000) + "\n")
+	}
+	write("big.bin", repetitive("B"))
+	gitRun(t, work, home, "add", ".")
+	gitRun(t, work, home, "commit", "-q", "-m", "A")
+	oldBase := strings.TrimSpace(gitRun(t, work, home, "rev-parse", "HEAD"))
+
+	randomBig := make([]byte, 160000)
+	x := uint32(7)
+	for i := range randomBig {
+		x = x*1103515245 + 12345
+		randomBig[i] = byte(33 + int(x%90))
+	}
+	write("big.bin", randomBig)
+	gitRun(t, work, home, "add", ".")
+	gitRun(t, work, home, "commit", "-q", "-m", "B")
+
+	bare := filepath.Join(reposDir, "acme", "widget.git")
+	if err := os.MkdirAll(filepath.Dir(bare), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, work, home, "clone", "-q", "--bare", ".", bare)
+	gitRun(t, bare, home, "symbolic-ref", "HEAD", "refs/heads/main")
+
+	up := NewTestUpstream(t, reposDir, "tok")
+	relay := MustNew(Config{
+		UpstreamBase: up.Base,
+		Creds:        &fakeCreds{m: map[string]string{"github": fakeBasic("x-access-token", "tok")}},
+		AllowedRepos: map[string]bool{"acme/widget": true},
+		Logger:       log.New(io.Discard, "", 0),
+	})
+	remote := mountRelay(t, relay) + "/acme/widget.git"
+	dst := filepath.Join(t.TempDir(), "widget")
+	gitRun(t, filepath.Dir(dst), home, "clone", remote, dst)
+
+	// Rebase onto A: C's big file is similar to A's, not to main's B.
+	gitRun(t, dst, home, "checkout", "-q", oldBase)
+	if err := os.WriteFile(filepath.Join(dst, "big.bin"), repetitive("C"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dst, "new.txt"), []byte("new file\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, dst, home, "add", ".")
+	gitRun(t, dst, home, "commit", "-q", "-m", "C rebased onto A")
+	newTip := strings.TrimSpace(gitRun(t, dst, home, "rev-parse", "HEAD"))
+
+	gitRun(t, dst, home, "-c", "push.thin=true", "push", "--force", "-q", "origin", "HEAD:main")
+
+	got, err := exec.Command("git", "--git-dir", bare, "rev-parse", "refs/heads/main").Output()
+	if err != nil {
+		t.Fatalf("force push did not update upstream main: %v", err)
+	}
+	if strings.TrimSpace(string(got)) != newTip {
+		t.Fatalf("upstream main = %s, want force-pushed %s", strings.TrimSpace(string(got)), newTip)
+	}
+	t.Log("github guard ok: rebased force push with an older thin-pack delta base passed inspection and reached upstream")
+}
