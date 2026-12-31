@@ -139,7 +139,7 @@ export function ChatDirectory({
                     className={cn(
                       "flex min-w-0 items-center gap-1.5 rounded px-1.5 py-1 text-[13px] leading-5 hover:bg-accent/60",
                       active && "bg-accent text-foreground",
-                      inactive && "opacity-60",
+                      inactive && "text-muted-foreground",
                     )}
                   >
                     <span

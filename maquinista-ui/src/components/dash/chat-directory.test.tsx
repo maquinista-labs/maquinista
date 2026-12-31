@@ -80,7 +80,7 @@ describe("ChatDirectory", () => {
     expect(screen.getByText("No channels yet.")).toBeInTheDocument();
   });
 
-  it("shortens uuid-shaped ids and dims dead agents without dropping the dot", () => {
+  it("shortens uuid-shaped ids and quiets dead agents without dropping the dot", () => {
     const id = "viewer-12345678-1234-4234-8234-123456789abc-r5";
     render(
       <ChatDirectory
@@ -93,7 +93,8 @@ describe("ChatDirectory", () => {
     expect(row).toHaveTextContent("viewer-12345678-r5");
     expect(row).not.toHaveTextContent("123456789abc");
     expect(row).toHaveAttribute("data-status", "dead");
-    expect(row.className).toContain("opacity-60");
+    expect(row.className).toContain("text-muted-foreground");
+    expect(row.className).not.toContain("opacity-60");
     expect(row.querySelector("span[aria-hidden]")).toHaveClass(
       "bg-status-danger",
     );
