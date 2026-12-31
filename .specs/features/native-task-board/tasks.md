@@ -390,7 +390,11 @@ sync/reconciler suites. Full build/vet.
   pipeline/native helpers). No direct SQL board writes from the UI.
 - Build the Tasks surface: a board/list view with lane grouping and the
   existing task-detail link, plus a card detail view showing relations,
-  comments and provenance. Keep the existing task detail page working.
+  comments and provenance. Keep the existing task detail page working. Add a
+  Tasks tab to `maquinista-ui/src/components/dash/bottom-nav.tsx` (the nav
+  currently has five targets — Channels, Agents, Inbox, Jobs, Operator — so
+  this becomes six) and to the desktop nav; keep the ≥44 px touch target and
+  ≤12-char label budget.
 - The UI remains stateless: all reads/writes go through the router/gateway;
   no DB credential in `maquinista-ui`.
 - Match existing dashboard patterns for auth, caching (`no-store` where
