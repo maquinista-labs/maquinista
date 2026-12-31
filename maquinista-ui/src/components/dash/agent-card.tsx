@@ -218,13 +218,13 @@ export function AgentStatusLegend() {
     <div
       data-testid="agent-status-legend"
       aria-label="Agent status legend"
-      className="sticky top-0 z-10 -mx-1 mb-3 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-border/60 bg-background/95 px-2.5 py-1.5 text-[11px] text-muted-foreground shadow-xs backdrop-blur"
+      className="sticky top-0 z-10 mb-2 flex items-center gap-2 overflow-x-auto rounded-lg border border-border/60 bg-background/95 px-2 py-1 text-[10px] text-muted-foreground [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
     >
       {AGENT_STATE_META.map((meta) => (
         <span
           key={meta.state}
           data-testid={`agent-legend-${meta.state}`}
-          className="inline-flex items-center gap-1.5 whitespace-nowrap"
+          className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap"
           title={meta.description}
         >
           <span
@@ -291,7 +291,7 @@ export function AgentCard({ agent }: { agent: AgentListItem }) {
       data-status={agent.status}
       data-agent-state={state}
       data-dot={meta.dot}
-      className="relative flex flex-col gap-2 p-4 transition-colors hover:bg-accent/40 focus-within:ring-2 focus-within:ring-ring"
+      className="relative flex flex-col gap-2 p-3 transition-colors hover:bg-accent/40 focus-within:ring-2 focus-within:ring-ring sm:gap-2 sm:p-4"
     >
       {/* One stretched link keeps the whole card tappable without nesting the
           copy/warning buttons inside an anchor. */}
@@ -301,7 +301,7 @@ export function AgentCard({ agent }: { agent: AgentListItem }) {
         className="absolute inset-0 z-0 rounded-xl focus-visible:outline-none"
       />
 
-      <div className="flex items-center gap-2">
+      <div className="flex min-w-0 items-center gap-1">
         <span
           aria-hidden
           data-testid="agent-status-dot"
@@ -314,14 +314,14 @@ export function AgentCard({ agent }: { agent: AgentListItem }) {
         <span
           data-testid="agent-status"
           data-state={state}
-          className={cn("shrink-0 text-xs font-medium", meta.textClass)}
+          className={cn("shrink-0 text-[11px] font-medium", meta.textClass)}
         >
           {meta.label}
         </span>
         <span
           data-testid="agent-card-title"
           data-agent-id={agent.id}
-          className="truncate font-medium"
+          className="min-w-0 flex-1 truncate text-body font-medium"
         >
           {identity.title}
         </span>
@@ -329,13 +329,14 @@ export function AgentCard({ agent }: { agent: AgentListItem }) {
           <button
             type="button"
             data-testid="agent-id-chip"
+            data-compact-hit="true"
             aria-label={`Copy full id ${agent.id}`}
             onClick={(event) => {
               event.preventDefault();
               event.stopPropagation();
               void copyId();
             }}
-            className="relative z-10 min-h-6 shrink-0 rounded-md border border-border/70 bg-muted/50 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground transition-colors before:absolute before:-inset-3 before:content-[''] hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="relative z-10 shrink-0 rounded border border-border/70 bg-muted/50 px-1 py-1 font-mono text-[10px] leading-none text-muted-foreground transition-colors before:absolute before:-inset-3 before:content-[''] hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             {copied ? "copied" : identity.chip}
           </button>
@@ -345,6 +346,7 @@ export function AgentCard({ agent }: { agent: AgentListItem }) {
             type="button"
             data-testid="agent-warning"
             data-warning-state={state}
+            data-compact-hit="true"
             aria-label={`Why is this ${meta.label.toLowerCase()}?`}
             aria-expanded={showWarning}
             onClick={(event) => {
@@ -353,7 +355,7 @@ export function AgentCard({ agent }: { agent: AgentListItem }) {
               setShowWarning((open) => !open);
             }}
             className={cn(
-              "relative z-10 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full border text-xs font-bold transition-colors before:absolute before:-inset-3 before:content-[''] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+              "relative z-10 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full border text-[10px] font-bold transition-colors before:absolute before:-inset-3 before:content-[''] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
               state === "frozen"
                 ? "border-slate-500/60 bg-slate-500/10 text-slate-700 dark:text-slate-300"
                 : "border-red-500/60 bg-red-500/10 text-red-700 dark:text-red-400",
@@ -362,16 +364,14 @@ export function AgentCard({ agent }: { agent: AgentListItem }) {
             !
           </button>
         )}
-        <BackendBadge runner={agent.runner} vm={agent.vm} />
-        <span className="ml-auto shrink-0 text-xs text-muted-foreground">
-          {agent.runner !== "vm" && agent.runner}
-          {agent.runner !== "vm" && agent.model ? ` · ${agent.model}` : ""}
+        <span className="ml-auto shrink-0 font-mono text-[11px] text-muted-foreground">
+          #{agent.role}
         </span>
         {agent.unread_inbox_count > 0 && (
           <Badge
             data-testid="agent-unread-badge"
             variant="default"
-            className="ml-1"
+            className="h-4 shrink-0 px-2 font-mono text-[10px] leading-none"
           >
             {agent.unread_inbox_count}
           </Badge>
@@ -393,23 +393,32 @@ export function AgentCard({ agent }: { agent: AgentListItem }) {
         </p>
       )}
 
-      <div className="text-xs text-muted-foreground">
-        last seen {relativeTime(agent.last_seen)}
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted-foreground">
+        <BackendBadge runner={agent.runner} vm={agent.vm} />
+        {agent.runner !== "vm" && (agent.runner || agent.model) && (
+          <span className="min-w-0 truncate font-mono">
+            {agent.runner}
+            {agent.model ? ` · ${agent.model}` : ""}
+          </span>
+        )}
+        <span className="whitespace-nowrap">
+          last seen {relativeTime(agent.last_seen)}
+        </span>
+        {agent.persona && (
+          <span className="whitespace-nowrap font-mono">
+            #{agent.persona}
+          </span>
+        )}
       </div>
 
       {agent.last_outbox_excerpt && (
         <p
           data-testid="agent-last-outbox"
-          className="line-clamp-2 text-sm text-foreground/80"
+          className="line-clamp-2 text-body text-foreground/80"
         >
           “{agent.last_outbox_excerpt}”
         </p>
       )}
-
-      <div className="flex flex-wrap gap-1 pt-1">
-        <Badge variant="secondary">#{agent.role}</Badge>
-        {agent.persona && <Badge variant="outline">#{agent.persona}</Badge>}
-      </div>
     </Card>
   );
 }

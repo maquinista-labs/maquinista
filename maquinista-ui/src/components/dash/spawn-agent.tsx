@@ -195,9 +195,10 @@ export function SpawnAgent() {
       <SheetTrigger asChild>
         <Button
           data-testid="spawn-agent-trigger"
+          data-compact-hit="true"
           size="sm"
           variant="default"
-          className="gap-1"
+          className="relative gap-1 before:absolute before:-inset-2 before:content-['']"
         >
           <PlusIcon className="h-4 w-4" aria-hidden />
           New agent
