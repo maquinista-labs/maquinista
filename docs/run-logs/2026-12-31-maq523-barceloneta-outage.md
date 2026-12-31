@@ -47,7 +47,37 @@ cause open.
 ## On-box procedure (Otavio / physical access)
 
 Capture evidence **before** rebooting if the box is on and reachable from a
-local console; a reboot erases the volatile part of the diagnosis.
+local console; a reboot erases the volatile part of the diagnosis. Do the
+whole capture from one shell (bash) so the evidence lands in one file:
+
+```sh
+sudo -n mkdir -p /var/tmp/maq523
+sudo -n chown "$USER": /var/tmp/maq523
+exec > >(tee /var/tmp/maq523/forensics-$(date -u +%Y%m%dT%H%M%SZ).log) 2>&1
+```
+
+That file — not memory of what the console showed — is what gets pasted into
+the `What must be added` section after recovery.
+
+### 0. First fork: did the host reboot?
+
+Compare the outage window with the current boot and the previous one:
+
+```sh
+uptime -s
+journalctl --list-boots --no-pager | tail -10
+last -x reboot shutdown | head -20
+```
+
+- **`uptime -s` is after ~2026-12-28 evening** — the host rebooted. The boot
+  before it is the failure: a hard cut with no matching shutdown points at
+  power/watchdog; a clean shutdown points at an operator action or UPS
+  shutdown; a panic on the console points at hardware/kernel.
+- **`uptime -s` predates the outage** — the host never rebooted. It stayed up
+  while unreachable, so the first fault is network, tailscale/cloudflared, or
+  a userspace stall — not mains power.
+- **No console output / firmware screen / repeated POST** — stop and diagnose
+  hardware or power first; no software command below will run.
 
 ### 1. Physical state
 
@@ -119,11 +149,17 @@ curl -fsS http://127.0.0.1:8901/healthz
 Then verify the public chain from brisakube / outside the tailnet:
 
 ```sh
+# Engine gateway through the cloudflared tunnel — this is the failing hop.
 curl -fsS https://gateway.46-225-43-58.sslip.io/healthz
+# Router liveness only: a 200 here does NOT prove the engine is reachable.
 curl -fsS https://maquinista.46-225-43-58.sslip.io/healthz
-# Full public gate (probes, auth, dashboard REST, SSE):
+# Full public gate (router -> gateway probes, auth, dashboard REST, SSE):
 maquinista-router/deploy/gate.sh
 ```
+
+Green means: engine gateway `healthz` 200, router `/readyz` 200, the
+authenticated `/api/healthz` proxy leg 200, and `gate.sh` exit 0. Do not close
+MAQ-523 on the router `/healthz` alone — it is local to brisakube.
 
 The daemon reconciles agents from the DB on start, so pane restoration is not
 a manual step. If a deploy request was queued while the host was down, verify
