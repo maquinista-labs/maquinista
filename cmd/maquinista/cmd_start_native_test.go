@@ -93,13 +93,26 @@ func TestStartNativeBridgeSmoke(t *testing.T) {
 	cancel()
 	<-done
 
+	// The claim leaves an unsynced pending_state ('In Progress') that wins
+	// over the derived task status, so settle it first: the bridge claim is
+	// projected to the native card before the task transition is mirrored.
+	if _, err := pipeline.ReconcileOnce(ctx, pool, prov, cfg.TeamID); err != nil {
+		t.Fatalf("native sync after claim: %v", err)
+	}
+	var state string
+	if err := pool.QueryRow(ctx, `SELECT state FROM issues WHERE id = $1`, iss.ID).Scan(&state); err != nil {
+		t.Fatalf("read native issue state after claim: %v", err)
+	}
+	if state != pipeline.ColInProgress.String() {
+		t.Fatalf("native issue state after claim = %q, want %q", state, pipeline.ColInProgress.String())
+	}
+
 	if _, err := pool.Exec(ctx, `UPDATE tasks SET status = 'review' WHERE id = $1`, taskID); err != nil {
 		t.Fatalf("transition task to review: %v", err)
 	}
 	if _, err := pipeline.ReconcileOnce(ctx, pool, prov, cfg.TeamID); err != nil {
 		t.Fatalf("native sync: %v", err)
 	}
-	var state string
 	if err := pool.QueryRow(ctx, `SELECT state FROM issues WHERE id = $1`, iss.ID).Scan(&state); err != nil {
 		t.Fatalf("read native issue state: %v", err)
 	}
