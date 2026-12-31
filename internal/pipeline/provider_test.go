@@ -32,12 +32,12 @@ func TestColumn_String(t *testing.T) {
 
 func TestNewProvider(t *testing.T) {
 	for _, name := range []string{"linear", ""} {
-		p, err := NewProvider(name, "k")
+		p, err := NewProvider(name, "k", nil)
 		if err != nil || p == nil {
 			t.Errorf("NewProvider(%q): provider=%v err=%v, want a provider and nil error", name, p, err)
 		}
 	}
-	if _, err := NewProvider("jira", "k"); err == nil {
+	if _, err := NewProvider("jira", "k", nil); err == nil {
 		t.Error("unknown provider name accepted; want an error naming the supported set")
 	}
 }

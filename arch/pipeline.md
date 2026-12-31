@@ -16,7 +16,8 @@ specifics live in the provider implementation (`linear.go` for Linear).
 
 - fetches the team's issues in workflow state **Todo** carrying the
   **pipeline** label — via `TicketProvider.IntakeIssues` (provider chosen by
-  `MAQUINISTA_TICKETS_PROVIDER`, default `linear`); since ADR-0016 R-01 the
+  `MAQUINISTA_TICKETS_PROVIDER`, default `linear`; `native` reads the engine's
+  own board tables through the same seam, ADR-0034 D5); since ADR-0016 R-01 the
   same query also selects `labels { nodes { name } }` and `priority`,
   surfaced as `Issue.Labels` and `Issue.Priority`; the `repo:<slug>` pointer
   travels here and drives per-task worktree provisioning (R-03). **Intake
@@ -1599,9 +1600,9 @@ already own a worktree take the plain verb, unchanged.
 
 | Variable | Meaning | Default |
 |---|---|---|
-| `MAQUINISTA_TICKETS_PROVIDER` | provider name for `pipeline.NewProvider` | `linear` |
-| `MAQUINISTA_TICKETS_API_KEY` | ticket-system API key | required to enable |
-| `MAQUINISTA_TICKETS_TEAM_ID` | team/board id intake polls | required to enable |
+| `MAQUINISTA_TICKETS_PROVIDER` | provider name for `pipeline.NewProvider`; `linear` or `native` (ADR-0034 D5) | `linear` |
+| `MAQUINISTA_TICKETS_API_KEY` | external ticket-system API key; required for `linear`, ignored by `native` | required to enable `linear` |
+| `MAQUINISTA_TICKETS_TEAM_ID` | team/board id intake polls; for `native`, the native project id | required to enable either provider |
 | `MAQUINISTA_TICKETS_PROJECT` | project_id stamped on claimed tasks | falls back to `MAQUINISTA_PROJECT` |
 | `MAQUINISTA_TICKETS_REPO` | repo root the bridge provisions sibling worktrees from (MAQ-13); also the deployment repo default when a ticket carries no `repo:` label | the orchestrator cwd's git root |
 | `MAQUINISTA_REPOS` | repo registry (ADR-0016): slug → `{path, base, gate}`, inline JSON or `@/path/to/file`; per-repo merge base (default `origin/main`) and gate profile (default `go`, `none` = explicit loud opt-out) | unset = deployment repo only |
