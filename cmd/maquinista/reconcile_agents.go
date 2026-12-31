@@ -62,7 +62,7 @@ func reconcileAgentPanes(ctx context.Context, cfg *config.Config, pool *pgxpool.
 	// `agent add`, and the daemon-restart park (agent.KillAll). status
 	// 'archived'/'dead' are permanent terminal states — skipped.
 	rows, err := pool.Query(ctx, `
-		SELECT id, COALESCE(cwd,''), COALESCE(tmux_window,''), COALESCE(runner_type,''),
+		SELECT id, COALESCE(cwd,''), COALESCE(instance_ref,''), COALESCE(runner_type,''),
 		       COALESCE(session_id,''),
 		       COALESCE(workspace_scope,'shared'),
 		       COALESCE(workspace_repo_root,'')
@@ -86,12 +86,12 @@ func reconcileAgentPanes(ctx context.Context, cfg *config.Config, pool *pgxpool.
 	defer rows.Close()
 
 	type agentRow struct {
-		ID, CWD, TmuxWindow, RunnerType, SessionID, WorkspaceScope, RepoRoot string
+		ID, CWD, InstanceRef, RunnerType, SessionID, WorkspaceScope, RepoRoot string
 	}
 	var agents []agentRow
 	for rows.Next() {
 		var a agentRow
-		if err := rows.Scan(&a.ID, &a.CWD, &a.TmuxWindow, &a.RunnerType, &a.SessionID, &a.WorkspaceScope, &a.RepoRoot); err != nil {
+		if err := rows.Scan(&a.ID, &a.CWD, &a.InstanceRef, &a.RunnerType, &a.SessionID, &a.WorkspaceScope, &a.RepoRoot); err != nil {
 			return 0, err
 		}
 		agents = append(agents, a)
@@ -138,39 +138,45 @@ func reconcileAgentPanes(ctx context.Context, cfg *config.Config, pool *pgxpool.
 
 	respawned := 0
 	for _, a := range agents {
+		// Resolve the canonical instance_ref once: the backend discriminator
+		// says which liveness probe to use. Legacy bare handles (a row written
+		// by an old branch before the migration backfill) keep the historical
+		// shape inference, but no path reads tmux_window as a provider handle.
+		backend, instanceID, ok := sandbox.SplitInstanceRef(a.InstanceRef)
+		if !ok && a.InstanceRef != "" {
+			if sandbox.IsTmuxHandle(a.InstanceRef) {
+				backend, instanceID, ok = "tmux", a.InstanceRef, true
+			} else {
+				backend, instanceID, ok = "firecracker", a.InstanceRef, true
+			}
+		}
 		if hibernated[a.ID] {
 			// Restore only the monitor's handle→runner mapping; do NOT spawn
 			// or resume. adoptLiveAgent's status promotion is a no-op for a
 			// running row, so this purely re-wires the vm source.
-			if a.TmuxWindow != "" {
-				adoptLiveAgent(ctx, cfg, pool, botState, prov, a.ID, a.TmuxWindow)
+			if ok && instanceID != "" {
+				adoptLiveAgent(ctx, cfg, pool, botState, prov, a.ID, instanceID)
 			}
 			continue
 		}
-		// Already live? The DB-tracked tmux_window may be stale after a
+		// Already live? The DB-tracked instance_ref may be stale after a
 		// daemon restart — the tmux session was torn down, so the id we
 		// remembered won't resolve. tmuxWindowExists guards against that.
 		//
-		// VM-backed agents (firecracker) have NO tmux pane by design —
-		// their tmux_window column carries the provider instance id, so
-		// tmuxWindowExists is always false and would respawn-loop against
-		// the provider's "instance already running" guard. Ask the
-		// provider instead: Attach answers liveness from the registry or
-		// the run-dir VM socket (and re-adopts instances that survived a
-		// daemon restart). MAQ-288: the probe is shape-guarded — a
-		// tmux-native agent's "@N" handle is not a VM id, and probing the
-		// provider with it only yields `bad instance id` before the
-		// respawn (which correctly mints the replacement on the global
-		// backend) — the pane shape decides, not the fleet backend.
-		live := a.TmuxWindow != "" && tmuxWindowExists(cfg.TmuxSessionName, a.TmuxWindow)
-		if !live && prov.Backend() == "firecracker" && a.TmuxWindow != "" && !sandbox.IsTmuxHandle(a.TmuxWindow) {
-			if inst, aerr := prov.Attach(cfg.TmuxSessionName, a.TmuxWindow); aerr == nil && inst != nil && inst.Alive() {
-				adoptLiveAgent(ctx, cfg, pool, botState, prov, a.ID, a.TmuxWindow)
+		// VM-backed agents (firecracker) have NO tmux pane by design. Ask the
+		// provider instead: Attach answers liveness from the registry or the
+		// run-dir VM socket (and re-adopts instances that survived a daemon
+		// restart). The ref's backend decides; the fleet backend stays a
+		// spawn-time default for mixed fleets (MAQ-288).
+		live := ok && backend == "tmux" && instanceID != "" && tmuxWindowExists(cfg.TmuxSessionName, instanceID)
+		if !live && ok && backend != "tmux" && instanceID != "" && prov.Backend() == "firecracker" {
+			if inst, aerr := prov.Attach(cfg.TmuxSessionName, instanceID); aerr == nil && inst != nil && inst.Alive() {
+				adoptLiveAgent(ctx, cfg, pool, botState, prov, a.ID, instanceID)
 				continue
 			}
 		}
 		if live {
-			adoptLiveAgent(ctx, cfg, pool, botState, prov, a.ID, a.TmuxWindow)
+			adoptLiveAgent(ctx, cfg, pool, botState, prov, a.ID, instanceID)
 			continue
 		}
 		if dupSessions[a.SessionID] {
@@ -377,16 +383,21 @@ func respawnAgent(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, b
 				}
 				remote = r
 			}
-			if err := agentspawn.StageWorktreeInto(stager, agentID, wt, role, remote); err != nil {
+			var taskID string
+			_ = pool.QueryRow(ctx, `SELECT COALESCE(task_id,'') FROM agents WHERE id=$1`, agentID).Scan(&taskID)
+			manifest := agentspawn.GuestEnvironmentManifest(ctx, pool, cfg.SandboxAssetsDir, agentID, taskID, role)
+			if err := agentspawn.StageWorktreeIntoWithManifest(stager, agentID, wt, role, remote, manifest); err != nil {
 				return err
 			}
 		}
-		// MAQ-492: a respawn bypasses spawnFreshVM, so re-seed the Go
-		// module-proxy rules here too. Existing agents spawned before this
-		// deploy get them on their first respawn; without them the baked
-		// toolchain cannot fetch a single dependency.
-		if err := agentspawn.SeedGuestToolchainRules(ctx, pool, agentID); err != nil {
-			return fmt.Errorf("reconcile: %s toolchain egress seed: %w", agentID, err)
+		// MAQ-501/MAQ-492: a respawn bypasses spawnFreshVM, so re-seed the
+		// full guest egress profile here too — universal pi.dev plus the
+		// role-specific extras (merger api.github.com, Go module proxy for
+		// implementor/fixer/merger) and the baked model rule. Existing
+		// agents spawned before this deploy get them on their first respawn;
+		// ON CONFLICT DO NOTHING preserves rows already present.
+		if err := agentspawn.SeedGuestEgressProfile(ctx, pool, agentID, role, ""); err != nil {
+			return fmt.Errorf("reconcile: %s egress profile seed: %w", agentID, err)
 		}
 	}
 	inst, err := agentspawn.SpawnSized(ctx, pool, prov, cfg.TmuxSessionName, agentID, cwd, runnerCmd, env)
@@ -444,11 +455,13 @@ func respawnAgent(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, b
 	defer cancel()
 	if _, err := pool.Exec(upCtx, `
 		UPDATE agents
-		SET tmux_window = $2, last_seen = NOW(),
+		SET instance_ref = $2,
+		    tmux_window = CASE WHEN $3 = 'tmux' THEN $4 ELSE '' END,
+		    last_seen = NOW(),
 		    status = 'running', started_at = NOW(),
 		    respawn_failures = 0, respawn_failed_at = NULL
 		WHERE id = $1
-	`, agentID, windowID); err != nil {
+	`, agentID, sandbox.FormatInstanceRef(prov.Backend(), windowID), prov.Backend(), windowID); err != nil {
 		return fmt.Errorf("update agents: %w", err)
 	}
 

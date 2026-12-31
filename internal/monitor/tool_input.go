@@ -7,7 +7,7 @@ import (
 )
 
 // ExtractToolInput extracts a human-readable summary from tool input JSON.
-// Works for both Claude (PascalCase) and OpenCode (lowercase) tool names.
+// Works for Claude (PascalCase), OpenCode (lowercase) and pi tool names.
 func ExtractToolInput(toolName string, inputJSON json.RawMessage) string {
 	if inputJSON == nil {
 		return ""
@@ -18,56 +18,69 @@ func ExtractToolInput(toolName string, inputJSON json.RawMessage) string {
 		return ""
 	}
 
-	switch strings.ToLower(toolName) {
-	case "read":
-		return jsonString(input["file_path"])
-	case "write":
-		return jsonString(input["file_path"])
-	case "edit":
-		return jsonString(input["file_path"])
+	name := strings.ToLower(strings.ReplaceAll(toolName, "-", "_"))
+	switch name {
+	case "read", "read_file":
+		return jsonStringAny(input, "file_path", "path", "filePath")
+	case "write", "write_file":
+		return jsonStringAny(input, "file_path", "path", "filePath")
+	case "edit", "edit_file":
+		return jsonStringAny(input, "file_path", "path", "filePath")
 	case "multiedit":
-		return jsonString(input["filePath"])
+		return jsonStringAny(input, "filePath", "file_path", "path")
 	case "bash":
-		cmd := jsonString(input["command"])
+		cmd := jsonStringAny(input, "command", "cmd")
 		if len(cmd) > 100 {
 			cmd = cmd[:100] + "..."
 		}
 		return cmd
 	case "grep":
-		return jsonString(input["pattern"])
+		return jsonStringAny(input, "pattern", "query")
 	case "glob":
-		return jsonString(input["pattern"])
-	case "list":
-		return jsonString(input["path"])
+		return jsonStringAny(input, "pattern", "path")
+	case "find":
+		return jsonStringAny(input, "pattern", "query")
+	case "list", "ls":
+		return jsonStringAny(input, "path", "file_path")
 	case "task":
-		return jsonString(input["description"])
-	case "webfetch":
+		return jsonStringAny(input, "description", "prompt")
+	case "webfetch", "web_fetch":
 		return jsonString(input["url"])
-	case "websearch", "codesearch":
-		return jsonString(input["query"])
+	case "websearch", "web_search", "codesearch", "code_search":
+		return jsonStringAny(input, "query", "pattern")
 	case "question":
 		return extractQuestionSummary(input["questions"])
-	case "todoread":
+	case "askuserquestion", "ask_user_question":
+		return "interactive"
+	case "todoread", "todo_read":
 		return ""
-	case "todowrite":
+	case "todowrite", "todo_write":
 		return extractTodoSummary(input["todos"])
 	case "batch":
 		return extractBatchSummary(input["tool_calls"])
-	case "apply_patch":
-		patch := jsonString(input["patchText"])
+	case "apply_patch", "applypatch":
+		patch := jsonStringAny(input, "patchText", "patch", "input")
 		if len(patch) > 80 {
 			patch = patch[:80] + "..."
 		}
 		return patch
-	case "askuserquestion":
-		return "interactive"
-	case "exitplanmode", "plan_exit":
+	case "exitplanmode", "exit_plan_mode", "plan_exit":
 		return "plan"
 	case "skill":
-		return jsonString(input["skill"])
+		return jsonStringAny(input, "skill", "name")
 	default:
 		return ""
 	}
+}
+
+// jsonStringAny returns the first non-empty string value among keys.
+func jsonStringAny(input map[string]json.RawMessage, keys ...string) string {
+	for _, key := range keys {
+		if s := jsonString(input[key]); s != "" {
+			return s
+		}
+	}
+	return ""
 }
 
 // extractQuestionSummary extracts the first question text from a questions array.

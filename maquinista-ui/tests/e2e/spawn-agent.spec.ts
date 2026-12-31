@@ -112,6 +112,44 @@ test.describe("spawn agent from the dashboard", () => {
     expect(String(soul.rows[0].role).length).toBeGreaterThan(0);
   });
 
+  test("spawn with an optional goal shows it on the timeline", async ({
+    page,
+  }) => {
+    await page.goto("/agents");
+    await page.getByTestId("spawn-agent-trigger").click();
+    await expect(page.getByTestId("spawn-agent-sheet")).toBeVisible();
+
+    await page.getByTestId("spawn-agent-handle").fill("goal-agent");
+    await expect(page.getByTestId("spawn-agent-availability")).toHaveAttribute(
+      "data-state",
+      "available",
+    );
+    await page
+      .getByTestId("spawn-agent-goal")
+      .fill("Ship the spawn goal binding");
+    await page.getByTestId("spawn-agent-submit").click();
+
+    await expect(page).toHaveURL(/\/agents\/goal-agent$/);
+    // The first-message binding lands as a pending operator inbox row.
+    await expect(page.getByTestId("conv-user-message")).toContainText(
+      "Ship the spawn goal binding",
+      { timeout: 5000 },
+    );
+    const rows = await withDb((c) =>
+      c.query(
+        `SELECT from_kind, origin_channel, status, content->>'text' AS text
+         FROM agent_inbox WHERE agent_id = 'goal-agent'`,
+      ),
+    );
+    expect(rows.rows).toHaveLength(1);
+    expect(rows.rows[0]).toMatchObject({
+      from_kind: "user",
+      origin_channel: "dashboard",
+      status: "pending",
+      text: "Ship the spawn goal binding",
+    });
+  });
+
   test("POST /api/agents returns 409 on handle collision", async ({
     request,
   }) => {

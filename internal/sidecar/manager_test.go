@@ -407,7 +407,7 @@ func (m *testManager) Sync(ctx context.Context) (int, error) {
 	rows, err := m.pool.Query(ctx, `
 		SELECT id FROM agents
 		WHERE status IN ('running','idle','working')
-		  AND tmux_window <> ''
+		  AND instance_ref <> ''
 		  AND stop_requested = FALSE
 	`)
 	if err != nil {

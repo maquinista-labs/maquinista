@@ -20,7 +20,12 @@ type PromptLayers struct {
 	Archival      []memory.Memory   // pinned + long-term archival passages
 	ToolGuidance  []string          // one entry per enabled tool
 	ModelGuidance string            // per-model-family directive block
-	Env           EnvHints
+	// Manifest is the generated sandbox environment manifest (MAQ-493):
+	// installed tools, egress/credential policy, proof pointer and — for a
+	// resolve leg — the parked conflict file list. Empty for host sessions;
+	// guests get it from the deployed rootfs manifest at spawn/render time.
+	Manifest string
+	Env      EnvHints
 }
 
 // EnvHints are the platform/workspace facts we always want the agent to
@@ -82,7 +87,16 @@ func Compose(layers PromptLayers, maxTotalChars int) string {
 		b.WriteString("\n")
 	}
 
-	// ---- 5. Env hints. ------------------------------------------------
+	// ---- 5. Generated sandbox environment manifest (optional). --------
+	if manifest := strings.TrimSpace(layers.Manifest); manifest != "" {
+		if !strings.HasPrefix(manifest, "## ") {
+			b.WriteString("## Environment manifest\n\n")
+		}
+		b.WriteString(manifest)
+		b.WriteString("\n\n")
+	}
+
+	// ---- 6. Env hints. ------------------------------------------------
 	b.WriteString(renderEnv(layers.Env))
 
 	rendered := strings.TrimRight(b.String(), "\n") + "\n"
@@ -102,6 +116,13 @@ const SoulMaxChars = 12000
 // Postgres for agentID, stitch everything, return the rendered string.
 // env.Date / env.GoOS are auto-filled when left empty.
 func ComposeForAgent(ctx context.Context, q Querier, mq memory.Querier, agentID string, env EnvHints, modelGuidance string, toolGuidance []string, maxTotalChars int) (string, error) {
+	return ComposeForAgentWithManifest(ctx, q, mq, agentID, env, modelGuidance, toolGuidance, "", maxTotalChars)
+}
+
+// ComposeForAgentWithManifest is ComposeForAgent plus the generated
+// environment manifest layer (MAQ-493). Callers that have no manifest pass
+// ""; the older ComposeForAgent keeps that behavior.
+func ComposeForAgentWithManifest(ctx context.Context, q Querier, mq memory.Querier, agentID string, env EnvHints, modelGuidance string, toolGuidance []string, manifest string, maxTotalChars int) (string, error) {
 	s, err := Load(ctx, q, agentID)
 	if err != nil {
 		if err == ErrNotFound {
@@ -133,6 +154,7 @@ func ComposeForAgent(ctx context.Context, q Querier, mq memory.Querier, agentID 
 		Archival:      archival,
 		ToolGuidance:  toolGuidance,
 		ModelGuidance: modelGuidance,
+		Manifest:      manifest,
 		Env:           env,
 	}
 	return Compose(layers, maxTotalChars), nil

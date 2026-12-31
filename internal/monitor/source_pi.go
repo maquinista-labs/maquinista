@@ -42,6 +42,7 @@ type PiSource struct {
 	monitorState   *state.MonitorState
 	sessionRoot    string
 	lastSessionMap map[string]state.SessionMapEntry
+	pendingTools   map[string]PendingTool
 }
 
 // NewPiSource creates a new PiSource.
@@ -53,6 +54,7 @@ func NewPiSource(cfg *config.Config, pool *pgxpool.Pool, st *state.State, ms *st
 		monitorState:   ms,
 		sessionRoot:    piSessionsRoot(),
 		lastSessionMap: make(map[string]state.SessionMapEntry),
+		pendingTools:   make(map[string]PendingTool),
 	}
 }
 
@@ -101,13 +103,44 @@ type piEntry struct {
 
 type piMessage struct {
 	Role       string      `json:"role"`
+	Model      string      `json:"model"`
 	Content    []piContent `json:"content"`
 	StopReason string      `json:"stopReason"`
+	Usage      *piUsage    `json:"usage"`
+	// Tool-result metadata (role "toolResult"). pi always fills both, but
+	// the parser tolerates their absence and can pair by toolCallId instead.
+	ToolCallID string `json:"toolCallId"`
+	ToolName   string `json:"toolName"`
+	IsError    bool   `json:"isError"`
+}
+
+// piUsage is the per-message token/cost block pi writes on assistant
+// entries. Fields mirror pi-mono's Usage type (v0.73.1). Cost values are
+// US dollars, not cents.
+type piUsage struct {
+	Input       int          `json:"input"`
+	Output      int          `json:"output"`
+	CacheRead   int          `json:"cacheRead"`
+	CacheWrite  int          `json:"cacheWrite"`
+	TotalTokens int          `json:"totalTokens"`
+	Cost        *piUsageCost `json:"cost"`
+}
+
+type piUsageCost struct {
+	Input      float64 `json:"input"`
+	Output     float64 `json:"output"`
+	CacheRead  float64 `json:"cacheRead"`
+	CacheWrite float64 `json:"cacheWrite"`
+	Total      float64 `json:"total"`
 }
 
 type piContent struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
+	Type      string          `json:"type"`
+	Text      string          `json:"text"`
+	Thinking  string          `json:"thinking"`
+	ID        string          `json:"id"`
+	Name      string          `json:"name"`
+	Arguments json.RawMessage `json:"arguments"`
 }
 
 // sessionIDFromEcho extracts a session uuid from text that echoes a
@@ -693,8 +726,8 @@ func (p *PiSource) ReadNewEntries(session ActiveSession, lastOffset int64) ([]Pa
 		lastLineLen = len(line)
 		bytesRead += int64(len(line)) + 1 // +1 for newline
 
-		if pe := parsePiLine(line); pe != nil {
-			entries = append(entries, *pe)
+		if pe := parsePiLineEntries(line); len(pe) > 0 {
+			entries = append(entries, pe...)
 		}
 		// Unparseable lines (metadata, unknown types, malformed JSON) are
 		// skipped silently — pi adds new entry types between releases and
@@ -717,6 +750,7 @@ func (p *PiSource) ReadNewEntries(session ActiveSession, lastOffset int64) ([]Pa
 	if newOffset == lastOffset {
 		return nil, lastOffset, nil
 	}
+	entries = pairPiToolResults(entries, p.pendingTools)
 	// Self-track like the claude/openclaude sources: the monitor discards
 	// the returned offset (monitor.go keeps `_ = newOffset`), so without
 	// this write every poll re-read the transcript from the same offset
@@ -739,10 +773,30 @@ func endsWithNewline(f *os.File, pos int64) bool {
 	return b[0] == '\n'
 }
 
-// parsePiLine converts one pi JSONL line into a ParsedEntry, or nil when
-// the line is not a conversation message (metadata types, unknown roles,
-// malformed JSON). Roles user/assistant/toolResult are preserved verbatim.
+// parsePiLine converts one pi JSONL line into a ParsedEntry. It preserves
+// the pre-MAQ-503 single-entry shape for callers/tests that only need the
+// primary display entry: the first text block when present, otherwise the
+// first non-empty block (thinking or toolCall). Multi-block assistant turns
+// must use parsePiLineEntries so tool calls are not dropped.
 func parsePiLine(line []byte) *ParsedEntry {
+	entries := parsePiLineEntries(line)
+	if len(entries) == 0 {
+		return nil
+	}
+	for i := range entries {
+		if entries[i].ContentType == "text" {
+			return &entries[i]
+		}
+	}
+	return &entries[0]
+}
+
+// parsePiLineEntries converts one pi JSONL line into every display entry it
+// carries. pi packs a whole assistant turn into one message: [thinking,
+// text, toolCall, ...] can all be in the same content array. Emitting only
+// the first text block (the old behavior) dropped tool-heavy turns entirely,
+// so implementor legs persisted zero chat rows between prompts.
+func parsePiLineEntries(line []byte) []ParsedEntry {
 	var e piEntry
 	if err := json.Unmarshal(line, &e); err != nil {
 		return nil
@@ -751,36 +805,177 @@ func parsePiLine(line []byte) *ParsedEntry {
 		return nil
 	}
 	m := e.Message
+	id := e.ID
+	if id == "" {
+		id = e.Timestamp
+	}
+	// pi timestamps are RFC3339Nano (millisecond precision in practice).
+	// A malformed/missing timestamp yields zero, which CaptureTurn treats
+	// as "now" when finishing the row.
+	ts, _ := time.Parse(time.RFC3339Nano, e.Timestamp)
 	switch m.Role {
-	case "user", "assistant":
+	case "user":
 		text := piTextContent(m.Content)
 		if text == "" {
 			return nil
 		}
-		id := e.ID
-		if id == "" {
-			id = e.Timestamp
-		}
-		return &ParsedEntry{
+		return []ParsedEntry{{
 			Role:        m.Role,
 			ContentType: "text",
 			MessageID:   id,
 			Text:        text,
+		}}
+	case "assistant":
+		var out []ParsedEntry
+		// Emit a synthetic usage entry first (the same shape claude's
+		// ParseEntries uses) so monitor.captureAndStripUsage sees exactly
+		// one cost event per assistant message. Entries without usage
+		// (older or backfilled sessions) emit nothing here.
+		if u := piUsageData(m, ts); u != nil {
+			out = append(out, ParsedEntry{
+				Role:        m.Role,
+				ContentType: "usage",
+				MessageID:   id,
+				Usage:       u,
+				Timestamp:   ts,
+			})
 		}
+		for _, c := range m.Content {
+			switch c.Type {
+			case "text":
+				if text := strings.TrimSpace(c.Text); text != "" {
+					out = append(out, ParsedEntry{
+						Role:        m.Role,
+						ContentType: "text",
+						MessageID:   id,
+						Text:        text,
+					})
+				}
+			case "thinking":
+				if text := strings.TrimSpace(c.Thinking); text != "" {
+					out = append(out, ParsedEntry{
+						Role:        m.Role,
+						ContentType: "thinking",
+						MessageID:   id,
+						Text:        text,
+					})
+				}
+			case "toolCall":
+				input := piToolInput(c.Name, c.Arguments)
+				out = append(out, ParsedEntry{
+					Role:        m.Role,
+					ContentType: "tool_use",
+					MessageID:   id,
+					Text:        FormatToolUseSummary(c.Name, input),
+					ToolUseID:   c.ID,
+					ToolName:    c.Name,
+					ToolInput:   input,
+				})
+			}
+		}
+		return out
 	case "toolResult":
-		id := e.ID
-		if id == "" {
-			id = e.Timestamp
-		}
-		return &ParsedEntry{
+		return []ParsedEntry{{
 			Role:        "toolResult",
 			ContentType: "tool_result",
 			MessageID:   id,
 			Text:        piTextContent(m.Content),
-		}
+			ToolUseID:   m.ToolCallID,
+			ToolName:    m.ToolName,
+			IsError:     m.IsError,
+		}}
 	default:
 		return nil
 	}
+}
+
+// piUsageData converts pi's per-message usage block into the monitor's
+// UsageData shape. Returns nil when the entry has no usage block so turns
+// from older/backfilled sessions skip cost capture cleanly.
+func piUsageData(m *piMessage, ts time.Time) *UsageData {
+	if m == nil || m.Usage == nil {
+		return nil
+	}
+	u := &UsageData{
+		Model:        m.Model,
+		InputTokens:  m.Usage.Input,
+		OutputTokens: m.Usage.Output,
+		CacheRead:    m.Usage.CacheRead,
+		CacheWrite:   m.Usage.CacheWrite,
+		Timestamp:    ts,
+	}
+	if c := m.Usage.Cost; c != nil {
+		u.Cost = &UsageCost{
+			InputUSD:      c.Input,
+			OutputUSD:     c.Output,
+			CacheReadUSD:  c.CacheRead,
+			CacheWriteUSD: c.CacheWrite,
+			TotalUSD:      c.Total,
+		}
+	}
+	return u
+}
+
+// pairPiToolResults attaches tool_use metadata to matching tool_results and
+// remembers calls across poll cycles. pi's toolResult carries toolName
+// itself, but pairing by toolCallId is what marks the entry AgentEventToolPaired
+// (and thereby routes it to the outbox) when that field is absent and keeps
+// the tool input available for display.
+func pairPiToolResults(entries []ParsedEntry, pending map[string]PendingTool) []ParsedEntry {
+	if pending == nil {
+		return entries
+	}
+	for i := range entries {
+		e := &entries[i]
+		switch e.ContentType {
+		case "tool_use":
+			pending[e.ToolUseID] = PendingTool{
+				ToolUseID: e.ToolUseID,
+				ToolName:  e.ToolName,
+				Input:     e.ToolInput,
+				Summary:   e.Text,
+			}
+		case "tool_result":
+			if pt, ok := pending[e.ToolUseID]; ok {
+				if e.ToolName == "" {
+					e.ToolName = pt.ToolName
+				}
+				if e.ToolInput == "" {
+					e.ToolInput = pt.Input
+				}
+				delete(pending, e.ToolUseID)
+			} else if e.ToolName == "" {
+				// No matching call (e.g. parser restarted mid-turn).
+				e.ToolName = "unknown"
+			}
+		}
+	}
+	return entries
+}
+
+// piToolInput renders pi's toolCall arguments object for the chat bubble.
+// Known tools are deep-parsed through ExtractToolInput (same seam as opencode);
+// unknown/unparseable inputs fall back to compact JSON so the bubble stays
+// informative instead of blank.
+func piToolInput(toolName string, raw json.RawMessage) string {
+	if len(raw) == 0 || string(raw) == "null" {
+		return ""
+	}
+	if summary := ExtractToolInput(toolName, raw); summary != "" {
+		return summary
+	}
+	var v any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return strings.TrimSpace(string(raw))
+	}
+	if m, ok := v.(map[string]any); ok && len(m) == 0 {
+		return ""
+	}
+	compact, err := json.Marshal(v)
+	if err != nil {
+		return strings.TrimSpace(string(raw))
+	}
+	return string(compact)
 }
 
 // piTextContent returns the first non-empty text block, or "".

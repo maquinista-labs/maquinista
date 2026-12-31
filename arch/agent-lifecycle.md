@@ -236,9 +236,9 @@ There are three ways an agent comes into existence:
 
 **Dashboard spawn** (`maquinista-ui/src/lib/actions.ts:spawnAgentFromDashboard`)
 - Operator fills a form in the UI.
-- DB-only: inserts `agents` row with `status='provisioning'` and
-  `tmux_window=''`, plus an `agent_souls` row cloned from the chosen
-  template.
+- DB-only: inserts `agents` row with `status='provisioning'`, empty
+  `instance_ref`/`tmux_window`, plus an `agent_souls` row cloned from the
+  chosen template.
 - No tmux window, no runner, no Telegram topic at creation time.
 - Reconcile loop (`runDashboardAgentReconcile`) provisions the tmux pane
   within ~5 s.
@@ -263,7 +263,8 @@ row, so attempt six cannot happen without an explicit resume.
 
 `respawnAgent` resolves workspace layout → ensures the sandbox session →
 resolves runner command → opens the tmux window / boots the VM → waits for
-runner ready → updates `agents.tmux_window` and resets the breaker.
+runner ready → updates `agents.instance_ref` (and the tmux-specific
+`tmux_window` binding only for tmux legs) and resets the breaker.
 
 Before the first respawn of a boot, `agent.SweepStaleWindowBindings`
 (MAQ-38) clears every `tmux_window` binding that no longer resolves to a
@@ -277,9 +278,9 @@ After each pass, `sweepRetiredVMLegs` (MAQ-335) destroys every booted
 firecracker leg whose agent row is gone, terminal (`dead`/`archived`),
 or operator-killed (`stop_requested`). The leg is joined to its row by
 `agents.id` (MAQ-339) — the provider instance id on every backend — not
-by `tmux_window`, which the Firecracker path leaves empty; keying on
-`tmux_window` made every newborn VM look like `row gone` and tore it
-down mid-boot. Retirement marks the row dead,
+by `tmux_window` (now tmux-specific; `instance_ref` is the canonical
+handle, MAQ-521); keying on `tmux_window` made every newborn VM look like
+`row gone` and tore it down mid-boot. Retirement marks the row dead,
 but the leg's microVM kept booting until this sweep existed (the retire
 kill only spoke tmux; a VM id there is a silent no-op). Plain `stopped`
 rows are never touched: they are user intent, and the explicit resume

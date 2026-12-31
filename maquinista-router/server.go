@@ -12,16 +12,18 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"strconv"
 	"strings"
 	"time"
 )
 
 type Server struct {
-	cfg        *Config
-	sessions   *SessionManager
-	apiLimit   *RateLimiter
-	loginLimit *RateLimiter
-	proxy      *httputil.ReverseProxy
+	cfg           *Config
+	sessions      *SessionManager
+	apiLimit      *RateLimiter
+	mutationLimit *RateLimiter
+	loginLimit    *RateLimiter
+	proxy         *httputil.ReverseProxy
 }
 
 func newHandler(cfg *Config) http.Handler {
@@ -29,12 +31,17 @@ func newHandler(cfg *Config) http.Handler {
 }
 
 func newServer(cfg *Config) *Server {
+	mutationLimit := cfg.MutationLimitPerMinute
+	if mutationLimit <= 0 {
+		mutationLimit = defaultMutationLimitPerMin
+	}
 	return &Server{
-		cfg:        cfg,
-		sessions:   NewSessionManager(cfg.SessionSecret, cfg.SessionTTL),
-		apiLimit:   NewRateLimiter(cfg.APILimitPerMinute, time.Minute),
-		loginLimit: NewRateLimiter(cfg.LoginLimitPerMinute, time.Minute),
-		proxy:      newProxy(cfg),
+		cfg:           cfg,
+		sessions:      NewSessionManager(cfg.SessionSecret, cfg.SessionTTL),
+		apiLimit:      NewRateLimiter(cfg.APILimitPerMinute, time.Minute),
+		mutationLimit: NewRateLimiter(mutationLimit, time.Minute),
+		loginLimit:    NewRateLimiter(cfg.LoginLimitPerMinute, time.Minute),
+		proxy:         newProxy(cfg),
 	}
 }
 
@@ -115,27 +122,40 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ip := clientIP(r, s.cfg.TrustedProxies)
-	if !s.apiLimit.Allow("api:"+ip) {
-		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many requests"})
-		return
-	}
 
 	// Public artifact hosting seam (MAQ-382 / ADR-0012 S-1a). The gateway
 	// owns the opt-in switch and returns 404 when hosting is disabled; this
 	// path must not require an operator session or shared artifact URLs would
 	// not be shareable. The browser's /api surface stays behind operator auth.
 	if r.URL.Path == "/hosted" || strings.HasPrefix(r.URL.Path, "/hosted/") {
+		key, ok := s.allowRequest(r.Method, "ip:"+ip)
+		if !ok {
+			s.rejectRequest(w, r, key)
+			return
+		}
 		log.Printf("maquinista-router: %s %s hosted-artifact ip=%s", r.Method, r.URL.Path, ip)
 		s.proxy.ServeHTTP(w, r)
 		return
 	}
 
+	username := ""
+	subject := "ip:" + ip
 	if s.cfg.AuthMode == "password" || s.cfg.AuthMode == "identity" {
-		username, ok := s.sessions.FromRequest(r)
+		user, ok := s.sessions.FromRequest(r)
 		if !ok {
+			// Unauthenticated API traffic still gets an IP budget so failed
+			// logins cannot hammer the proxy, but it never shares the
+			// authenticated operator's read/mutation keys.
+			key, allowed := s.allowRequest(r.Method, "unauthenticated:"+ip)
+			if !allowed {
+				s.rejectRequest(w, r, key)
+				return
+			}
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthenticated"})
 			return
 		}
+		username = user
+		subject = "operator:" + user
 		// The gateway audits this as the request identity. Identity mode is
 		// additive: password remains the credential fallback until the
 		// Telegram/widget session mint is wired. The header is HMAC-signed so
@@ -147,6 +167,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			r.Header.Del(identityHeaderName)
 			r.Header.Del(identitySignatureHeaderName)
 		}
+	}
+
+	key, ok := s.allowRequest(r.Method, subject)
+	if !ok {
+		s.rejectRequest(w, r, key)
+		return
+	}
+
+	if username != "" {
 		log.Printf("maquinista-router: %s %s user=%q ip=%s", r.Method, r.URL.Path, username, ip)
 	} else {
 		log.Printf("maquinista-router: %s %s ip=%s", r.Method, r.URL.Path, ip)
@@ -165,10 +194,16 @@ func (s *Server) writeHealth(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/readyz" {
 		status = "ready"
 	}
-	writeJSON(w, http.StatusOK, map[string]string{
+	body := map[string]string{
 		"status": status,
 		"slice":  "maquinista-router",
-	})
+	}
+	if r.URL.Path == "/readyz" {
+		body["read_rate_limit_rejections"] = strconv.FormatUint(s.apiLimit.Rejections(), 10)
+		body["mutation_rate_limit_rejections"] = strconv.FormatUint(s.mutationLimit.Rejections(), 10)
+		body["login_rate_limit_rejections"] = strconv.FormatUint(s.loginLimit.Rejections(), 10)
+	}
+	writeJSON(w, http.StatusOK, body)
 }
 
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {
@@ -177,7 +212,9 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ip := clientIP(r, s.cfg.TrustedProxies)
-	if !s.loginLimit.Allow("login:"+ip) {
+	key := "login:" + ip
+	if !s.loginLimit.Allow(key) {
+		s.logRejection(r, key, s.loginLimit)
 		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many attempts; try again in a minute"})
 		return
 	}
@@ -237,6 +274,46 @@ func (s *Server) session(w http.ResponseWriter, r *http.Request) {
 		"username":   username,
 		"expires_at": expires.UTC().Format(time.RFC3339),
 	})
+}
+
+func isMutation(method string) bool {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return false
+	default:
+		return true
+	}
+}
+
+func (s *Server) limiterFor(method string) *RateLimiter {
+	if isMutation(method) {
+		return s.mutationLimit
+	}
+	return s.apiLimit
+}
+
+// allowRequest charges one hit to the method's budget. subject is the
+// authenticated operator when available; otherwise it is an IP fallback. The
+// returned key is what the rejection log records verbatim.
+func (s *Server) allowRequest(method, subject string) (string, bool) {
+	class := "read"
+	if isMutation(method) {
+		class = "mutation"
+	}
+	key := class + ":" + subject
+	return key, s.limiterFor(method).Allow(key)
+}
+
+func (s *Server) rejectRequest(w http.ResponseWriter, r *http.Request, key string) {
+	s.logRejection(r, key, s.limiterFor(r.Method))
+	writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many requests"})
+}
+
+// logRejection writes exactly one line per rejected request, carrying the
+// rate key, the budget's window state, and the cumulative rejection counter.
+func (s *Server) logRejection(r *http.Request, key string, limiter *RateLimiter) {
+	log.Printf("maquinista-router: rate limit rejected key=%q method=%s path=%s limit=%d window=%s rejections=%d",
+		key, r.Method, r.URL.Path, limiter.Limit(), limiter.Window(), limiter.Rejections())
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

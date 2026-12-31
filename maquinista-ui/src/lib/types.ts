@@ -16,9 +16,11 @@ export type AgentStatus =
   | "archived";
 
 // Filters accepted by GET /api/agents (ADR-0029 D2 / MAQ-457).
-// state is a comma-separated gateway state vocabulary; q searches handles;
-// task_status joins through agents.task_id so the Fleet Pulse's In review /
-// Merge queue tiles deep-link to the agents attached to those tasks.
+// state is a comma-separated gateway state vocabulary; q searches the agent
+// name (handle), identifier (agent id), and the task identity shown on
+// pipeline cards (task id / ticket key); task_status joins through
+// agents.task_id so the Fleet Pulse's In review / Merge queue tiles deep-link
+// to the agents attached to those tasks.
 export type AgentListFilters = {
   state?: string;
   role?: string;
@@ -45,6 +47,8 @@ export type AgentListItem = {
   status: AgentStatus;
   stop_requested: boolean;
   tmux_window: string | null;
+  /** Canonical provider handle: "<backend>:<instance id>". */
+  instance_ref?: string | null;
   /** ISO 8601 timestamp from agents.started_at. */
   started_at: string;
   /** ISO 8601 timestamp from agents.last_seen, or null. */
@@ -105,7 +109,7 @@ export type OverlayFile = {
 };
 
 export type VmInfo = {
-  /** Provider instance id — agents.tmux_window carries it for VM rows. */
+  /** Provider instance id resolved from agents.instance_ref. */
   instance_id: string;
   state: VmInstanceState;
   /** mtime of the run dir's config.json (launch time), or null. */

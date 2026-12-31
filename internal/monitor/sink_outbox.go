@@ -3,6 +3,7 @@ package monitor
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
 	"strings"
 	"sync"
@@ -34,31 +35,83 @@ func NewOutboxSink(pool *pgxpool.Pool, amap *mailbox.ActiveInboxMap) *OutboxSink
 
 func (s *OutboxSink) Name() string { return "outbox" }
 
+// chatToolEmoji mirrors TOOL_EMOJI in conversation-view.tsx so the stored
+// bubble already carries a per-tool icon (Chats feed previews see it too).
+func chatToolEmoji(name string) string {
+	switch strings.ToLower(name) {
+	case "bash", "computer":
+		return "🖥"
+	case "edit_file", "edit", "write_file", "write":
+		return "✏️"
+	case "read_file", "read":
+		return "📄"
+	case "list_files", "list", "ls":
+		return "📂"
+	case "glob", "find":
+		return "📁"
+	case "task":
+		return "📋"
+	case "web_search", "websearch":
+		return "🔍"
+	case "web_fetch", "webfetch":
+		return "🌐"
+	case "grep":
+		return "🔎"
+	default:
+		return "🔮"
+	}
+}
+
 func formatToolUseForOutbox(toolName, toolInput string) string {
 	if toolInput == "" {
-		return "🖥 **" + toolName + "**"
+		return chatToolEmoji(toolName) + " **" + toolName + "**"
 	}
 	// Trim long inputs to keep rows readable.
 	preview := toolInput
 	if len(preview) > 200 {
 		preview = preview[:200] + "…"
 	}
-	return "🖥 **" + toolName + "**\n```\n" + preview + "\n```"
+	return chatToolEmoji(toolName) + " **" + toolName + "**\n```\n" + preview + "\n```"
 }
+
+// outboxResultPreviewLines is how many result lines a tool bubble shows before
+// collapsing the tail into an "… +N lines" affordance.
+const outboxResultPreviewLines = 6
 
 func formatToolResultForOutbox(toolName, text string, isError bool) string {
 	prefix := "✓"
 	if isError {
 		prefix = "✗"
 	}
-	preview := text
-	if len(preview) > 400 {
-		preview = preview[:400] + "…"
-	}
+	preview := outboxResultPreview(text)
 	if preview == "" {
 		return prefix + " " + toolName
 	}
 	return prefix + " **" + toolName + "**\n```\n" + preview + "\n```"
+}
+
+// outboxResultPreview keeps the first few lines and appends "… +N lines" when
+// the output continues, instead of dumping a wall of tool output into the chat.
+func outboxResultPreview(text string) string {
+	text = strings.TrimRight(text, "\n")
+	if text == "" {
+		return ""
+	}
+	lines := strings.Split(text, "\n")
+	remaining := 0
+	if len(lines) > outboxResultPreviewLines {
+		remaining = len(lines) - outboxResultPreviewLines
+		lines = lines[:outboxResultPreviewLines]
+	}
+	preview := strings.Join(lines, "\n")
+	runes := []rune(preview)
+	if len(runes) > 800 {
+		preview = string(runes[:800]) + "…"
+	}
+	if remaining > 0 {
+		preview += fmt.Sprintf("\n… +%d lines", remaining)
+	}
+	return preview
 }
 
 // outboxTextForEvent is the single formatter used by both the live sink and
@@ -70,19 +123,20 @@ func outboxTextForEvent(e AgentEvent) string {
 		if e.Role != "assistant" {
 			return ""
 		}
-		return render.FormatText(e.Text)
+		return render.FormatChatText(render.FormatText(e.Text))
 	case AgentEventThinking:
 		if e.Role != "assistant" {
 			return ""
 		}
-		return render.FormatThinking(e.Text)
+		return render.FormatChatThinking(e.Text)
 	case AgentEventToolPaired:
 		// Only write when both tool_use and tool_result are available (paired).
 		// Standalone AgentEventToolUse is skipped to avoid a duplicate: when the
 		// paired event arrives in the next cycle, it would write the same tool call
 		// again, producing two outbox bubbles for a single tool invocation.
-		return formatToolUseForOutbox(e.ToolName, e.ToolInput) +
-			"\n\n" + formatToolResultForOutbox(e.ToolName, e.Text, e.IsError)
+		return render.StripExpQuoteMarkers(
+			formatToolUseForOutbox(e.ToolName, e.ToolInput) +
+				"\n\n" + formatToolResultForOutbox(e.ToolName, e.Text, e.IsError))
 	default:
 		return ""
 	}

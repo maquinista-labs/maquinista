@@ -53,9 +53,9 @@ management stays on `maquinista gateway token`.
 | Method | Route | What it does |
 |--------|-------|--------------|
 | GET | `/api/health` | Process + pool health, plus the freeze-watchdog bounds in force (`idle_ms` / `spawn_ms` / `respawn_cap`) shown on the agents page (MAQ-343) |
-| GET | `/api/agents` | List agents, server-paged by `(last_seen, id)`; `limit` (default 30, max 100), `cursor`/`before`, `state=`, `role=`, `q=`, `task_status=` filters, `seen_since=` active window (`7d`/`24h`/RFC3339); returns `agents`, `next_cursor`, filtered `total` (ADR-0029 / MAQ-457, UI window MAQ-459, task-centric tiles MAQ-458) |
+| GET | `/api/agents` | List agents, server-paged by `(last_seen, id)`; `limit` (default 30, max 100), `cursor`/`before`, `state=`, `role=`, `q=`, `task_status=` filters, `seen_since=` active window (`7d`/`24h`/RFC3339); `q` matches handle, agent id, task id, or ticket key; returns `agents`, `next_cursor`, filtered `total` (ADR-0029 / MAQ-457, UI window MAQ-459, task-centric tiles MAQ-458, identifier search MAQ-499) |
 | GET | `/api/fleet` | Fleet Pulse work-state counts (running, needs human, in review, merge queue, failed 24h) plus `agent_mail_count` (pending+processing agent_inbox backlog across all agents); no cost aggregates (ADR-0029 D1 / MAQ-458, MAQ-474) |
-| POST | `/api/agents` | Spawn new agent |
+| POST | `/api/agents` | Spawn new agent. Optional `goal` is bound as the agent's first pending `agent_inbox` message (operator, `origin_channel=dashboard`, `origin_user_id` = authenticated gateway client), visible on the timeline after boot; omitted/empty goal keeps the idle spawn unchanged (MAQ-498). |
 | GET | `/api/agents/:id` | Single agent detail |
 | POST | `/api/agents/:id/inbox` | Send message to agent |
 | GET | `/api/agents/:id/inbox` | List inbox rows (paginated) |
@@ -65,7 +65,7 @@ management stays on `maquinista gateway token`.
 | GET | `/api/agents/:id/transcripts/:tid` | One captured runner session JSONL + metadata |
 | POST | `/api/agents/:id/interrupt` | Send interrupt control message |
 | POST | `/api/agents/:id/kill` | Set `stop_requested=TRUE` |
-| POST | `/api/agents/:id/respawn` | Clear `tmux_window`, trigger reconcile |
+| POST | `/api/agents/:id/respawn` | Tear down the ref's instance via `KillLeg`, clear `instance_ref`, trigger reconcile |
 | POST | `/api/agents/:id/rename` | Set `agents.handle` |
 | POST | `/api/agents/:id/archive` | Set `status='archived'` |
 | DELETE | `/api/agents/:id/delete` | Hard delete agent row |
@@ -228,7 +228,7 @@ The dashboard treats VM agents as first-class citizens **read-only**:
   VM alive but the agents row still parked; `hibernated` = FC snapshot
   artifacts without a live process; `stopped` = run dir without a process;
   `absent` = nothing on disk.
-- **VM panel** (agent detail): instance id (`tmux_window` for VM rows), state,
+- **VM panel** (agent detail): instance id (resolved from `instance_ref` for VM rows), state,
   boot age, overlay image, egress allowlist, and the tail of
   `sandbox_egress_audit`. Fail-closed rows (`allowed=false`, the isolation
   proof) are highlighted and never filtered.
@@ -287,7 +287,11 @@ gateway re-serves Postgres `NOTIFY` frames over SSE. Two patterns are
 preserved:
 
 - **Persistent (outbox-backed):** `agent_outbox_new` wakes React Query, which
-  refetches the durable row through the gateway.
+  refetches the durable row through the gateway. The conversation view treats
+  these SSE invalidations as its primary update path and polls only while the
+  shared stream status is not `open` (initial connect/reconnect fallback), so
+  background reads cannot drive a 3 s storm against the router's composer
+  budget (MAQ-520).
 - **Ephemeral:** `tool_event` / `agent_status` stay direct NOTIFY frames and
   are re-dispatched as DOM `CustomEvent`s; nothing is read back on the receive
   side.

@@ -11,6 +11,7 @@ package agentspawn
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -19,8 +20,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/maquinista-labs/maquinista/internal/config"
+	"github.com/maquinista-labs/maquinista/internal/envmanifest"
 	"github.com/maquinista-labs/maquinista/internal/memory"
 	"github.com/maquinista-labs/maquinista/internal/monitor"
 	"github.com/maquinista-labs/maquinista/internal/runner"
@@ -185,6 +188,59 @@ type guestModelRule struct {
 	credRef string
 }
 
+// guestEgressRule is one role-profile allowlist row: host plus the host-side
+// credential ref (empty = anonymous host, CONNECT tunnel allowed). Seeded as
+// a per-agent row in sandbox_egress_rules with ON CONFLICT DO NOTHING, the
+// same default-deny shape as the model rules.
+type guestEgressRule struct {
+	host    string
+	credRef string
+}
+
+// guestUniversalEgressRules are seeded for EVERY guest spawn, before any
+// role logic runs. pi.dev is the pi runtime's own boot/update host: the
+// merger episode audit (26/12) showed blocked CONNECTs to pi.dev even with a
+// model rule present, so every guest needs it regardless of role. Anonymous
+// (no credential_ref) — the proxy only permits CONNECT tunnels to
+// non-credentialed hosts.
+var guestUniversalEgressRules = []guestEgressRule{
+	{host: "pi.dev"},
+}
+
+// goProxyProfileRules builds the anonymous Go toolchain egress rules for the
+// roles that run in-guest proofs (implementor/fixer/merger).
+func goProxyProfileRules(extra ...guestEgressRule) []guestEgressRule {
+	rules := make([]guestEgressRule, 0, len(guestModuleProxyHosts)+len(extra))
+	for _, host := range guestModuleProxyHosts {
+		rules = append(rules, guestEgressRule{host: host})
+	}
+	return append(rules, extra...)
+}
+
+// guestEgressProfile maps each guest-capable role to its role-specific
+// egress rules (MAQ-501, Otavio 28/12 — role profile option B with option A
+// folded in). Universal pi.dev is seeded separately for every guest; the
+// model host is seeded from guestModelRules for every guest; git.relay is
+// armed per spawn for task-scoped roles. The profile only carries the
+// role-specific extras:
+//
+//   - implementor/fixer: the Go module-proxy trio (MAQ-492 in-guest proofs).
+//   - merger: Go module-proxy trio plus credentialed GitHub REST
+//     (api.github.com, ref "github" -> MAQUINISTA_EGRESS_CRED_GITHUB, the
+//     same host-side credential convention as the model creds). A merger leg
+//     legitimately needs PR/CI reads; the 26/12 merger episode parked on
+//     403 not_allowlisted for exactly this host.
+//   - reviewer: no role extras — the model host (+ universal pi.dev) only.
+//
+// Default-deny stays intact: unknown roles get no extras and an unknown
+// model provider still refuses the spawn loudly in seedGuestModelRule.
+var guestEgressProfile = map[string][]guestEgressRule{
+	"implementor": goProxyProfileRules(),
+	"fixer":       goProxyProfileRules(),
+	"merger":      goProxyProfileRules(guestEgressRule{host: "api.github.com", credRef: "github"}),
+	"reviewer":    nil,
+}
+
 // modelProvider extracts the provider prefix of a pi model reference
 // ("zai/glm-5.3-flash" → "zai"); empty override = the baked default
 // (openrouter/deepseek-v4.1-flash — see guestModelRules).
@@ -244,18 +300,62 @@ var guestModuleProxyHosts = []string{
 	"storage.googleapis.com",
 }
 
-// SeedGuestToolchainRules inserts the anonymous Go module-proxy egress rules
-// for a guest. It is exported because reconcile respawns bypass
-// spawnFreshVM — both paths must seed or a respawned leg can run `go` but
-// cannot fetch a single dependency. The agents row must exist (FK); both
-// callers run after registration. ON CONFLICT DO NOTHING keeps it
-// idempotent across re-spawns.
-func SeedGuestToolchainRules(ctx context.Context, pool *pgxpool.Pool, agentID string) error {
-	for _, host := range guestModuleProxyHosts {
+// insertGuestEgressRule inserts one idempotent per-agent allowlist row.
+// Anonymous hosts (empty credRef) write NULL; credentialed hosts write the
+// host-side ref only — the secret never enters the DB or the guest.
+func insertGuestEgressRule(ctx context.Context, pool *pgxpool.Pool, agentID string, rule guestEgressRule) error {
+	if rule.credRef == "" {
 		if _, err := pool.Exec(ctx, `
 			INSERT INTO sandbox_egress_rules (agent_id, host, scheme)
 			VALUES ($1, $2, 'https') ON CONFLICT DO NOTHING
-		`, agentID, host); err != nil {
+		`, agentID, rule.host); err != nil {
+			return err
+		}
+		return nil
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO sandbox_egress_rules (agent_id, host, scheme, credential_ref)
+		VALUES ($1, $2, 'https', $3) ON CONFLICT DO NOTHING
+	`, agentID, rule.host, rule.credRef); err != nil {
+		return err
+	}
+	return nil
+}
+
+// SeedGuestEgressProfile seeds the complete guest egress allowlist for a
+// spawn: the universal pi.dev rule FIRST (every guest, before role logic),
+// then the model-provider rules (guestModelRules; unknown provider refuses
+// loudly), then the role-specific profile extras (guestEgressProfile). The
+// agents row must exist (FK) — SpawnFresh pre-registers before the provider
+// branch runs. Exported because reconcile respawns bypass spawnFreshVM and
+// must re-seed the same profile (existing rows are preserved across respawns;
+// ON CONFLICT DO NOTHING keeps the whole seeding idempotent).
+func SeedGuestEgressProfile(ctx context.Context, pool *pgxpool.Pool, agentID, role, modelOverride string) error {
+	for _, rule := range guestUniversalEgressRules {
+		if err := insertGuestEgressRule(ctx, pool, agentID, rule); err != nil {
+			return fmt.Errorf("universal egress rule insert (%s): %w", rule.host, err)
+		}
+	}
+	if err := seedGuestModelRule(ctx, pool, agentID, modelOverride); err != nil {
+		return err
+	}
+	for _, rule := range guestEgressProfile[role] {
+		if err := insertGuestEgressRule(ctx, pool, agentID, rule); err != nil {
+			return fmt.Errorf("role %q egress rule insert (%s): %w", role, rule.host, err)
+		}
+	}
+	return nil
+}
+
+// SeedGuestToolchainRules inserts the anonymous Go module-proxy egress rules
+// for a guest. It predates the role profile (MAQ-501) and stays exported for
+// callers that only need the toolchain trio; spawn and reconcile now use
+// SeedGuestEgressProfile so the role profile is seeded in one place. The
+// agents row must exist (FK). ON CONFLICT DO NOTHING keeps it idempotent
+// across re-spawns.
+func SeedGuestToolchainRules(ctx context.Context, pool *pgxpool.Pool, agentID string) error {
+	for _, host := range guestModuleProxyHosts {
+		if err := insertGuestEgressRule(ctx, pool, agentID, guestEgressRule{host: host}); err != nil {
 			return fmt.Errorf("toolchain egress rule insert (%s): %w", host, err)
 		}
 	}
@@ -286,6 +386,79 @@ func ArmGitRelay(ctx context.Context, pool *pgxpool.Pool, agentID, worktree stri
 		return "", "", fmt.Errorf("worktree %s has no checked-out branch (detached HEAD?) — the guest cannot know which upstream ref to push", worktree)
 	}
 	return gitrelay.RemoteURL(slug), b, nil
+}
+
+// GuestEnvironmentManifest renders the generated environment manifest for a
+// sandbox guest (MAQ-493). Facts come from the deployed rootfs manifest plus
+// the agent's live egress and merge-conflict rows; it is never hand-edited
+// soul text. A failing lookup degrades to the facts we do have (the session
+// still boots with tools/credential policy/proof pointer) and is logged —
+// a manifest query must not block an otherwise valid spawn.
+func GuestEnvironmentManifest(ctx context.Context, pool *pgxpool.Pool, assetsDir, agentID, taskID, role string) []byte {
+	allowed := []string{}
+	if pool != nil && agentID != "" {
+		rows, err := pool.Query(ctx, `SELECT host FROM sandbox_egress_rules WHERE agent_id=$1 ORDER BY host`, agentID)
+		if err != nil {
+			log.Printf("agentspawn: environment manifest egress rules for %s: %v (continuing)", agentID, err)
+		} else {
+			for rows.Next() {
+				var host string
+				if err := rows.Scan(&host); err == nil {
+					allowed = append(allowed, host)
+				}
+			}
+			rows.Close()
+			if err := rows.Err(); err != nil {
+				log.Printf("agentspawn: environment manifest egress rows for %s: %v (continuing)", agentID, err)
+			}
+		}
+	}
+	var conflicts []string
+	// Only the resolve leg carries parked conflicts. The task_context marker
+	// survives the queue entry (release/re-enqueue and later episodes), so a
+	// later implementor/fixer spawn must not inherit a stale conflict list
+	// from an earlier merger episode.
+	if pool != nil && taskID != "" && role == "merger" {
+		// The armed resolve episode is the task_context marker; it survives
+		// the merge_queue entry being released/re-enqueued, so it is the
+		// authoritative list a merger must not re-derive by hand.
+		var raw string
+		if err := pool.QueryRow(ctx, `SELECT content FROM task_context
+			WHERE task_id=$1 AND kind='merge_conflict' ORDER BY created_at DESC LIMIT 1`, taskID).Scan(&raw); err == nil {
+			var marker struct {
+				Files []string `json:"files"`
+			}
+			if jerr := json.Unmarshal([]byte(raw), &marker); jerr == nil {
+				conflicts = append(conflicts, marker.Files...)
+			}
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			log.Printf("agentspawn: environment manifest conflict marker for %s: %v (continuing)", taskID, err)
+		}
+		// Fallback for rows parked by the queue before/without a marker.
+		if len(conflicts) == 0 {
+			rows, err := pool.Query(ctx, `SELECT DISTINCT f FROM merge_queue mq, unnest(COALESCE(mq.conflict_files, '{}')) AS f
+				WHERE mq.task_id=$1 AND mq.status='conflict' ORDER BY f`, taskID)
+			if err != nil {
+				log.Printf("agentspawn: environment manifest conflicts for %s: %v (continuing)", taskID, err)
+			} else {
+				for rows.Next() {
+					var f string
+					if err := rows.Scan(&f); err == nil {
+						conflicts = append(conflicts, f)
+					}
+				}
+				rows.Close()
+				if err := rows.Err(); err != nil {
+					log.Printf("agentspawn: environment manifest conflict rows for %s: %v (continuing)", taskID, err)
+				}
+			}
+		}
+	}
+	return []byte(envmanifest.Render(envmanifest.Options{
+		Role: role, TaskID: taskID,
+		Tools: envmanifest.LoadRootfsTools(assetsDir),
+		AllowedHosts: allowed, ConflictFiles: conflicts,
+	}))
 }
 
 // guestEnvFrom shapes the spawn environment for a VM guest. The guest PTY
@@ -364,17 +537,14 @@ func spawnFreshVM(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config, p
 	if err := prov.EnsureSession(cfg.TmuxSessionName); err != nil {
 		return "", fmt.Errorf("ensure sandbox session: %w", err)
 	}
-	// Model-provider egress rule (p5gate follow-up): without it the guest
-	// boots but never reaches its model — the leg starves into the freeze
-	// watchdog. Fatal: a spawn without its model rule is a dead session.
-	if err := seedGuestModelRule(ctx, pool, p.AgentID, p.ModelOverride); err != nil {
-		return "", fmt.Errorf("agentspawn: %s model egress seed: %w", p.AgentID, err)
-	}
-	// Go module-proxy egress (MAQ-492): the rootfs bakes Go but no module
-	// cache; without these allowlist rows the first proof dies fetching a
-	// dependency. Fatal for the same reason as the model rule.
-	if err := SeedGuestToolchainRules(ctx, pool, p.AgentID); err != nil {
-		return "", fmt.Errorf("agentspawn: %s toolchain egress seed: %w", p.AgentID, err)
+	// Egress profile (MAQ-501): universal pi.dev first, then model-provider
+	// rules (p5gate follow-up — without them the guest boots but never
+	// reaches its model and starves into the freeze watchdog), then the
+	// role-specific extras (merger: credentialed api.github.com; implementor/
+	// fixer/merger: Go module proxy; reviewer: none). Fatal: a spawn without
+	// its profile is a dead or half-capable session.
+	if err := SeedGuestEgressProfile(ctx, pool, p.AgentID, role, p.ModelOverride); err != nil {
+		return "", fmt.Errorf("agentspawn: %s egress profile seed: %w", p.AgentID, err)
 	}
 	// Pre-boot stage-in (ADR-0021 unblock 4, MAQ-301; write-back variant
 	// MAQ-304): a task-scoped guest-capable role enters the VM WITH its
@@ -402,7 +572,8 @@ func spawnFreshVM(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config, p
 			}
 			gitRemote, gitBranch = r, b
 		}
-		if err := StageWorktreeInto(stager, p.AgentID, p.CWD, role, gitRemote); err != nil {
+		manifest := GuestEnvironmentManifest(ctx, pool, cfg.SandboxAssetsDir, p.AgentID, p.TaskID, role)
+		if err := StageWorktreeIntoWithManifest(stager, p.AgentID, p.CWD, role, gitRemote, manifest); err != nil {
 			return "", err
 		}
 	}
@@ -468,10 +639,10 @@ func spawnFreshVM(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config, p
 	// 'vm' as "use the daemon default" by design.
 	if _, err := pool.Exec(ctx, `
 		UPDATE agents
-		SET tmux_window=$2, cwd=$3, status='running', runner_type='vm', last_seen=NOW(),
+		SET tmux_window='', instance_ref=$2, cwd=$3, status='running', runner_type='vm', last_seen=NOW(),
 		    respawn_failures = 0, respawn_failed_at = NULL
 		WHERE id=$1
-	`, p.AgentID, windowID, sandbox.GuestWorkDir); err != nil {
+	`, p.AgentID, sandbox.FormatInstanceRef(prov.Backend(), windowID), sandbox.GuestWorkDir); err != nil {
 		return "", fmt.Errorf("finalize agent row: %w", err)
 	}
 	return windowID, nil
@@ -621,10 +792,10 @@ func SpawnFresh(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config, p F
 	// 8. Flip to running.
 	if _, err := pool.Exec(ctx, `
 		UPDATE agents
-		SET tmux_window=$2, status='running', last_seen=NOW(),
+		SET tmux_window=$2, instance_ref=$3, status='running', last_seen=NOW(),
 		    respawn_failures = 0, respawn_failed_at = NULL
 		WHERE id=$1
-	`, p.AgentID, windowID); err != nil {
+	`, p.AgentID, windowID, sandbox.FormatInstanceRef("tmux", windowID)); err != nil {
 		return "", fmt.Errorf("finalize agent row: %w", err)
 	}
 

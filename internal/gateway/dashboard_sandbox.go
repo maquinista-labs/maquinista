@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/maquinista-labs/maquinista/internal/sandbox"
 	"github.com/maquinista-labs/maquinista/internal/sandbox/disk"
 )
 
@@ -291,10 +292,10 @@ func (s *Server) dashEgressAudit(ctx context.Context, agentID string, limit int)
 }
 
 func (s *Server) handleDashAgentSandbox(w http.ResponseWriter, r *http.Request, _ *Client, id string) error {
-	var runnerType, status, tmuxWindow string
+	var runnerType, status, instanceRef string
 	err := s.pool.QueryRow(r.Context(), `
-		SELECT runner_type, status, COALESCE(tmux_window,'') FROM agents WHERE id = $1`, id).
-		Scan(&runnerType, &status, &tmuxWindow)
+		SELECT runner_type, status, COALESCE(instance_ref,'') FROM agents WHERE id = $1`, id).
+		Scan(&runnerType, &status, &instanceRef)
 	if err == pgx.ErrNoRows {
 		writeNoStore(w, http.StatusNotFound, map[string]any{"error": "not_found", "id": id})
 		return nil
@@ -307,9 +308,9 @@ func (s *Server) handleDashAgentSandbox(w http.ResponseWriter, r *http.Request, 
 		writeNoStore(w, http.StatusOK, map[string]any{"backend": "tmux", "vm": nil, "egress": nil})
 		return nil
 	}
-	instanceID := tmuxWindow
-	if instanceID == "" {
-		instanceID = id
+	instanceID := id
+	if _, resolvedID, ok := sandbox.SplitInstanceRef(instanceRef); ok {
+		instanceID = resolvedID
 	}
 	vm := dashVMInfoFor(dashRunDir(), dashSandboxDir(), instanceID, id, status, dashScanVMProcs(dashRunDir()))
 	rules, err := s.dashEgressRules(r.Context(), id)

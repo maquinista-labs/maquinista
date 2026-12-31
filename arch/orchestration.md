@@ -117,7 +117,7 @@ sweeps delete them, and the `ON DELETE CASCADE` on
 `webhook_handlers.agent_id` / `scheduled_jobs.agent_id` takes the
 registration down with them. Both write paths therefore self-heal
 (MAQ-39): `ensureAgentRow` recreates the referenced agent row as an inert
-placeholder (`status='stopped'`, `role='hook'`, `tmux_window=''`,
+placeholder (`status='stopped'`, `role='hook'`, empty `instance_ref`/`tmux_window`,
 `stop_requested=TRUE` — skipped by pane reconcile, sidecar manager, and
 monitor) inside the same transaction as the upsert, so every boot
 converges instead of dying on the FK. Spawning a real agent with the same

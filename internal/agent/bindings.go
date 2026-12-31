@@ -136,7 +136,7 @@ func SweepStaleWindowBindings(ctx context.Context, pool *pgxpool.Pool, sessionNa
 		if !ok {
 			// Pane gone (crash death or graceful kill): the binding is
 			// dead weight that can only collide with a future pane.
-			if _, err := pool.Exec(ctx, `UPDATE agents SET tmux_window='' WHERE id=$1`, r.id); err != nil {
+			if _, err := pool.Exec(ctx, `UPDATE agents SET tmux_window='', instance_ref='' WHERE id=$1`, r.id); err != nil {
 				return res, fmt.Errorf("clear stale binding for %s: %w", r.id, err)
 			}
 			res.Cleared++
@@ -151,7 +151,7 @@ func SweepStaleWindowBindings(ctx context.Context, pool *pgxpool.Pool, sessionNa
 		// (a dead row must never shadow a live pane), and report loudly
 		// when a LIVE row was involved: its monitor attribution, outbox
 		// rows and watchdog freshness were feeding the wrong pane.
-		if _, err := pool.Exec(ctx, `UPDATE agents SET tmux_window='' WHERE id=$1`, r.id); err != nil {
+		if _, err := pool.Exec(ctx, `UPDATE agents SET tmux_window='', instance_ref='' WHERE id=$1`, r.id); err != nil {
 			return res, fmt.Errorf("clear collided binding for %s: %w", r.id, err)
 		}
 		res.Cleared++

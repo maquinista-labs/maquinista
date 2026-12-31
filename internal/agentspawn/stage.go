@@ -77,6 +77,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/maquinista-labs/maquinista/internal/envmanifest"
 	"github.com/maquinista-labs/maquinista/internal/sandbox"
 )
 
@@ -517,9 +518,20 @@ func shellQuote(v string) string {
 // to prevent. There is no tmux fallback on this path. remoteURL is the
 // armed git.relay remote for write-back roles (empty for RO roles).
 func StageWorktreeInto(stager sandbox.Stager, agentID, worktree, role, remoteURL string) error {
+	return StageWorktreeIntoWithManifest(stager, agentID, worktree, role, remoteURL, nil)
+}
+
+// StageWorktreeIntoWithManifest is StageWorktreeInto plus the generated guest
+// environment manifest (MAQ-493). The manifest is a flat /stage file like the
+// worktree artifacts; rc.sandbox installs it as .pi/APPEND_SYSTEM.md inside
+// /work. A nil/empty manifest preserves the pre-MAQ-493 stage exactly.
+func StageWorktreeIntoWithManifest(stager sandbox.Stager, agentID, worktree, role, remoteURL string, manifest []byte) error {
 	files, err := BuildStageBundle(worktree, role, remoteURL)
 	if err != nil {
 		return fmt.Errorf("agentspawn: stage artifacts for %s (worktree %s): %w", agentID, worktree, err)
+	}
+	if len(manifest) > 0 {
+		files[envmanifest.StageFileName] = manifest
 	}
 	if err := stager.StageIn(agentID, files); err != nil {
 		return fmt.Errorf("agentspawn: stage-in for %s: %w", agentID, err)

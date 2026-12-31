@@ -509,7 +509,13 @@ reconciles the task worktree with origin/<branch> before any local
 operation — `git.SyncBranchToRemote`, the clobber guard (fast-forward /
 keep unpushed / reset a clean divergence / defer a dirty one)). Write-back
 roles refuse to spawn without the git relay armed. Stage failure kills
-the spawn loud (no tmux fallback, no empty-VM boot). `healer` and
+the spawn loud (no tmux fallback, no empty-VM boot). Every guest stage also
+carries the generated environment manifest (MAQ-493): tools from the
+deployed rootfs manifest (including the MAQ-492 proof toolchain), live
+egress/credential policy, the role's proof pointer (in-guest `PROOF: go-test`
+when the baked toolchain is present, `PROOF: host-gate` only for an image
+predating MAQ-492) and any armed merge-conflict file list; `rc.sandbox` installs it as
+`/work/.pi/APPEND_SYSTEM.md` so the runner starts with those facts. `healer` and
 `arbiter` stay host-bound; the pin is default-deny for any new role.
 Rollback stays one map edit + restart (tmux remains the sanctioned
 fallback through P7, ADR-0010).
@@ -521,7 +527,7 @@ same tickets-enabled block as review dispatch. Wake triggers: LISTEN
 block a claim (MAQ-18): SpawnFresh pre-registers rows as `stopped`, the
 sidecar marks vanished windows `stopped`, and `maquinista stop` parks rows
 that way; a task wedged behind such a row would be silently unclaimable.
-The dashboard "stopped + empty tmux_window = needs provisioning" state is
+The dashboard "stopped + empty instance_ref = needs provisioning" state is
 role=`user`/task_id NULL only, so it never collides with this.
 `DispatchOne` claims one `ready` task with no live agent (`FOR UPDATE SKIP
 LOCKED`, `uq_agents_task_live` keeps replicas honest), releases stale
@@ -1392,8 +1398,9 @@ false needs-human park):
   cause column carry NULL and stop counting against budgets: a
   deploy-time reset per task+round, bounded and harmless.
 
-**Retire hygiene (MAQ-38).** Every guarded retire (all roles) also clears
-the row's `agents.tmux_window` binding: tmux window ids (@N) restart with
+**Retire hygiene (MAQ-38/MAQ-521).** Every guarded retire (all roles) also
+clears the row's canonical `agents.instance_ref` and its tmux-specific
+`agents.tmux_window` binding: tmux window ids (@N) restart with
 the tmux server, so a corpse holding @N is a collision timebomb — the
 next pane to draw that id would share it with a dead row, and every
 window-scoped consumer (monitor outbox attribution, transcript-liveness
@@ -2131,9 +2138,10 @@ task via `tasks.pr_url`).
   pass consumes the session's outbox, posts the host proposal, retires the
   leg and releases its lock. The prompt also carries the exact in-VM PR
   conversation endpoint (`http://git.relay/<owner>/<repo>/pulls/<n>/comments`,
-  MAQ-490) as a reference: guests have no `gh` and cannot reach
-  `api.github.com`, so any in-VM PR read goes through the same scoped relay
-  as the push; the host remains the only PR poster. Before retiring the
+  MAQ-490) as a reference: guests have no `gh`, so in-VM PR comments go
+  through the same scoped relay as the push (since MAQ-501 the merger role
+  profile also seeds credentialed `api.github.com` for read-mostly REST);
+  the host remains the only PR poster. Before retiring the
   task's old agent rows
   the verb sweeps every lingering merger pane for the task and releases its
   `merger_locks` row (MAQ-438), so a replaced leg cannot keep rebasing or

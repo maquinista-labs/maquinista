@@ -1467,7 +1467,7 @@ func healReviewPrompt(ctx context.Context, pool *pgxpool.Pool, g GhRunner, agent
 // expression is the ADR-0008 freeze classification — only the watchdog
 // reads it; verdictPass scans past it.
 const liveReviewersSQL = `
-SELECT a.id, a.tmux_session, a.tmux_window, t.id, t.title, t.review_rounds,
+SELECT a.id, a.tmux_session, a.instance_ref, t.id, t.title, t.review_rounds,
        COALESCE(t.worktree_path, ''),
        ` + FreezeCauseSelectSQL + `
 FROM agents a
@@ -1702,7 +1702,7 @@ type liveReviewer struct {
 // pipeline tasks still in changes_requested. Same trailing cause
 // expression as liveReviewersSQL (ADR-0008 watchdog classification).
 const liveFixersSQL = `
-SELECT a.id, a.tmux_session, a.tmux_window, t.id, t.title, t.review_rounds,
+SELECT a.id, a.tmux_session, a.instance_ref, t.id, t.title, t.review_rounds,
        COALESCE(t.worktree_path, ''),
        ` + FreezeCauseSelectSQL + `
 FROM agents a

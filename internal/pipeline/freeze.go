@@ -1212,7 +1212,7 @@ func retireAgentRowTx(ctx context.Context, tx pgx.Tx, agentID, taskID, note, cau
 	// corpse (monitor attribution, transcript liveness and pane kills all
 	// resolve through this binding).
 	tag, err := tx.Exec(ctx, `
-		UPDATE agents SET status='dead', last_seen=NOW(), tmux_window=''
+		UPDATE agents SET status='dead', last_seen=NOW(), tmux_window='', instance_ref=''
 		WHERE id=$1 AND status <> 'dead'
 	`, agentID)
 	if err != nil {

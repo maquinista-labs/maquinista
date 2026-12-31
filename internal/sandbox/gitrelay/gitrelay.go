@@ -22,17 +22,19 @@
 // the guest sees only plain http and never holds anything to leak.
 //
 // MAQ-490 adds the PR-comment JSON surface a merger leg needs to read a PR
-// thread and post its merge proposal from inside a VM (where api.github.com
-// is blocked and no `gh` binary exists):
+// thread and post its merge proposal from inside a VM (where no `gh` binary
+// exists; since MAQ-501 the merger role profile separately seeds a
+// credentialed api.github.com allowlist row):
 //
 //	GET  http://git.relay/<org>/<repo>/pulls/<n>/comments
 //	POST http://git.relay/<org>/<repo>/pulls/<n>/comments   {"body":"…"}
 //
 // These map to GitHub's issue-comment REST API (PRs are issues: the same
 // conversation `gh pr comment` writes to) and use the SAME scoped relay and
-// host-held token as git. The API host is never added to the guest egress
-// allowlist — only git.relay is, and the JSON endpoints are served in-process
-// by this handler. Because the path names the repo, the existing fail-closed
+// host-held token as git. The relay itself never widens the guest egress
+// allowlist — its JSON endpoints are served in-process for the git.relay
+// row; any api.github.com rule is a separate per-role agentspawn seed
+// (MAQ-501). Because the path names the repo, the existing fail-closed
 // scope check applies before any API contact; the endpoint shape is exact
 // (no arbitrary API proxying).
 //
@@ -121,8 +123,8 @@ type Config struct {
 	// UpstreamBase is the git server the relay fronts. Default https://github.com.
 	UpstreamBase string
 	// APIBase is the REST API the PR-comment endpoints call. Default
-	// https://api.github.com. It stays host-side: the guest only ever names
-	// git.relay, so adding this surface never widens the egress allowlist.
+	// https://api.github.com. It stays host-side: the guest names git.relay
+	// for this surface, so the relay itself never widens the egress allowlist.
 	APIBase string
 	// CredRef names the host-held credential. Default DefaultCredRef ("github").
 	CredRef string
@@ -400,9 +402,10 @@ func namesPRCommentsPath(path string) bool {
 //	POST /<owner>/<repo>/pulls/<n>/comments  -> create one issue comment;
 //	     the guest body is the GitHub JSON payload ({"body":"…"})
 //
-// The API base is host-side. The guest never names api.github.com and no
-// API host is added to its allowlist. Scope + credential failures are loud
-// and happen before any upstream contact, exactly like the git path.
+// The API base is host-side. The guest names git.relay, not api.github.com,
+// for this surface; the relay does not add any allowlist row. Scope +
+// credential failures are loud and happen before any upstream contact,
+// exactly like the git path.
 func (r *Relay) servePRComments(w http.ResponseWriter, req *http.Request, pc PRCommentsRequest) {
 	if len(r.allowed) > 0 && !r.allowed[pc.Slug] {
 		r.logger.Printf("GIT RELAY REFUSED: PR comment on repo %q is not in the allowed set for this agent (path %q)", pc.Slug, req.URL.EscapedPath())

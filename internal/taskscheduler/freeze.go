@@ -66,7 +66,7 @@ import (
 // artifacts columns the silent-success path needs (worktree, PR state,
 // ticket mapping — direct-to-review requires all three).
 const frozenClaimsSQL = `
-SELECT a.id, a.tmux_session, a.tmux_window, t.id, t.title,
+SELECT a.id, a.tmux_session, a.instance_ref, t.id, t.title,
        COALESCE(t.worktree_path, ''), COALESCE(t.pr_state, ''), COALESCE(t.metadata->>'ticket_issue_id', ''),
        ` + pipeline.FreezeCauseSelectSQL + `
 FROM agents a
@@ -298,7 +298,7 @@ func retireSilentSuccess(ctx context.Context, pool *pgxpool.Pool, f frozenVictim
 // technicality would be the newborn-kill class in an older disguise. A
 // true ghost's transcript froze with the old process — veto passes.
 const restartCohortSQL = `
-SELECT a.id, a.tmux_session, a.tmux_window, t.id, t.title
+SELECT a.id, a.tmux_session, a.instance_ref, t.id, t.title
 FROM agents a
 JOIN tasks t ON t.id = a.task_id
 WHERE a.task_id IS NOT NULL
