@@ -136,8 +136,15 @@ orchestrator; repair the network/tailscale/tunnel and keep the engine intact.
 ### 5. Restart order once the box is reachable
 
 ```sh
-# Postgres first — the gateway and orchestrator both depend on it.
-sudo -n systemctl status postgresql --no-pager
+# Postgres first — the gateway and orchestrator both depend on it. `start`
+# is a no-op if it is already healthy, so it also recovers a cold power cut.
+sudo -n systemctl start postgresql
+sudo -n systemctl is-active postgresql
+pg_isready || true
+
+# In the default wiring the gateway runs inside the orchestrator daemon
+# (MAQUINISTA_GATEWAY_LISTEN); restarting `maquinista` covers it. If this box
+# has a separate `maquinista-gateway.service`, restart that unit as well.
 sudo -n systemctl restart maquinista
 sudo -n systemctl restart maquinista-tunnel
 sleep 4
