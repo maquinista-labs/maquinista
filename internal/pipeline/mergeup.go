@@ -219,6 +219,12 @@ func runMergeUp(ctx context.Context, cfg MergeConfig, wt string, entry *db.Merge
 	// mid-flight push can never be silently built over.
 	headSHA, err := git.RevParse(wt, "origin/"+entry.Branch)
 	if err != nil {
+		// RefExists can race a concurrent post-merge branch deletion between
+		// the probe and rev-parse; re-check so that race still classifies as
+		// a deleted branch, not infrastructure.
+		if stillThere, checkErr := git.RefExists(wt, "origin/"+entry.Branch); checkErr == nil && !stillThere {
+			return "", fmt.Errorf("%w: origin/%s", ErrMergeUpBranchDeleted, entry.Branch)
+		}
 		return "", fmt.Errorf("reading origin/%s: %w", entry.Branch, err)
 	}
 	apiErr := cfg.Gh.PRUpdateBranch(ctx, pr, headSHA)
