@@ -1211,26 +1211,30 @@ func parkGateFailure(ctx context.Context, pool *pgxpool.Pool, fan parkFanout, ta
 	`, taskID, obs); err != nil {
 		return fmt.Errorf("pipeline: recording %s gate observation for %s: %w", step, taskID, err)
 	}
-	// ADR-0031 VG-5: record the routing outcome. A changes_requested landing
-	// is a fixer retry (the cycling signal); a pending_approval landing is the
-	// cap park; a D4 hit lands in review so the reviewer, not a fixer, handles
-	// the deletion. The event is written after the transition commits: a
-	// telemetry insert failure inside the tx would abort it and strand the
-	// state machine, and telemetry must never make a transition fail.
-	routeOutcome := telemetry.OutcomeReject
-	switch landed {
-	case "changes_requested":
-		routeOutcome = telemetry.OutcomeRetry
-	case "pending_approval":
-		routeOutcome = telemetry.OutcomePark
-	case "review":
-		routeOutcome = telemetry.OutcomeReview
-	}
 	gateSHA := ""
 	if entry.CommitSHA != nil {
 		gateSHA = strings.TrimSpace(*entry.CommitSHA)
 	}
 	if landed == "changes_requested" {
+		// MAQ-532: the gate re-open must ALWAYS be claimable by the fixer
+		// leg. fixerCandidatesSQL dedups on the round-scoped `fix` marker;
+		// a task whose current review round already carried a consumed fix
+		// episode (e.g. force-approved after a fixes round) would otherwise
+		// land in changes_requested with no fixer able to start — the
+		// silent-limbo shape. Release that round's episode marker in the
+		// same tx as the verdict so the next tick mints a fresh fixer.
+		var round int
+		if err := tx.QueryRow(ctx, `
+			SELECT review_rounds FROM tasks WHERE id = $1
+		`, taskID).Scan(&round); err != nil {
+			return fmt.Errorf("pipeline: loading review round for %s after %s gate: %w", taskID, step, err)
+		}
+		if _, err := tx.Exec(ctx, `
+			DELETE FROM task_context
+			WHERE task_id = $1 AND kind = 'fix' AND content = $2
+		`, taskID, fmt.Sprintf("round %d", round)); err != nil {
+			return fmt.Errorf("pipeline: releasing fix episode for %s after %s gate: %w", taskID, step, err)
+		}
 		// The re-open IS a request_changes verdict — record it as one (the
 		// exact selector shape fixerCandidatesSQL / fixerPromptHealSQL /
 		// the freeze re-arm key on). Authored by the merger: no reviewer
@@ -1246,6 +1250,51 @@ func parkGateFailure(ctx context.Context, pool *pgxpool.Pool, fan parkFanout, ta
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("pipeline: routing %s after %s gate: %w", taskID, step, err)
 	}
+
+	// MAQ-532 post-state guard: a terminal failed merge entry must never
+	// leave its task in the ready_to_merge limbo (the MAQ-515 shape: entry
+	// failed on the proof gate while the card stayed "Ready to Merge").
+	// Normally the guarded UPDATE above already moved the task; this catches
+	// any case where it matched no row yet the task is STILL ready_to_merge
+	// (e.g. a race between the pre-check and the transition). Custody stays
+	// with a human who already moved the task to another state.
+	if landed == "" {
+		var status string
+		if serr := pool.QueryRow(ctx, `SELECT status FROM tasks WHERE id = $1`, taskID).Scan(&status); serr == nil && status == "ready_to_merge" {
+			tag, perr := pool.Exec(ctx, `
+				UPDATE tasks SET status = 'pending_approval'
+				WHERE id = $1 AND status = 'ready_to_merge'
+			`, taskID)
+			if perr != nil {
+				return fmt.Errorf("pipeline: parking limbo %s after %s gate: %w", taskID, step, perr)
+			}
+			if tag.RowsAffected() == 1 {
+				landed = "pending_approval"
+				if failed < 1 {
+					failed = 1
+				}
+				db.AddObservation(pool, taskID, "merger",
+					fmt.Sprintf("%s gate failed on branch %s — task was still ready_to_merge after the merge entry failed; parked needs-human.", stepHead, entry.Branch))
+				log.Printf("pipeline: merge %s still ready_to_merge after %s gate failure — parked needs-human (limbo guard)", taskID, step)
+			}
+		}
+	}
+
+	// ADR-0031 VG-5: record the routing outcome. A changes_requested landing
+	// is a fixer retry (the cycling signal); a pending_approval landing is the
+	// cap park; a D4 hit lands in review so the reviewer, not a fixer, handles
+	// the deletion. The event is written after the transition commits: a
+	// telemetry insert failure inside the tx would abort it and strand the
+	// state machine, and telemetry must never make a transition fail.
+	routeOutcome := telemetry.OutcomeReject
+	switch landed {
+	case "changes_requested":
+		routeOutcome = telemetry.OutcomeRetry
+	case "pending_approval":
+		routeOutcome = telemetry.OutcomePark
+	case "review":
+		routeOutcome = telemetry.OutcomeReview
+	}
 	recordGateEvent(ctx, pool, taskID, "merger", telemetry.Event{
 		Gate: step, Outcome: routeOutcome, SHA: gateSHA, Attempt: failed,
 		Detail: cause,
@@ -1257,6 +1306,9 @@ func parkGateFailure(ctx context.Context, pool *pgxpool.Pool, fan parkFanout, ta
 	}
 	if landed == "pending_approval" {
 		next = fmt.Sprintf("Parked for you after %d gate failures. Fix and re-push, then approve to retry the merge (reply `approve` here, comment `approve` on the ticket issue, or run `maquinista approve %s`).", failed, shortTaskID(taskID))
+	}
+	if landed == "" {
+		next = "The queue entry is terminal, and the task was no longer in ready_to_merge — its current status was left untouched."
 	}
 	notifyTaskf(ctx, pool, taskID, "🆘 Gate failed — %s: the %s gate failed on branch %s — `%s` %s. %s:\n%s\n%s",
 		taskTitle(ctx, pool, taskID), step, entry.Branch, gateCmd, cause, outLabel, output, next)
