@@ -103,7 +103,9 @@ ls -la /sys/fs/pstore/ 2>/dev/null
 
 The previous boot (`-b -1`) is usually the one that died. A clean shutdown
 versus a hard cut, an OOM run, and a storage error each leave different marks
-there.
+there. If `journalctl --list-boots` shows only boot `0`, the previous boot's
+journal was not persisted (`/var/log/journal` absent) — record that gap rather
+than treating it as evidence of a clean shutdown.
 
 ### 3. Hardware and service health
 
@@ -132,6 +134,9 @@ journalctl -u maquinista-tunnel --since '-2 days' --no-pager | tail -100
 
 If the host is up and only the network path is broken, do **not** restart the
 orchestrator; repair the network/tailscale/tunnel and keep the engine intact.
+Restart only the broken hop — `sudo -n systemctl restart tailscaled` for a dead
+tailnet leg, or `sudo -n systemctl restart maquinista-tunnel` for a cloudflared
+dial failure — then recheck the public gateway path below.
 
 ### 5. Restart order once the box is reachable
 
@@ -140,12 +145,17 @@ orchestrator; repair the network/tailscale/tunnel and keep the engine intact.
 # is a no-op if it is already healthy, so it also recovers a cold power cut.
 sudo -n systemctl start postgresql
 sudo -n systemctl is-active postgresql
-pg_isready || true
+# Wait for Postgres to accept connections before restarting the engine.
+for i in $(seq 1 30); do pg_isready && break; sleep 1; done
+pg_isready
 
 # In the default wiring the gateway runs inside the orchestrator daemon
-# (MAQUINISTA_GATEWAY_LISTEN); restarting `maquinista` covers it. If this box
-# has a separate `maquinista-gateway.service`, restart that unit as well.
+# (MAQUINISTA_GATEWAY_LISTEN in .env); restarting `maquinista` covers it. If
+# this box has a separate `maquinista-gateway.service`, restart that unit too.
 sudo -n systemctl restart maquinista
+if systemctl cat maquinista-gateway.service >/dev/null 2>&1; then
+  sudo -n systemctl restart maquinista-gateway.service
+fi
 sudo -n systemctl restart maquinista-tunnel
 sleep 4
 systemctl is-active maquinista maquinista-tunnel postgresql
@@ -160,6 +170,7 @@ Then verify the public chain from brisakube / outside the tailnet:
 curl -fsS https://gateway.46-225-43-58.sslip.io/healthz
 # Router liveness only: a 200 here does NOT prove the engine is reachable.
 curl -fsS https://maquinista.46-225-43-58.sslip.io/healthz
+curl -fsS https://maquinista.46-225-43-58.sslip.io/readyz
 # Full public gate (router -> gateway probes, auth, dashboard REST, SSE):
 maquinista-router/deploy/gate.sh
 ```
@@ -170,7 +181,15 @@ MAQ-523 on the router `/healthz` alone — it is local to brisakube.
 
 The daemon reconciles agents from the DB on start, so pane restoration is not
 a manual step. If a deploy request was queued while the host was down, verify
-the binary freshness on boot rather than assuming the post-merge unit ran.
+the binary freshness on boot rather than assuming the post-merge unit ran:
+
+```sh
+cd /home/barceloneta/code/maquinista
+./maquinista deploy --check-freshness
+```
+
+A fresh binary is expected; if the alarm reports divergence, run the normal
+`maquinista deploy` path instead of hand-copying a binary.
 
 ## What must be added after physical access
 
