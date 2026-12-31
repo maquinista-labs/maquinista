@@ -4,11 +4,13 @@ import (
 	"context"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/maquinista-labs/maquinista/internal/dbtest"
 )
 
 func TestMigration080_NativeBoardSchema(t *testing.T) {
@@ -198,8 +200,11 @@ func TestNativeBoardConstraintsAndEvents(t *testing.T) {
 		t.Errorf("direct SQL event actor = %q, want system", directActor)
 	}
 
-	// issue_events is append-only.
+	// issue_events is append-only, including direct DELETE while the card
+	// still exists (only the FK cascade after deleting the card may remove
+	// rows).
 	expectExecError(t, ctx, pool, `UPDATE issue_events SET actor = 'tampered' WHERE issue_id = $1`, a.ID)
+	expectExecError(t, ctx, pool, `DELETE FROM issue_events WHERE issue_id = $1`, a.ID)
 
 	// Deleting a card cascades comments/relations/events but leaves the other
 	// card and its rows intact.
@@ -289,8 +294,9 @@ func TestNativeBoardKeyAllocation(t *testing.T) {
 		}
 	}
 
-	// A failed insert rolls its allocation back with the transaction, so the
-	// next successful card takes the same number rather than burning it.
+	// A failed insert burns its number: the sequence advance is not rolled
+	// back with the transaction, so the next successful card skips it rather
+	// than reusing a key (TB-01).
 	first := mustCreateIssue(t, ctx, pool, CreateIssueParams{ProjectID: "maq", Title: "first"})
 	if first.Key != "MAQ-17" {
 		t.Fatalf("first post-concurrency key = %q, want MAQ-17", first.Key)
@@ -319,9 +325,147 @@ func TestNativeBoardKeyAllocation(t *testing.T) {
 		t.Fatalf("rollback failed insert: %v", err)
 	}
 	next := mustCreateIssue(t, ctx, pool, CreateIssueParams{ProjectID: "maq", Title: "after rollback"})
-	if next.Key != "MAQ-18" {
-		t.Fatalf("key after rolled-back insert = %q, want MAQ-18 (no burn, no reuse of a committed key)", next.Key)
+	if next.Key != "MAQ-19" {
+		t.Fatalf("key after rolled-back insert = %q, want MAQ-19 (MAQ-18 burned, never reused)", next.Key)
 	}
+}
+
+func TestMigration080_ExistingDataAndReapply(t *testing.T) {
+	const name = "080_native_board.sql"
+	ctx := context.Background()
+
+	// Build a pre-080 database carrying the bridge's existing tasks/map rows,
+	// then roll an 080 attempt back and apply it for real. This is the TB-01
+	// acceptance path (existing data + rollback/reapply), not just the fresh
+	// full migration chain.
+	pool := dbtest.PgContainerWithInit(t, func(pool *pgxpool.Pool) error {
+		if err := applyMigrationsBefore(pool, name); err != nil {
+			return err
+		}
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO tasks (id, title) VALUES ('pre080-task', 'pre-080 task')
+		`); err != nil {
+			return err
+		}
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO ticket_issue_map (issue_id, issue_key, team_id, task_id)
+			VALUES ('pre080-issue', 'MAQ-999', 'maq', 'pre080-task')
+		`); err != nil {
+			return err
+		}
+
+		sqlBytes, err := migrationsFS.ReadFile("migrations/" + name)
+		if err != nil {
+			return err
+		}
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, string(sqlBytes)); err != nil {
+			tx.Rollback(ctx)
+			return err
+		}
+		if err := tx.Rollback(ctx); err != nil {
+			return err
+		}
+
+		if _, err := RunMigrations(pool); err != nil {
+			return err
+		}
+		// Reapply over the now-existing board schema/data (idempotent).
+		if _, err := pool.Exec(ctx, string(sqlBytes)); err != nil {
+			return err
+		}
+		return nil
+	})
+
+	var tasks, maps int
+	if err := pool.QueryRow(ctx, `
+		SELECT (SELECT count(*) FROM tasks WHERE id = 'pre080-task'),
+		       (SELECT count(*) FROM ticket_issue_map WHERE issue_id = 'pre080-issue')
+	`).Scan(&tasks, &maps); err != nil {
+		t.Fatalf("existing bridge rows lookup: %v", err)
+	}
+	if tasks != 1 || maps != 1 {
+		t.Fatalf("pre-080 rows = tasks:%d maps:%d, want 1/1", tasks, maps)
+	}
+
+	first := mustCreateIssue(t, ctx, pool, CreateIssueParams{ProjectID: "maq", Title: "after existing data"})
+	if first.Key != "MAQ-1" {
+		t.Fatalf("first key after 080 on existing data = %q, want MAQ-1", first.Key)
+	}
+
+	// A second reapply with a card already present must not reset the
+	// allocator or duplicate the seed. The next card increments normally.
+	sqlBytes, err := migrationsFS.ReadFile("migrations/" + name)
+	if err != nil {
+		t.Fatalf("read migration 080: %v", err)
+	}
+	if _, err := pool.Exec(ctx, string(sqlBytes)); err != nil {
+		t.Fatalf("reapply 080 with existing card: %v", err)
+	}
+	second := mustCreateIssue(t, ctx, pool, CreateIssueParams{ProjectID: "maq", Title: "after reapply"})
+	if second.Key != "MAQ-2" {
+		t.Fatalf("key after reapply = %q, want MAQ-2", second.Key)
+	}
+	var projects int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM projects WHERE id = 'maq'`).Scan(&projects); err != nil {
+		t.Fatalf("seed project count: %v", err)
+	}
+	if projects != 1 {
+		t.Fatalf("seed project rows = %d, want 1", projects)
+	}
+}
+
+// applyMigrationsBefore applies the embedded migration chain strictly before
+// stopAt, leaving schema_migrations ready for RunMigrations to continue.
+func applyMigrationsBefore(pool *pgxpool.Pool, stopAt string) error {
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, `
+		CREATE TABLE IF NOT EXISTS schema_migrations (
+			filename   TEXT PRIMARY KEY,
+			applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)
+	`); err != nil {
+		return err
+	}
+	entries, err := migrationsFS.ReadDir("migrations")
+	if err != nil {
+		return err
+	}
+	var names []string
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".sql") {
+			names = append(names, e.Name())
+		}
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if name >= stopAt {
+			break
+		}
+		sqlBytes, err := migrationsFS.ReadFile("migrations/" + name)
+		if err != nil {
+			return err
+		}
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, string(sqlBytes)); err != nil {
+			tx.Rollback(ctx)
+			return err
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO schema_migrations (filename) VALUES ($1)`, name); err != nil {
+			tx.Rollback(ctx)
+			return err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func mustCreateIssue(t *testing.T, ctx context.Context, pool *pgxpool.Pool, p CreateIssueParams) Issue {

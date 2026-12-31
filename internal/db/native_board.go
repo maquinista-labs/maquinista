@@ -2,12 +2,13 @@ package db
 
 // Native board storage helpers (TB-01 / MAQ-505, ADR-0034 D1).
 //
-// The SQL in 080_native_board.sql owns the constraints and the append-only
-// event triggers. This file owns the two operations that must be atomic and
-// auditable in Go: per-project key allocation and the write helpers that
-// stamp the transaction-local actor before touching an issue. Callers pass a
-// pgx.Tx so the allocation, mutation and event row commit or roll back
-// together; a failed insert therefore does not burn a key.
+// The SQL in 080_native_board.sql owns the constraints, the append-only event
+// triggers and the per-project key sequence. This file owns the two operations
+// that must be atomic and auditable in Go: key allocation and the write helpers
+// that stamp the transaction-local actor before touching an issue. Callers pass
+// a pgx.Tx so the insert and event row commit or roll back together; key minting
+// goes through a non-transactional sequence, so a failed insert burns the number
+// instead of reusing it (TB-01).
 
 import (
 	"context"
@@ -78,11 +79,11 @@ func scanIssue(row pgx.Row) (Issue, error) {
 }
 
 // AllocateIssueKey atomically takes the next number for projectID and returns
-// its human key plus sequence. The UPDATE row-locks projects, so concurrent
-// callers serialize and receive distinct sequential numbers. It must run in
-// the same transaction as the insert that consumes the key; rolling that
-// transaction back also rolls the counter back, so a failed insert neither
-// burns nor reuses a committed key.
+// its human key plus sequence. allocate_issue_number row-locks projects, so
+// concurrent callers serialize and receive distinct sequential numbers. The
+// actual number comes from a non-transactional per-project sequence: rolling
+// the consuming insert back still burns the number, so a key is never reused
+// (TB-01).
 func AllocateIssueKey(ctx context.Context, tx pgx.Tx, projectID string) (key string, seq int64, err error) {
 	if tx == nil {
 		return "", 0, errors.New("db: AllocateIssueKey requires a transaction")
@@ -93,10 +94,8 @@ func AllocateIssueKey(ctx context.Context, tx pgx.Tx, projectID string) (key str
 
 	var prefix string
 	err = tx.QueryRow(ctx, `
-		UPDATE projects
-		SET next_issue_number = next_issue_number + 1
-		WHERE id = $1
-		RETURNING key, next_issue_number - 1
+		SELECT project_key, issue_number
+		FROM allocate_issue_number($1)
 	`, projectID).Scan(&prefix, &seq)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {

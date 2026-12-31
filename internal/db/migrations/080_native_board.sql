@@ -9,10 +9,12 @@
 -- later TB cards; no task rows, ticket_issue_map rows or execution state are
 -- touched here.
 --
--- Key identity is one counter per project: issues.key is the immutable human
--- key ("MAQ-501") and projects.next_issue_number is the allocator. The
--- importer (TB-07) advances next_issue_number to max(imported seq)+1; the
--- seed below starts at 1 so a fresh native board can mint MAQ-1 immediately.
+-- Key identity is one sequence per project: issues.key is the immutable human
+-- key ("MAQ-501") and a non-transactional per-project sequence allocates the
+-- number, so a failed insert can never reuse it. projects.next_issue_number
+-- mirrors the next number for the importer (TB-07), which advances it to
+-- max(imported seq)+1; the seed below starts at 1 so a fresh native board can
+-- mint MAQ-1 immediately.
 --
 -- Board states are the provider-level column vocabulary from ADR-0034 D2,
 -- not a second task state machine. tasks.status remains the execution truth.
@@ -28,7 +30,71 @@ CREATE TABLE IF NOT EXISTS projects (
 );
 
 COMMENT ON TABLE projects IS
-  'TB-01/ADR-0034 native board projects. key is the human key prefix (MAQ); next_issue_number is the per-project allocator used by internal/db key minting.';
+  'TB-01/ADR-0034 native board projects. key is the human key prefix (MAQ); next_issue_number mirrors the next number for the importer, while the non-transactional per-project sequence is the live allocator so a failed insert never reuses a key.';
+
+-- Key allocation uses a per-project sequence named from the project id. A
+-- sequence's nextval is deliberately NOT transactional: rolling back the card
+-- insert that consumed the number still burns it, matching TB-01's "never
+-- reuse after a failed insert". projects.next_issue_number tracks the next
+-- number for the TB-07 importer, which may advance it past the sequence; the
+-- allocator moves the sequence forward to that value before minting.
+CREATE OR REPLACE FUNCTION project_issue_seq_name(projectID TEXT)
+RETURNS TEXT LANGUAGE sql IMMUTABLE AS $$
+    SELECT 'issue_seq_' || md5(projectID);
+$$;
+
+CREATE OR REPLACE FUNCTION projects_ensure_issue_seq()
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+    EXECUTE format('CREATE SEQUENCE IF NOT EXISTS %I START WITH %s',
+                   project_issue_seq_name(NEW.id), NEW.next_issue_number);
+    RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS projects_ensure_issue_seq ON projects;
+CREATE TRIGGER projects_ensure_issue_seq
+    AFTER INSERT ON projects
+    FOR EACH ROW
+    EXECUTE FUNCTION projects_ensure_issue_seq();
+
+CREATE OR REPLACE FUNCTION allocate_issue_number(p_project_id TEXT)
+RETURNS TABLE(project_key TEXT, issue_number BIGINT)
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_key  TEXT;
+    v_next BIGINT;
+    v_seq  TEXT;
+    v_last BIGINT;
+BEGIN
+    SELECT p.key, p.next_issue_number INTO v_key, v_next
+      FROM projects p
+     WHERE p.id = p_project_id
+       FOR UPDATE;
+    IF NOT FOUND THEN
+        RETURN;
+    END IF;
+
+    v_seq := project_issue_seq_name(p_project_id);
+    IF to_regclass(v_seq) IS NULL THEN
+        EXECUTE format('CREATE SEQUENCE %I START WITH %s', v_seq, v_next);
+    END IF;
+
+    -- Never rewind a sequence that is ahead because failed inserts burned
+    -- numbers; only catch up when the importer advanced the counter.
+    EXECUTE format('SELECT last_value FROM %I', v_seq) INTO v_last;
+    IF v_last < v_next - 1 THEN
+        PERFORM setval(v_seq::regclass, v_next - 1, true);
+    END IF;
+
+    project_key := v_key;
+    issue_number := nextval(v_seq::regclass);
+    UPDATE projects
+       SET next_issue_number = issue_number + 1
+     WHERE id = p_project_id;
+    RETURN NEXT;
+END;
+$$;
 
 CREATE TABLE IF NOT EXISTS issues (
     id          TEXT        PRIMARY KEY,
@@ -180,13 +246,20 @@ COMMENT ON TABLE issue_events IS
 CREATE INDEX IF NOT EXISTS idx_issue_events_issue_created
     ON issue_events (issue_id, created_at DESC);
 
--- Append-only: no UPDATE path. DELETE is reserved for the FK cascade when the
--- card itself is deleted (the event rows are then part of that deletion).
+-- Append-only: no UPDATE path. A direct DELETE is refused while the parent
+-- card still exists; DELETE is reserved for the FK cascade, which runs after
+-- the issues row is gone.
 CREATE OR REPLACE FUNCTION issue_events_append_only()
 RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
     IF TG_OP = 'UPDATE' THEN
         RAISE EXCEPTION 'issue_events is append-only';
+    END IF;
+    IF TG_OP = 'DELETE' THEN
+        IF EXISTS (SELECT 1 FROM issues WHERE id = OLD.issue_id) THEN
+            RAISE EXCEPTION 'issue_events is append-only (delete the card instead)';
+        END IF;
+        RETURN OLD;
     END IF;
     RETURN OLD;
 END;
@@ -194,7 +267,7 @@ $$;
 
 DROP TRIGGER IF EXISTS issue_events_append_only ON issue_events;
 CREATE TRIGGER issue_events_append_only
-    BEFORE UPDATE ON issue_events
+    BEFORE UPDATE OR DELETE ON issue_events
     FOR EACH ROW
     EXECUTE FUNCTION issue_events_append_only();
 
@@ -364,3 +437,17 @@ CREATE TRIGGER issue_comments_event
 INSERT INTO projects (id, key, name, next_issue_number)
 VALUES ('maq', 'MAQ', 'Maquinista', 1)
 ON CONFLICT DO NOTHING;
+
+-- Reapply-safe backfill: every project, including one that existed before
+-- this file was re-run, gets its allocator sequence. CREATE SEQUENCE IF NOT
+-- EXISTS leaves an advanced sequence untouched.
+DO $$
+DECLARE
+    r RECORD;
+BEGIN
+    FOR r IN SELECT id, next_issue_number FROM projects LOOP
+        EXECUTE format('CREATE SEQUENCE IF NOT EXISTS %I START WITH %s',
+                       project_issue_seq_name(r.id), r.next_issue_number);
+    END LOOP;
+END;
+$$;
