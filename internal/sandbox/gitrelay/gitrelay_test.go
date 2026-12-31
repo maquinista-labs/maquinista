@@ -613,7 +613,7 @@ func TestParseReceivePackPackOffset(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cmds, _, offset, err := parseReceivePack(f)
+	cmds, _, _, offset, err := parseReceivePack(f)
 	if err != nil {
 		t.Fatalf("parseReceivePack: %v", err)
 	}

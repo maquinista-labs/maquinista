@@ -60,8 +60,9 @@
 //     host/CI-managed and the host token has no GitHub workflow scope, so
 //     GitHub would reject the push anyway. The relay spools and diffs the
 //     receive-pack tree (old..new, or the new branch's remote base) and
-//     refuses loudly with a 403 naming the reason; normal code pushes —
-//     including a new branch in a repo that already carries .github — pass.
+//     refuses inside the receive-pack protocol, naming the reason in the
+//     guest-visible `remote:` output; normal code pushes — including a new
+//     branch in a repo that already carries .github — pass.
 //   - Same-host upstream redirects (github repo renames) are followed INSIDE
 //     the relay, re-attaching the credential; a redirect away from the
 //     upstream host is refused loudly — the guest could never follow it (its
@@ -304,8 +305,15 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			defer cleanup()
 		}
 		if gerr != nil {
-			status := http.StatusBadGateway
 			var ge *githubGuardError
+			if errors.As(gerr, &ge) && ge.status == http.StatusForbidden && len(ge.cmds) > 0 {
+				// Refuse INSIDE the receive-pack protocol so git prints the
+				// reason (a bare 403 body is invisible to the guest).
+				r.logger.Printf("GIT RELAY REFUSED push (%s): %v", path, gerr)
+				writeReceivePackRefusal(w, ge.cmds, ge.sideband, gerr.Error())
+				return
+			}
+			status := http.StatusBadGateway
 			if errors.As(gerr, &ge) {
 				status = ge.status
 			}

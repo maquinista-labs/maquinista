@@ -8,8 +8,9 @@
 // every guest git write traverses it (arch/sandbox.md §git relay). We spool
 // the receive-pack request, inspect the pushed tree, and refuse BEFORE the
 // upstream receive-pack call when the update changes anything under
-// .github/. The refusal is loud (HTTP 403, body shown by git as `remote:`)
-// and names the reason so the next leg does not rediscover the dead end.
+// .github/. The refusal is loud (a receive-pack `ng` answer plus progress,
+// shown by git as `remote:`) and names the reason so the next leg does not
+// rediscover the dead end.
 //
 // The inspection uses a throwaway bare repo and the real git plumbing, not a
 // hand-rolled pack parser: fetch the old tips the thin pack needs, index the
@@ -41,15 +42,59 @@ import (
 // before AND during the copy because chunked requests have no declared size.
 const maxReceivePackSpoolBytes int64 = 1 << 30 // 1 GiB
 
-// githubGuardError classifies a guard outcome: status 403 is the deliberate
-// .github refusal, other statuses are fail-closed inspection failures so an
+// githubGuardError classifies a guard outcome: status 403 marks the deliberate
+// .github refusal (answered within the receive-pack protocol, not as a bare
+// HTTP error), other statuses are fail-closed inspection failures so an
 // unverifiable push can never bypass the guard.
 type githubGuardError struct {
 	status int
 	msg    string
+	// A deliberate .github refusal is reported inside the receive-pack
+	// protocol (HTTP 200), not as a bare HTTP error: git clients do not print
+	// the body of a 403, so the guest would see only "HTTP 403" without the
+	// reason. These fields carry the parsed command/capability context the
+	// protocol-level rejection needs.
+	cmds     []receiveCommand
+	sideband bool
 }
 
 func (e *githubGuardError) Error() string { return e.msg }
+
+// writeReceivePackRefusal answers a refused push in the smart-HTTP
+// receive-pack response shape, the same way a rejecting pre-receive hook
+// does. Git then shows the reason as `remote:` progress, and the ref update
+// fails as `ng <ref> <reason>` — the push never reaches the upstream.
+func writeReceivePackRefusal(w http.ResponseWriter, cmds []receiveCommand, sideband bool, msg string) {
+	var inner strings.Builder
+	writePktLine(&inner, "unpack ok\n")
+	for _, c := range cmds {
+		writePktLine(&inner, "ng "+c.ref+" "+msg+"\n")
+	}
+	writePktFlush(&inner)
+
+	w.Header().Set("Content-Type", "application/x-git-receive-pack-result")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.WriteHeader(http.StatusOK)
+	if sideband {
+		writeSideband(w, 2, msg+"\n")
+		writeSideband(w, 1, inner.String())
+		writePktFlush(w)
+		return
+	}
+	_, _ = io.WriteString(w, inner.String())
+}
+
+func writePktLine(w io.Writer, payload string) {
+	_, _ = fmt.Fprintf(w, "%04x%s", len(payload)+4, payload)
+}
+
+func writePktFlush(w io.Writer) {
+	_, _ = io.WriteString(w, "0000")
+}
+
+func writeSideband(w io.Writer, channel byte, data string) {
+	writePktLine(w, string([]byte{channel})+data)
+}
 
 func refuseGithubPush() error {
 	return &githubGuardError{
@@ -115,7 +160,7 @@ func (r *Relay) guardReceivePack(req *http.Request, tok string) (func(), error) 
 		return nil, guardInspectError("rewind receive-pack spool: %v", err)
 	}
 
-	cmds, shallow, packOffset, err := parseReceivePack(f)
+	cmds, shallow, caps, packOffset, err := parseReceivePack(f)
 	if err != nil {
 		cleanup()
 		return nil, guardInspectError("parse receive-pack request: %v", err)
@@ -128,6 +173,11 @@ func (r *Relay) guardReceivePack(req *http.Request, tok string) (func(), error) 
 	}
 
 	if err := r.inspectReceivePack(req.Context(), f, n, packOffset, repoURL, tok, cmds, shallow); err != nil {
+		var ge *githubGuardError
+		if errors.As(err, &ge) && ge.status == http.StatusForbidden {
+			ge.cmds = cmds
+			ge.sideband = hasCapability(caps, "side-band-64k") || hasCapability(caps, "side-band")
+		}
 		cleanup()
 		return nil, err
 	}
@@ -295,15 +345,19 @@ func (r *Relay) inspectReceivePack(ctx context.Context, spool *os.File, total, p
 func (r *Relay) newBranchBase(ctx context.Context, repoDir, repoURL, tok, newCommit string, sent map[string]bool) (string, error) {
 	cur := newCommit
 	for {
-		out, err := guardGit(ctx, repoDir, nil, "rev-list", "--parents", "-n", "1", cur)
+		// Read the commit header directly: rev-list traverses parents and
+		// fails when a parent object is absent (the normal case for a new
+		// branch whose base is an existing remote tip that was not in the
+		// pushed pack). cat-file only needs the commit itself, which the
+		// incoming pack supplied.
+		parents, err := guardCommitParents(ctx, repoDir, cur)
 		if err != nil {
 			return "", err
 		}
-		fields := strings.Fields(strings.TrimSpace(string(out)))
-		if len(fields) <= 1 {
+		if len(parents) == 0 {
 			return "", nil // root commit: every tree entry is new
 		}
-		for _, parent := range fields[1:] {
+		for _, parent := range parents {
 			if sent[parent] {
 				continue
 			}
@@ -313,12 +367,37 @@ func (r *Relay) newBranchBase(ctx context.Context, repoDir, repoURL, tok, newCom
 						return parent, nil
 					}
 				}
+				// The server may refuse a by-SHA fetch; every advertised head
+				// is fetchable, so retry after pulling them in full.
+				if ferr := r.fetchGuardAllHeads(ctx, repoDir, repoURL, tok); ferr == nil {
+					if _, rerr := resolveGuardCommit(ctx, repoDir, parent); rerr == nil {
+						return parent, nil
+					}
+				}
 				return "", fmt.Errorf("base commit %s is missing and not fetchable: %w", parent, err)
 			}
 			return parent, nil
 		}
-		cur = fields[1]
+		cur = parents[0]
 	}
+}
+
+// guardCommitParents reads a commit's parent hashes without walking into
+// them. Unlike rev-list it succeeds when the parent objects are absent from
+// the inspection repo — the new-branch base lookup must not require the
+// remote history it is about to fetch.
+func guardCommitParents(ctx context.Context, repoDir, commit string) ([]string, error) {
+	out, err := guardGit(ctx, repoDir, nil, "cat-file", "commit", commit)
+	if err != nil {
+		return nil, err
+	}
+	var parents []string
+	for _, line := range strings.Split(string(out), "\n") {
+		if strings.HasPrefix(line, "parent ") {
+			parents = append(parents, strings.TrimSpace(strings.TrimPrefix(line, "parent ")))
+		}
+	}
+	return parents, nil
 }
 
 // guardTouchesGithub reports whether the tree delta base..new changes any
@@ -502,7 +581,7 @@ func guardGitWithEnv(ctx context.Context, dir string, stdin io.Reader, extraEnv 
 // parseReceivePack reads the pkt-line command section, shallow lines and the
 // pack offset without buffering the pack in memory. The spool is seekable;
 // the pack itself is later read through a SectionReader.
-func parseReceivePack(f *os.File) (cmds []receiveCommand, shallow []string, packOffset int64, err error) {
+func parseReceivePack(f *os.File) (cmds []receiveCommand, shallow []string, caps string, packOffset int64, err error) {
 	br := bufio.NewReader(f)
 	var consumed int64
 	readPkt := func() (payload []byte, flush bool, delim bool, err error) {
@@ -537,7 +616,7 @@ func parseReceivePack(f *os.File) (cmds []receiveCommand, shallow []string, pack
 	for {
 		payload, flush, delim, rerr := readPkt()
 		if rerr != nil {
-			return nil, nil, 0, rerr
+			return nil, nil, "", 0, rerr
 		}
 		if flush {
 			break
@@ -553,9 +632,12 @@ func parseReceivePack(f *os.File) (cmds []receiveCommand, shallow []string, pack
 			continue
 		}
 		if strings.HasPrefix(line, "push-cert") {
-			return nil, nil, 0, errors.New("push certificates are not inspectable at the relay")
+			return nil, nil, "", 0, errors.New("push certificates are not inspectable at the relay")
 		}
 		if i := strings.IndexByte(line, 0); i >= 0 {
+			if caps == "" {
+				caps = strings.TrimSpace(line[i+1:])
+			}
 			line = line[:i]
 		}
 		fields := strings.Fields(line)
@@ -573,14 +655,14 @@ func parseReceivePack(f *os.File) (cmds []receiveCommand, shallow []string, pack
 			if errors.Is(perr, io.EOF) {
 				break
 			}
-			return nil, nil, 0, perr
+			return nil, nil, "", 0, perr
 		}
 		if string(peek) == "PACK" {
 			break
 		}
 		payload, flush, delim, rerr := readPkt()
 		if rerr != nil {
-			return nil, nil, 0, rerr
+			return nil, nil, "", 0, rerr
 		}
 		_ = payload
 		if flush {
@@ -595,7 +677,18 @@ func parseReceivePack(f *os.File) (cmds []receiveCommand, shallow []string, pack
 	// `PACK` signature, or EOF when the push has no pack) is therefore at
 	// file offset `consumed`; subtracting br.Buffered() would point into the
 	// command section and make index-pack reject every push.
-	return cmds, shallow, consumed, nil
+	return cmds, shallow, caps, consumed, nil
+}
+
+// hasCapability reports whether one whitespace-separated receive-pack
+// capability token (or a key=value capability with that key) was offered.
+func hasCapability(caps, want string) bool {
+	for _, f := range strings.Fields(caps) {
+		if f == want || strings.HasPrefix(f, want+"=") {
+			return true
+		}
+	}
+	return false
 }
 
 // isReceivePackRequest identifies a push (not a fetch/clone) on the smart-
