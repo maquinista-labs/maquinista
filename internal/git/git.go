@@ -349,6 +349,25 @@ func DiffUnified(dir, from, to string, contextLines int) (string, error) {
 	return string(out), nil
 }
 
+// RemoteBranchExists asks the remote itself whether branch exists
+// (git ls-remote --heads <remote> refs/heads/<branch>). Unlike a
+// remote-tracking ref probe, this cannot be fooled by the stale
+// refs/remotes/<remote>/<branch> left behind by a plain `git fetch` after
+// the branch was deleted on the server; only a pruning fetch (or this
+// network probe) reflects the deletion.
+func RemoteBranchExists(dir, remote, branch string) (bool, error) {
+	ref := "refs/heads/" + branch
+	cmd := exec.Command("git", "-C", dir, "ls-remote", "--heads", remote, ref)
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return false, fmt.Errorf("git ls-remote --heads %s %s in %s: %s: %w",
+			remote, ref, dir, strings.TrimSpace(stderr.String()), err)
+	}
+	return strings.TrimSpace(string(out)) != "", nil
+}
+
 // RefExists reports whether ref resolves (e.g. "origin/feature" before the
 // branch has ever been pushed — callers treat a missing remote ref as
 // "nothing to fast-path on", not as an error).

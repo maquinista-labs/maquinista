@@ -89,6 +89,39 @@ func prIsMerged(state string) bool {
 	return strings.EqualFold(strings.TrimSpace(state), "MERGED")
 }
 
+// prMergeCommitRunner is the optional GhRunner surface that reports the
+// commit a merged PR landed (gh pr view --json mergeCommit). Production
+// implements it; test doubles that predate it leave the merge SHA empty and
+// the deploy trigger skipped.
+type prMergeCommitRunner interface {
+	PRMergeCommitSHA(ctx context.Context, pr int) (string, error)
+}
+
+// mergeBranchState classifies entry.Branch against origin. The remote itself
+// is the authority (RemoteBranchExists), so a stale origin/<branch>
+// tracking ref left by a plain non-pruning fetch cannot hide a deleted
+// branch. neverPushed is the local-only approve path: a local branch with no
+// origin tracking ref and no remote branch still needs the rebase/push leg
+// to publish it, so it must not be classified as deleted.
+func mergeBranchState(wt, branch string) (exists, neverPushed bool, err error) {
+	exists, err = git.RemoteBranchExists(wt, "origin", branch)
+	if err != nil || exists {
+		return exists, false, err
+	}
+	tracking, err := git.RefExists(wt, "refs/remotes/origin/"+branch)
+	if err != nil {
+		return false, false, err
+	}
+	if tracking {
+		return false, false, nil // it was pushed before; the remote deleted it
+	}
+	local, err := git.RefExists(wt, "refs/heads/"+branch)
+	if err != nil {
+		return false, false, err
+	}
+	return false, local, nil
+}
+
 // GhRunner abstracts the GitHub side (gh CLI in production, a fake in
 // tests). Kept minimal: two reads, two writes (MAQ-16 added the PR-comment
 // pair — verdict posts + human-comment reads; MAQ-26 added the branch
@@ -729,7 +762,7 @@ func ProcessMergeGH(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfig, pr
 		log.Printf("pipeline: merge %s: PR #%d state check failed (continuing): %v", taskID, pr, stateErr)
 	} else if prIsMerged(state) {
 		log.Printf("pipeline: merge %s: PR #%d is already MERGED — skipping merge-up/gates and completing the done flip", taskID, pr)
-		return completeAlreadyMergedMergeGH(ctx, pool, fan, prov, teamID, entry, info, wt, base, pr)
+		return completeAlreadyMergedMergeGH(ctx, pool, cfg, fan, prov, teamID, entry, info, wt, base, pr)
 	}
 
 	// MAQ-25: the merge leg's pickup marker on the PR — the gate is about
@@ -744,11 +777,16 @@ func ProcessMergeGH(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfig, pr
 	}
 	// MAQ-531: a missing origin/<branch> is a state fact, not a rebase
 	// problem. Classify it before Sync/rebase can recreate the ref or hit a
-	// conflict: merged → done flip; open → one failure + park.
-	if exists, err := git.RefExists(wt, "origin/"+entry.Branch); err != nil {
+	// conflict: merged → done flip; open → one failure + park. Ask the
+	// remote, not the tracking ref: `git fetch` without --prune leaves a
+	// deleted branch looking present. A local-only branch (never pushed) is
+	// not deleted — the rebase/push leg below still publishes it.
+	if exists, neverPushed, err := mergeBranchState(wt, entry.Branch); err != nil {
 		return failMerge(ctx, pool, fan, entry.ID, taskID, fmt.Sprintf("mergeability check failed: %v", err))
-	} else if !exists {
+	} else if !exists && !neverPushed {
 		return handleMergeUpBranchDeleted(ctx, pool, cfg, prov, teamID, entry, info, wt, base, pr)
+	} else if neverPushed {
+		log.Printf("pipeline: merge %s: branch %s exists only locally — the rebase/push leg will publish it", taskID, entry.Branch)
 	}
 	// MAQ-304/348: reconcile the worktree's local branch with the fetched
 	// remote before anything worktree-local runs. The old FF-only sync left
@@ -780,9 +818,11 @@ func ProcessMergeGH(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfig, pr
 	// remote. Everything downstream reads origin/<branch>, so what is gated
 	// and merged is exactly what GitHub holds. A branch never pushed at all
 	// (approve-verb paths work off a local-only branch) has nothing to
-	// fast-path on — the rebase leg runs and the push creates the ref.
+	// fast-path on — the rebase leg runs and the push creates the ref. Probe
+	// the remote again so a branch deleted mid-pass cannot be fast-pathed
+	// off its stale tracking ref.
 	upToDate := false
-	if exists, err := git.RefExists(wt, "origin/"+entry.Branch); err != nil {
+	if exists, err := git.RemoteBranchExists(wt, "origin", entry.Branch); err != nil {
 		return failMerge(ctx, pool, fan, entry.ID, taskID, fmt.Sprintf("mergeability check failed: %v", err))
 	} else if exists {
 		upToDate, err = git.IsAncestor(wt, "origin/"+base, "origin/"+entry.Branch)
@@ -1064,11 +1104,22 @@ func finishMergeGH(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfig, fan
 // completeAlreadyMergedMergeGH is the MAQ-531 terminal path for a PR GitHub
 // already reports as MERGED. There is no branch to update, gate or squash, so
 // the entry is completed and the task receives the same guarded done flip as
-// a normal merge (plus the board/cleanup bookkeeping). mergeSHA is left empty:
-// the PR's merge commit is not the branch head, and guessing it from
-// origin/<base> would record a later commit.
-func completeAlreadyMergedMergeGH(ctx context.Context, pool *pgxpool.Pool, fan parkFanout, prov TicketProvider, teamID string, entry *db.MergeQueueEntry, info *taskMergeInfo, wt, base string, pr int) error {
-	return finalizeMergedMergeGH(ctx, pool, fan, prov, teamID, entry, info, wt, base, pr, "", true)
+// a normal merge (plus the board/cleanup bookkeeping). The merge commit is
+// read from the PR itself (mergeCommit.oid) when the runner exposes it, so an
+// externally merged PR still carries a real SHA into the run log and the
+// ADR-0024 deploy trigger; guessing it from origin/<base> would record a
+// later commit.
+func completeAlreadyMergedMergeGH(ctx context.Context, pool *pgxpool.Pool, cfg MergeConfig, fan parkFanout, prov TicketProvider, teamID string, entry *db.MergeQueueEntry, info *taskMergeInfo, wt, base string, pr int) error {
+	mergeSHA := ""
+	if r, ok := cfg.Gh.(prMergeCommitRunner); ok {
+		sha, err := r.PRMergeCommitSHA(ctx, pr)
+		if err != nil {
+			log.Printf("pipeline: merge %s: already-merged PR #%d merge commit lookup failed (deploy trigger skipped): %v", entry.TaskID, pr, err)
+		} else {
+			mergeSHA = strings.TrimSpace(sha)
+		}
+	}
+	return finalizeMergedMergeGH(ctx, pool, fan, prov, teamID, entry, info, wt, base, pr, mergeSHA, true)
 }
 
 // finalizeMergedMergeGH runs the post-merge bookkeeping shared by the normal
@@ -1105,9 +1156,9 @@ func finalizeMergedMergeGH(ctx context.Context, pool *pgxpool.Pool, fan parkFano
 	// Post-merge deploy trigger (ADR-0024). The worktree still exists here;
 	// CommonDir resolves the runtime checkout, and a foreign-repo merge is a
 	// quiet no-op. The request file is consumed by the systemd deploy service,
-	// never by this process — the orchestrator cannot restart itself. An
-	// already-merged PR has no reliable merge SHA in this pass, so skip the
-	// deploy request rather than deploy a guessed commit.
+	// never by this process — the orchestrator cannot restart itself. Only an
+	// unknown merge SHA (a runner without the PR mergeCommit surface) skips
+	// the request; we never deploy a guessed commit.
 	if mergeSHA != "" {
 		requestDeployAfterMerge(wt, mergeSHA)
 	}

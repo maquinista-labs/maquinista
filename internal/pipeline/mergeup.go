@@ -171,7 +171,7 @@ func handleMergeUpBranchDeleted(ctx context.Context, pool *pgxpool.Pool, cfg Mer
 	}
 	if prIsMerged(state) {
 		log.Printf("pipeline: merge %s: origin/%s is gone but PR #%d is MERGED — completing the done flip", taskID, entry.Branch, pr)
-		return completeAlreadyMergedMergeGH(ctx, pool, fan, prov, teamID, entry, info, wt, base, pr)
+		return completeAlreadyMergedMergeGH(ctx, pool, cfg, fan, prov, teamID, entry, info, wt, base, pr)
 	}
 
 	label := strings.ToLower(strings.TrimSpace(state))
@@ -205,9 +205,11 @@ func handleMergeUpBranchDeleted(ctx context.Context, pool *pgxpool.Pool, cfg Mer
 func runMergeUp(ctx context.Context, cfg MergeConfig, wt string, entry *db.MergeQueueEntry, pr int, base string) (method string, err error) {
 	// A missing origin/<branch> is its own case, not infrastructure: normal
 	// post-merge cleanup deletes the branch, and a re-approve of an open PR
-	// cannot heal a ref that is simply gone. Classify before RevParse (whose
-	// output does not carry git's "unknown revision" stderr).
-	exists, refErr := git.RefExists(wt, "origin/"+entry.Branch)
+	// cannot heal a ref that is simply gone. Ask the remote rather than the
+	// tracking ref: a plain fetch leaves a deleted branch's stale remote ref
+	// in place. Classify before RevParse (whose output does not carry git's
+	// "unknown revision" stderr).
+	exists, refErr := git.RemoteBranchExists(wt, "origin", entry.Branch)
 	if refErr != nil {
 		return "", fmt.Errorf("reading origin/%s: %w", entry.Branch, refErr)
 	}
@@ -219,10 +221,10 @@ func runMergeUp(ctx context.Context, cfg MergeConfig, wt string, entry *db.Merge
 	// mid-flight push can never be silently built over.
 	headSHA, err := git.RevParse(wt, "origin/"+entry.Branch)
 	if err != nil {
-		// RefExists can race a concurrent post-merge branch deletion between
-		// the probe and rev-parse; re-check so that race still classifies as
-		// a deleted branch, not infrastructure.
-		if stillThere, checkErr := git.RefExists(wt, "origin/"+entry.Branch); checkErr == nil && !stillThere {
+		// The remote probe above can race a concurrent post-merge branch
+		// deletion between it and rev-parse; re-check against the remote so
+		// that race still classifies as a deleted branch, not infrastructure.
+		if stillThere, checkErr := git.RemoteBranchExists(wt, "origin", entry.Branch); checkErr == nil && !stillThere {
 			return "", fmt.Errorf("%w: origin/%s", ErrMergeUpBranchDeleted, entry.Branch)
 		}
 		return "", fmt.Errorf("reading origin/%s: %w", entry.Branch, err)
