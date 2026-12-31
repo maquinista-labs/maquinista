@@ -4,16 +4,10 @@ import (
 	"context"
 	"strings"
 	"testing"
-
-	"github.com/maquinista-labs/maquinista/internal/db"
-	"github.com/maquinista-labs/maquinista/internal/dbtest"
 )
 
 func TestMigration016_DefaultTemplateSeeded(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := db.RunMigrations(pool); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	pool := migratedPool(t)
 
 	ctx := context.Background()
 	tpl, err := LoadDefaultTemplate(ctx, pool)
@@ -29,10 +23,7 @@ func TestMigration016_DefaultTemplateSeeded(t *testing.T) {
 }
 
 func TestCreateFromTemplate_ClonesDefault(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := db.RunMigrations(pool); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	pool := migratedPool(t)
 	ctx := context.Background()
 
 	// Need an agents row first — foreign key.
@@ -63,10 +54,7 @@ func TestCreateFromTemplate_ClonesDefault(t *testing.T) {
 }
 
 func TestCreateFromTemplate_AppliesOverrides(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := db.RunMigrations(pool); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	pool := migratedPool(t)
 	ctx := context.Background()
 
 	if _, err := pool.Exec(ctx, `
@@ -102,10 +90,7 @@ func TestCreateFromTemplate_AppliesOverrides(t *testing.T) {
 }
 
 func TestCreateFromTemplate_NoDefault_FallsBackToAgentID(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := db.RunMigrations(pool); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	pool := migratedPool(t)
 	ctx := context.Background()
 
 	// Operator deleted the default template. Scope the delete to the default
@@ -139,10 +124,7 @@ func TestCreateFromTemplate_NoDefault_FallsBackToAgentID(t *testing.T) {
 }
 
 func TestUpsert_IncrementsVersion(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := db.RunMigrations(pool); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	pool := migratedPool(t)
 	ctx := context.Background()
 
 	if _, err := pool.Exec(ctx, `
@@ -227,10 +209,7 @@ func TestRender_TruncatesWithHeadTail(t *testing.T) {
 // MAQ-292: the optional VM shape is part of the agent spec and follows the
 // same clone lifecycle as the rest of the soul — template -> agent_souls.
 func TestCreateFromTemplate_ClonesVMSizing(t *testing.T) {
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := db.RunMigrations(pool); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	pool := migratedPool(t)
 	ctx := context.Background()
 
 	if _, err := pool.Exec(ctx, `

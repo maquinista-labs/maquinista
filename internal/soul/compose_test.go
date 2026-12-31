@@ -5,17 +5,12 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/maquinista-labs/maquinista/internal/db"
-	"github.com/maquinista-labs/maquinista/internal/dbtest"
 	"github.com/maquinista-labs/maquinista/internal/memory"
 )
 
 func setupAgentWithMemory(t *testing.T, id string) (ctx context.Context, pool poolIface) {
 	t.Helper()
-	p, _ := dbtest.PgContainer(t)
-	if _, err := db.RunMigrations(p); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	p := migratedPool(t)
 	ctx = context.Background()
 	if _, err := p.Exec(ctx, `
 		INSERT INTO agents (id, tmux_session, tmux_window)
@@ -110,10 +105,7 @@ func TestCompose_AppliesModelGuidance(t *testing.T) {
 }
 
 func TestCompose_NoSoul_ReturnsEmpty(t *testing.T) {
-	p, _ := dbtest.PgContainer(t)
-	if _, err := db.RunMigrations(p); err != nil {
-		t.Fatal(err)
-	}
+	p := migratedPool(t)
 	ctx := context.Background()
 	// No agents row at all.
 	out, err := ComposeForAgent(ctx, p, p, "nobody", EnvHints{}, "", nil, 0)

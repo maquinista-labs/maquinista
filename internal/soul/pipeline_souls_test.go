@@ -7,8 +7,6 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/maquinista-labs/maquinista/internal/db"
-	"github.com/maquinista-labs/maquinista/internal/dbtest"
 )
 
 // pipelineTemplateIDs is the exact template set EX-02 seeds, plus the
@@ -27,10 +25,7 @@ var legacyTemplateIDs = []string{"coder", "coordinator", "default", "planner"}
 
 func newPipelinePool(t *testing.T) (context.Context, *pgxpool.Pool) {
 	t.Helper()
-	pool, _ := dbtest.PgContainer(t)
-	if _, err := db.RunMigrations(pool); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
+	pool := migratedPool(t)
 	return context.Background(), pool
 }
 
