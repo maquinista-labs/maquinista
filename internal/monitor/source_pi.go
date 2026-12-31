@@ -103,13 +103,35 @@ type piEntry struct {
 
 type piMessage struct {
 	Role       string      `json:"role"`
+	Model      string      `json:"model"`
 	Content    []piContent `json:"content"`
 	StopReason string      `json:"stopReason"`
+	Usage      *piUsage    `json:"usage"`
 	// Tool-result metadata (role "toolResult"). pi always fills both, but
 	// the parser tolerates their absence and can pair by toolCallId instead.
 	ToolCallID string `json:"toolCallId"`
 	ToolName   string `json:"toolName"`
 	IsError    bool   `json:"isError"`
+}
+
+// piUsage is the per-message token/cost block pi writes on assistant
+// entries. Fields mirror pi-mono's Usage type (v0.73.1). Cost values are
+// US dollars, not cents.
+type piUsage struct {
+	Input       int          `json:"input"`
+	Output      int          `json:"output"`
+	CacheRead   int          `json:"cacheRead"`
+	CacheWrite  int          `json:"cacheWrite"`
+	TotalTokens int          `json:"totalTokens"`
+	Cost        *piUsageCost `json:"cost"`
+}
+
+type piUsageCost struct {
+	Input      float64 `json:"input"`
+	Output     float64 `json:"output"`
+	CacheRead  float64 `json:"cacheRead"`
+	CacheWrite float64 `json:"cacheWrite"`
+	Total      float64 `json:"total"`
 }
 
 type piContent struct {
@@ -787,6 +809,10 @@ func parsePiLineEntries(line []byte) []ParsedEntry {
 	if id == "" {
 		id = e.Timestamp
 	}
+	// pi timestamps are RFC3339Nano (millisecond precision in practice).
+	// A malformed/missing timestamp yields zero, which CaptureTurn treats
+	// as "now" when finishing the row.
+	ts, _ := time.Parse(time.RFC3339Nano, e.Timestamp)
 	switch m.Role {
 	case "user":
 		text := piTextContent(m.Content)
@@ -801,6 +827,19 @@ func parsePiLineEntries(line []byte) []ParsedEntry {
 		}}
 	case "assistant":
 		var out []ParsedEntry
+		// Emit a synthetic usage entry first (the same shape claude's
+		// ParseEntries uses) so monitor.captureAndStripUsage sees exactly
+		// one cost event per assistant message. Entries without usage
+		// (older or backfilled sessions) emit nothing here.
+		if u := piUsageData(m, ts); u != nil {
+			out = append(out, ParsedEntry{
+				Role:        m.Role,
+				ContentType: "usage",
+				MessageID:   id,
+				Usage:       u,
+				Timestamp:   ts,
+			})
+		}
 		for _, c := range m.Content {
 			switch c.Type {
 			case "text":
@@ -848,6 +887,33 @@ func parsePiLineEntries(line []byte) []ParsedEntry {
 	default:
 		return nil
 	}
+}
+
+// piUsageData converts pi's per-message usage block into the monitor's
+// UsageData shape. Returns nil when the entry has no usage block so turns
+// from older/backfilled sessions skip cost capture cleanly.
+func piUsageData(m *piMessage, ts time.Time) *UsageData {
+	if m == nil || m.Usage == nil {
+		return nil
+	}
+	u := &UsageData{
+		Model:        m.Model,
+		InputTokens:  m.Usage.Input,
+		OutputTokens: m.Usage.Output,
+		CacheRead:    m.Usage.CacheRead,
+		CacheWrite:   m.Usage.CacheWrite,
+		Timestamp:    ts,
+	}
+	if c := m.Usage.Cost; c != nil {
+		u.Cost = &UsageCost{
+			InputUSD:      c.Input,
+			OutputUSD:     c.Output,
+			CacheReadUSD:  c.CacheRead,
+			CacheWriteUSD: c.CacheWrite,
+			TotalUSD:      c.Total,
+		}
+	}
+	return u
 }
 
 // pairPiToolResults attaches tool_use metadata to matching tool_results and

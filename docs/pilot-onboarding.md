@@ -46,7 +46,7 @@ guard.
 | Dashboard path | dashboard-spawned agent, then `/agent_default @handle` binds it to a topic | `routing.SetUserDefault` |
 | Runner class | flash-class via `MAQUINISTA_DEFAULT_RUNNER=pi` + `MAQUINISTA_PI_MODEL=deepseek/deepseek-v4.1-flash-1017` | `.env` (box-wide) |
 | Workspaces | `scope=agent` worktrees `.worktrees/<agent-id>/` keep parallel agents off each other's branches | `maquinista agent ws …` (`arch/workspaces.md`) |
-| Cost capture | monitor writes `agent_turn_costs` at model rates (`model_rates`) per turn | automatic (`internal/monitor/cost.go`) |
+| Cost capture | monitor writes `agent_turn_costs` per turn from runner-reported cost (pi `usage.cost`) with `model_rates` as fallback | automatic (`internal/monitor/cost.go`) |
 | PR egress | box-wide `gh` login + shared runner creds | host-level (see §4) |
 
 ## 2. Per-user onboarding checklist
@@ -98,7 +98,8 @@ load-bearing:
   estimate with measured numbers.
 - Model keys are **box-wide** (`OPENROUTER_API_KEY`, `ZAI_API_KEY` as the
   fallback provider): per-user spend is computed
-  token-side from `agent_turn_costs` × `model_rates`, not at the provider.
+  token-side from `agent_turn_costs` (runner-reported cents, with
+  `model_rates` as fallback), not at the provider.
 - Per-user model overrides / BYOK are F2 — do not promise them to pilot
   users.
 
