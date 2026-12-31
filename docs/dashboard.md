@@ -133,7 +133,10 @@ them.
   credential.
 - **Data routes fail but the page renders** — check `maquinista-router` →
   engine gateway connectivity and the router's `mqn_` token scopes
-  (`dashboard:read` / `dashboard:act`).
+  (`dashboard:read` / `dashboard:act`). When the router is up but every data
+  route returns `502`, the engine host or its tunnel is down: use the on-box
+  evidence/restart procedure in
+  [`docs/run-logs/2026-12-31-maq523-barceloneta-outage.md`](run-logs/2026-12-31-maq523-barceloneta-outage.md).
 - **A stale local dashboard is still running** — one-time cleanup from a
   pre-MAQ-89 install: `./maquinista dashboard stop` is gone; use the old binary
   or kill the process / remove the old systemd unit manually. The current
