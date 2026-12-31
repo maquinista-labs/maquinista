@@ -286,7 +286,12 @@ func TestNativeBoardKeyAllocation(t *testing.T) {
 		t.Fatalf("concurrent allocation: %v", err)
 	}
 
-	sort.Strings(keys)
+	// Sort by the numeric suffix, not lexically: MAQ-10 must follow MAQ-9.
+	sort.Slice(keys, func(i, j int) bool {
+		a, _ := strconv.Atoi(strings.TrimPrefix(keys[i], "MAQ-"))
+		b, _ := strconv.Atoi(strings.TrimPrefix(keys[j], "MAQ-"))
+		return a < b
+	})
 	for i, key := range keys {
 		want := "MAQ-" + strconv.Itoa(i+1)
 		if key != want {
