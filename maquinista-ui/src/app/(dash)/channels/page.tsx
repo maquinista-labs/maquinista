@@ -26,13 +26,15 @@ export default async function ChannelsPage() {
   }
 
   return (
-    <section className="mx-auto w-full max-w-screen-md px-4 py-4 sm:py-6 lg:max-w-5xl">
+    <section className="mx-auto w-full min-w-0 max-w-screen-md overflow-x-clip px-4 py-4 sm:py-6 lg:max-w-5xl">
       {error ? (
         <FetchErrorNotice testId="channels-error" detail={error} />
       ) : (
-        <div className="grid gap-4 md:grid-cols-[210px_1fr]">
+        <div className="grid min-w-0 gap-4 md:grid-cols-[210px_minmax(0,1fr)]">
           <ChatDirectory channels={channels} agents={agents} />
-          <ChannelsClient initialChannels={channels} agents={agents} />
+          <div className="min-w-0">
+            <ChannelsClient initialChannels={channels} agents={agents} />
+          </div>
         </div>
       )}
     </section>

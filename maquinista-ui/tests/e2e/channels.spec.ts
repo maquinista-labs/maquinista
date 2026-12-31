@@ -17,6 +17,46 @@ test.describe("web channels and agent DMs (ADR-0012 F-1/F-2)", () => {
     await cleanTables();
   });
 
+  test("mobile directory keeps the page inside a 360px viewport", async ({
+    page,
+  }) => {
+    const longId = "viewer-12345678-1234-4234-8234-123456789abc-r5";
+    await insertAgent({ id: longId, handle: null, status: "dead" });
+    await withDb((c) =>
+      c.query(
+        `INSERT INTO channels (slug, name, kind)
+         VALUES ('mobile-room', $1, 'channel')`,
+        ["Mobile room with a deliberately long channel name to force truncation"],
+      ),
+    );
+
+    await page.setViewportSize({ width: 360, height: 800 });
+    await page.goto("/channels");
+    await expect(page.getByTestId("chat-directory")).toBeVisible();
+    await expect(
+      page.getByTestId("directory-channel-mobile-room"),
+    ).toBeVisible();
+    await expect(
+      page.getByTestId(`directory-agent-${longId}`),
+    ).toBeVisible();
+
+    const metrics = await page.evaluate(() => ({
+      scrollWidth: document.documentElement.scrollWidth,
+      clientWidth: document.documentElement.clientWidth,
+      bodyScrollWidth: document.body.scrollWidth,
+      innerWidth: window.innerWidth,
+    }));
+    expect(metrics.scrollWidth).toBeLessThanOrEqual(metrics.clientWidth);
+    expect(metrics.bodyScrollWidth).toBeLessThanOrEqual(metrics.innerWidth);
+
+    for (const testId of ["channels-directory", "agents-directory"]) {
+      const box = await page.getByTestId(testId).boundingBox();
+      expect(box).not.toBeNull();
+      expect(box!.x).toBeGreaterThanOrEqual(0);
+      expect(box!.x + box!.width).toBeLessThanOrEqual(360);
+    }
+  });
+
   test("create channel, message it, and see the agent reply with APP attribution", async ({
     page,
   }) => {
