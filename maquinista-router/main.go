@@ -30,16 +30,30 @@ func main() {
 		// No WriteTimeout: an SSE response lives as long as the browser tab.
 	}
 
+	// The watchdog is the only background loop; it dies with the process on
+	// shutdown. It is disabled unless a complete Telegram target is set.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if cfg.EngineWatch.Enabled() {
+		watchdog := newEngineWatchdog(cfg.EngineWatch)
+		go watchdog.Run(ctx)
+		log.Printf("maquinista-router: engine watchdog started target=%s interval=%s failures=%d",
+			cfg.EngineWatch.URL, cfg.EngineWatch.Interval, cfg.EngineWatch.Failures)
+	} else {
+		log.Printf("maquinista-router: engine watchdog disabled (ROUTER_ENGINE_WATCH_TELEGRAM_TOKEN/CHAT_ID unset)")
+	}
+
 	shutdownDone := make(chan struct{})
 	go func() {
 		defer close(shutdownDone)
 		sig := make(chan os.Signal, 1)
 		signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 		<-sig
+		cancel()
 
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := srv.Shutdown(ctx); err != nil {
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer shutdownCancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
 			log.Printf("maquinista-router: graceful shutdown: %v", err)
 		}
 	}()

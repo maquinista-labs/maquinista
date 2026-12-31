@@ -31,7 +31,7 @@ const (
 // operator_credentials (migration 026), so a secret can be generated from the
 // existing table without a new hashing scheme:
 //
-//   pbkdf2-sha256(password, salt-as-UTF8-bytes, iter, 32)
+//	pbkdf2-sha256(password, salt-as-UTF8-bytes, iter, 32)
 type Operator struct {
 	Username string `json:"username"`
 	Salt     string `json:"salt"`
@@ -44,14 +44,18 @@ type Operator struct {
 }
 
 type Config struct {
-	Listen                 string
-	Upstream               *url.URL
-	UpstreamToken          string
-	AuthMode               string
-	Operators              map[string]Operator
-	SessionSecret          string
-	SessionTTL             time.Duration
-	CookieSecure           bool
+	Listen        string
+	Upstream      *url.URL
+	UpstreamToken string
+	// EngineWatch is the MAQ-524 watchdog over the gateway's public /healthz
+	// (the same tunnel origin as Upstream). Disabled unless a complete
+	// Telegram alert target is configured.
+	EngineWatch   EngineWatchSettings
+	AuthMode      string
+	Operators     map[string]Operator
+	SessionSecret string
+	SessionTTL    time.Duration
+	CookieSecure  bool
 	// IdentitySecret is shared with the gateway and HMAC-signs the verified
 	// operator identity forwarded upstream. Without it the router forwards no
 	// identity header at all.
@@ -70,13 +74,13 @@ type Config struct {
 // authenticate or proxy is not a healthy edge.
 func LoadConfig() (*Config, error) {
 	cfg := &Config{
-		Listen:              firstNonEmpty(os.Getenv("ROUTER_LISTEN"), os.Getenv("MAQUINISTA_ROUTER_ADDR"), defaultListen),
-		UpstreamToken:       strings.TrimSpace(os.Getenv("ROUTER_UPSTREAM_TOKEN")),
-		AuthMode:            strings.ToLower(strings.TrimSpace(os.Getenv("ROUTER_AUTH_MODE"))),
-		SessionSecret:       strings.TrimSpace(os.Getenv("ROUTER_SESSION_SECRET")),
-		IdentitySecret:      strings.TrimSpace(os.Getenv("ROUTER_IDENTITY_SECRET")),
-		SessionTTL:          defaultSessionTTL,
-		CookieSecure:        envBool("ROUTER_COOKIE_SECURE", true),
+		Listen:                 firstNonEmpty(os.Getenv("ROUTER_LISTEN"), os.Getenv("MAQUINISTA_ROUTER_ADDR"), defaultListen),
+		UpstreamToken:          strings.TrimSpace(os.Getenv("ROUTER_UPSTREAM_TOKEN")),
+		AuthMode:               strings.ToLower(strings.TrimSpace(os.Getenv("ROUTER_AUTH_MODE"))),
+		SessionSecret:          strings.TrimSpace(os.Getenv("ROUTER_SESSION_SECRET")),
+		IdentitySecret:         strings.TrimSpace(os.Getenv("ROUTER_IDENTITY_SECRET")),
+		SessionTTL:             defaultSessionTTL,
+		CookieSecure:           envBool("ROUTER_COOKIE_SECURE", true),
 		APILimitPerMinute:      envInt("ROUTER_RATE_LIMIT_PER_MIN", defaultAPILimitPerMin),
 		MutationLimitPerMinute: envInt("ROUTER_MUTATION_RATE_LIMIT_PER_MIN", defaultMutationLimitPerMin),
 		LoginLimitPerMinute:    envInt("ROUTER_LOGIN_RATE_LIMIT_PER_MIN", defaultLoginLimitPerMin),
@@ -104,6 +108,12 @@ func LoadConfig() (*Config, error) {
 		return nil, fmt.Errorf("ROUTER_UPSTREAM_URL=%q (missing host)", rawUpstream)
 	}
 	cfg.Upstream = u
+
+	watch, err := loadEngineWatchSettings(u)
+	if err != nil {
+		return nil, err
+	}
+	cfg.EngineWatch = watch
 
 	proxies, err := parseTrustedProxies(strings.TrimSpace(os.Getenv("ROUTER_TRUSTED_PROXIES")))
 	if err != nil {
@@ -168,9 +178,9 @@ func parseTrustedProxies(raw string) ([]*net.IPNet, error) {
 }
 
 // loadOperators supports three shapes, in order:
-//   1. ROUTER_OPERATORS      — JSON array of Operator objects (or a single object)
-//   2. ROUTER_OPERATORS_FILE — path to the same JSON (for a mounted secret)
-//   3. ROUTER_OPERATOR_*     — one operator, fields matching operator_credentials
+//  1. ROUTER_OPERATORS      — JSON array of Operator objects (or a single object)
+//  2. ROUTER_OPERATORS_FILE — path to the same JSON (for a mounted secret)
+//  3. ROUTER_OPERATOR_*     — one operator, fields matching operator_credentials
 func loadOperators() (map[string]Operator, error) {
 	raw := strings.TrimSpace(os.Getenv("ROUTER_OPERATORS"))
 	if raw == "" {

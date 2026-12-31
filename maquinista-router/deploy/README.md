@@ -66,6 +66,11 @@ export ROUTER_TRUSTED_PROXIES='10.42.0.0/16'
 # export ROUTER_RATE_LIMIT_PER_MIN='600'
 # export ROUTER_MUTATION_RATE_LIMIT_PER_MIN='120'
 # export ROUTER_LOGIN_RATE_LIMIT_PER_MIN='60'
+# Optional MAQ-524 engine-path watchdog (both token+chat required; absent = off).
+# Reuse the engine's bot token and the Pipeline topic coordinates.
+# export ROUTER_ENGINE_WATCH_TELEGRAM_TOKEN='...'
+# export ROUTER_ENGINE_WATCH_TELEGRAM_CHAT_ID='-100...'
+# export ROUTER_ENGINE_WATCH_TELEGRAM_THREAD_ID='...'
 export ROUTER_OPERATORS='[{"username":"...","salt":"...","hash":"...","iter":600000}]'
 
 kubectl create secret generic maquinista-router \
@@ -73,6 +78,9 @@ kubectl create secret generic maquinista-router \
   --from-literal=ROUTER_UPSTREAM_TOKEN="$ROUTER_UPSTREAM_TOKEN" \
   --from-literal=ROUTER_SESSION_SECRET="$ROUTER_SESSION_SECRET" \
   ${ROUTER_IDENTITY_SECRET:+--from-literal=ROUTER_IDENTITY_SECRET="$ROUTER_IDENTITY_SECRET"} \
+  ${ROUTER_ENGINE_WATCH_TELEGRAM_TOKEN:+--from-literal=ROUTER_ENGINE_WATCH_TELEGRAM_TOKEN="$ROUTER_ENGINE_WATCH_TELEGRAM_TOKEN"} \
+  ${ROUTER_ENGINE_WATCH_TELEGRAM_CHAT_ID:+--from-literal=ROUTER_ENGINE_WATCH_TELEGRAM_CHAT_ID="$ROUTER_ENGINE_WATCH_TELEGRAM_CHAT_ID"} \
+  ${ROUTER_ENGINE_WATCH_TELEGRAM_THREAD_ID:+--from-literal=ROUTER_ENGINE_WATCH_TELEGRAM_THREAD_ID="$ROUTER_ENGINE_WATCH_TELEGRAM_THREAD_ID"} \
   --from-literal=ROUTER_TRUSTED_PROXIES="$ROUTER_TRUSTED_PROXIES" \
   --from-literal=ROUTER_OPERATORS="$ROUTER_OPERATORS"
 ```
@@ -80,6 +88,13 @@ kubectl create secret generic maquinista-router \
 `ROUTER_OPERATORS` may instead be mounted as a file and referenced with
 `ROUTER_OPERATORS_FILE`. The JSON objects are compatible with the existing
 PBKDF2 hash/salt (salt is the hex text, used as UTF-8 bytes).
+
+The optional `ROUTER_ENGINE_WATCH_*` pair turns on the engine-path watchdog:
+the router probes the gateway's public `/healthz` every 60 s and sends one
+Pipeline-topic alert after two consecutive failures, then one recovery note on
+the first success. See the router README for the full variable list. The engine
+host additionally installs `scripts/systemd/maquinista-restart.conf` so a
+crashed daemon restarts itself (arch/deploy.md).
 
 ## 2. Image + manifests
 
