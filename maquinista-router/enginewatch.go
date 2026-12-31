@@ -214,7 +214,7 @@ func (a *telegramAlerter) send(ctx context.Context, text string) error {
 		return fmt.Errorf("telegram sendMessage request failed: %s", msg)
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("telegram sendMessage returned HTTP %d", resp.StatusCode)
 	}
@@ -222,7 +222,7 @@ func (a *telegramAlerter) send(ctx context.Context, text string) error {
 		OK          bool   `json:"ok"`
 		Description string `json:"description"`
 	}
-	if err := json.Unmarshal(body, &result); err != nil {
+	if err := json.Unmarshal(respBody, &result); err != nil {
 		return fmt.Errorf("telegram sendMessage returned an unreadable response: %v", err)
 	}
 	if !result.OK {
